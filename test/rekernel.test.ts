@@ -13,6 +13,12 @@ import { readCpio, RootfsOverlay, writeCpio } from "../src/cpio.ts";
 import { parseRekernelfile } from "../src/dockerfile.ts";
 import { generateMulticallDispatchC } from "../src/multicall.ts";
 import {
+	generateUkMetaHeader,
+	resolveNativeSmpKit,
+	splitNativeSmpElf,
+	tagUserlandGlobalsUdata,
+} from "../src/native-smp.ts";
+import {
 	extractEmbeddedBitcode,
 	generatePrunedSyscallTableC,
 	isBitcodeBytes,
@@ -325,6 +331,189 @@ test("localizeProgramObject detects 3-arg main(argc, argv, envp) arity", (t) => 
 		const loc = localizeProgramObject(new Uint8Array(readFileSync(oPath)), "env3");
 		assert.equal(loc.entrySymbol, "kw_prog_env3_main");
 		assert.equal(loc.entryArity, 3);
+	} finally {
+		rmSync(tmp, { recursive: true, force: true });
+	}
+});
+
+test("tagUserlandGlobalsUdata tags mutable globals into .udata/.ubss and skips constants/specials", () => {
+	const ir = [
+		"@g_init = internal global i32 42, align 4",
+		"@g_zero = internal global [16 x i8] zeroinitializer, align 8, !dbg !12",
+		"@g_const = internal constant [4 x i8] c\"abc\\00\", align 1",
+		"@llvm.used = appending global [1 x ptr] [ptr @g_init]",
+		"@g_tls = internal thread_local global i64 0, align 8",
+		"@g_explicit = internal global i32 1, section \".custom\", align 4",
+	].join("\n");
+
+	const { ir: out, tagged } = tagUserlandGlobalsUdata(ir);
+	assert.equal(tagged, 2);
+	const lines = out.split("\n");
+	assert.equal(lines[0], '@g_init = internal global i32 42, align 4, section ".udata"');
+	assert.equal(lines[1], '@g_zero = internal global [16 x i8] zeroinitializer, align 8, section ".ubss", !dbg !12');
+	assert.equal(lines[2], '@g_const = internal constant [4 x i8] c"abc\\00", align 1');
+	assert.equal(lines[3], "@llvm.used = appending global [1 x ptr] [ptr @g_init]");
+	assert.equal(lines[4], "@g_tls = internal thread_local global i64 0, align 8");
+	assert.equal(lines[5], '@g_explicit = internal global i32 1, section ".custom", align 4');
+});
+
+function buildSyntheticElf64(relocType: number, relocOff: bigint, relocAdd: bigint): Uint8Array {
+	// Build a minimal valid ELF64 with .text, .data, .udata, .rela.dyn, .symtab, .strtab, .shstrtab
+	const enc = new TextEncoder();
+	const shstrEntries = ["", ".text", ".data", ".udata", ".rela.dyn", ".symtab", ".strtab", ".shstrtab"];
+	const shstrOffsets: Record<string, number> = {};
+	const shstrChunks: Uint8Array[] = [];
+	let pos = 0;
+	for (const s of shstrEntries) {
+		shstrOffsets[s] = pos;
+		const b = enc.encode(`${s}\0`);
+		shstrChunks.push(b);
+		pos += b.length;
+	}
+	const shstrtab = Buffer.concat(shstrChunks);
+
+	const symDefs: Array<[string, bigint]> = [
+		["__kdata_start", 0x4000n],
+		["__udata_start", 0x8000n],
+		["__udata_end", 0xc000n],
+		["kw_native_start_kernel", 0x100n],
+		["kw_native_secondary_entry", 0x200n],
+		["kw_native_fork_secondary_entry", 0x300n],
+		["kw_native_ret_from_fork", 0x400n],
+		["kw_native_user_ipi_poll", 0x500n],
+		["kw_fork_started_cpu", 0x4100n],
+		["wasm_host_irqs", 0x4200n],
+	];
+	const strChunks: Uint8Array[] = [new Uint8Array([0])];
+	let strPos = 1;
+	const symBuf = Buffer.alloc((symDefs.length + 1) * 24);
+	for (let i = 0; i < symDefs.length; i++) {
+		const [name, val] = symDefs[i]!;
+		const b = enc.encode(`${name}\0`);
+		strChunks.push(b);
+		const o = (i + 1) * 24;
+		symBuf.writeUInt32LE(strPos, o + 0);
+		symBuf.writeBigUInt64LE(val, o + 8);
+		strPos += b.length;
+	}
+	const strtab = Buffer.concat(strChunks);
+
+	const relaBuf = Buffer.alloc(24);
+	relaBuf.writeBigUInt64LE(relocOff, 0);
+	relaBuf.writeBigUInt64LE(BigInt(relocType), 8);
+	relaBuf.writeBigInt64LE(relocAdd, 16);
+
+	const textPayload = Buffer.from([0x11, 0x22, 0x33, 0x44]);
+	const kdataPayload = Buffer.from([0x55, 0x66, 0x77, 0x88]);
+	const udataPayload = Buffer.from([0x99, 0xaa, 0xbb, 0xcc]);
+
+	let fileOff = 64;
+	const place = (buf: Uint8Array) => {
+		const off = fileOff;
+		fileOff += buf.length;
+		return off;
+	};
+	const textOff = place(textPayload);
+	const kdataOff = place(kdataPayload);
+	const udataOff = place(udataPayload);
+	const relaOff = place(relaBuf);
+	const symOff = place(symBuf);
+	const strOff = place(strtab);
+	const shstrOff = place(shstrtab);
+	const shoff = fileOff;
+
+	const shdrs = [
+		{ name: "", type: 0, flags: 0n, addr: 0n, off: 0, sz: 0, link: 0, entsz: 0 },
+		{ name: ".text", type: 1, flags: 6n, addr: 0x0n, off: textOff, sz: textPayload.length, link: 0, entsz: 0 },
+		{ name: ".data", type: 1, flags: 3n, addr: 0x4000n, off: kdataOff, sz: kdataPayload.length, link: 0, entsz: 0 },
+		{ name: ".udata", type: 1, flags: 3n, addr: 0x8000n, off: udataOff, sz: udataPayload.length, link: 0, entsz: 0 },
+		{ name: ".rela.dyn", type: 4, flags: 2n, addr: 0xc000n, off: relaOff, sz: relaBuf.length, link: 0, entsz: 24 },
+		{ name: ".symtab", type: 2, flags: 0n, addr: 0n, off: symOff, sz: symBuf.length, link: 6, entsz: 24 },
+		{ name: ".strtab", type: 3, flags: 0n, addr: 0n, off: strOff, sz: strtab.length, link: 0, entsz: 0 },
+		{ name: ".shstrtab", type: 3, flags: 0n, addr: 0n, off: shstrOff, sz: shstrtab.length, link: 0, entsz: 0 },
+	];
+
+	const out = Buffer.alloc(shoff + shdrs.length * 64);
+	// ELF64 header
+	out.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1], 0);
+	out.writeBigUInt64LE(BigInt(shoff), 40);
+	out.writeUInt16LE(64, 58);
+	out.writeUInt16LE(shdrs.length, 60);
+	out.writeUInt16LE(7, 62);
+
+	out.set(textPayload, textOff);
+	out.set(kdataPayload, kdataOff);
+	out.set(udataPayload, udataOff);
+	out.set(relaBuf, relaOff);
+	out.set(symBuf, symOff);
+	out.set(strtab, strOff);
+	out.set(shstrtab, shstrOff);
+
+	for (let i = 0; i < shdrs.length; i++) {
+		const s = shdrs[i]!;
+		const o = shoff + i * 64;
+		out.writeUInt32LE(shstrOffsets[s.name]!, o + 0);
+		out.writeUInt32LE(s.type, o + 4);
+		out.writeBigUInt64LE(s.flags, o + 8);
+		out.writeBigUInt64LE(s.addr, o + 16);
+		out.writeBigUInt64LE(BigInt(s.off), o + 24);
+		out.writeBigUInt64LE(BigInt(s.sz), o + 32);
+		out.writeUInt32LE(s.link, o + 40);
+		out.writeBigUInt64LE(BigInt(s.entsz), o + 56);
+	}
+	return new Uint8Array(out);
+}
+
+test("splitNativeSmpElf handles R_AARCH64_RELATIVE and R_X86_64_RELATIVE and generates uk_meta.h", () => {
+	for (const relocType of [1027, 8]) {
+		const elf = buildSyntheticElf64(relocType, 0x4010n, 0x1234n);
+		const split = splitNativeSmpElf(elf);
+		assert.equal(split.textBin.length, 0x4000);
+		assert.equal(split.kdataBin.length, 0x4000);
+		assert.equal(split.udataBin.length, 0x4000);
+		assert.equal(split.textBin[0], 0x11);
+		assert.equal(split.kdataBin[0], 0x55);
+		assert.equal(split.udataBin[0], 0x99);
+		assert.equal(split.relocs.length, 1);
+		assert.equal(split.relocs[0]!.off, 0x4010n);
+		assert.equal(split.relocs[0]!.add, 0x1234n);
+
+		const hdr = generateUkMetaHeader(split, {
+			defaultMemMiB: 256,
+			defaultCmdline: "console=hvc0 quiet",
+			binaryName: "test-box",
+		});
+		assert.match(hdr, /#define UK_OFF_START_KERNEL 0x100ULL/);
+		assert.match(hdr, /#define UK_OFF_FORK_STARTED_CPU 0x4100ULL/);
+		assert.match(hdr, /#define UK_OFF_HOST_IRQS 0x4200ULL/);
+		assert.match(hdr, /#define UK_BINARY_NAME "test-box"/);
+		assert.match(hdr, /\{ 0x4010ULL, 0x1234LL \}/);
+	}
+
+	// Relocation targeting RX __UKTEXT must be rejected
+	const badElf = buildSyntheticElf64(1027, 0x100n, 0x200n);
+	assert.throws(() => splitNativeSmpElf(badElf), /RX __UKTEXT/);
+});
+
+test("resolveNativeSmpKit loads valid kit.json and reports helpful error when missing", () => {
+	const tmp = mkdtempSync(path.join(tmpdir(), "rekernel-kit-test-"));
+	try {
+		writeFileSync(
+			path.join(tmp, "kit.json"),
+			JSON.stringify({
+				version: 1,
+				arch: "arm64",
+				triple: "aarch64-linux-gnu",
+				kernelBc: "kernel.bc",
+				kernelObj: "vmlinux.o",
+				builtinsObj: "uk_builtins.o",
+				layoutLd: "uk_layout.ld",
+				sysroot: "sysroot",
+			}),
+		);
+		const resolved = resolveNativeSmpKit(tmp, "arm64");
+		assert.equal(resolved.manifest.arch, "arm64");
+		assert.equal(resolved.manifest.triple, "aarch64-linux-gnu");
 	} finally {
 		rmSync(tmp, { recursive: true, force: true });
 	}

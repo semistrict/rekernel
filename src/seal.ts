@@ -32,6 +32,7 @@ import {
 import { diffRootfs, RootfsOverlay } from "./cpio.ts";
 import { loadRekernelfile, type RekernelSpec } from "./dockerfile.ts";
 import { fuseUnikernel, type FuseResult, type ProgramInput } from "./fuse.ts";
+import { type NativeSmpApp, type NativeSmpArch, sealNativeSmp } from "./native-smp.ts";
 import { type RunExecutor, UnkernelBuilderRunner } from "./runner.ts";
 import {
 	capturePostBootSnapshot,
@@ -85,8 +86,12 @@ export interface SealOptions {
 	programs?: Record<string, ProgramInput>;
 	/** Optional layer/rootfs directory containing bitcode-embedded binaries (`rekernel-cc`). */
 	bitcodeLayerDir?: string;
-	/** Path to CONFIG_KW_UNIKERNEL link kit (`kernel/` + `sysroot/`). */
+	/** Path to CONFIG_KW_UNIKERNEL link kit (`kernel/` + `sysroot/`) or native-SMP kit (`--mode fast`). */
 	kitDir?: string;
+	/** Optional compiled-in C/bitcode apps for `--mode fast`. */
+	apps?: NativeSmpApp[];
+	/** Target architecture override for `--mode fast` (default: host). */
+	arch?: NativeSmpArch;
 	/** Optional kernel LLVM bitcode (`vmlinux.bc`) for cross-kernel ThinLTO. */
 	vmlinuxBc?: string;
 	/** Enable closed-world syscall pruning in fused mode (default: true). */
@@ -128,6 +133,7 @@ export interface SnapshotSealStats {
 export interface SealResult {
 	outputPath: string;
 	headerPath?: string;
+	mode: "sandbox" | "fast";
 	binaryBytes: number;
 	initrdBytes: number;
 	rootfsEntries: number;
@@ -782,8 +788,8 @@ async function buildSnapshotNativeBinary(
 export async function sealRekernel(opts: SealOptions): Promise<SealResult> {
 	const t0 = performance.now();
 	const mode = opts.mode ?? "sandbox";
-	if (mode !== "sandbox") {
-		throw new Error(`mode "${mode}" is not yet wired in v0.1 (use --mode sandbox)`);
+	if (mode !== "sandbox" && mode !== "fast") {
+		throw new Error(`unknown mode "${mode}" (expected "sandbox" or "fast")`);
 	}
 
 	const contextDir = path.resolve(opts.contextDir);
@@ -854,6 +860,7 @@ export async function sealRekernel(opts: SealOptions): Promise<SealResult> {
 		return {
 			outputPath: fusion.outputPath,
 			headerPath: fusion.headerPath,
+			mode,
 			binaryBytes: fusion.binaryBytes,
 			initrdBytes: fusion.initrdBytes,
 			rootfsEntries: fusion.programs.length,
@@ -872,6 +879,61 @@ export async function sealRekernel(opts: SealOptions): Promise<SealResult> {
 	if (!hasSpec) {
 		throw new Error(`Rekernelfile/Dockerfile not found in ${contextDir}`);
 	}
+
+	const outputPath = path.resolve(opts.output);
+
+	if (mode === "fast") {
+		if (opts.lib) {
+			throw new Error("--lib is currently supported only with --mode sandbox");
+		}
+		const overlay = new RootfsOverlay();
+		if (opts.baseInitrd) {
+			if (!existsSync(opts.baseInitrd)) {
+				throw new Error(`base initrd not found: ${opts.baseInitrd}`);
+			}
+			overlay.loadBase(new Uint8Array(readFileSync(opts.baseInitrd)));
+		}
+		for (const step of spec.copies) {
+			for (const srcRel of step.sources) {
+				const srcAbs = path.resolve(contextDir, srcRel);
+				if (!existsSync(srcAbs)) {
+					throw new Error(`COPY source not found: ${srcAbs}`);
+				}
+				overlay.copyHostPath(srcAbs, step.dest);
+			}
+		}
+		overlay.addFile("etc/rekernel-release", `REKERNEL_FROM=${spec.from}\nREKERNEL_MODE=${mode}\n`, 0o644);
+		const initrdBytes = overlay.toCpio();
+
+		const kitDir = opts.kitDir ?? (opts.kernelWasm && existsSync(opts.kernelWasm) ? opts.kernelWasm : undefined);
+		const built = await sealNativeSmp({
+			spec,
+			initrdBytes,
+			output: opts.output,
+			kitDir,
+			apps: opts.apps,
+			opt: opts.opt,
+			lto: opts.lto,
+			cc: opts.cc,
+			arch: opts.arch,
+		});
+		return {
+			outputPath: built.outputPath,
+			mode,
+			binaryBytes: built.binaryBytes,
+			initrdBytes: initrdBytes.length,
+			rootfsEntries: overlay.size,
+			pgoUsed: false,
+			snapshotUsed: false,
+			layers: [],
+			cacheHits: 0,
+			cacheMisses: 0,
+			runsExecuted: 0,
+			layerElapsedMs: 0,
+			elapsedMs: Math.round(performance.now() - t0),
+		};
+	}
+
 	if (!opts.kernelWasm || !existsSync(opts.kernelWasm)) {
 		throw new Error(`kernel wasm not found: ${opts.kernelWasm ?? "(not specified)"}`);
 	}
@@ -879,7 +941,6 @@ export async function sealRekernel(opts: SealOptions): Promise<SealResult> {
 		throw new Error(`base initrd not found: ${opts.baseInitrd ?? "(not specified)"}`);
 	}
 
-	const outputPath = path.resolve(opts.output);
 	const vmlinuxBytes = new Uint8Array(readFileSync(opts.kernelWasm));
 	const baseInitrdBytes = new Uint8Array(readFileSync(opts.baseInitrd));
 
@@ -905,6 +966,7 @@ export async function sealRekernel(opts: SealOptions): Promise<SealResult> {
 	);
 
 	const initrdBytes = overlay.toCpio();
+
 	const cmdline = "console=hvc0 quiet rdinit=/sbin/rekernel-init";
 
 	const tmp = mkdtempSync(path.join(tmpdir(), "rekernel-seal-"));
@@ -987,6 +1049,7 @@ export async function sealRekernel(opts: SealOptions): Promise<SealResult> {
 			return {
 				outputPath: built.outputPath,
 				headerPath: built.headerPath,
+				mode,
 				binaryBytes: finalBytes,
 				initrdBytes: initrdBytes.length,
 				rootfsEntries: overlay.size,
@@ -1078,6 +1141,7 @@ export async function sealRekernel(opts: SealOptions): Promise<SealResult> {
 		return {
 			outputPath: built.outputPath,
 			headerPath: built.headerPath,
+			mode,
 			binaryBytes: finalBytes,
 			initrdBytes: initrdBytes.length,
 			rootfsEntries: overlay.size,
