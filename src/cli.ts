@@ -19,12 +19,16 @@ Options:
   --mode sandbox|fast   Execution profile (default: sandbox)
   --cache-dir PATH      Layer cache directory (default: <context>/.rekernel/cache)
   --no-cache            Bypass layer cache and re-execute all COPY/RUN layers
+  --snapshot            Capture post-boot snapshot, bake into binary, and run kernel DCE
+  --warmup CMD          Optional shell warmup command to run before taking the snapshot
+  --strip               Strip symbols from the output executable
   --lib                 Emit static C library (.a + unkernel_w2c.h)
   --pgo                 Run PROFILE step to build PGO-optimized binary
   --lto                 Enable ThinLTO across wasm2c shards
   --opt O0|O1|O2|O3     C compiler optimization level (default: O3)
   --shards N            Number of wasm2c C shards
   --wasm2c PATH         Path to wasm2c binary
+  --wasm-opt PATH       Path to Binaryen wasm-opt binary (for --snapshot DCE)
   --cc PATH             Host C compiler`;
 
 async function main(argv: string[]): Promise<void> {
@@ -61,9 +65,13 @@ async function main(argv: string[]): Promise<void> {
 	let lib = false;
 	let pgo = false;
 	let lto = false;
+	let snapshot = false;
+	let warmup: string | undefined;
+	let strip = false;
 	let opt: "O0" | "O1" | "O2" | "O3" | undefined;
 	let shards: number | undefined;
 	let wasm2c = process.env.REKERNEL_WASM2C;
+	let wasmOpt = process.env.REKERNEL_WASM_OPT;
 	let cc = process.env.REKERNEL_CC;
 
 	const rest = argv.slice(1);
@@ -80,12 +88,16 @@ async function main(argv: string[]): Promise<void> {
 		else if (a === "--cache-dir") cacheDir = next();
 		else if (a === "--no-cache") noCache = true;
 		else if (a === "--mode") mode = next() as "sandbox" | "fast";
+		else if (a === "--snapshot") snapshot = true;
+		else if (a === "--warmup") warmup = next();
+		else if (a === "--strip") strip = true;
 		else if (a === "--lib") lib = true;
 		else if (a === "--pgo") pgo = true;
 		else if (a === "--lto") lto = true;
 		else if (a === "--opt") opt = next() as "O0" | "O1" | "O2" | "O3";
 		else if (a === "--shards") shards = Number(next());
 		else if (a === "--wasm2c") wasm2c = next();
+		else if (a === "--wasm-opt") wasmOpt = next();
 		else if (a === "--cc") cc = next();
 		else if (!a.startsWith("-")) contextDir = a;
 		else throw new Error(`unknown option: ${a}`);
@@ -96,7 +108,25 @@ async function main(argv: string[]): Promise<void> {
 	if (!baseInitrd) throw new Error("missing --initrd PATH (or REKERNEL_INITRD)");
 
 	const res = await sealRekernel({
-		contextDir, file, output, kernelWasm, baseInitrd, cacheDir, noCache, mode, lib, pgo, lto, opt, shards, wasm2c, cc,
+		contextDir,
+		file,
+		output,
+		kernelWasm,
+		baseInitrd,
+		cacheDir,
+		noCache,
+		mode,
+		lib,
+		pgo,
+		lto,
+		snapshot,
+		warmup,
+		strip,
+		opt,
+		shards,
+		wasm2c,
+		wasmOpt,
+		cc,
 	});
 	const mib = (n: number) => `${(n / 1048576).toFixed(2)} MiB`;
 	const layerSummary = res.layers.length > 0
@@ -105,8 +135,21 @@ async function main(argv: string[]): Promise<void> {
 	console.log(
 		`rekernel: sealed ${res.outputPath} (${mib(res.binaryBytes)}, ` +
 		`initrd ${mib(res.initrdBytes)} / ${res.rootfsEntries} entries` +
-		`${layerSummary}${res.pgoUsed ? ", PGO" : ""}, ${res.elapsedMs} ms)`,
+		`${layerSummary}${res.snapshotUsed ? ", snapshot+DCE" : ""}` +
+		`${res.pgoUsed ? ", PGO" : ""}, ${res.elapsedMs} ms)`,
 	);
+	if (res.snapshotStats) {
+		const s = res.snapshotStats;
+		const pct = (((s.origFuncs - s.dceFuncs) / s.origFuncs) * 100).toFixed(1);
+		console.log(
+			`  snapshot: ${s.nonZeroPages} pages (${mib(s.rawMemoryBytes)} -> ${mib(s.snapshotBlobBytes)} LZ4, ` +
+			`${s.numSpans} spans, capture ${s.captureMs} ms)`,
+		);
+		console.log(
+			`  dce: ${s.origFuncs} -> ${s.dceFuncs} funcs (-${pct}%), ` +
+			`${mib(s.origWasmBytes)} -> ${mib(s.dceWasmBytes)} wasm (${s.dceMs} ms)`,
+		);
+	}
 	if (res.headerPath) console.log(`  header: ${res.headerPath}`);
 }
 
