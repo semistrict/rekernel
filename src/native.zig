@@ -70,6 +70,19 @@ pub fn findCompiler(gpa: std.mem.Allocator, io: std.Io, override: ?[]const u8) !
     return error.NoCompilerFound;
 }
 
+pub fn findZig(gpa: std.mem.Allocator, io: std.Io) ![]u8 {
+    if (c.getenv("REKERNEL_ZIG")) |z| {
+        const s = std.mem.span(z);
+        if (s.len > 0) return try gpa.dupe(u8, s);
+    }
+    if (findInPath(gpa, io, "zig")) |found| return found;
+    const fallbacks = [_][]const u8{ "/opt/homebrew/bin/zig", "/usr/local/bin/zig", "/usr/bin/zig" };
+    for (fallbacks) |cand| {
+        if (fileExists(io, cand)) return try gpa.dupe(u8, cand);
+    }
+    return error.ZigNotFound;
+}
+
 pub fn findWasm2c(gpa: std.mem.Allocator, io: std.Io, repo_root: []const u8, override: ?[]const u8) ![]u8 {
     if (override) |p| {
         if (!fileExists(io, p)) return error.Wasm2cNotFound;
@@ -353,6 +366,127 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = meta_c, .data = meta_src });
     }
 
+    const is_zig_host = std.mem.endsWith(u8, opts.host_src, ".zig");
+    const zig_host_bridge =
+        \\
+        \\#include <setjmp.h>
+        \\#include <stdlib.h>
+        \\#include <sys/mman.h>
+        \\#include "uk.h"
+        \\#include "wasm-rt-exceptions.h"
+        \\#include "wasm-rt-impl.h"
+        \\extern const unsigned char uk_embedded_initrd[];
+        \\size_t uk_meta_sizeof_inst(void) { return sizeof(w2c_uk); }
+        \\void *uk_meta_alloc_mem(uint64_t pages, uint64_t max_pages) {
+        \\#ifdef WASM_SMP
+        \\  wasm_rt_shared_memory_t *m = (wasm_rt_shared_memory_t *)calloc(1, sizeof(*m));
+        \\  if (!m) return NULL;
+        \\  wasm_rt_allocate_memory_shared(m, pages, max_pages, true, 65536);
+        \\#else
+        \\  wasm_rt_memory_t *m = (wasm_rt_memory_t *)calloc(1, sizeof(*m));
+        \\  if (!m) return NULL;
+        \\  wasm_rt_allocate_memory(m, pages, max_pages, true, 65536);
+        \\#endif
+        \\#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        \\  madvise((void *)m->data, m->size, MADV_HUGEPAGE);
+        \\#endif
+        \\  return m;
+        \\}
+        \\void uk_meta_free_mem(void *mem) {
+        \\  if (!mem) return;
+        \\#ifdef WASM_SMP
+        \\  wasm_rt_free_memory_shared((wasm_rt_shared_memory_t *)mem);
+        \\#else
+        \\  wasm_rt_free_memory((wasm_rt_memory_t *)mem);
+        \\#endif
+        \\  free(mem);
+        \\}
+        \\uint8_t *uk_meta_mem_data(void *mem) {
+        \\#ifdef WASM_SMP
+        \\  return (uint8_t *)((wasm_rt_shared_memory_t *)mem)->data;
+        \\#else
+        \\  return ((wasm_rt_memory_t *)mem)->data;
+        \\#endif
+        \\}
+        \\uint64_t uk_meta_mem_size(void *mem) {
+        \\#ifdef WASM_SMP
+        \\  return ((wasm_rt_shared_memory_t *)mem)->size;
+        \\#else
+        \\  return ((wasm_rt_memory_t *)mem)->size;
+        \\#endif
+        \\}
+        \\uint64_t uk_meta_min_mem_pages(void) { return wasm2c_uk_min_env_memory; }
+        \\uint64_t uk_meta_max_mem_pages(void) { return wasm2c_uk_max_env_memory; }
+        \\uint32_t uk_meta_atomic_wait32(void *mem, uint64_t addr, uint32_t expected, int64_t timeout_ns) {
+        \\#ifdef WASM_SMP
+        \\  return wasm_rt_atomic_wait32((wasm_rt_shared_memory_t *)mem, addr, expected, timeout_ns);
+        \\#else
+        \\  (void)mem; (void)addr; (void)expected; (void)timeout_ns; return 2;
+        \\#endif
+        \\}
+        \\uint32_t uk_meta_atomic_notify(void *mem, uint64_t addr, uint32_t count) {
+        \\#ifdef WASM_SMP
+        \\  return wasm_rt_atomic_notify((wasm_rt_shared_memory_t *)mem, addr, count);
+        \\#else
+        \\  (void)mem; (void)addr; (void)count; return 0;
+        \\#endif
+        \\}
+        \\int uk_meta_configure_cow(void *mem, uint64_t cow_offset, uint64_t cow_size) {
+        \\#ifdef WASM_SMP
+        \\  return wasm_rt_configure_cow_region_shared((wasm_rt_shared_memory_t *)mem, cow_offset, cow_size);
+        \\#else
+        \\  (void)mem; (void)cow_offset; (void)cow_size; return -1;
+        \\#endif
+        \\}
+        \\void uk_meta_instantiate(void *inst, void *env, void *uk, void *wasi) {
+        \\  wasm2c_uk_instantiate((w2c_uk *)inst, (struct w2c_env *)env, (struct w2c_unkernel *)uk, (struct w2c_wasi__snapshot__preview1 *)wasi);
+        \\}
+        \\void uk_meta_free_inst(void *inst) { wasm2c_uk_free((w2c_uk *)inst); }
+        \\void uk_meta_start(void *inst) { w2c_uk_0x5Fstart((w2c_uk *)inst); }
+        \\void uk_meta_secondary_entry(void *inst, uint64_t idle) {
+        \\#ifdef WASM_SMP
+        \\  w2c_uk_kw_secondary_entry((w2c_uk *)inst, idle);
+        \\#else
+        \\  (void)inst; (void)idle;
+        \\#endif
+        \\}
+        \\void uk_meta_ret_from_fork(void *inst, uint64_t prev, uint64_t next) { w2c_uk_ret_from_fork((w2c_uk *)inst, prev, next); }
+        \\uint64_t uk_meta_irq_word_addr(void *inst) { return (uint64_t)*w2c_uk_wasm_host_irqs((w2c_uk *)inst); }
+        \\uint64_t uk_meta_init_flag_addr(void *inst) {
+        \\#ifdef WASM_SMP
+        \\  return (uint64_t)*w2c_uk_0x5F_wasm_init_memory_flag((w2c_uk *)inst);
+        \\#else
+        \\  (void)inst; return 0;
+        \\#endif
+        \\}
+        \\static _Thread_local sigjmp_buf tls_exit_jmp;
+        \\static _Thread_local int tls_exit_code = 0;
+        \\void uk_meta_exit_longjmp(int kind, int code) {
+        \\  tls_exit_code = code;
+        \\  siglongjmp(tls_exit_jmp, kind);
+        \\}
+        \\int uk_meta_run_guarded(void (*fn)(void *), void *arg, int *trap_out, int *exit_code_out) {
+        \\  int trap = WASM_RT_SETJMP(g_wasm_rt_jmp_buf);
+        \\  if (trap != 0) { if (trap_out) *trap_out = trap; return -1; }
+        \\  int ex = sigsetjmp(tls_exit_jmp, 0);
+        \\  if (ex != 0) { if (exit_code_out) *exit_code_out = tls_exit_code; return ex; }
+        \\  fn(arg);
+        \\  return 0;
+        \\}
+        \\void *uk_meta_get_unwind_target(void) { return (void *)wasm_rt_get_unwind_target(); }
+        \\void uk_meta_set_unwind_target(void *t) { wasm_rt_set_unwind_target((WASM_RT_UNWIND_TARGET *)t); }
+        \\const uint8_t *uk_meta_embedded_initrd(void) { return uk_embedded_initrd; }
+        \\size_t uk_meta_embedded_initrd_len(void) { return uk_embedded_initrd_len; }
+        \\const char *uk_meta_embedded_cmdline(void) { return uk_embedded_cmdline; }
+        \\size_t uk_meta_embedded_mem_mib(void) { return uk_embedded_mem_mib; }
+        \\
+    ;
+    if (is_zig_host and opts.snapshot_blob == null) {
+        const existing = try std.Io.Dir.cwd().readFileAlloc(io, meta_c, a, .unlimited);
+        const combined = try std.fmt.allocPrint(a, "{s}{s}", .{ existing, zig_host_bridge });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = meta_c, .data = combined });
+    }
+
     // 3. Collect all shard .c files generated by wasm2c.
     var shard_files: std.ArrayList([]const u8) = .empty;
     {
@@ -452,7 +586,24 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         try extra.appendSlice(a, darwin_warn);
         try addJob(a, &jobs, &objs, cc, base_flags.items, extra.items, src, try std.fmt.allocPrint(a, "{s}/rt_{d}.o", .{ tmp, i }));
     }
-    {
+    if (is_zig_host) {
+        const zig_bin = try findZig(a, io);
+        const uk_cfg_path = try std.fmt.allocPrint(a, "{s}/uk_cfg.zig", .{tmp});
+        const cfg_src = try std.fmt.allocPrint(a, "pub const is_smp: bool = {s};\npub const is_lib: bool = {s};\n", .{
+            if (is_smp) "true" else "false",
+            if (opts.lib) "true" else "false",
+        });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = uk_cfg_path, .data = cfg_src });
+        const host_obj = try std.fmt.allocPrint(a, "{s}/host.o", .{tmp});
+        const mroot = try std.fmt.allocPrint(a, "-Mroot={s}", .{opts.host_src});
+        const mcfg = try std.fmt.allocPrint(a, "-Muk_cfg={s}", .{uk_cfg_path});
+        const femit = try std.fmt.allocPrint(a, "-femit-bin={s}", .{host_obj});
+        const zopt: []const u8 = if (std.mem.eql(u8, opts.opt, "O0")) "-ODebug" else "-OReleaseFast";
+        var zargv: std.ArrayList([]const u8) = .empty;
+        try zargv.appendSlice(a, &.{ zig_bin, "build-obj", "--dep", "uk_cfg", mroot, mcfg, "-lc", zopt, femit });
+        try jobs.append(a, .{ .argv = try zargv.toOwnedSlice(a) });
+        try objs.append(a, host_obj);
+    } else {
         var extra: std.ArrayList([]const u8) = .empty;
         try extra.appendSlice(a, c_only_flags.items);
         try extra.appendSlice(a, darwin_warn);

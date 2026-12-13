@@ -693,8 +693,8 @@ pub fn sealRekernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Seal
         };
     }
 
-    // Standard sealed build (embedded initrd + cmdline, compiled against runtime/rekernel-host.c).
-    const host_src = try std.fmt.allocPrint(a, "{s}/runtime/rekernel-host.c", .{opts.repo_root});
+    // Standard sealed build (embedded initrd + cmdline, compiled against runtime/rekernel_host.zig).
+    const host_src = try std.fmt.allocPrint(a, "{s}/runtime/rekernel_host.zig", .{opts.repo_root});
     const built = try native.buildNative(gpa, io, .{
         .wasm_path = kernel_wasm,
         .output_path = output_abs,

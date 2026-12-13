@@ -1,0 +1,2112 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 rekernel contributors
+//
+// Native Zig host runtime for wasm2c-compiled Linux 7.3 unikernels & containers.
+// Implements the single-model security architecture documented in SECURITY.md:
+//   - WebAssembly AOT SFI + Typed CFI (wasm2c)
+//   - Process-Split Wasm SFI SMP: one host OS process per vCPU via fork() over
+//     MAP_SHARED Wasm64 linear memory (+ optional MAP_PRIVATE COW user region)
+//   - Host-private SMP control plane (PIDs, FDs, shutdown) OUTSIDE Wasm memory
+//   - Capability-only kwblk (/dev/wda..) and kwvsock (AF_VSOCK) I/O
+//   - Irreversible host OS sandbox: macOS Seatbelt / Linux seccomp-bpf (--sandbox)
+//   - Both standalone CLI executable mode and --lib static C library ABI (unkernel_w2c.h)
+
+const std = @import("std");
+const builtin = @import("builtin");
+const c = std.c;
+const cfg = @import("uk_cfg");
+
+const is_macos = builtin.os.tag == .macos;
+const is_linux = builtin.os.tag == .linux;
+const is_arm64 = builtin.cpu.arch == .aarch64;
+const is_x64 = builtin.cpu.arch == .x86_64;
+
+// ---- WASI preview1 & Linux ABI constants ----
+
+const WASI_ESUCCESS: u32 = 0;
+const WASI_EAGAIN: u32 = 6;
+const WASI_EBADF: u32 = 8;
+const WASI_EINVAL: u32 = 28;
+const WASI_ENOENT: u32 = 44;
+const WASI_ENOTDIR: u32 = 54;
+const WASI_EROFS: u32 = 69;
+
+const WASI_CLOCK_REALTIME: u32 = 0;
+const WASI_EVENTTYPE_CLOCK: u8 = 0;
+const WASI_EVENTTYPE_FD_READ: u8 = 1;
+const WASI_SUBCLOCKFLAGS_ABSTIME: u16 = 1;
+
+const WASI_FILETYPE_CHARACTER_DEVICE: u8 = 2;
+const WASI_FILETYPE_DIRECTORY: u8 = 3;
+const WASI_FILETYPE_REGULAR_FILE: u8 = 4;
+
+const WASI_OFLAGS_CREAT: u32 = 1;
+const WASI_OFLAGS_DIRECTORY: u32 = 2;
+const WASI_OFLAGS_TRUNC: u32 = 8;
+
+const KW_EIO: i32 = 5;
+const KW_EAGAIN: i32 = 11;
+const KW_ENODEV: i32 = 19;
+const KW_EINVAL: i32 = 22;
+const KW_EROFS: i32 = 30;
+const KW_EOPNOTSUPP: i32 = 95;
+
+const KWBLK_OP_READ: u32 = 0;
+const KWBLK_OP_WRITE: u32 = 1;
+const KWBLK_OP_FLUSH: u32 = 2;
+const KWBLK_OP_DISCARD: u32 = 3;
+const KWBLK_OP_WRITE_ZEROES: u32 = 4;
+const KWBLK_MAX_SEGS: u32 = 64;
+
+const KW_W2C_MAX_DISKS: usize = 16;
+const KW_W2C_BLK_F_RO: u32 = 1 << 0;
+const KW_W2C_BLK_F_FLUSH: u32 = 1 << 1;
+const KWBLK_F_ANY_CPU: u32 = 1 << 4;
+const KW_W2C_IRQ_VSOCK: u32 = 6;
+
+const KW_W2C_ERR_INVALID: c_int = -1;
+const KW_W2C_ERR_TRAP: c_int = -2;
+const KW_W2C_ERR_STOPPED: c_int = -3;
+
+const WASM_RT_TRAP_OOB: c_int = 1;
+const WASM_RT_TRAP_EXHAUSTION: c_int = 5;
+const WASM_RT_TRAP_UNREACHABLE: c_int = 6;
+
+const MAX_OPEN_FILES: usize = 16;
+const MAX_FIBERS: usize = 1024;
+const FIBER_STACK_SIZE: usize = 1024 * 1024;
+const VSOCK_RX_MAX_PACKETS: usize = 4096;
+const VSOCK_RX_MAX_BYTES: usize = 32 * 1024 * 1024;
+const KW_MAX_CPUS: usize = 16;
+
+const SC_PAGESIZE: c_int = if (is_macos) 29 else 30;
+const SC_NPROCESSORS_ONLN: c_int = if (is_macos) 58 else 84;
+const TIOCGWINSZ: c_ulong = if (is_macos) 0x40087468 else 0x5413;
+
+// ---- C runtime & generated uk_embedded_meta.c bridge externs ----
+
+extern "c" fn malloc(size: usize) ?*anyopaque;
+extern "c" fn calloc(nmemb: usize, size: usize) ?*anyopaque;
+extern "c" fn realloc(ptr: ?*anyopaque, size: usize) ?*anyopaque;
+extern "c" fn free(ptr: ?*anyopaque) void;
+extern "c" fn perror(s: [*:0]const u8) void;
+extern "c" fn sysconf(name: c_int) c_long;
+extern "c" fn strtoul(nptr: [*:0]const u8, endptr: ?*?[*:0]u8, base: c_int) c_ulong;
+extern "c" fn strtol(nptr: [*:0]const u8, endptr: ?*?[*:0]u8, base: c_int) c_long;
+extern "c" fn ioctl(fd: c_int, request: c_ulong, ...) c_int;
+extern "c" fn pthread_mutex_init(m: *c.pthread_mutex_t, attr: ?*const anyopaque) c_int;
+extern "c" fn pthread_mutex_destroy(m: *c.pthread_mutex_t) c_int;
+extern "c" fn pthread_mutex_lock(m: *c.pthread_mutex_t) c_int;
+extern "c" fn pthread_mutex_unlock(m: *c.pthread_mutex_t) c_int;
+extern "c" fn pthread_create(
+    thread: *c.pthread_t,
+    attr: ?*const anyopaque,
+    start: *const fn (?*anyopaque) callconv(.c) ?*anyopaque,
+    arg: ?*anyopaque,
+) c_int;
+extern "c" fn pthread_join(thread: c.pthread_t, retval: ?*?*anyopaque) c_int;
+extern "c" fn waitpid(pid: c.pid_t, status: ?*c_int, options: c_int) c.pid_t;
+extern "c" fn shutdown(fd: c_int, how: c_int) c_int;
+extern "c" fn pread(fd: c_int, buf: [*]u8, count: usize, offset: i64) isize;
+extern "c" fn pwrite(fd: c_int, buf: [*]const u8, count: usize, offset: i64) isize;
+extern "c" fn fsync(fd: c_int) c_int;
+
+// Platform-specific externs
+extern "c" fn arc4random_buf(buf: *anyopaque, nbytes: usize) void;
+extern "c" fn sandbox_init(profile: [*:0]const u8, flags: u64, errorbuf: *?[*:0]u8) c_int;
+extern "c" fn sandbox_free_error(errorbuf: [*:0]u8) void;
+extern "c" fn getrandom(buf: *anyopaque, buflen: usize, flags: c_uint) isize;
+extern "c" fn prctl(option: c_int, ...) c_int;
+
+// wasm-rt runtime functions
+extern "c" fn wasm_rt_init() void;
+extern "c" fn wasm_rt_init_thread() void;
+extern "c" fn wasm_rt_trap(code: c_int) noreturn;
+
+// Generated uk_embedded_meta.c C-ABI bridge (hides w2c_uk layout, sigsetjmp, and
+// C11 _Atomic volatile wasm_rt_shared_memory_t)
+extern "c" fn uk_meta_sizeof_inst() usize;
+extern "c" fn uk_meta_alloc_mem(pages: u64, max_pages: u64) ?*anyopaque;
+extern "c" fn uk_meta_free_mem(mem: *anyopaque) void;
+extern "c" fn uk_meta_mem_data(mem: *anyopaque) [*]u8;
+extern "c" fn uk_meta_mem_size(mem: *anyopaque) u64;
+extern "c" fn uk_meta_min_mem_pages() u64;
+extern "c" fn uk_meta_max_mem_pages() u64;
+extern "c" fn uk_meta_atomic_wait32(mem: *anyopaque, addr: u64, expected: u32, timeout_ns: i64) u32;
+extern "c" fn uk_meta_atomic_notify(mem: *anyopaque, addr: u64, count: u32) u32;
+extern "c" fn uk_meta_configure_cow(mem: *anyopaque, cow_offset: u64, cow_size: u64) c_int;
+extern "c" fn uk_meta_instantiate(inst: *anyopaque, env: *anyopaque, uk: *anyopaque, wasi: *anyopaque) void;
+extern "c" fn uk_meta_free_inst(inst: *anyopaque) void;
+extern "c" fn uk_meta_start(inst: *anyopaque) void;
+extern "c" fn uk_meta_secondary_entry(inst: *anyopaque, idle: u64) void;
+extern "c" fn uk_meta_ret_from_fork(inst: *anyopaque, prev: u64, next: u64) void;
+extern "c" fn uk_meta_irq_word_addr(inst: *anyopaque) u64;
+extern "c" fn uk_meta_init_flag_addr(inst: *anyopaque) u64;
+extern "c" fn uk_meta_run_guarded(
+    fn_ptr: *const fn (?*anyopaque) callconv(.c) void,
+    arg: ?*anyopaque,
+    trap_out: *c_int,
+    exit_code_out: *c_int,
+) c_int;
+extern "c" fn uk_meta_exit_longjmp(kind: c_int, code: c_int) noreturn;
+extern "c" fn uk_meta_get_unwind_target() ?*anyopaque;
+extern "c" fn uk_meta_set_unwind_target(t: ?*anyopaque) void;
+extern "c" fn uk_meta_embedded_initrd() [*]const u8;
+extern "c" fn uk_meta_embedded_initrd_len() usize;
+extern "c" fn uk_meta_embedded_cmdline() [*:0]const u8;
+extern "c" fn uk_meta_embedded_mem_mib() usize;
+
+// ---- Public unkernel_w2c.h ABI structs ----
+
+pub const KwW2cBlkInfo = extern struct {
+    size: u64,
+    flags: u32,
+    block_size: u32,
+};
+
+pub const KwW2cBlkOps = extern struct {
+    ctx: ?*anyopaque = null,
+    info: KwW2cBlkInfo = .{ .size = 0, .flags = 0, .block_size = 512 },
+    read: ?*const fn (?*anyopaque, u64, [*]u8, usize) callconv(.c) c_int = null,
+    write: ?*const fn (?*anyopaque, u64, [*]const u8, usize) callconv(.c) c_int = null,
+    flush: ?*const fn (?*anyopaque) callconv(.c) c_int = null,
+    discard: ?*const fn (?*anyopaque, u64, usize) callconv(.c) c_int = null,
+    write_zeroes: ?*const fn (?*anyopaque, u64, usize) callconv(.c) c_int = null,
+};
+
+pub const KwW2cVsockOps = extern struct {
+    ctx: ?*anyopaque = null,
+    on_init: ?*const fn (?*anyopaque, u32, u32) callconv(.c) void = null,
+    on_send: ?*const fn (?*anyopaque, [*]const u8, ?[*]const u8, u32) callconv(.c) c_int = null,
+};
+
+pub const KwW2cConfig = extern struct {
+    mem_mib: usize = 0,
+    cmdline: ?[*:0]const u8 = null,
+    initrd: ?[*]const u8 = null,
+    initrd_len: usize = 0,
+    disks: ?[*]const KwW2cBlkOps = null,
+    num_disks: usize = 0,
+    vsock: ?*const KwW2cVsockOps = null,
+    console_write: ?*const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void = null,
+    console_ctx: ?*anyopaque = null,
+    stdin_fd: c_int = -1,
+};
+
+// ---- Native fibers for arch/wasm task switching ----
+
+const FiberCtx = if (is_arm64) extern struct {
+    x19: u64 = 0,
+    x20: u64 = 0,
+    x21: u64 = 0,
+    x22: u64 = 0,
+    x23: u64 = 0,
+    x24: u64 = 0,
+    x25: u64 = 0,
+    x26: u64 = 0,
+    x27: u64 = 0,
+    x28: u64 = 0,
+    fp: u64 = 0,
+    lr: u64 = 0,
+    sp: u64 = 0,
+    d8: u64 = 0,
+    d9: u64 = 0,
+    d10: u64 = 0,
+    d11: u64 = 0,
+    d12: u64 = 0,
+    d13: u64 = 0,
+    d14: u64 = 0,
+    d15: u64 = 0,
+} else extern struct {
+    rbx: u64 = 0,
+    rbp: u64 = 0,
+    r12: u64 = 0,
+    r13: u64 = 0,
+    r14: u64 = 0,
+    r15: u64 = 0,
+    rsp: u64 = 0,
+    rip: u64 = 0,
+};
+
+fn fiberSwapNaked() callconv(.naked) void {
+    if (is_arm64) {
+        asm volatile (
+            \\stp x19, x20, [x0, #0]
+            \\stp x21, x22, [x0, #16]
+            \\stp x23, x24, [x0, #32]
+            \\stp x25, x26, [x0, #48]
+            \\stp x27, x28, [x0, #64]
+            \\stp x29, x30, [x0, #80]
+            \\mov x9, sp
+            \\str x9, [x0, #96]
+            \\stp d8,  d9,  [x0, #104]
+            \\stp d10, d11, [x0, #120]
+            \\stp d12, d13, [x0, #136]
+            \\stp d14, d15, [x0, #152]
+            \\ldp x19, x20, [x1, #0]
+            \\ldp x21, x22, [x1, #16]
+            \\ldp x23, x24, [x1, #32]
+            \\ldp x25, x26, [x1, #48]
+            \\ldp x27, x28, [x1, #64]
+            \\ldp x29, x30, [x1, #80]
+            \\ldr x9, [x1, #96]
+            \\mov sp, x9
+            \\ldp d8,  d9,  [x1, #104]
+            \\ldp d10, d11, [x1, #120]
+            \\ldp d12, d13, [x1, #136]
+            \\ldp d14, d15, [x1, #152]
+            \\ret
+        );
+    } else if (is_x64) {
+        asm volatile (
+            \\movq %rbx,  0(%rdi)
+            \\movq %rbp,  8(%rdi)
+            \\movq %r12, 16(%rdi)
+            \\movq %r13, 24(%rdi)
+            \\movq %r14, 32(%rdi)
+            \\movq %r15, 40(%rdi)
+            \\leaq 8(%rsp), %rax
+            \\movq %rax, 48(%rdi)
+            \\movq (%rsp), %rax
+            \\movq %rax, 56(%rdi)
+            \\movq  0(%rsi), %rbx
+            \\movq  8(%rsi), %rbp
+            \\movq 16(%rsi), %r12
+            \\movq 24(%rsi), %r13
+            \\movq 32(%rsi), %r14
+            \\movq 40(%rsi), %r15
+            \\movq 48(%rsi), %rsp
+            \\jmpq *56(%rsi)
+        );
+    }
+}
+
+comptime {
+    @export(&fiberSwapNaked, .{ .name = "rekernel_fiber_swap", .linkage = .strong });
+}
+
+extern fn rekernel_fiber_swap(prev: *FiberCtx, next: *FiberCtx) callconv(.c) void;
+
+inline fn fiberSwap(prev: *FiberCtx, next: *FiberCtx) void {
+    rekernel_fiber_swap(prev, next);
+}
+
+const Fiber = struct {
+    task: u64 = 0,
+    ctx: FiberCtx = .{},
+    stack: ?*anyopaque = null,
+    stack_len: usize = 0,
+    unwind: ?*anyopaque = null,
+    used: bool = false,
+    dead: bool = false,
+};
+
+const OpenFile = struct {
+    used: bool = false,
+    pos: usize = 0,
+};
+
+const VsockPkt = struct {
+    next: ?*VsockPkt,
+    len: u32,
+};
+
+fn vsockPktData(pkt: *VsockPkt) [*]u8 {
+    return @as([*]u8, @ptrCast(pkt)) + @sizeOf(VsockPkt);
+}
+
+/// Host-private SMP control plane allocated via MAP_SHARED completely OUTSIDE
+/// Wasm linear memory (see SECURITY.md). Wasm code cannot read or forge PIDs.
+const SmpCtrl = extern struct {
+    cpu_pids: [KW_MAX_CPUS]c.pid_t = @splat(0),
+    shutdown: i32 = 0,
+    exit_requested: i32 = 0,
+    exit_code: i32 = 0,
+};
+
+const W2cEnv = extern struct {
+    mem: ?*anyopaque = null,
+    vm: ?*KwW2cVm = null,
+};
+
+const W2cUnkernel = extern struct {
+    vm: ?*KwW2cVm = null,
+};
+
+const W2cWasi = extern struct {
+    vm: ?*KwW2cVm = null,
+};
+
+pub const KwW2cVm = struct {
+    env: W2cEnv = .{},
+    uk_env: W2cUnkernel = .{},
+    wasi_env: W2cWasi = .{},
+    inst: ?*anyopaque = null,
+
+    num_cpus: u32 = 1,
+    cpu_id: u32 = 0,
+    is_secondary: bool = false,
+    smp_ctrl: ?*SmpCtrl = null,
+
+    mem_mib: usize = 128,
+    page_size: usize = 4096,
+    irq_word_addr: u64 = 0,
+
+    cmdline: [16384]u8 = @splat(0),
+    initrd: ?[*]const u8 = null,
+    initrd_len: usize = 0,
+    files: [MAX_OPEN_FILES]OpenFile = @splat(.{}),
+
+    disks: [KW_W2C_MAX_DISKS]KwW2cBlkOps = @splat(.{}),
+    num_disks: usize = 0,
+
+    vsock_enabled: bool = false,
+    vsock_ops: KwW2cVsockOps = .{},
+    vsock_guest_cid: u32 = 0,
+    vsock_rx_max: u32 = 0,
+    vsock_mu: c.pthread_mutex_t = undefined,
+    vsock_rx_head: ?*VsockPkt = null,
+    vsock_rx_tail: ?*VsockPkt = null,
+    vsock_rx_count: usize = 0,
+    vsock_rx_bytes: usize = 0,
+
+    console_write: ?*const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void = null,
+    console_ctx: ?*anyopaque = null,
+    stdin_fd: c_int = -1,
+
+    wake_pipe: [2]c_int = .{ -1, -1 },
+
+    fibers: [MAX_FIBERS]Fiber = @splat(.{}),
+    cur_fiber: i32 = -1,
+    switch_prev_result: u64 = 0,
+    boot_prev: u64 = 0,
+    boot_next: u64 = 0,
+
+    exit_code: c_int = 0,
+    trap_code: c_int = 0,
+    stop_requested: i32 = 0,
+    instantiated: bool = false,
+};
+
+threadlocal var tls_vm: ?*KwW2cVm = null;
+var g_wasm_rt_inited: u32 = 0;
+
+fn ensureWasmRtInit() void {
+    if (@cmpxchgStrong(u32, &g_wasm_rt_inited, 0, 1, .acq_rel, .acquire) == null) {
+        wasm_rt_init();
+        @atomicStore(u32, &g_wasm_rt_inited, 2, .release);
+    } else {
+        while (@atomicLoad(u32, &g_wasm_rt_inited, .acquire) != 2) {}
+    }
+}
+
+fn writeStderr(msg: []const u8) void {
+    var off: usize = 0;
+    while (off < msg.len) {
+        const n = c.write(2, msg.ptr + off, msg.len - off);
+        if (n <= 0) break;
+        off += @intCast(n);
+    }
+}
+
+fn cSpan(p: [*:0]const u8) []const u8 {
+    return std.mem.span(p);
+}
+
+// ---- Linear memory helpers (strict overflow-safe Wasm SFI bounds checks) ----
+
+inline fn memPtr(vm: *KwW2cVm, addr: u64, len: usize) [*]u8 {
+    const mem = vm.env.mem orelse wasm_rt_trap(WASM_RT_TRAP_OOB);
+    const sz = uk_meta_mem_size(mem);
+    if (len > sz or addr > sz - len) wasm_rt_trap(WASM_RT_TRAP_OOB);
+    return uk_meta_mem_data(mem) + @as(usize, @intCast(addr));
+}
+
+inline fn memWriteU16(vm: *KwW2cVm, addr: u64, v: u16) void {
+    var tmp: [2]u8 = undefined;
+    std.mem.writeInt(u16, &tmp, v, .little);
+    @memcpy(memPtr(vm, addr, 2)[0..2], &tmp);
+}
+
+inline fn memWriteU32(vm: *KwW2cVm, addr: u64, v: u32) void {
+    var tmp: [4]u8 = undefined;
+    std.mem.writeInt(u32, &tmp, v, .little);
+    @memcpy(memPtr(vm, addr, 4)[0..4], &tmp);
+}
+
+inline fn memWriteU64(vm: *KwW2cVm, addr: u64, v: u64) void {
+    var tmp: [8]u8 = undefined;
+    std.mem.writeInt(u64, &tmp, v, .little);
+    @memcpy(memPtr(vm, addr, 8)[0..8], &tmp);
+}
+
+inline fn memReadU16(vm: *KwW2cVm, addr: u64) u16 {
+    var tmp: [2]u8 = undefined;
+    @memcpy(&tmp, memPtr(vm, addr, 2)[0..2]);
+    return std.mem.readInt(u16, &tmp, .little);
+}
+
+inline fn memReadU32(vm: *KwW2cVm, addr: u64) u32 {
+    var tmp: [4]u8 = undefined;
+    @memcpy(&tmp, memPtr(vm, addr, 4)[0..4]);
+    return std.mem.readInt(u32, &tmp, .little);
+}
+
+inline fn memReadU64(vm: *KwW2cVm, addr: u64) u64 {
+    var tmp: [8]u8 = undefined;
+    @memcpy(&tmp, memPtr(vm, addr, 8)[0..8]);
+    return std.mem.readInt(u64, &tmp, .little);
+}
+
+export fn w2c_env_memory(env: *W2cEnv) callconv(.c) ?*anyopaque {
+    return env.mem;
+}
+
+// ---- Fiber scheduler ----
+
+fn findFiber(vm: *KwW2cVm, task: u64) i32 {
+    for (0..MAX_FIBERS) |i| {
+        if (vm.fibers[i].used and !vm.fibers[i].dead and vm.fibers[i].task == task) {
+            return @intCast(i);
+        }
+    }
+    return -1;
+}
+
+fn reapDeadFibers(vm: *KwW2cVm) void {
+    for (0..MAX_FIBERS) |i| {
+        if (@as(i32, @intCast(i)) == vm.cur_fiber) continue;
+        if (vm.fibers[i].used and vm.fibers[i].dead) {
+            if (vm.fibers[i].stack) |stk| {
+                _ = c.munmap(@alignCast(stk), vm.fibers[i].stack_len);
+            }
+            vm.fibers[i] = .{};
+        }
+    }
+}
+
+fn freeAllFibers(vm: *KwW2cVm) void {
+    for (0..MAX_FIBERS) |i| {
+        if (vm.fibers[i].used) {
+            if (vm.fibers[i].stack) |stk| {
+                _ = c.munmap(@alignCast(stk), vm.fibers[i].stack_len);
+            }
+            vm.fibers[i] = .{};
+        }
+    }
+    vm.cur_fiber = -1;
+}
+
+fn allocFiber(vm: *KwW2cVm, task: u64, need_stack: bool) i32 {
+    reapDeadFibers(vm);
+    for (0..MAX_FIBERS) |i| {
+        if (!vm.fibers[i].used) {
+            vm.fibers[i] = .{ .used = true, .task = task };
+            if (need_stack) {
+                const total = FIBER_STACK_SIZE + vm.page_size;
+                const mem = c.mmap(null, total, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+                if (mem == c.MAP_FAILED) wasm_rt_trap(WASM_RT_TRAP_EXHAUSTION);
+                _ = c.mprotect(@alignCast(mem), vm.page_size, .{});
+                vm.fibers[i].stack = mem;
+                vm.fibers[i].stack_len = total;
+            }
+            return @intCast(i);
+        }
+    }
+    wasm_rt_trap(WASM_RT_TRAP_EXHAUSTION);
+}
+
+fn fiberTrampoline() callconv(.c) void {
+    const vm = tls_vm orelse wasm_rt_trap(WASM_RT_TRAP_UNREACHABLE);
+    const prev = vm.boot_prev;
+    const next = vm.boot_next;
+    uk_meta_set_unwind_target(null);
+    reapDeadFibers(vm);
+    uk_meta_ret_from_fork(vm.inst.?, prev, next);
+    wasm_rt_trap(WASM_RT_TRAP_UNREACHABLE);
+}
+
+export fn w2c_unkernel_wasm_switch_to(
+    uk: *W2cUnkernel,
+    prev: u64,
+    next: u64,
+    is_new: u32,
+    prev_dead: u32,
+) callconv(.c) u64 {
+    const vm = uk.vm.?;
+    if (vm.cur_fiber < 0) {
+        vm.cur_fiber = allocFiber(vm, prev, false);
+    } else {
+        vm.fibers[@intCast(vm.cur_fiber)].task = prev;
+    }
+
+    const prev_idx: usize = @intCast(vm.cur_fiber);
+    vm.fibers[prev_idx].unwind = uk_meta_get_unwind_target();
+    if (prev_dead != 0) vm.fibers[prev_idx].dead = true;
+
+    var next_idx: usize = 0;
+    if (is_new != 0) {
+        const existing = findFiber(vm, next);
+        if (existing >= 0) vm.fibers[@intCast(existing)].dead = true;
+        const ni = allocFiber(vm, next, true);
+        next_idx = @intCast(ni);
+        vm.boot_prev = prev;
+        vm.boot_next = next;
+
+        var top: usize = (@intFromPtr(vm.fibers[next_idx].stack.?) + vm.fibers[next_idx].stack_len) & ~@as(usize, 15);
+        vm.fibers[next_idx].ctx = .{};
+        if (is_arm64) {
+            vm.fibers[next_idx].ctx.sp = @intCast(top);
+            vm.fibers[next_idx].ctx.lr = @intFromPtr(&fiberTrampoline);
+        } else if (is_x64) {
+            top -= 8;
+            @as(*u64, @ptrFromInt(top)).* = 0;
+            vm.fibers[next_idx].ctx.rsp = @intCast(top);
+            vm.fibers[next_idx].ctx.rip = @intFromPtr(&fiberTrampoline);
+        }
+    } else {
+        const found = findFiber(vm, next);
+        if (found < 0) wasm_rt_trap(WASM_RT_TRAP_UNREACHABLE);
+        next_idx = @intCast(found);
+    }
+
+    vm.switch_prev_result = prev;
+    vm.cur_fiber = @intCast(next_idx);
+
+    if (prev_dead != 0) {
+        var dead_ctx: FiberCtx = .{};
+        fiberSwap(&dead_ctx, &vm.fibers[next_idx].ctx);
+        wasm_rt_trap(WASM_RT_TRAP_UNREACHABLE);
+    }
+    fiberSwap(&vm.fibers[prev_idx].ctx, &vm.fibers[next_idx].ctx);
+
+    uk_meta_set_unwind_target(vm.fibers[@intCast(vm.cur_fiber)].unwind);
+    reapDeadFibers(vm);
+    return vm.switch_prev_result;
+}
+
+// ---- WASI preview1 imports ----
+
+fn hostClockNs(clk: c.clockid_t) u64 {
+    var ts: c.timespec = undefined;
+    _ = c.clock_gettime(clk, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+}
+
+fn checkExitRequested(vm: *KwW2cVm) void {
+    if (@atomicLoad(i32, &vm.stop_requested, .acquire) != 0) {
+        uk_meta_exit_longjmp(2, 0);
+    }
+    if (cfg.is_smp) {
+        if (vm.smp_ctrl) |sc| {
+            if (@atomicLoad(i32, &sc.exit_requested, .acquire) != 0) {
+                uk_meta_exit_longjmp(1, sc.exit_code);
+            }
+        }
+    }
+}
+
+fn wakeVm(vm: *KwW2cVm) void {
+    if (vm.wake_pipe[1] >= 0) {
+        var b: [1]u8 = .{1};
+        _ = c.write(vm.wake_pipe[1], &b, 1);
+    }
+}
+
+fn drainWakePipe(vm: *KwW2cVm) void {
+    if (vm.wake_pipe[0] < 0) return;
+    var tmp: [64]u8 = undefined;
+    while (c.read(vm.wake_pipe[0], &tmp, tmp.len) > 0) {}
+}
+
+fn cmdlineSlice(vm: *const KwW2cVm) []const u8 {
+    const end = std.mem.indexOfScalar(u8, &vm.cmdline, 0) orelse vm.cmdline.len;
+    return vm.cmdline[0..end];
+}
+
+export fn w2c_wasi__snapshot__preview1_args_sizes_get(w: *W2cWasi, argc_out: u32, buf_size_out: u32) callconv(.c) u32 {
+    const vm = w.vm.?;
+    const cmd = cmdlineSlice(vm);
+    const sz: u32 = @intCast("vmlinux".len + 1 + cmd.len + 1);
+    memWriteU32(vm, argc_out, 2);
+    memWriteU32(vm, buf_size_out, sz);
+    return WASI_ESUCCESS;
+}
+
+export fn w2c_wasi__snapshot__preview1_args_get(w: *W2cWasi, argv_ptr: u32, buf_ptr: u32) callconv(.c) u32 {
+    const vm = w.vm.?;
+    const a0 = "vmlinux\x00";
+    const cmd = cmdlineSlice(vm);
+    memWriteU32(vm, argv_ptr, buf_ptr);
+    @memcpy(memPtr(vm, buf_ptr, a0.len)[0..a0.len], a0);
+    const p1: u32 = buf_ptr + @as(u32, @intCast(a0.len));
+    memWriteU32(vm, argv_ptr + 4, p1);
+    const dst = memPtr(vm, p1, cmd.len + 1);
+    @memcpy(dst[0..cmd.len], cmd);
+    dst[cmd.len] = 0;
+    return WASI_ESUCCESS;
+}
+
+export fn w2c_wasi__snapshot__preview1_clock_time_get(w: *W2cWasi, id: u32, _: u64, out_ptr: u32) callconv(.c) u32 {
+    const vm = w.vm.?;
+    checkExitRequested(vm);
+    const ns: u64 = if (id == WASI_CLOCK_REALTIME)
+        hostClockNs(c.CLOCK.REALTIME)
+    else if (id <= 3)
+        hostClockNs(c.CLOCK.MONOTONIC)
+    else
+        return WASI_EINVAL;
+    memWriteU64(vm, out_ptr, ns);
+    return WASI_ESUCCESS;
+}
+
+export fn w2c_wasi__snapshot__preview1_random_get(w: *W2cWasi, buf_ptr: u32, buf_len: u32) callconv(.c) u32 {
+    const vm = w.vm.?;
+    const dst = memPtr(vm, buf_ptr, buf_len);
+    if (is_linux) {
+        var off: usize = 0;
+        while (off < buf_len) {
+            const n = getrandom(dst + off, buf_len - off, 0);
+            if (n < 0) {
+                if (c._errno().* == @intFromEnum(c.E.INTR)) continue;
+                return WASI_EINVAL;
+            }
+            off += @intCast(n);
+        }
+    } else {
+        arc4random_buf(dst, buf_len);
+    }
+    return WASI_ESUCCESS;
+}
+
+export fn w2c_wasi__snapshot__preview1_fd_write(
+    w: *W2cWasi,
+    fd: u32,
+    iovs_ptr: u32,
+    iovs_len: u32,
+    nwritten_ptr: u32,
+) callconv(.c) u32 {
+    const vm = w.vm.?;
+    if (fd != 1 and fd != 2) return WASI_EBADF;
+    const host_fd: c_int = if (fd == 1) 1 else 2;
+    var total: u32 = 0;
+    for (0..iovs_len) |i| {
+        const p = memReadU32(vm, iovs_ptr + @as(u64, i) * 8);
+        const len = memReadU32(vm, iovs_ptr + @as(u64, i) * 8 + 4);
+        if (len == 0) continue;
+        const src = memPtr(vm, p, len);
+        if (vm.console_write) |cb| {
+            cb(vm.console_ctx, src, len);
+            total += len;
+        } else {
+            var off: usize = 0;
+            while (off < len) {
+                const n = c.write(host_fd, src + off, len - off);
+                if (n < 0) {
+                    if (c._errno().* == @intFromEnum(c.E.INTR)) continue;
+                    break;
+                }
+                off += @intCast(n);
+            }
+            total += @intCast(off);
+        }
+    }
+    memWriteU32(vm, nwritten_ptr, total);
+    return WASI_ESUCCESS;
+}
+
+export fn w2c_wasi__snapshot__preview1_fd_read(
+    w: *W2cWasi,
+    fd: u32,
+    iovs_ptr: u32,
+    iovs_len: u32,
+    nread_ptr: u32,
+) callconv(.c) u32 {
+    const vm = w.vm.?;
+    var total: u32 = 0;
+    if (fd == 0) {
+        if (vm.stdin_fd < 0) {
+            memWriteU32(vm, nread_ptr, 0);
+            return WASI_EAGAIN;
+        }
+        var pfd = [_]c.pollfd{.{ .fd = vm.stdin_fd, .events = c.POLL.IN, .revents = 0 }};
+        if (c.poll(&pfd, 1, 0) <= 0 or (pfd[0].revents & c.POLL.IN) == 0) {
+            memWriteU32(vm, nread_ptr, 0);
+            return WASI_EAGAIN;
+        }
+        for (0..iovs_len) |i| {
+            const p = memReadU32(vm, iovs_ptr + @as(u64, i) * 8);
+            const len = memReadU32(vm, iovs_ptr + @as(u64, i) * 8 + 4);
+            if (len == 0) continue;
+            const n = c.read(vm.stdin_fd, memPtr(vm, p, len), len);
+            if (n <= 0) break;
+            total += @intCast(n);
+            if (@as(u32, @intCast(n)) < len) break;
+        }
+        memWriteU32(vm, nread_ptr, total);
+        return if (total > 0) WASI_ESUCCESS else WASI_EAGAIN;
+    }
+
+    if (fd < 4 or fd >= 4 + MAX_OPEN_FILES or !vm.files[fd - 4].used) return WASI_EBADF;
+    const f = &vm.files[fd - 4];
+    const initrd = vm.initrd orelse return WASI_EBADF;
+    for (0..iovs_len) |i| {
+        const p = memReadU32(vm, iovs_ptr + @as(u64, i) * 8);
+        const len = memReadU32(vm, iovs_ptr + @as(u64, i) * 8 + 4);
+        const avail = vm.initrd_len - f.pos;
+        const take: usize = @min(@as(usize, len), avail);
+        if (take > 0) {
+            @memcpy(memPtr(vm, p, take)[0..take], initrd[f.pos .. f.pos + take]);
+            f.pos += take;
+            total += @intCast(take);
+        }
+        if (take < len) break;
+    }
+    memWriteU32(vm, nread_ptr, total);
+    return WASI_ESUCCESS;
+}
+
+export fn w2c_wasi__snapshot__preview1_fd_close(w: *W2cWasi, fd: u32) callconv(.c) u32 {
+    const vm = w.vm.?;
+    if (fd < 4 or fd >= 4 + MAX_OPEN_FILES or !vm.files[fd - 4].used) return WASI_EBADF;
+    vm.files[fd - 4].used = false;
+    return WASI_ESUCCESS;
+}
+
+export fn w2c_wasi__snapshot__preview1_fd_filestat_get(w: *W2cWasi, fd: u32, buf_ptr: u32) callconv(.c) u32 {
+    const vm = w.vm.?;
+    const buf = memPtr(vm, buf_ptr, 64);
+    @memset(buf[0..64], 0);
+    if (fd <= 2) {
+        buf[16] = WASI_FILETYPE_CHARACTER_DEVICE;
+        memWriteU64(vm, buf_ptr + 24, 1);
+        return WASI_ESUCCESS;
+    }
+    if (fd == 3) {
+        buf[16] = WASI_FILETYPE_DIRECTORY;
+        memWriteU64(vm, buf_ptr + 24, 1);
+        return WASI_ESUCCESS;
+    }
+    if (fd >= 4 and fd < 4 + MAX_OPEN_FILES and vm.files[fd - 4].used) {
+        buf[16] = WASI_FILETYPE_REGULAR_FILE;
+        memWriteU64(vm, buf_ptr + 24, 1);
+        memWriteU64(vm, buf_ptr + 32, vm.initrd_len);
+        return WASI_ESUCCESS;
+    }
+    return WASI_EBADF;
+}
+
+export fn w2c_wasi__snapshot__preview1_fd_prestat_get(w: *W2cWasi, fd: u32, buf_ptr: u32) callconv(.c) u32 {
+    const vm = w.vm.?;
+    if (fd != 3) return WASI_EBADF;
+    memWriteU32(vm, buf_ptr, 0);
+    memWriteU32(vm, buf_ptr + 4, 1);
+    return WASI_ESUCCESS;
+}
+
+export fn w2c_wasi__snapshot__preview1_fd_prestat_dir_name(
+    w: *W2cWasi,
+    fd: u32,
+    path_ptr: u32,
+    path_len: u32,
+) callconv(.c) u32 {
+    const vm = w.vm.?;
+    if (fd != 3) return WASI_EBADF;
+    if (path_len >= 1) memPtr(vm, path_ptr, 1)[0] = '/';
+    return WASI_ESUCCESS;
+}
+
+export fn w2c_wasi__snapshot__preview1_path_open(
+    w: *W2cWasi,
+    dirfd: u32,
+    _: u32,
+    path_ptr: u32,
+    path_len: u32,
+    oflags: u32,
+    _: u64,
+    _: u64,
+    _: u32,
+    opened_fd_ptr: u32,
+) callconv(.c) u32 {
+    const vm = w.vm.?;
+    if (dirfd != 3) return WASI_EBADF;
+    if ((oflags & (WASI_OFLAGS_CREAT | WASI_OFLAGS_TRUNC)) != 0) return WASI_EROFS;
+    if ((oflags & WASI_OFLAGS_DIRECTORY) != 0) return WASI_ENOTDIR;
+
+    const raw = memPtr(vm, path_ptr, path_len)[0..path_len];
+    var p = raw;
+    while (p.len > 0) {
+        if (p[0] == '/') {
+            p = p[1..];
+        } else if (p.len > 1 and p[0] == '.' and p[1] == '/') {
+            p = p[2..];
+        } else break;
+    }
+    if (vm.initrd == null or vm.initrd_len == 0 or !std.mem.eql(u8, p, "initrd")) return WASI_ENOENT;
+
+    for (0..MAX_OPEN_FILES) |i| {
+        if (!vm.files[i].used) {
+            vm.files[i] = .{ .used = true, .pos = 0 };
+            memWriteU32(vm, opened_fd_ptr, @intCast(4 + i));
+            return WASI_ESUCCESS;
+        }
+    }
+    return WASI_EINVAL;
+}
+
+export fn w2c_wasi__snapshot__preview1_poll_oneoff(
+    w: *W2cWasi,
+    in_ptr: u32,
+    out_ptr: u32,
+    nsubs: u32,
+    nevents_ptr: u32,
+) callconv(.c) u32 {
+    const vm = w.vm.?;
+    checkExitRequested(vm);
+
+    var has_clock = false;
+    var wait_ns: u64 = std.math.maxInt(u64);
+    var clock_ud: u64 = 0;
+    var has_stdin = false;
+    var stdin_ud: u64 = 0;
+
+    for (0..nsubs) |i| {
+        const b: u64 = in_ptr + @as(u64, i) * 48;
+        const ud = memReadU64(vm, b);
+        const tag = memPtr(vm, b + 8, 1)[0];
+        if (tag == WASI_EVENTTYPE_CLOCK) {
+            const clk_id = memReadU32(vm, b + 16);
+            const timeout = memReadU64(vm, b + 24);
+            const flags = memReadU16(vm, b + 40);
+            var rel = timeout;
+            if ((flags & WASI_SUBCLOCKFLAGS_ABSTIME) != 0) {
+                const now = hostClockNs(if (clk_id == WASI_CLOCK_REALTIME) c.CLOCK.REALTIME else c.CLOCK.MONOTONIC);
+                rel = if (timeout <= now) 0 else timeout - now;
+            }
+            if (!has_clock or rel < wait_ns) {
+                has_clock = true;
+                wait_ns = rel;
+                clock_ud = ud;
+            }
+        } else if (tag == WASI_EVENTTYPE_FD_READ) {
+            const fd = memReadU32(vm, b + 16);
+            if (fd == 0 and vm.stdin_fd >= 0) {
+                has_stdin = true;
+                stdin_ud = ud;
+            }
+        }
+    }
+
+    var pending_irq = false;
+    if (vm.env.mem) |mem| {
+        const msz = uk_meta_mem_size(mem);
+        if (vm.irq_word_addr != 0 and vm.irq_word_addr + 4 <= msz) {
+            const irq_p: *u32 = @ptrCast(@alignCast(uk_meta_mem_data(mem) + @as(usize, @intCast(vm.irq_word_addr))));
+            if (@atomicLoad(u32, irq_p, .acquire) != 0) pending_irq = true;
+        }
+    }
+
+    var stdin_ready = false;
+    if (!pending_irq and (has_stdin or (has_clock and wait_ns > 0) or !has_clock)) {
+        if (cfg.is_smp) {
+            if (has_stdin) {
+                var spfd = [_]c.pollfd{.{ .fd = vm.stdin_fd, .events = c.POLL.IN, .revents = 0 }};
+                if (c.poll(&spfd, 1, 0) > 0 and (spfd[0].revents & c.POLL.IN) != 0) stdin_ready = true;
+            }
+            if (!stdin_ready) {
+                if (vm.env.mem) |mem| {
+                    const msz = uk_meta_mem_size(mem);
+                    if (vm.irq_word_addr != 0 and vm.irq_word_addr + 4 <= msz) {
+                        var tmo: i64 = -1;
+                        if (has_clock) {
+                            var capped = @min(wait_ns, 60_000_000_000);
+                            if (has_stdin and capped > 5_000_000) capped = 5_000_000;
+                            tmo = @intCast(capped);
+                        } else if (has_stdin) {
+                            tmo = 5_000_000;
+                        }
+                        _ = uk_meta_atomic_wait32(mem, vm.irq_word_addr, 0, tmo);
+                        if (has_stdin) {
+                            var spfd = [_]c.pollfd{.{ .fd = vm.stdin_fd, .events = c.POLL.IN, .revents = 0 }};
+                            if (c.poll(&spfd, 1, 0) > 0 and (spfd[0].revents & c.POLL.IN) != 0) stdin_ready = true;
+                        }
+                    }
+                }
+            }
+        } else {
+            var pfds: [2]c.pollfd = undefined;
+            var npfds: c.nfds_t = 0;
+            pfds[npfds] = .{ .fd = vm.wake_pipe[0], .events = c.POLL.IN, .revents = 0 };
+            npfds += 1;
+            if (has_stdin) {
+                pfds[npfds] = .{ .fd = vm.stdin_fd, .events = c.POLL.IN, .revents = 0 };
+                npfds += 1;
+            }
+            const ms: c_int = if (!has_clock)
+                -1
+            else if (wait_ns == 0)
+                0
+            else blk: {
+                const m = (wait_ns + 999_999) / 1_000_000;
+                break :blk if (m > 60_000) 60_000 else @intCast(m);
+            };
+            const rc = c.poll(&pfds, npfds, ms);
+            if (rc > 0) {
+                if ((pfds[0].revents & c.POLL.IN) != 0) drainWakePipe(vm);
+                if (has_stdin and (pfds[1].revents & c.POLL.IN) != 0) stdin_ready = true;
+            }
+        }
+    }
+
+    checkExitRequested(vm);
+
+    var nev: u32 = 0;
+    if (stdin_ready) {
+        const b: u64 = out_ptr + @as(u64, nev) * 32;
+        @memset(memPtr(vm, b, 32)[0..32], 0);
+        memWriteU64(vm, b, stdin_ud);
+        memPtr(vm, b + 10, 1)[0] = WASI_EVENTTYPE_FD_READ;
+        memWriteU64(vm, b + 16, 1);
+        nev += 1;
+    }
+    if (nev == 0 and has_clock) {
+        const b: u64 = out_ptr + @as(u64, nev) * 32;
+        @memset(memPtr(vm, b, 32)[0..32], 0);
+        memWriteU64(vm, b, clock_ud);
+        memPtr(vm, b + 10, 1)[0] = WASI_EVENTTYPE_CLOCK;
+        nev += 1;
+    }
+    memWriteU32(vm, nevents_ptr, nev);
+    return WASI_ESUCCESS;
+}
+
+export fn w2c_wasi__snapshot__preview1_sched_yield(w: *W2cWasi) callconv(.c) u32 {
+    checkExitRequested(w.vm.?);
+    return WASI_ESUCCESS;
+}
+
+export fn w2c_wasi__snapshot__preview1_proc_exit(w: *W2cWasi, code: u32) callconv(.c) void {
+    const vm = w.vm.?;
+    if (cfg.is_smp and vm.is_secondary) {
+        if (vm.smp_ctrl) |sc| {
+            sc.exit_code = @intCast(code);
+            @atomicStore(i32, &sc.exit_requested, 1, .release);
+        }
+        if (vm.env.mem) |mem| {
+            if (vm.irq_word_addr != 0 and vm.irq_word_addr + 4 <= uk_meta_mem_size(mem)) {
+                const irq_p: *u32 = @ptrCast(@alignCast(uk_meta_mem_data(mem) + @as(usize, @intCast(vm.irq_word_addr))));
+                _ = @atomicRmw(u32, irq_p, .Or, 1 << 7, .release);
+                _ = uk_meta_atomic_notify(mem, vm.irq_word_addr, 1);
+            }
+        }
+        wakeVm(vm);
+        c._exit(@intCast(code));
+    }
+    vm.exit_code = @intCast(code);
+    uk_meta_exit_longjmp(1, @intCast(code));
+}
+
+// ---- unkernel host imports ----
+
+const Winsize = extern struct {
+    ws_row: u16,
+    ws_col: u16,
+    ws_xpixel: u16,
+    ws_ypixel: u16,
+};
+
+export fn w2c_unkernel_wasm_driver_console_size(_: *W2cUnkernel) callconv(.c) u32 {
+    var ws: Winsize = undefined;
+    if (ioctl(1, TIOCGWINSZ, &ws) == 0 and ws.ws_row > 0 and ws.ws_col > 0) {
+        return (@as(u32, ws.ws_row) << 16) | @as(u32, ws.ws_col);
+    }
+    return (24 << 16) | 80;
+}
+
+export fn w2c_unkernel_wasm_dump_stacktrace(_: *W2cUnkernel, _: u64, _: u64) callconv(.c) void {}
+
+export fn w2c_unkernel_wasm_snapshot_point(_: *W2cUnkernel, _: u32, _: u64, _: u64, _: u64) callconv(.c) u32 {
+    return 0;
+}
+
+// ---- kwblk: host-backed block devices (/dev/wda .. /dev/wdp) ----
+
+export fn w2c_unkernel_wasm_driver_block_info(uk: *W2cUnkernel, dev: u32, info_ptr: u64) callconv(.c) u32 {
+    const vm = uk.vm.?;
+    if (dev >= vm.num_disks) return @bitCast(-KW_ENODEV);
+    const info = &vm.disks[dev].info;
+    memWriteU64(vm, info_ptr + 0, info.size);
+    memWriteU32(vm, info_ptr + 8, info.flags);
+    memWriteU32(vm, info_ptr + 12, if (info.block_size != 0) info.block_size else 512);
+    return 0;
+}
+
+export fn w2c_unkernel_wasm_driver_block_submit(uk: *W2cUnkernel, req_ptr: u64) callconv(.c) u32 {
+    const vm = uk.vm.?;
+    const dev = memReadU32(vm, req_ptr + 0);
+    const op = memReadU32(vm, req_ptr + 4);
+    const sector = memReadU64(vm, req_ptr + 8);
+    const bytes = memReadU64(vm, req_ptr + 16);
+    const nr_segs = memReadU32(vm, req_ptr + 24);
+
+    if (dev >= vm.num_disks) {
+        const rc: u32 = @bitCast(-KW_ENODEV);
+        memWriteU32(vm, req_ptr + 28, rc);
+        return rc;
+    }
+    const d = &vm.disks[dev];
+
+    if ((d.info.flags & KW_W2C_BLK_F_RO) != 0 and
+        (op == KWBLK_OP_WRITE or op == KWBLK_OP_DISCARD or op == KWBLK_OP_WRITE_ZEROES))
+    {
+        const rc: u32 = @bitCast(-KW_EROFS);
+        memWriteU32(vm, req_ptr + 28, rc);
+        return rc;
+    }
+
+    if (op == KWBLK_OP_FLUSH) {
+        const rc: i32 = if (d.flush) |f| f(d.ctx) else 0;
+        const urc: u32 = @bitCast(rc);
+        memWriteU32(vm, req_ptr + 28, urc);
+        return urc;
+    }
+
+    if (sector > std.math.maxInt(u64) / 512) {
+        const rc: u32 = @bitCast(-KW_EIO);
+        memWriteU32(vm, req_ptr + 28, rc);
+        return rc;
+    }
+    const off = sector * 512;
+    if (off > d.info.size or bytes > d.info.size - off) {
+        const rc: u32 = @bitCast(-KW_EIO);
+        memWriteU32(vm, req_ptr + 28, rc);
+        return rc;
+    }
+
+    if (op == KWBLK_OP_DISCARD) {
+        const rc: i32 = if (d.discard) |f| f(d.ctx, off, @intCast(bytes)) else -KW_EOPNOTSUPP;
+        const urc: u32 = @bitCast(rc);
+        memWriteU32(vm, req_ptr + 28, urc);
+        return urc;
+    }
+    if (op == KWBLK_OP_WRITE_ZEROES) {
+        const rc: i32 = if (d.write_zeroes) |f| f(d.ctx, off, @intCast(bytes)) else -KW_EOPNOTSUPP;
+        const urc: u32 = @bitCast(rc);
+        memWriteU32(vm, req_ptr + 28, urc);
+        return urc;
+    }
+
+    if (op != KWBLK_OP_READ and op != KWBLK_OP_WRITE) {
+        const rc: u32 = @bitCast(-KW_EOPNOTSUPP);
+        memWriteU32(vm, req_ptr + 28, rc);
+        return rc;
+    }
+    if (nr_segs > KWBLK_MAX_SEGS) {
+        const rc: u32 = @bitCast(-KW_EINVAL);
+        memWriteU32(vm, req_ptr + 28, rc);
+        return rc;
+    }
+
+    var cur_off = off;
+    var done: u64 = 0;
+    for (0..nr_segs) |i| {
+        const seg_addr = memReadU64(vm, req_ptr + 32 + @as(u64, i) * 16);
+        const seg_len = memReadU64(vm, req_ptr + 32 + @as(u64, i) * 16 + 8);
+        if (seg_len == 0) continue;
+        if (seg_len > bytes - done) {
+            const rc: u32 = @bitCast(-KW_EINVAL);
+            memWriteU32(vm, req_ptr + 28, rc);
+            return rc;
+        }
+        const buf = memPtr(vm, seg_addr, @intCast(seg_len));
+        const rc: i32 = if (op == KWBLK_OP_READ)
+            (if (d.read) |f| f(d.ctx, cur_off, buf, @intCast(seg_len)) else -KW_EIO)
+        else
+            (if (d.write) |f| f(d.ctx, cur_off, buf, @intCast(seg_len)) else -KW_EROFS);
+        if (rc < 0) {
+            const urc: u32 = @bitCast(rc);
+            memWriteU32(vm, req_ptr + 28, urc);
+            return urc;
+        }
+        cur_off += seg_len;
+        done += seg_len;
+    }
+
+    memWriteU32(vm, req_ptr + 28, 0);
+    return 0;
+}
+
+export fn w2c_unkernel_wasm_driver_block_reap(_: *W2cUnkernel) callconv(.c) u64 {
+    return 0;
+}
+
+// ---- kwvsock: AF_VSOCK transport ----
+
+export fn w2c_unkernel_wasm_driver_vsock_init(uk: *W2cUnkernel, guest_cid: u32, rx_max: u32) callconv(.c) u32 {
+    const vm = uk.vm.?;
+    if (!vm.vsock_enabled) return @bitCast(-KW_ENODEV);
+    vm.vsock_guest_cid = guest_cid;
+    vm.vsock_rx_max = rx_max;
+    if (vm.vsock_ops.on_init) |cb| cb(vm.vsock_ops.ctx, guest_cid, rx_max);
+    return 0;
+}
+
+export fn w2c_unkernel_wasm_driver_vsock_send(uk: *W2cUnkernel, hdr_ptr: u64, data_ptr: u64, len: u32) callconv(.c) u32 {
+    const vm = uk.vm.?;
+    if (!vm.vsock_enabled) return @bitCast(-KW_ENODEV);
+    const on_send = vm.vsock_ops.on_send orelse return @bitCast(-KW_ENODEV);
+    const hdr = memPtr(vm, hdr_ptr, 44);
+    const data: ?[*]const u8 = if (len > 0) memPtr(vm, data_ptr, len) else null;
+    const rc = on_send(vm.vsock_ops.ctx, hdr, data, len);
+    return @bitCast(rc);
+}
+
+export fn w2c_unkernel_wasm_driver_vsock_keep(_: *W2cUnkernel, _: u32, _: u32) callconv(.c) u32 {
+    return 0;
+}
+
+export fn w2c_unkernel_wasm_driver_vsock_rx_len(uk: *W2cUnkernel) callconv(.c) u32 {
+    const vm = uk.vm.?;
+    if (!vm.vsock_enabled) return 0;
+    _ = pthread_mutex_lock(&vm.vsock_mu);
+    const len: u32 = if (vm.vsock_rx_head) |h| h.len else 0;
+    _ = pthread_mutex_unlock(&vm.vsock_mu);
+    return len;
+}
+
+export fn w2c_unkernel_wasm_driver_vsock_recv(uk: *W2cUnkernel, buf_ptr: u64, max: u32) callconv(.c) u32 {
+    const vm = uk.vm.?;
+    if (!vm.vsock_enabled) return 0;
+    _ = pthread_mutex_lock(&vm.vsock_mu);
+    const maybe_pkt = vm.vsock_rx_head;
+    if (maybe_pkt) |pkt| {
+        vm.vsock_rx_head = pkt.next;
+        if (vm.vsock_rx_head == null) vm.vsock_rx_tail = null;
+        vm.vsock_rx_count -= 1;
+        vm.vsock_rx_bytes -= pkt.len;
+    }
+    _ = pthread_mutex_unlock(&vm.vsock_mu);
+
+    const pkt = maybe_pkt orelse return 0;
+    defer free(pkt);
+    var n: u32 = 0;
+    if (buf_ptr != 0 and max > 0) {
+        n = @min(pkt.len, max);
+        @memcpy(memPtr(vm, buf_ptr, n)[0..n], vsockPktData(pkt)[0..n]);
+    }
+    return n;
+}
+
+// ---- Process-Split Wasm SFI SMP ----
+
+fn reapSmpChildren(vm: *KwW2cVm) void {
+    if (!cfg.is_smp or vm.is_secondary) return;
+    const sc = vm.smp_ctrl orelse return;
+    @atomicStore(i32, &sc.shutdown, 1, .release);
+    for (1..KW_MAX_CPUS) |i| {
+        const pid = sc.cpu_pids[i];
+        if (pid > 0) {
+            _ = c.kill(pid, c.SIG.KILL);
+            _ = waitpid(pid, null, 0);
+            sc.cpu_pids[i] = 0;
+        }
+    }
+}
+
+const SecondaryRunArg = struct {
+    vm: *KwW2cVm,
+    idle: u64,
+};
+
+fn secondaryEntryTrampoline(arg: ?*anyopaque) callconv(.c) void {
+    const a: *SecondaryRunArg = @ptrCast(@alignCast(arg.?));
+    uk_meta_secondary_entry(a.vm.inst.?, a.idle);
+}
+
+export fn w2c_unkernel_wasm_init_flag(uk: *W2cUnkernel) callconv(.c) u64 {
+    if (!cfg.is_smp) return 0;
+    return uk_meta_init_flag_addr(uk.vm.?.inst.?);
+}
+
+export fn w2c_unkernel_wasm_cpu_count(uk: *W2cUnkernel) callconv(.c) u32 {
+    if (!cfg.is_smp) return 1;
+    const n = uk.vm.?.num_cpus;
+    return if (n > 0) n else 1;
+}
+
+export fn w2c_unkernel_wasm_cpu_start(uk: *W2cUnkernel, cpu: u32, idle: u64) callconv(.c) u32 {
+    if (!cfg.is_smp) return @bitCast(-KW_ENODEV);
+    const vm = uk.vm.?;
+    const sc = vm.smp_ctrl orelse return @bitCast(-KW_EINVAL);
+    if (vm.is_secondary) return @bitCast(-KW_EINVAL);
+    if (cpu == 0 or cpu >= vm.num_cpus or cpu >= KW_MAX_CPUS) return @bitCast(-KW_EINVAL);
+    if (sc.cpu_pids[cpu] != 0) return @bitCast(-KW_EINVAL);
+
+    const pid = c.fork();
+    if (pid < 0) return @bitCast(-KW_EAGAIN);
+    if (pid > 0) {
+        sc.cpu_pids[cpu] = pid;
+        return 0;
+    }
+
+    // Secondary vCPU host process (inherits MAP_SHARED Wasm memory + OS sandbox)
+    if (is_linux) {
+        const PR_SET_PDEATHSIG: c_int = 1;
+        _ = prctl(PR_SET_PDEATHSIG, @as(c_long, @intFromEnum(c.SIG.KILL)), @as(c_long, 0), @as(c_long, 0), @as(c_long, 0));
+    }
+    vm.is_secondary = true;
+    vm.cpu_id = cpu;
+    tls_vm = vm;
+
+    // Reset this child process's COW fiber table without unmapping parent's stacks.
+    vm.fibers = @splat(.{});
+    vm.cur_fiber = -1;
+
+    // Re-install signal altstack cleared by POSIX fork().
+    wasm_rt_init_thread();
+
+    const child_inst = calloc(1, uk_meta_sizeof_inst()) orelse c._exit(254);
+    vm.inst = child_inst;
+    uk_meta_instantiate(child_inst, &vm.env, &vm.uk_env, &vm.wasi_env);
+
+    var rarg: SecondaryRunArg = .{ .vm = vm, .idle = idle };
+    var trap_code: c_int = 0;
+    var exit_code: c_int = 0;
+    const status = uk_meta_run_guarded(secondaryEntryTrampoline, &rarg, &trap_code, &exit_code);
+    if (status == -1) {
+        var buf: [96]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "rekernel-host: cpu {d} wasm trap {d}\n", .{ cpu, trap_code }) catch "rekernel-host: cpu wasm trap\n";
+        writeStderr(msg);
+        sc.exit_code = 254;
+        @atomicStore(i32, &sc.exit_requested, 1, .release);
+        wakeVm(vm);
+        c._exit(254);
+    }
+    if (status == 1) c._exit(exit_code);
+    c._exit(0);
+}
+
+export fn w2c_unkernel_wasm_stack_drop(uk: *W2cUnkernel, task: u64) callconv(.c) void {
+    const vm = uk.vm.?;
+    const idx = findFiber(vm, task);
+    if (idx >= 0 and idx != vm.cur_fiber) {
+        vm.fibers[@intCast(idx)].dead = true;
+    }
+}
+
+// ---- Optional host device stubs (disabled in pure AOT builds) ----
+
+export fn w2c_unkernel_kw_host_jit_caps(_: *W2cUnkernel) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_kw_host_jit_compile(_: *W2cUnkernel, _: u64, _: u64, _: u32, _: u32) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_kw_host_jit_free(_: *W2cUnkernel, _: u32) callconv(.c) void {}
+
+export fn w2c_unkernel_wasm_driver_wasm_init(_: *W2cUnkernel) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
+export fn w2c_unkernel_wasm_driver_wasm_kill(_: *W2cUnkernel, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_driver_wasm_load(_: *W2cUnkernel, _: u64, _: u32, _: u64, _: u32, _: u32) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
+export fn w2c_unkernel_wasm_driver_wasm_poll(_: *W2cUnkernel, _: u32, _: u64, _: u32, _: u64, _: u64, _: u32) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_wasm_driver_wasm_probe(_: *W2cUnkernel, _: u64, _: u32) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_wasm_driver_wasm_ready(_: *W2cUnkernel) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_wasm_driver_wasm_reply(_: *W2cUnkernel, _: u32, _: u64, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_driver_wasm_start(_: *W2cUnkernel, _: u32, _: u32, _: u64, _: u32, _: u64) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
+
+export fn w2c_unkernel_wasm_driver_net_init(_: *W2cUnkernel, _: u64) callconv(.c) u64 { return @bitCast(@as(i64, -KW_ENODEV)); }
+export fn w2c_unkernel_wasm_driver_net_send(_: *W2cUnkernel, _: u64, _: u64) callconv(.c) u64 { return 0; }
+export fn w2c_unkernel_wasm_driver_net_rx_len(_: *W2cUnkernel) callconv(.c) u64 { return 0; }
+export fn w2c_unkernel_wasm_driver_net_recv(_: *W2cUnkernel, _: u64, _: u64) callconv(.c) u64 { return 0; }
+
+export fn w2c_unkernel_wasm_driver_shm_init(_: *W2cUnkernel, _: u32) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
+export fn w2c_unkernel_wasm_driver_shm_request(_: *W2cUnkernel, _: u64, _: u32) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_wasm_driver_shm_attach(_: *W2cUnkernel, _: u32, _: u32, _: u32, _: u64, _: u64, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_driver_shm_detach(_: *W2cUnkernel, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_driver_shm_reply(_: *W2cUnkernel, _: u32, _: u32) callconv(.c) void {}
+
+export fn w2c_unkernel_wasm_driver_fb_init(_: *W2cUnkernel) callconv(.c) u64 { return 0; }
+export fn w2c_unkernel_wasm_driver_fb_mode(_: *W2cUnkernel) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_wasm_driver_fb_attach(_: *W2cUnkernel, _: u64, _: u32, _: u32, _: u32, _: u32) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
+
+export fn w2c_unkernel_wasm_driver_input_init(_: *W2cUnkernel) callconv(.c) u64 { return @bitCast(@as(i64, -KW_ENODEV)); }
+export fn w2c_unkernel_wasm_driver_input_read(_: *W2cUnkernel, _: u64, _: u64) callconv(.c) u64 { return 0; }
+export fn w2c_unkernel_wasm_driver_input_state(_: *W2cUnkernel, _: u32) callconv(.c) void {}
+
+export fn w2c_unkernel_wasm_driver_sound_init(_: *W2cUnkernel) callconv(.c) u64 { return @bitCast(@as(i64, -KW_ENODEV)); }
+export fn w2c_unkernel_wasm_driver_sound_event(_: *W2cUnkernel, _: u32, _: u32, _: u32, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_driver_sound_capture_event(_: *W2cUnkernel, _: u32, _: u32, _: u32, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_driver_sound_read(_: *W2cUnkernel, _: u64, _: u64) callconv(.c) u64 { return 0; }
+export fn w2c_unkernel_wasm_driver_sound_write(_: *W2cUnkernel, _: u64, _: u64) callconv(.c) u64 { return 0; }
+
+export fn w2c_unkernel_wasm_driver_camera_init(_: *W2cUnkernel) callconv(.c) u64 { return @bitCast(@as(i64, -KW_ENODEV)); }
+export fn w2c_unkernel_wasm_driver_camera_stream(_: *W2cUnkernel, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_driver_camera_frame(_: *W2cUnkernel, _: u64, _: u64, _: u64, _: u64) callconv(.c) u64 { return 0; }
+
+export fn w2c_unkernel_wasm_driver_serial_init(_: *W2cUnkernel) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
+export fn w2c_unkernel_wasm_driver_serial_open(_: *W2cUnkernel, _: u32) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
+export fn w2c_unkernel_wasm_driver_serial_close(_: *W2cUnkernel, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_driver_serial_config(_: *W2cUnkernel, _: u32, _: u32, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_driver_serial_write(_: *W2cUnkernel, _: u32, _: u64, _: u32) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_wasm_driver_serial_read(_: *W2cUnkernel, _: u32, _: u64, _: u32) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_wasm_driver_serial_set_signals(_: *W2cUnkernel, _: u32, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_driver_serial_status(_: *W2cUnkernel, _: u32) callconv(.c) u32 { return 0; }
+
+export fn w2c_unkernel_wasm_driver_usb_init(_: *W2cUnkernel) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
+export fn w2c_unkernel_wasm_driver_usb_changed(_: *W2cUnkernel) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_wasm_driver_usb_port(_: *W2cUnkernel, _: u32) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_wasm_driver_usb_port_op(_: *W2cUnkernel, _: u32, _: u32) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_wasm_driver_usb_submit(_: *W2cUnkernel, _: u64) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
+export fn w2c_unkernel_wasm_driver_usb_reap(_: *W2cUnkernel, _: u64, _: u32) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_wasm_driver_usb_cancel(_: *W2cUnkernel, _: u32) callconv(.c) void {}
+
+export fn w2c_unkernel_wasm_driver_bt_init(_: *W2cUnkernel) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
+export fn w2c_unkernel_wasm_driver_bt_status(_: *W2cUnkernel) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_wasm_driver_bt_info(_: *W2cUnkernel, _: u32) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
+export fn w2c_unkernel_wasm_driver_bt_open(_: *W2cUnkernel, _: u32) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
+export fn w2c_unkernel_wasm_driver_bt_close(_: *W2cUnkernel, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_driver_bt_send(_: *W2cUnkernel, _: u32, _: u64, _: u32) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
+export fn w2c_unkernel_wasm_driver_bt_rx_len(_: *W2cUnkernel, _: u32) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_wasm_driver_bt_recv(_: *W2cUnkernel, _: u32, _: u64, _: u32) callconv(.c) u32 { return 0; }
+
+export fn w2c_unkernel_wasm_driver_virtio_init(_: *W2cUnkernel, _: u32) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
+export fn w2c_unkernel_wasm_driver_virtio_features(_: *W2cUnkernel, _: u32) callconv(.c) u64 { return 0; }
+export fn w2c_unkernel_wasm_driver_virtio_set_features(_: *W2cUnkernel, _: u32, _: u64) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_wasm_driver_virtio_config(_: *W2cUnkernel, _: u32, _: u32, _: u64, _: u32, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_driver_virtio_status(_: *W2cUnkernel, _: u32, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_driver_virtio_queue_max(_: *W2cUnkernel, _: u32, _: u32) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_wasm_driver_virtio_queue_set(_: *W2cUnkernel, _: u32, _: u32, _: u32, _: u64, _: u64, _: u64) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
+export fn w2c_unkernel_wasm_driver_virtio_notify(_: *W2cUnkernel, _: u32, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_driver_virtio_interrupt(_: *W2cUnkernel, _: u32) callconv(.c) u32 { return 0; }
+
+// ---- Public unkernel_w2c.h C API ----
+
+export fn kw_w2c_raise_irq(vm_opt: ?*KwW2cVm, irq_bit: u32) callconv(.c) void {
+    const vm = vm_opt orelse return;
+    if (!vm.instantiated or irq_bit >= 24) return;
+    if (vm.env.mem) |mem| {
+        if (vm.irq_word_addr != 0 and vm.irq_word_addr + 4 <= uk_meta_mem_size(mem)) {
+            const irq_p: *u32 = @ptrCast(@alignCast(uk_meta_mem_data(mem) + @as(usize, @intCast(vm.irq_word_addr))));
+            _ = @atomicRmw(u32, irq_p, .Or, @as(u32, 1) << @intCast(irq_bit), .release);
+            if (cfg.is_smp) _ = uk_meta_atomic_notify(mem, vm.irq_word_addr, 1);
+        }
+    }
+    wakeVm(vm);
+}
+
+export fn kw_w2c_vsock_deliver(vm_opt: ?*KwW2cVm, pkt_opt: ?[*]const u8, len: u32) callconv(.c) c_int {
+    const vm = vm_opt orelse return -1;
+    const pkt = pkt_opt orelse return -1;
+    if (!vm.vsock_enabled or len < 44) return -1;
+    const raw = malloc(@sizeOf(VsockPkt) + len) orelse return -1;
+    const node: *VsockPkt = @ptrCast(@alignCast(raw));
+    node.* = .{ .next = null, .len = len };
+    @memcpy(vsockPktData(node)[0..len], pkt[0..len]);
+
+    _ = pthread_mutex_lock(&vm.vsock_mu);
+    if (vm.vsock_rx_count >= VSOCK_RX_MAX_PACKETS or vm.vsock_rx_bytes + len > VSOCK_RX_MAX_BYTES) {
+        _ = pthread_mutex_unlock(&vm.vsock_mu);
+        free(raw);
+        return -1;
+    }
+    if (vm.vsock_rx_tail) |tail| {
+        tail.next = node;
+    } else {
+        vm.vsock_rx_head = node;
+    }
+    vm.vsock_rx_tail = node;
+    vm.vsock_rx_count += 1;
+    vm.vsock_rx_bytes += len;
+    _ = pthread_mutex_unlock(&vm.vsock_mu);
+
+    kw_w2c_raise_irq(vm, KW_W2C_IRQ_VSOCK);
+    return 0;
+}
+
+export fn kw_w2c_vsock_notify(vm_opt: ?*KwW2cVm) callconv(.c) void {
+    const vm = vm_opt orelse return;
+    if (!vm.vsock_enabled) return;
+    kw_w2c_raise_irq(vm, KW_W2C_IRQ_VSOCK);
+}
+
+export fn kw_w2c_request_stop(vm_opt: ?*KwW2cVm) callconv(.c) void {
+    const vm = vm_opt orelse return;
+    @atomicStore(i32, &vm.stop_requested, 1, .release);
+    if (cfg.is_smp) {
+        if (vm.env.mem) |mem| {
+            if (vm.irq_word_addr != 0 and vm.irq_word_addr + 4 <= uk_meta_mem_size(mem)) {
+                const irq_p: *u32 = @ptrCast(@alignCast(uk_meta_mem_data(mem) + @as(usize, @intCast(vm.irq_word_addr))));
+                _ = @atomicRmw(u32, irq_p, .Or, 1 << 7, .release);
+                _ = uk_meta_atomic_notify(mem, vm.irq_word_addr, 1);
+            }
+        }
+    }
+    wakeVm(vm);
+}
+
+export fn kw_w2c_last_trap(vm_opt: ?*const KwW2cVm) callconv(.c) c_int {
+    const vm = vm_opt orelse return 0;
+    return vm.trap_code;
+}
+
+export fn kw_w2c_set_cpus(vm_opt: ?*KwW2cVm, cpus: u32) callconv(.c) void {
+    const vm = vm_opt orelse return;
+    if (cfg.is_smp) {
+        vm.num_cpus = std.math.clamp(cpus, 1, @as(u32, KW_MAX_CPUS));
+    } else {
+        vm.num_cpus = 1;
+    }
+}
+
+export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
+    ensureWasmRtInit();
+    const raw = calloc(1, @sizeOf(KwW2cVm)) orelse return null;
+    const vm: *KwW2cVm = @ptrCast(@alignCast(raw));
+    vm.* = .{};
+
+    const ps = sysconf(SC_PAGESIZE);
+    vm.page_size = if (ps > 0) @intCast(ps) else 4096;
+    vm.stdin_fd = if (cfg_opt) |co| co.stdin_fd else -1;
+    _ = pthread_mutex_init(&vm.vsock_mu, null);
+
+    if (c.pipe(&vm.wake_pipe) != 0) {
+        _ = pthread_mutex_destroy(&vm.vsock_mu);
+        free(raw);
+        return null;
+    }
+    for (0..2) |i| {
+        const fl = c.fcntl(vm.wake_pipe[i], c.F.GETFL, @as(c_int, 0));
+        if (fl >= 0) {
+            const nonblock: c_int = @bitCast(c.O{ .NONBLOCK = true });
+            _ = c.fcntl(vm.wake_pipe[i], c.F.SETFL, fl | nonblock);
+        }
+        _ = c.fcntl(vm.wake_pipe[i], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+    }
+
+    const emb_mem = uk_meta_embedded_mem_mib();
+    vm.mem_mib = if (cfg_opt != null and cfg_opt.?.mem_mib != 0)
+        cfg_opt.?.mem_mib
+    else if (emb_mem != 0)
+        emb_mem
+    else
+        128;
+
+    const cmd_z: [*:0]const u8 = if (cfg_opt != null and cfg_opt.?.cmdline != null and cfg_opt.?.cmdline.?[0] != 0)
+        cfg_opt.?.cmdline.?
+    else blk: {
+        const emb = uk_meta_embedded_cmdline();
+        break :blk if (emb[0] != 0) emb else "console=hvc0 quiet";
+    };
+    const cmd_s = cSpan(cmd_z);
+    const copy_len = @min(cmd_s.len, vm.cmdline.len - 1);
+    @memcpy(vm.cmdline[0..copy_len], cmd_s[0..copy_len]);
+    vm.cmdline[copy_len] = 0;
+
+    if (cfg_opt != null and cfg_opt.?.initrd != null) {
+        vm.initrd = cfg_opt.?.initrd;
+        vm.initrd_len = cfg_opt.?.initrd_len;
+    } else {
+        vm.initrd = uk_meta_embedded_initrd();
+        vm.initrd_len = uk_meta_embedded_initrd_len();
+    }
+
+    if (cfg_opt) |co| {
+        if (co.disks != null and co.num_disks > 0) {
+            const n = @min(co.num_disks, KW_W2C_MAX_DISKS);
+            for (0..n) |i| vm.disks[i] = co.disks.?[i];
+            vm.num_disks = n;
+        }
+        if (co.vsock) |vs| {
+            vm.vsock_enabled = true;
+            vm.vsock_ops = vs.*;
+        }
+        vm.console_write = co.console_write;
+        vm.console_ctx = co.console_ctx;
+    }
+
+    vm.env.vm = vm;
+    vm.uk_env.vm = vm;
+    vm.wasi_env.vm = vm;
+
+    if (cfg.is_smp) {
+        const ncpu = sysconf(SC_NPROCESSORS_ONLN);
+        const def_cpus: u32 = if (ncpu > 0) @min(@as(u32, @intCast(ncpu)), 4) else 2;
+        vm.num_cpus = def_cpus;
+        const sc_raw = c.mmap(null, @sizeOf(SmpCtrl), .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0);
+        if (sc_raw == c.MAP_FAILED) {
+            kw_w2c_destroy(vm);
+            return null;
+        }
+        const sc: *SmpCtrl = @ptrCast(@alignCast(sc_raw));
+        sc.* = .{};
+        vm.smp_ctrl = sc;
+    } else {
+        vm.num_cpus = 1;
+    }
+
+    var pages: u64 = @as(u64, vm.mem_mib) * 16;
+    const min_p = uk_meta_min_mem_pages();
+    const max_p = uk_meta_max_mem_pages();
+    if (pages < min_p) pages = min_p;
+    const alloc_max = if (cfg.is_smp and max_p >= pages) max_p else pages;
+    vm.env.mem = uk_meta_alloc_mem(pages, alloc_max) orelse {
+        kw_w2c_destroy(vm);
+        return null;
+    };
+
+    vm.inst = calloc(1, uk_meta_sizeof_inst()) orelse {
+        kw_w2c_destroy(vm);
+        return null;
+    };
+    uk_meta_instantiate(vm.inst.?, &vm.env, &vm.uk_env, &vm.wasi_env);
+    vm.instantiated = true;
+    vm.irq_word_addr = uk_meta_irq_word_addr(vm.inst.?);
+    return vm;
+}
+
+fn primaryStartTrampoline(arg: ?*anyopaque) callconv(.c) void {
+    const vm: *KwW2cVm = @ptrCast(@alignCast(arg.?));
+    uk_meta_start(vm.inst.?);
+}
+
+export fn kw_w2c_run(vm_opt: ?*KwW2cVm) callconv(.c) c_int {
+    const vm = vm_opt orelse return KW_W2C_ERR_INVALID;
+    if (!vm.instantiated) return KW_W2C_ERR_INVALID;
+
+    const prev_tls = tls_vm;
+    tls_vm = vm;
+    vm.trap_code = 0;
+
+    var trap_code: c_int = 0;
+    var exit_code: c_int = 0;
+    const status = uk_meta_run_guarded(primaryStartTrampoline, vm, &trap_code, &exit_code);
+    const ret: c_int = switch (status) {
+        0 => 0,
+        1 => exit_code,
+        2 => KW_W2C_ERR_STOPPED,
+        else => blk: {
+            vm.trap_code = trap_code;
+            break :blk KW_W2C_ERR_TRAP;
+        },
+    };
+
+    reapSmpChildren(vm);
+    freeAllFibers(vm);
+    tls_vm = prev_tls;
+    return ret;
+}
+
+export fn kw_w2c_destroy(vm_opt: ?*KwW2cVm) callconv(.c) void {
+    const vm = vm_opt orelse return;
+    reapSmpChildren(vm);
+    freeAllFibers(vm);
+    if (vm.instantiated) {
+        if (vm.inst) |inst| uk_meta_free_inst(inst);
+        vm.instantiated = false;
+    }
+    if (vm.inst) |inst| {
+        free(inst);
+        vm.inst = null;
+    }
+    if (vm.env.mem) |mem| {
+        uk_meta_free_mem(mem);
+        vm.env.mem = null;
+    }
+    if (vm.smp_ctrl) |sc| {
+        _ = c.munmap(@ptrCast(@alignCast(sc)), @sizeOf(SmpCtrl));
+        vm.smp_ctrl = null;
+    }
+    _ = pthread_mutex_lock(&vm.vsock_mu);
+    var p = vm.vsock_rx_head;
+    while (p) |node| {
+        const next = node.next;
+        free(node);
+        p = next;
+    }
+    vm.vsock_rx_head = null;
+    vm.vsock_rx_tail = null;
+    _ = pthread_mutex_unlock(&vm.vsock_mu);
+    _ = pthread_mutex_destroy(&vm.vsock_mu);
+    if (vm.wake_pipe[0] >= 0) _ = c.close(vm.wake_pipe[0]);
+    if (vm.wake_pipe[1] >= 0) _ = c.close(vm.wake_pipe[1]);
+    free(vm);
+}
+
+// ---- Host OS default-deny sandbox (macOS Seatbelt / Linux seccomp-bpf) ----
+
+export fn kw_w2c_apply_sandbox() callconv(.c) c_int {
+    if (is_macos) {
+        const profile: [*:0]const u8 = if (cfg.is_smp)
+            "(version 1)\n(deny default)\n(allow process-info* (target self))\n(allow process-fork)\n(allow signal (target same-sandbox))\n(allow sysctl-read)\n"
+        else
+            "(version 1)\n(deny default)\n(allow process-info* (target self))\n(allow sysctl-read)\n";
+        var errbuf: ?[*:0]u8 = null;
+        const rc = sandbox_init(profile, 0, &errbuf);
+        if (rc != 0) {
+            if (errbuf) |eb| {
+                writeStderr("kw_w2c_apply_sandbox: sandbox_init failed: ");
+                writeStderr(cSpan(eb));
+                writeStderr("\n");
+                sandbox_free_error(eb);
+            }
+            c._errno().* = @intFromEnum(c.E.PERM);
+            return -1;
+        }
+        return 0;
+    } else if (is_linux and (is_arm64 or is_x64)) {
+        const PR_SET_NO_NEW_PRIVS: c_int = 38;
+        const PR_SET_SECCOMP: c_int = 22;
+        const SECCOMP_MODE_FILTER: c_long = 2;
+        const SECCOMP_RET_KILL_PROCESS: u32 = 0x80000000;
+        const SECCOMP_RET_ALLOW: u32 = 0x7fff0000;
+        const SECCOMP_RET_ERRNO: u32 = 0x00050000;
+        const BPF_LD: u16 = 0x00;
+        const BPF_W: u16 = 0x00;
+        const BPF_ABS: u16 = 0x20;
+        const BPF_JMP: u16 = 0x05;
+        const BPF_JEQ: u16 = 0x10;
+        const BPF_K: u16 = 0x00;
+        const BPF_RET: u16 = 0x06;
+        const expected_arch: u32 = if (is_arm64) 0xc00000b7 else 0xc000003e;
+
+        const SockFilter = extern struct { code: u16, jt: u8, jf: u8, k: u32 };
+        const SockFprog = extern struct { len: u16, filter: [*]const SockFilter };
+        const syscalls = if (is_arm64) [_]u32{
+            63, 64, 67, 68, 82, 83, 57, 80, 73, // read/write/pread64/pwrite64/fsync/fdatasync/close/fstat/ppoll
+            222, 215, 226, 233, 214, // mmap/munmap/mprotect/madvise/brk
+            113, 101, 115, 278, 98, 135, 139, 124, // clock_gettime/nanosleep/clock_nanosleep/getrandom/futex/rt_sigprocmask/rt_sigreturn/sched_yield
+            220, 132, 260, 129, 131, // clone/sigaltstack/wait4/kill/tgkill
+            93, 94, // exit/exit_group
+        } else [_]u32{
+            0, 1, 17, 18, 74, 75, 3, 5, 7, 271, // read/write/pread64/pwrite64/fsync/fdatasync/close/fstat/poll/ppoll
+            9, 11, 10, 28, 12, // mmap/munmap/mprotect/madvise/brk
+            228, 35, 230, 318, 202, 14, 15, 24, // clock_gettime/nanosleep/clock_nanosleep/getrandom/futex/rt_sigprocmask/rt_sigreturn/sched_yield
+            56, 131, 61, 62, 234, // clone/sigaltstack/wait4/kill/tgkill
+            60, 231, // exit/exit_group
+        };
+
+        var filter: [4 + syscalls.len * 2 + 1]SockFilter = undefined;
+        var idx: usize = 0;
+        filter[idx] = .{ .code = BPF_LD | BPF_W | BPF_ABS, .jt = 0, .jf = 0, .k = 4 }; // offsetof(seccomp_data, arch)
+        idx += 1;
+        filter[idx] = .{ .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = 1, .jf = 0, .k = expected_arch };
+        idx += 1;
+        filter[idx] = .{ .code = BPF_RET | BPF_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_KILL_PROCESS };
+        idx += 1;
+        filter[idx] = .{ .code = BPF_LD | BPF_W | BPF_ABS, .jt = 0, .jf = 0, .k = 0 }; // offsetof(seccomp_data, nr)
+        idx += 1;
+        for (syscalls) |nr| {
+            filter[idx] = .{ .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = 0, .jf = 1, .k = nr };
+            idx += 1;
+            filter[idx] = .{ .code = BPF_RET | BPF_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_ALLOW };
+            idx += 1;
+        }
+        filter[idx] = .{ .code = BPF_RET | BPF_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_ERRNO | 1 }; // EPERM
+        idx += 1;
+
+        if (prctl(PR_SET_NO_NEW_PRIVS, @as(c_long, 1), @as(c_long, 0), @as(c_long, 0), @as(c_long, 0)) != 0) return -1;
+        var prog: SockFprog = .{ .len = @intCast(idx), .filter = &filter };
+        if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, @intFromPtr(&prog), @as(c_long, 0), @as(c_long, 0)) != 0) return -1;
+        return 0;
+    } else {
+        c._errno().* = @intFromEnum(c.E.NOSYS);
+        return -1;
+    }
+}
+
+// ---- Standalone CLI executable wrapper (omitted when --lib) ----
+
+const FdDisk = struct {
+    fd: c_int = -1,
+    close_on_exit: bool = false,
+    ro: bool = false,
+};
+
+fn fdDiskRead(ctx: ?*anyopaque, offset: u64, buf: [*]u8, len: usize) callconv(.c) c_int {
+    const d: *FdDisk = @ptrCast(@alignCast(ctx.?));
+    var off: usize = 0;
+    while (off < len) {
+        const n = pread(d.fd, buf + off, len - off, @intCast(offset + off));
+        if (n < 0) {
+            if (c._errno().* == @intFromEnum(c.E.INTR)) continue;
+            return -KW_EIO;
+        }
+        if (n == 0) {
+            @memset(buf[off..len], 0);
+            break;
+        }
+        off += @intCast(n);
+    }
+    return 0;
+}
+
+fn fdDiskWrite(ctx: ?*anyopaque, offset: u64, buf: [*]const u8, len: usize) callconv(.c) c_int {
+    const d: *FdDisk = @ptrCast(@alignCast(ctx.?));
+    if (d.ro) return -KW_EROFS;
+    var off: usize = 0;
+    while (off < len) {
+        const n = pwrite(d.fd, buf + off, len - off, @intCast(offset + off));
+        if (n < 0) {
+            if (c._errno().* == @intFromEnum(c.E.INTR)) continue;
+            return -KW_EIO;
+        }
+        off += @intCast(n);
+    }
+    return 0;
+}
+
+fn fdDiskFlush(ctx: ?*anyopaque) callconv(.c) c_int {
+    const d: *FdDisk = @ptrCast(@alignCast(ctx.?));
+    if (d.ro) return 0;
+    return if (fsync(d.fd) == 0) 0 else -KW_EIO;
+}
+
+const VsockFdBridge = struct {
+    fd: c_int = -1,
+    vm: ?*KwW2cVm = null,
+    tx_mu: c.pthread_mutex_t = undefined,
+    rx_thread: c.pthread_t = undefined,
+    rx_started: bool = false,
+};
+
+fn writeAllFd(fd: c_int, buf: [*]const u8, len: usize) bool {
+    var off: usize = 0;
+    while (off < len) {
+        const n = c.write(fd, buf + off, len - off);
+        if (n < 0) {
+            if (c._errno().* == @intFromEnum(c.E.INTR)) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        off += @intCast(n);
+    }
+    return true;
+}
+
+fn readAllFd(fd: c_int, buf: [*]u8, len: usize) bool {
+    var off: usize = 0;
+    while (off < len) {
+        const n = c.read(fd, buf + off, len - off);
+        if (n < 0) {
+            if (c._errno().* == @intFromEnum(c.E.INTR)) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        off += @intCast(n);
+    }
+    return true;
+}
+
+fn vsockFdOnSend(ctx: ?*anyopaque, hdr44: [*]const u8, data: ?[*]const u8, len: u32) callconv(.c) c_int {
+    const b: *VsockFdBridge = @ptrCast(@alignCast(ctx.?));
+    const total: u32 = 44 + len;
+    var le: [4]u8 = undefined;
+    std.mem.writeInt(u32, &le, total, .little);
+    _ = pthread_mutex_lock(&b.tx_mu);
+    var ok = writeAllFd(b.fd, &le, 4);
+    if (ok) ok = writeAllFd(b.fd, hdr44, 44);
+    if (ok and len > 0) ok = writeAllFd(b.fd, data.?, len);
+    _ = pthread_mutex_unlock(&b.tx_mu);
+    return if (ok) 0 else -KW_EIO;
+}
+
+fn vsockFdRxLoop(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
+    const b: *VsockFdBridge = @ptrCast(@alignCast(arg.?));
+    var pkt: ?[*]u8 = null;
+    var pkt_cap: usize = 0;
+    defer if (pkt) |p| free(p);
+
+    while (true) {
+        var le: [4]u8 = undefined;
+        if (!readAllFd(b.fd, &le, 4)) break;
+        const total = std.mem.readInt(u32, &le, .little);
+        if (total < 44 or total > 256 * 1024) break;
+        if (total > pkt_cap) {
+            const nb = realloc(pkt, total) orelse break;
+            pkt = @ptrCast(nb);
+            pkt_cap = total;
+        }
+        if (!readAllFd(b.fd, pkt.?, total)) break;
+        if (kw_w2c_vsock_deliver(b.vm, pkt, total) != 0) break;
+    }
+    return null;
+}
+
+fn bufLen(buf: []const u8) usize {
+    return std.mem.indexOfScalar(u8, buf, 0) orelse buf.len;
+}
+
+fn appendCmdline(dst: []u8, s: []const u8) void {
+    var cur = bufLen(dst);
+    if (cur + 2 >= dst.len) return;
+    if (cur > 0) {
+        dst[cur] = ' ';
+        cur += 1;
+    }
+    const take = @min(s.len, dst.len - 1 - cur);
+    @memcpy(dst[cur .. cur + take], s[0..take]);
+    dst[cur + take] = 0;
+}
+
+fn appendQuotedArg(dst: []u8, s: []const u8) void {
+    var needs_quote = s.len == 0;
+    for (s) |ch| {
+        if (ch == ' ' or ch == '\t' or ch == '"' or ch == '\\') {
+            needs_quote = true;
+            break;
+        }
+    }
+    if (!needs_quote) {
+        appendCmdline(dst, s);
+        return;
+    }
+    var cur = bufLen(dst);
+    if (cur + 4 >= dst.len) return;
+    if (cur > 0) {
+        dst[cur] = ' ';
+        cur += 1;
+    }
+    dst[cur] = '"';
+    cur += 1;
+    for (s) |ch| {
+        if (cur + 3 >= dst.len) break;
+        if (ch == '"' or ch == '\\') {
+            dst[cur] = '\\';
+            cur += 1;
+        }
+        dst[cur] = ch;
+        cur += 1;
+    }
+    dst[cur] = '"';
+    cur += 1;
+    dst[cur] = 0;
+}
+
+fn addFdDisk(
+    fd_disks: *[KW_W2C_MAX_DISKS]FdDisk,
+    blk_ops: *[KW_W2C_MAX_DISKS]KwW2cBlkOps,
+    num_disks: *usize,
+    fd: c_int,
+    ro: bool,
+    close_on_exit: bool,
+) bool {
+    if (num_disks.* >= KW_W2C_MAX_DISKS) {
+        writeStderr("rekernel-host: too many disks\n");
+        return false;
+    }
+    var st: c.Stat = undefined;
+    if (c.fstat(fd, &st) != 0) {
+        perror("rekernel-host: fstat disk");
+        return false;
+    }
+    const size: u64 = @as(u64, @intCast(st.size)) & ~@as(u64, 511);
+    const idx = num_disks.*;
+    num_disks.* += 1;
+    fd_disks[idx] = .{ .fd = fd, .ro = ro, .close_on_exit = close_on_exit };
+
+    var flags: u32 = if (ro) KW_W2C_BLK_F_RO else KW_W2C_BLK_F_FLUSH;
+    if (cfg.is_smp) flags |= KWBLK_F_ANY_CPU;
+    blk_ops[idx] = .{
+        .ctx = &fd_disks[idx],
+        .info = .{ .size = size, .flags = flags, .block_size = 512 },
+        .read = fdDiskRead,
+        .write = fdDiskWrite,
+        .flush = fdDiskFlush,
+    };
+    return true;
+}
+
+fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
+    const emb_mem = uk_meta_embedded_mem_mib();
+    var mem_mib: usize = if (emb_mem != 0) emb_mem else 128;
+
+    var cmdline: [16384]u8 = @splat(0);
+    const emb_cmd = cSpan(uk_meta_embedded_cmdline());
+    appendCmdline(&cmdline, if (emb_cmd.len > 0) emb_cmd else "console=hvc0 quiet");
+
+    var fd_disks: [KW_W2C_MAX_DISKS]FdDisk = @splat(.{});
+    var blk_ops: [KW_W2C_MAX_DISKS]KwW2cBlkOps = @splat(.{});
+    var num_disks: usize = 0;
+
+    var initrd_buf: ?[*]u8 = null;
+    var initrd_len: usize = 0;
+    defer if (initrd_buf) |b| free(b);
+
+    var vsock_fd: c_int = -1;
+    var enable_sandbox = false;
+    var req_cpus: u32 = 0;
+    var passthrough = false;
+    var have_app_args = false;
+
+    const uargc: usize = @intCast(argc);
+    var i: usize = 1;
+    while (i < uargc) : (i += 1) {
+        const arg_z = argv[i] orelse continue;
+        const arg = cSpan(arg_z);
+
+        if (!passthrough and std.mem.eql(u8, arg, "--")) {
+            passthrough = true;
+            continue;
+        }
+        if (!passthrough and std.mem.eql(u8, arg, "--mem") and i + 1 < uargc) {
+            i += 1;
+            mem_mib = @intCast(strtoul(argv[i].?, null, 10));
+            continue;
+        }
+        if (!passthrough and std.mem.eql(u8, arg, "--cpus") and i + 1 < uargc) {
+            i += 1;
+            req_cpus = @intCast(strtoul(argv[i].?, null, 10));
+            continue;
+        }
+        if (!passthrough and std.mem.eql(u8, arg, "--cmdline") and i + 1 < uargc) {
+            i += 1;
+            cmdline = @splat(0);
+            appendCmdline(&cmdline, cSpan(argv[i].?));
+            have_app_args = false;
+            continue;
+        }
+        if (!passthrough and std.mem.eql(u8, arg, "--initrd") and i + 1 < uargc) {
+            i += 1;
+            const fd = c.open(argv[i].?, .{ .ACCMODE = .RDONLY });
+            if (fd < 0) {
+                perror("rekernel-host: open initrd");
+                return 1;
+            }
+            defer _ = c.close(fd);
+            var st: c.Stat = undefined;
+            if (c.fstat(fd, &st) != 0) {
+                perror("rekernel-host: fstat initrd");
+                return 1;
+            }
+            if (initrd_buf) |old| free(old);
+            initrd_len = @intCast(st.size);
+            const raw = malloc(if (initrd_len > 0) initrd_len else 1) orelse return 1;
+            initrd_buf = @ptrCast(raw);
+            if (initrd_len > 0 and !readAllFd(fd, initrd_buf.?, initrd_len)) {
+                perror("rekernel-host: read initrd");
+                return 1;
+            }
+            continue;
+        }
+        if (!passthrough and std.mem.eql(u8, arg, "--disk") and i + 1 < uargc) {
+            i += 1;
+            const spec = cSpan(argv[i].?);
+            var ro = false;
+            var path = spec;
+            if (std.mem.endsWith(u8, spec, ":ro")) {
+                ro = true;
+                path = spec[0 .. spec.len - 3];
+            }
+            var pbuf: [4096]u8 = undefined;
+            if (path.len >= pbuf.len) {
+                writeStderr("rekernel-host: disk path too long\n");
+                return 1;
+            }
+            @memcpy(pbuf[0..path.len], path);
+            pbuf[path.len] = 0;
+            const fd = c.open(@ptrCast(&pbuf), if (ro) .{ .ACCMODE = .RDONLY } else .{ .ACCMODE = .RDWR });
+            if (fd < 0) {
+                perror("rekernel-host: open disk");
+                return 1;
+            }
+            if (!addFdDisk(&fd_disks, &blk_ops, &num_disks, fd, ro, true)) return 1;
+            continue;
+        }
+        if (!passthrough and std.mem.eql(u8, arg, "--blk-fd") and i + 1 < uargc) {
+            i += 1;
+            var end: ?[*:0]u8 = null;
+            const fd: c_int = @intCast(strtol(argv[i].?, &end, 10));
+            const ro = end != null and std.mem.eql(u8, cSpan(end.?), ":ro");
+            if (fd < 0 or !addFdDisk(&fd_disks, &blk_ops, &num_disks, fd, ro, false)) return 1;
+            continue;
+        }
+        if (!passthrough and std.mem.eql(u8, arg, "--vsock-fd") and i + 1 < uargc) {
+            i += 1;
+            vsock_fd = @intCast(strtol(argv[i].?, null, 10));
+            continue;
+        }
+        if (!passthrough and std.mem.eql(u8, arg, "--sandbox")) {
+            enable_sandbox = true;
+            continue;
+        }
+        if (!passthrough and std.mem.eql(u8, arg, "--env") and i + 1 < uargc) {
+            i += 1;
+            var env_buf: [4096]u8 = undefined;
+            const kv = std.fmt.bufPrint(&env_buf, "kw.env.{s}", .{cSpan(argv[i].?)}) catch continue;
+            appendQuotedArg(&cmdline, kv);
+            continue;
+        }
+        if (!have_app_args) {
+            if (std.mem.indexOf(u8, cmdline[0..bufLen(&cmdline)], " -- ") == null) {
+                appendCmdline(&cmdline, "--");
+            }
+            have_app_args = true;
+        }
+        appendQuotedArg(&cmdline, arg);
+    }
+
+    var vsock_bridge: VsockFdBridge = .{};
+    var vsock_ops: KwW2cVsockOps = .{};
+    var vm_cfg: KwW2cConfig = .{
+        .mem_mib = mem_mib,
+        .cmdline = @ptrCast(&cmdline),
+        .initrd = initrd_buf,
+        .initrd_len = initrd_len,
+        .disks = if (num_disks > 0) &blk_ops else null,
+        .num_disks = num_disks,
+        .stdin_fd = 0,
+    };
+
+    if (vsock_fd >= 0) {
+        vsock_bridge.fd = vsock_fd;
+        _ = pthread_mutex_init(&vsock_bridge.tx_mu, null);
+        vsock_ops = .{ .ctx = &vsock_bridge, .on_send = vsockFdOnSend };
+        vm_cfg.vsock = &vsock_ops;
+    }
+
+    const vm = kw_w2c_create(&vm_cfg) orelse {
+        writeStderr("rekernel-host: failed to create VM\n");
+        return 255;
+    };
+    if (req_cpus > 0) kw_w2c_set_cpus(vm, req_cpus);
+
+    if (vsock_fd >= 0) {
+        vsock_bridge.vm = vm;
+        if (pthread_create(&vsock_bridge.rx_thread, null, vsockFdRxLoop, &vsock_bridge) == 0) {
+            vsock_bridge.rx_started = true;
+        }
+    }
+
+    if (enable_sandbox) {
+        if (kw_w2c_apply_sandbox() != 0) {
+            perror("rekernel-host: --sandbox failed");
+            kw_w2c_destroy(vm);
+            return 255;
+        }
+    }
+
+    const rc = kw_w2c_run(vm);
+    var exit_code: c_int = 0;
+    if (rc == KW_W2C_ERR_TRAP) {
+        var buf: [96]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "rekernel-host: wasm trap {d}\n", .{kw_w2c_last_trap(vm)}) catch "rekernel-host: wasm trap\n";
+        writeStderr(msg);
+        exit_code = 254;
+    } else if (rc < 0) {
+        exit_code = 255;
+    } else {
+        exit_code = rc;
+    }
+
+    if (vsock_bridge.rx_started) {
+        _ = shutdown(vsock_fd, 0);
+        _ = pthread_join(vsock_bridge.rx_thread, null);
+        _ = pthread_mutex_destroy(&vsock_bridge.tx_mu);
+    }
+    kw_w2c_destroy(vm);
+    for (0..num_disks) |k| {
+        if (fd_disks[k].close_on_exit) _ = c.close(fd_disks[k].fd);
+    }
+    return exit_code;
+}
+
+comptime {
+    if (!cfg.is_lib) {
+        @export(&hostMain, .{ .name = "main", .linkage = .strong });
+    }
+}
