@@ -387,10 +387,14 @@ pub const RootfsOverlay = struct {
     pub fn copyHostPath(self: *RootfsOverlay, io: std.Io, host_path: []const u8, guest_dest: []const u8) !void {
         const host_z = try self.gpa.dupeSentinel(u8, host_path, 0);
         defer self.gpa.free(host_z);
-        var st: c.Stat = undefined;
-        if (c.fstatat(c.AT.FDCWD, host_z.ptr, &st, c.AT.SYMLINK_NOFOLLOW) != 0) return error.FileNotFound;
-        const mode: u32 = @intCast(st.mode);
-        const ftype = mode & 0o170000;
+        const st = std.Io.Dir.cwd().statFile(io, host_path, .{ .follow_symlinks = false }) catch return error.FileNotFound;
+        const ftype: u32 = switch (st.kind) {
+            .directory => 0o040000,
+            .sym_link => 0o120000,
+            .file => 0o100000,
+            else => 0,
+        };
+        const mode: u32 = ftype | (@as(u32, @intCast(st.permissions.toMode())) & 0o7777);
         const dest_is_dir = guest_dest.len > 0 and guest_dest[guest_dest.len - 1] == '/';
 
         if (ftype == 0o040000) {

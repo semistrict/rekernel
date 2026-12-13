@@ -11,6 +11,9 @@ pub const cpio = @import("cpio.zig");
 pub const ext2 = @import("ext2.zig");
 pub const cache = @import("cache.zig");
 pub const wasm = @import("wasm.zig");
+pub const wasm_obj = @import("wasm_obj.zig");
+pub const multicall = @import("multicall.zig");
+pub const unikernel = @import("unikernel.zig");
 pub const native = @import("native.zig");
 pub const runner = @import("runner.zig");
 pub const vsock = @import("vsock.zig");
@@ -32,8 +35,11 @@ const USAGE =
     \\Build options:
     \\  -f, --file PATH         Path to Rekernelfile/Dockerfile
     \\  -o, --output PATH       Output executable (or .a archive with --lib)
-    \\  --kernel PATH           Wasm64 Linux kernel (vmlinux) [REKERNEL_KERNEL]
-    \\  --initrd PATH           Base initrd cpio archive [REKERNEL_INITRD]
+    \\  --kernel PATH           Wasm64 Linux kernel (vmlinux or pre-linked unikernel.wasm) [REKERNEL_KERNEL]
+    \\  --kit PATH              Native wasm64 unikernel link kit (kernel/vmlinux.o + sysroot/) [REKERNEL_KIT]
+    \\  --app NAME=PATH         Native wasm64 app source/object (.c/.zig/.o/.a) to fuse into kernel (repeatable)
+    \\  --emit-wasm PATH        Also write the linked wasm64 unikernel .wasm module
+    \\  --initrd PATH           Base initrd cpio archive (optional for --kit / native wasm64) [REKERNEL_INITRD]
     \\  --cache-dir PATH        Layer cache dir (default: <context>/.rekernel/cache)
     \\  --no-cache              Bypass layer cache and re-execute COPY/RUN layers
     \\  --snapshot              Capture post-boot snapshot, bake into binary + kernel DCE
@@ -361,6 +367,11 @@ pub fn main(init: std.process.Init) !void {
     var output: []const u8 = "";
     var kernel_wasm: ?[]const u8 = env_map.get("REKERNEL_KERNEL");
     var base_initrd: ?[]const u8 = env_map.get("REKERNEL_INITRD");
+    var kit_dir: ?[]const u8 = env_map.get("REKERNEL_KIT");
+    var apps: std.ArrayList(unikernel.WasmAppInput) = .empty;
+    var emit_wasm: ?[]const u8 = null;
+    var wasm_ld: ?[]const u8 = env_map.get("REKERNEL_WASM_LD");
+    var wasm_clang: ?[]const u8 = env_map.get("REKERNEL_WASM_CLANG");
     var cache_dir: ?[]const u8 = env_map.get("REKERNEL_CACHE_DIR");
     var no_cache = false;
     var snapshot = false;
@@ -388,6 +399,42 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, a, "--kernel") and i + 1 < rest.len) {
             i += 1;
             kernel_wasm = rest[i];
+        } else if (std.mem.eql(u8, a, "--kit") and i + 1 < rest.len) {
+            i += 1;
+            kit_dir = rest[i];
+        } else if (std.mem.eql(u8, a, "--app") and i + 1 < rest.len) {
+            i += 1;
+            const spec_s = rest[i];
+            if (std.mem.indexOfScalar(u8, spec_s, '=')) |eq| {
+                const app_name = spec_s[0..eq];
+                const app_path = spec_s[eq + 1 ..];
+                const gpath = if (std.mem.startsWith(u8, app_name, "/"))
+                    app_name
+                else
+                    try std.fmt.allocPrint(arena, "/usr/bin/{s}", .{app_name});
+                try apps.append(arena, .{
+                    .name = std.fs.path.basename(app_name),
+                    .guest_path = gpath,
+                    .path = app_path,
+                });
+            } else {
+                const bn = std.fs.path.basename(spec_s);
+                const stem = if (std.mem.lastIndexOfScalar(u8, bn, '.')) |dot| bn[0..dot] else bn;
+                try apps.append(arena, .{
+                    .name = stem,
+                    .guest_path = try std.fmt.allocPrint(arena, "/usr/bin/{s}", .{stem}),
+                    .path = spec_s,
+                });
+            }
+        } else if (std.mem.eql(u8, a, "--emit-wasm") and i + 1 < rest.len) {
+            i += 1;
+            emit_wasm = rest[i];
+        } else if (std.mem.eql(u8, a, "--wasm-ld") and i + 1 < rest.len) {
+            i += 1;
+            wasm_ld = rest[i];
+        } else if (std.mem.eql(u8, a, "--wasm-clang") and i + 1 < rest.len) {
+            i += 1;
+            wasm_clang = rest[i];
         } else if (std.mem.eql(u8, a, "--initrd") and i + 1 < rest.len) {
             i += 1;
             base_initrd = rest[i];
@@ -451,6 +498,11 @@ pub fn main(init: std.process.Init) !void {
         .output = output,
         .kernel_wasm = kernel_wasm,
         .base_initrd = base_initrd,
+        .kit_dir = kit_dir,
+        .apps = apps.items,
+        .emit_wasm = emit_wasm,
+        .wasm_ld = wasm_ld,
+        .wasm_clang = wasm_clang,
         .cache_dir = cache_dir,
         .no_cache = no_cache,
         .snapshot = snapshot,

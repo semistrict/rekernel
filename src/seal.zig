@@ -13,6 +13,7 @@ const cpio = @import("cpio.zig");
 const dockerfile = @import("dockerfile.zig");
 const native = @import("native.zig");
 const runner_mod = @import("runner.zig");
+const unikernel = @import("unikernel.zig");
 const wasm = @import("wasm.zig");
 
 pub const LayerBuildRecord = struct {
@@ -55,6 +56,11 @@ pub const SealOptions = struct {
     output: []const u8,
     kernel_wasm: ?[]const u8 = null,
     base_initrd: ?[]const u8 = null,
+    kit_dir: ?[]const u8 = null,
+    apps: []const unikernel.WasmAppInput = &.{},
+    emit_wasm: ?[]const u8 = null,
+    wasm_ld: ?[]const u8 = null,
+    wasm_clang: ?[]const u8 = null,
     cache_dir: ?[]const u8 = null,
     no_cache: bool = false,
     snapshot: bool = false,
@@ -641,10 +647,195 @@ pub fn sealRekernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Seal
         return error.RekernelfileNotFound;
     };
     const spec = try dockerfile.loadRekernelfile(a, io, file_path);
+    const output_abs = try std.fs.path.resolve(a, &.{opts.output});
+    const ports_str = try formatPortsSpec(a, spec.ports.items);
+
+    // Native wasm64 userspace unikernel mode (CONFIG_KW_UNIKERNEL=y, zero ARM):
+    // When --kit + --app are provided, link wasm64 apps + musl + built-in wasm64
+    // AF_VSOCK port forwarder directly into Linux 7.3 vmlinux.o, pack any COPY
+    // assets into a lean initrd (no arm64 busybox/netd), and seal via wasm2c!
+    if (opts.apps.len > 0) {
+        const kit_dir = opts.kit_dir orelse return error.MissingUnikernelKit;
+
+        // Build optional asset initrd from Rekernelfile COPY steps (and optional --initrd base).
+        var asset_overlay = cpio.RootfsOverlay.init(a);
+        if (opts.base_initrd) |bi| {
+            const base_bytes = try std.Io.Dir.cwd().readFileAlloc(io, bi, a, .unlimited);
+            try asset_overlay.loadBase(base_bytes);
+        }
+        var active_workdir: []const u8 = "/";
+        for (spec.steps.items) |step| {
+            switch (step) {
+                .workdir => |wd| {
+                    active_workdir = wd;
+                    try asset_overlay.ensureDir(wd, 0o040755);
+                },
+                .copy => |cp| {
+                    const dest = try resolveCopyDest(a, cp.dest, active_workdir);
+                    for (cp.sources) |src_rel| {
+                        const src_abs = try std.fs.path.resolve(a, &.{ context_dir, src_rel });
+                        try asset_overlay.copyHostPath(io, src_abs, dest);
+                    }
+                },
+                else => {},
+            }
+        }
+        const initrd_bytes: []const u8 = blk: {
+            for (opts.apps) |app| {
+                if (!asset_overlay.map.contains(app.guest_path)) {
+                    try asset_overlay.addFile(app.guest_path, "#!rekernel-wasm64\n", 0o100755);
+                }
+            }
+            break :blk if (asset_overlay.count() > 0) try asset_overlay.toCpio(a) else &.{};
+        };
+
+        var default_cmd: std.ArrayList([]const u8) = .empty;
+        for (spec.entrypoint) |arg| try default_cmd.append(a, arg);
+        for (spec.cmd) |arg| try default_cmd.append(a, arg);
+
+        var rand_buf: [6]u8 = undefined;
+        io.random(&rand_buf);
+        const hex = std.fmt.bytesToHex(rand_buf, .lower);
+        const tmp_wasm = if (opts.emit_wasm) |ew|
+            try std.fs.path.resolve(a, &.{ew})
+        else if (std.mem.endsWith(u8, output_abs, ".wasm"))
+            output_abs
+        else
+            try std.fmt.allocPrint(a, "/tmp/rekernel-fused-{d}-{s}.wasm", .{ c.getpid(), hex });
+        defer if (opts.emit_wasm == null and !std.mem.endsWith(u8, output_abs, ".wasm"))
+            std.Io.Dir.cwd().deleteFile(io, tmp_wasm) catch {};
+
+        const linked = try unikernel.linkWasmUnikernel(gpa, io, .{
+            .kit_dir = kit_dir,
+            .repo_root = opts.repo_root,
+            .apps = opts.apps,
+            .binary_name = std.fs.path.basename(output_abs),
+            .default_cmd = default_cmd.items,
+            .env = spec.env.items,
+            .ports = spec.ports.items,
+            .output_wasm = tmp_wasm,
+            .opt = opts.opt,
+            .wasm_ld_override = opts.wasm_ld,
+            .clang_override = opts.wasm_clang,
+        });
+        defer gpa.free(linked.wasm_path);
+
+        if (std.mem.endsWith(u8, output_abs, ".wasm")) {
+            return .{
+                .output_path = try gpa.dupe(u8, output_abs),
+                .header_path = null,
+                .binary_bytes = linked.wasm_bytes,
+                .initrd_bytes = initrd_bytes.len,
+                .rootfs_entries = asset_overlay.count(),
+                .snapshot_used = false,
+                .cache_hits = 0,
+                .cache_misses = 0,
+                .runs_executed = 0,
+                .layer_elapsed_ms = 0,
+                .elapsed_ms = monotonicMs(io) - t0,
+            };
+        }
+
+        const host_src = try std.fmt.allocPrint(a, "{s}/runtime/rekernel_host.zig", .{opts.repo_root});
+        const built = try native.buildNative(gpa, io, .{
+            .wasm_path = tmp_wasm,
+            .output_path = output_abs,
+            .repo_root = opts.repo_root,
+            .host_src = host_src,
+            .initrd_bytes = if (initrd_bytes.len > 0) initrd_bytes else null,
+            .cmdline = "console=hvc0 quiet",
+            .ports = ports_str,
+            .memory_mib = spec.memory_mib,
+            .opt = opts.opt,
+            .shards = opts.shards,
+            .lto = opts.lto,
+            .lib = opts.lib,
+            .strip = opts.strip,
+            .harden = true,
+            .wasm2c_override = opts.wasm2c,
+            .cc_override = opts.cc,
+        });
+        return .{
+            .output_path = built.output_path,
+            .header_path = built.header_path,
+            .binary_bytes = built.binary_bytes,
+            .initrd_bytes = initrd_bytes.len,
+            .rootfs_entries = asset_overlay.count(),
+            .snapshot_used = false,
+            .cache_hits = 0,
+            .cache_misses = 0,
+            .runs_executed = 0,
+            .layer_elapsed_ms = 0,
+            .elapsed_ms = monotonicMs(io) - t0,
+        };
+    }
 
     const kernel_wasm = opts.kernel_wasm orelse return error.MissingKernelWasm;
-    const base_initrd = opts.base_initrd orelse return error.MissingBaseInitrd;
     if (!native.fileExists(io, kernel_wasm)) return error.KernelNotFound;
+
+    // Pre-linked CONFIG_KW_UNIKERNEL .wasm without base_initrd: pack COPY assets (if any) and seal directly.
+    if (opts.base_initrd == null) {
+        var asset_overlay = cpio.RootfsOverlay.init(a);
+        var active_workdir: []const u8 = "/";
+        for (spec.steps.items) |step| {
+            switch (step) {
+                .workdir => |wd| {
+                    active_workdir = wd;
+                    try asset_overlay.ensureDir(wd, 0o040755);
+                },
+                .copy => |cp| {
+                    const dest = try resolveCopyDest(a, cp.dest, active_workdir);
+                    for (cp.sources) |src_rel| {
+                        const src_abs = try std.fs.path.resolve(a, &.{ context_dir, src_rel });
+                        try asset_overlay.copyHostPath(io, src_abs, dest);
+                    }
+                },
+                else => {},
+            }
+        }
+        const initrd_bytes: []const u8 = blk: {
+            for (opts.apps) |app| {
+                if (!asset_overlay.map.contains(app.guest_path)) {
+                    try asset_overlay.addFile(app.guest_path, "#!rekernel-wasm64\n", 0o100755);
+                }
+            }
+            break :blk if (asset_overlay.count() > 0) try asset_overlay.toCpio(a) else &.{};
+        };
+        const host_src = try std.fmt.allocPrint(a, "{s}/runtime/rekernel_host.zig", .{opts.repo_root});
+        const built = try native.buildNative(gpa, io, .{
+            .wasm_path = kernel_wasm,
+            .output_path = output_abs,
+            .repo_root = opts.repo_root,
+            .host_src = host_src,
+            .initrd_bytes = if (initrd_bytes.len > 0) initrd_bytes else null,
+            .cmdline = "console=hvc0 quiet",
+            .ports = ports_str,
+            .memory_mib = spec.memory_mib,
+            .opt = opts.opt,
+            .shards = opts.shards,
+            .lto = opts.lto,
+            .lib = opts.lib,
+            .strip = opts.strip,
+            .harden = true,
+            .wasm2c_override = opts.wasm2c,
+            .cc_override = opts.cc,
+        });
+        return .{
+            .output_path = built.output_path,
+            .header_path = built.header_path,
+            .binary_bytes = built.binary_bytes,
+            .initrd_bytes = initrd_bytes.len,
+            .rootfs_entries = asset_overlay.count(),
+            .snapshot_used = false,
+            .cache_hits = 0,
+            .cache_misses = 0,
+            .runs_executed = 0,
+            .layer_elapsed_ms = 0,
+            .elapsed_ms = monotonicMs(io) - t0,
+        };
+    }
+
+    const base_initrd = opts.base_initrd.?;
     if (!native.fileExists(io, base_initrd)) return error.InitrdNotFound;
     const kernel_bytes = try std.Io.Dir.cwd().readFileAlloc(io, kernel_wasm, a, .unlimited);
     const kernel_hash = cache_mod.sha256Hex(kernel_bytes);
@@ -691,9 +882,7 @@ pub fn sealRekernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Seal
     );
 
     const initrd_bytes = try built_layers.overlay.toCpio(a);
-    const ports_str = try formatPortsSpec(a, spec.ports.items);
     const cmdline = "console=hvc0 quiet rdinit=/sbin/rekernel-init";
-    const output_abs = try std.fs.path.resolve(a, &.{opts.output});
 
     if (opts.snapshot) {
         // 1. Capture post-boot snapshot natively via cached rekernel-builder with

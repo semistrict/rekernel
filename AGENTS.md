@@ -37,11 +37,15 @@ and zero Node.js dependency.
 - `src/ext2.zig` — pure-Zig sparse Linux `ext2`/`ext4`-mountable disk formatter
 - `src/cache.zig` — content-addressed `.rekernel/cache/` layer store
 - `src/wasm.zig` — Wasm custom sections, LZ4 block codec, `RKSNAP01` snapshot encoder, post-boot DCE rewrite
+- `src/wasm_obj.zig` — pure-Zig relocatable Wasm64 `.o` localizer, `main` arity/renamer, ctor deferrer, `.uk.user.*` COW segment tagger
+- `src/multicall.zig` — native Wasm64 C multicall dispatcher + forked SMP `AF_VSOCK` `PORT` forwarder (`rk_netd`)
+- `src/unikernel.zig` — pure-Wasm64 `CONFIG_KW_UNIKERNEL` linker driver (`--kit`, `--app`, `wasm-ld --shared-memory`)
 - `src/native.zig` — pure-Zig parallel `wasm2c` + C shard compiler driver
 - `src/runner.zig` — native cached `rekernel-builder` executor (`RUN` layers + post-boot snapshot capture)
 - `src/vsock.zig` — native `AF_VSOCK` (`kwvsock`) multiplexer + `kwtty` (port `1022`) client
 - `src/container.zig` — Docker-like real-disk container lifecycle & Unix control socket supervisor
-- `src/seal.zig` — orchestrates layers, real-disk container init (`switch_root`), and `--snapshot` + DCE
+- `src/seal.zig` — orchestrates layers, pure-Wasm64 unikernel linking, real-disk container init (`switch_root`), and `--snapshot` + DCE
+- `scripts/patch-wasm64-smp.py` — patches Linux 7.3 `arch/wasm` for pure Wasm64 SFI SMP + Process-Split COW `fork()` + `HOTPLUG_CPU`
 - `SECURITY.md` — Wasm SFI + process-split SMP COW + Seatbelt/seccomp security model
 - `runtime/` — host runtimes (`rekernel_host.zig`, `rekernel-builder-host.c`, `rekernel-snapshot-host.c`)
 - `wabt/` — git submodule (`semistrict/wabt`, `wasm2c` compiler & C Wasm runtime)

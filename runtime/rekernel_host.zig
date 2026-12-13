@@ -69,15 +69,15 @@ const KW_W2C_ERR_TRAP: c_int = -2;
 const KW_W2C_ERR_STOPPED: c_int = -3;
 
 const WASM_RT_TRAP_OOB: c_int = 1;
-const WASM_RT_TRAP_EXHAUSTION: c_int = 5;
-const WASM_RT_TRAP_UNREACHABLE: c_int = 6;
+const WASM_RT_TRAP_UNREACHABLE: c_int = 5;
+const WASM_RT_TRAP_EXHAUSTION: c_int = 10;
 
 const MAX_OPEN_FILES: usize = 16;
 const MAX_FIBERS: usize = 1024;
 const FIBER_STACK_SIZE: usize = 1024 * 1024;
 const VSOCK_RX_MAX_PACKETS: usize = 4096;
 const VSOCK_RX_MAX_BYTES: usize = 32 * 1024 * 1024;
-const KW_MAX_CPUS: usize = 16;
+const KW_MAX_CPUS: usize = 64;
 
 const SC_PAGESIZE: c_int = if (is_macos) 29 else 30;
 const SC_NPROCESSORS_ONLN: c_int = if (is_macos) 58 else 84;
@@ -320,6 +320,7 @@ fn vsockPktData(pkt: *VsockPkt) [*]u8 {
 /// Wasm linear memory (see SECURITY.md). Wasm code cannot read or forge PIDs.
 const SmpCtrl = extern struct {
     cpu_pids: [KW_MAX_CPUS]c.pid_t = @splat(0),
+    cpu_dead: [KW_MAX_CPUS]i32 = @splat(0),
     shutdown: i32 = 0,
     exit_requested: i32 = 0,
     exit_code: i32 = 0,
@@ -1287,6 +1288,160 @@ export fn w2c_unkernel_wasm_cpu_start(uk: *W2cUnkernel, cpu: u32, idle: u64) cal
     }
     if (status == 1) c._exit(exit_code);
     c._exit(0);
+}
+
+// ---- Process-Split Wasm64 COW fork() host imports (CONFIG_KW_UNIKERNEL + SMP) ----
+
+const ForkIdleStart = struct {
+    vm: *KwW2cVm,
+    idle_task: u64,
+};
+
+var g_fork_idle_start: ForkIdleStart = .{ .vm = undefined, .idle_task = 0 };
+
+fn forkIdleTrampoline() callconv(.c) void {
+    const vm = g_fork_idle_start.vm;
+    const idle_task = g_fork_idle_start.idle_task;
+    uk_meta_secondary_entry(vm.inst.?, idle_task);
+    c._exit(0);
+}
+
+fn prepareIdleFiber(f: *Fiber, task: u64) bool {
+    const raw = c.mmap(null, FIBER_STACK_SIZE, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    if (raw == c.MAP_FAILED) return false;
+    f.* = .{
+        .task = task,
+        .stack = raw,
+        .stack_len = FIBER_STACK_SIZE,
+        .used = true,
+    };
+    const top: usize = (@intFromPtr(raw) + FIBER_STACK_SIZE) & ~@as(usize, 15);
+    if (is_arm64) {
+        f.ctx.sp = top;
+        f.ctx.lr = @intFromPtr(&forkIdleTrampoline);
+    } else if (is_x64) {
+        const sp = top - 8;
+        @as(*u64, @ptrFromInt(sp)).* = 0;
+        f.ctx.rsp = sp;
+        f.ctx.rip = @intFromPtr(&forkIdleTrampoline);
+    }
+    return true;
+}
+
+export fn w2c_unkernel_wasm_uk_cow_init(uk: *W2cUnkernel, cow_start: u64, cow_size: u64) callconv(.c) u32 {
+    if (!cfg.is_smp) return 0;
+    const vm = uk.vm.?;
+    const mem = vm.env.mem orelse return @bitCast(-KW_EINVAL);
+    const rc = uk_meta_configure_cow(mem, cow_start, cow_size);
+    if (c.getenv("REKERNEL_FORK_TRACE") != null) {
+        var b: [128]u8 = undefined;
+        const s = std.fmt.bufPrint(&b, "[fork-trace] cow_init start=0x{x} size=0x{x} rc={d}\n", .{ cow_start, cow_size, rc }) catch "";
+        writeStderr(s);
+    }
+    return if (rc == 0) 0 else @bitCast(-KW_EINVAL);
+}
+
+export fn w2c_unkernel_wasm_uk_fork(
+    uk: *W2cUnkernel,
+    child_cpu: u32,
+    idle_task: u64,
+    child_task: u64,
+    is_child_out_ptr: u64,
+) callconv(.c) u64 {
+    if (!cfg.is_smp) return @bitCast(@as(i64, -KW_ENODEV));
+    const vm = uk.vm.?;
+    const sc = vm.smp_ctrl orelse return @bitCast(@as(i64, -KW_EINVAL));
+    if (child_cpu == 0 or child_cpu >= KW_MAX_CPUS) return @bitCast(@as(i64, -KW_EINVAL));
+
+    @atomicStore(i32, &sc.cpu_dead[child_cpu], 0, .release);
+
+    const pid = c.fork();
+    if (pid < 0) return @bitCast(@as(i64, -KW_EAGAIN));
+    if (pid > 0) {
+        sc.cpu_pids[child_cpu] = pid;
+        if (c.getenv("REKERNEL_FORK_TRACE") != null) {
+            var b: [128]u8 = undefined;
+            const s = std.fmt.bufPrint(&b, "[fork-trace] parent forked cpu={d} pid={d}\n", .{ child_cpu, pid }) catch "";
+            writeStderr(s);
+        }
+        if (is_child_out_ptr != 0) memWriteU32(vm, is_child_out_ptr, 0);
+        return 0;
+    }
+
+    // Forked child host process: inherits MAP_SHARED kernel/shm + MAP_PRIVATE COW user
+    // globals/heap/shadow-stack + native C call stack + OS sandbox!
+    if (is_linux) {
+        const PR_SET_PDEATHSIG: c_int = 1;
+        _ = prctl(PR_SET_PDEATHSIG, @as(c_long, @intFromEnum(c.SIG.KILL)), @as(c_long, 0), @as(c_long, 0), @as(c_long, 0));
+    }
+    closeHostOnlyFdsInChild();
+    vm.is_secondary = true;
+    vm.cpu_id = child_cpu;
+    tls_vm = vm;
+
+    // Reset inherited fiber table without unmapping parent's stacks.
+    vm.fibers = @splat(.{});
+    vm.cur_fiber = 0;
+
+    // Re-install signal altstack cleared by POSIX fork().
+    wasm_rt_init_thread();
+
+    // Fiber 0 represents this forked child's live C stack (for child_task).
+    vm.fibers[0] = .{
+        .task = child_task,
+        .unwind = uk_meta_get_unwind_target(),
+        .used = true,
+    };
+
+    // Fiber 1 runs Linux's standard kw_secondary_entry(idle_task) -> kw_secondary_start()
+    // -> cpu_startup_entry(CPUHP_AP_ONLINE_IDLE), which schedules child_task and fiberSwaps
+    // directly back to fiber 0 below!
+    if (!prepareIdleFiber(&vm.fibers[1], idle_task)) {
+        @atomicStore(i32, &sc.cpu_dead[child_cpu], 1, .release);
+        c._exit(254);
+    }
+    g_fork_idle_start = .{ .vm = vm, .idle_task = idle_task };
+    vm.cur_fiber = 1;
+    fiberSwap(&vm.fibers[0].ctx, &vm.fibers[1].ctx);
+
+    // Resumed here when idle_task switched to child_task via wasm_arch_switch!
+    vm.cur_fiber = 0;
+    uk_meta_set_unwind_target(vm.fibers[0].unwind);
+    if (c.getenv("REKERNEL_FORK_TRACE") != null) {
+        var b: [128]u8 = undefined;
+        const s = std.fmt.bufPrint(&b, "[fork-trace] child resumed cpu={d}\n", .{child_cpu}) catch "";
+        writeStderr(s);
+    }
+    if (is_child_out_ptr != 0) memWriteU32(vm, is_child_out_ptr, 1);
+    return vm.switch_prev_result;
+}
+
+export fn w2c_unkernel_wasm_uk_cpu_dead(uk: *W2cUnkernel, cpu: u32) callconv(.c) void {
+    const vm = uk.vm.?;
+    if (c.getenv("REKERNEL_FORK_TRACE") != null) {
+        var b: [128]u8 = undefined;
+        const s = std.fmt.bufPrint(&b, "[fork-trace] cpu_dead cpu={d}\n", .{cpu}) catch "";
+        writeStderr(s);
+    }
+    if (vm.smp_ctrl) |sc| {
+        if (cpu > 0 and cpu < KW_MAX_CPUS) {
+            @atomicStore(i32, &sc.cpu_dead[cpu], 1, .release);
+        }
+    }
+    c._exit(0);
+}
+
+export fn w2c_unkernel_wasm_uk_cpu_is_dead(uk: *W2cUnkernel, cpu: u32) callconv(.c) u32 {
+    const vm = uk.vm.?;
+    const sc = vm.smp_ctrl orelse return 1;
+    if (cpu == 0 or cpu >= KW_MAX_CPUS) return 1;
+    if (@atomicLoad(i32, &sc.cpu_dead[cpu], .acquire) == 0) return 0;
+    const pid = sc.cpu_pids[cpu];
+    if (pid > 0) {
+        _ = waitpid(pid, null, 0);
+        sc.cpu_pids[cpu] = 0;
+    }
+    return 1;
 }
 
 export fn w2c_unkernel_wasm_stack_drop(uk: *W2cUnkernel, task: u64) callconv(.c) void {

@@ -1,0 +1,353 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 rekernel contributors
+// Native wasm64 userspace unikernel linker (CONFIG_KW_UNIKERNEL=y, zero ARM):
+// Compiles/localizes one or more wasm64 user apps (.c/.zig/.o/.a), links them
+// with musl libc + multicall dispatcher + built-in wasm64 AF_VSOCK port
+// forwarder directly into Linux 7.3 vmlinux.o via wasm-ld.
+
+const std = @import("std");
+const c = std.c;
+const dockerfile = @import("dockerfile.zig");
+const multicall = @import("multicall.zig");
+const native = @import("native.zig");
+const wasm_obj = @import("wasm_obj.zig");
+
+pub const WasmAppInput = struct {
+    name: []const u8,
+    guest_path: []const u8,
+    path: []const u8,
+};
+
+pub const LinkUnikernelOptions = struct {
+    kit_dir: []const u8,
+    repo_root: []const u8,
+    apps: []const WasmAppInput,
+    binary_name: []const u8,
+    default_cmd: []const []const u8 = &.{},
+    env: []const dockerfile.EnvPair = &.{},
+    ports: []const dockerfile.PortSpec = &.{},
+    output_wasm: []const u8,
+    opt: []const u8 = "O2",
+    wasm_ld_override: ?[]const u8 = null,
+    clang_override: ?[]const u8 = null,
+};
+
+pub const LinkUnikernelResult = struct {
+    wasm_path: []u8,
+    wasm_bytes: u64,
+    is_smp: bool,
+    localized_symbols: usize,
+};
+
+const LinkKitJson = struct {
+    version: u32 = 1,
+    lds: []const u8,
+    flags: []const []const u8,
+    inputs: []const []const u8,
+    cow_fork: bool = false,
+};
+
+fn findWasmClang(arena: std.mem.Allocator, io: std.Io, repo_root: []const u8, override: ?[]const u8) ![]const u8 {
+    if (override) |p| return p;
+    if (c.getenv("REKERNEL_WASM_CLANG")) |env_p| {
+        const s = std.mem.span(env_p);
+        if (s.len > 0) return try arena.dupe(u8, s);
+    }
+    const cands = [_][]const u8{
+        try std.fmt.allocPrint(arena, "{s}/unkernel/vendor/toolchain/bin/clang", .{repo_root}),
+        "/usr/lib/llvm-22/bin/clang",
+        "/usr/lib/llvm-21/bin/clang",
+        "/opt/homebrew/opt/llvm/bin/clang",
+        "clang-22",
+        "clang",
+    };
+    for (cands) |cand| {
+        if (native.findInPath(arena, io, cand)) |found| return found;
+    }
+    return error.WasmClangNotFound;
+}
+
+fn findWasmLd(arena: std.mem.Allocator, io: std.Io, repo_root: []const u8, kit_dir: []const u8, override: ?[]const u8) ![]const u8 {
+    if (override) |p| return p;
+    if (c.getenv("REKERNEL_WASM_LD")) |env_p| {
+        const s = std.mem.span(env_p);
+        if (s.len > 0) return try arena.dupe(u8, s);
+    }
+    const cands = [_][]const u8{
+        try std.fmt.allocPrint(arena, "{s}/bin/wasm-ld", .{kit_dir}),
+        try std.fmt.allocPrint(arena, "{s}/unkernel/vendor/toolchain/bin/wasm-ld", .{repo_root}),
+        try std.fmt.allocPrint(arena, "{s}/unkernel/vendor/build/lld22/bin/wasm-ld", .{repo_root}),
+        "wasm-ld",
+    };
+    for (cands) |cand| {
+        if (native.findInPath(arena, io, cand)) |found| return found;
+    }
+    return error.WasmLdNotFound;
+}
+
+fn sanitizeId(arena: std.mem.Allocator, name: []const u8) ![]u8 {
+    var out = try arena.alloc(u8, name.len);
+    for (name, 0..) |ch, i| {
+        out[i] = if (std.ascii.isAlphanumeric(ch)) ch else '_';
+    }
+    return out;
+}
+
+fn compileWasmC(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    clang: []const u8,
+    sysroot_inc: []const u8,
+    src_path: []const u8,
+    out_obj: []const u8,
+    opt: []const u8,
+    is_smp: bool,
+) !void {
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(arena, &.{
+        clang,
+        "--target=wasm64-unknown-unknown",
+        try std.fmt.allocPrint(arena, "-{s}", .{opt}),
+        "-mbulk-memory",
+        "-msimd128",
+        "-mtail-call",
+        "-mextended-const",
+        "-mexception-handling",
+        "-mllvm",
+        "-wasm-enable-sjlj",
+        "-mllvm",
+        "-wasm-use-legacy-eh=false",
+        "-ffreestanding",
+        "-fno-builtin",
+        "-fno-stack-protector",
+        "-D__linux__",
+        "-D__unix__",
+        "-isystem",
+        sysroot_inc,
+    });
+    if (is_smp) {
+        try argv.appendSlice(arena, &.{ "-matomics", "-pthread" });
+    }
+    try argv.appendSlice(arena, &.{ "-c", src_path, "-o", out_obj });
+    try native.runChecked(arena, io, argv.items);
+}
+
+fn compileWasmAsm(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    clang: []const u8,
+    src_path: []const u8,
+    out_obj: []const u8,
+    is_smp: bool,
+) !void {
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(arena, &.{ clang, "--target=wasm64-unknown-unknown", "-mbulk-memory" });
+    if (is_smp) try argv.append(arena, "-matomics");
+    try argv.appendSlice(arena, &.{ "-c", src_path, "-o", out_obj });
+    try native.runChecked(arena, io, argv.items);
+}
+
+pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernelOptions) !LinkUnikernelResult {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    if (opts.apps.len == 0) return error.NoAppsSpecified;
+
+    const kit_dir = try std.fs.path.resolve(a, &.{opts.kit_dir});
+    const kernel_dir = try std.fmt.allocPrint(a, "{s}/kernel", .{kit_dir});
+    const sysroot_dir = try std.fmt.allocPrint(a, "{s}/sysroot", .{kit_dir});
+    const sysroot_inc = try std.fmt.allocPrint(a, "{s}/include", .{sysroot_dir});
+    const libc_a = try std.fmt.allocPrint(a, "{s}/lib/libc.a", .{sysroot_dir});
+    const compiler_rt_a = try std.fmt.allocPrint(a, "{s}/lib/libcompiler_rt.a", .{sysroot_dir});
+    const kit_json_path = try std.fmt.allocPrint(a, "{s}/link-kit.json", .{kernel_dir});
+
+    if (!native.fileExists(io, kit_json_path)) return error.UnikernelKitNotFound;
+    if (!native.fileExists(io, libc_a)) return error.UnikernelSysrootNotFound;
+
+    const kit_json_bytes = try std.Io.Dir.cwd().readFileAlloc(io, kit_json_path, a, .unlimited);
+    const kit = (try std.json.parseFromSlice(LinkKitJson, a, kit_json_bytes, .{ .ignore_unknown_fields = true })).value;
+
+    var is_smp = false;
+    for (kit.flags) |fl| {
+        if (std.mem.eql(u8, fl, "--shared-memory")) {
+            is_smp = true;
+            break;
+        }
+    }
+
+    const clang = try findWasmClang(a, io, opts.repo_root, opts.clang_override);
+    const wasm_ld = try findWasmLd(a, io, opts.repo_root, kit_dir, opts.wasm_ld_override);
+
+    var rand_buf: [6]u8 = undefined;
+    io.random(&rand_buf);
+    const hex = std.fmt.bytesToHex(rand_buf, .lower);
+    const tmp = try std.fmt.allocPrint(a, "/tmp/rekernel-uk-{d}-{s}", .{ c.getpid(), hex });
+    try std.Io.Dir.cwd().createDirPath(io, tmp);
+    defer std.Io.Dir.cwd().deleteTree(io, tmp) catch {};
+
+    var prog_specs: std.ArrayList(multicall.MulticallProgramSpec) = .empty;
+    var app_local_objs: std.ArrayList([]const u8) = .empty;
+    var total_localized: usize = 0;
+
+    for (opts.apps, 0..) |app, idx| {
+        const id = try std.fmt.allocPrint(a, "{s}_{d}", .{ try sanitizeId(a, app.name), idx });
+        const entry_sym = try std.fmt.allocPrint(a, "kw_prog_{s}_main", .{id});
+        const ctor_prefix = try std.fmt.allocPrint(a, "__uk_p{d}_ctor_", .{idx});
+
+        const obj_path: []const u8 = blk: {
+            if (std.mem.endsWith(u8, app.path, ".c")) {
+                const o = try std.fmt.allocPrint(a, "{s}/app_{d}.o", .{ tmp, idx });
+                try compileWasmC(a, io, clang, sysroot_inc, app.path, o, opts.opt, is_smp);
+                break :blk o;
+            } else if (std.mem.endsWith(u8, app.path, ".zig")) {
+                const zig_bin = try native.findZig(a, io);
+                const o = try std.fmt.allocPrint(a, "{s}/app_{d}.o", .{ tmp, idx });
+                const cpu_feat: []const u8 = if (is_smp)
+                    "mvp+bulk_memory+sign_ext+nontrapping_fptoint+mutable_globals+atomics"
+                else
+                    "mvp+bulk_memory+sign_ext+nontrapping_fptoint+mutable_globals";
+                try native.runChecked(a, io, &.{
+                    zig_bin,
+                    "build-obj",
+                    "-target",
+                    "wasm64-freestanding",
+                    "-mcpu",
+                    cpu_feat,
+                    "-OReleaseFast",
+                    try std.fmt.allocPrint(a, "-femit-bin={s}", .{o}),
+                    app.path,
+                });
+                break :blk o;
+            } else if (std.mem.endsWith(u8, app.path, ".o") or std.mem.endsWith(u8, app.path, ".a")) {
+                // Pre-link archive/object into a single relocatable wasm64 .o
+                const o = try std.fmt.allocPrint(a, "{s}/app_{d}_reloc.o", .{ tmp, idx });
+                if (is_smp) {
+                    try native.runChecked(a, io, &.{ wasm_ld, "-mwasm64", "-r", "--no-check-features", app.path, "-o", o });
+                } else {
+                    try native.runChecked(a, io, &.{ wasm_ld, "-mwasm64", "-r", app.path, "-o", o });
+                }
+                break :blk o;
+            } else {
+                return error.UnsupportedAppInput;
+            }
+        };
+
+        const raw_obj = try std.Io.Dir.cwd().readFileAlloc(io, obj_path, a, .unlimited);
+        const loc = try wasm_obj.localizeWasmObject(a, raw_obj, .{
+            .keep = &.{},
+            .renames = &.{
+                .{ .from = "main", .to = entry_sym },
+                .{ .from = "__main_argc_argv", .to = entry_sym },
+                .{ .from = "__main_void", .to = entry_sym },
+            },
+            .ctor_prefix = ctor_prefix,
+            .tag_user_cow_segments = kit.cow_fork,
+        });
+        total_localized += loc.localized_count;
+
+        const loc_path = try std.fmt.allocPrint(a, "{s}/app_{d}_local.o", .{ tmp, idx });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = loc_path, .data = loc.bytes });
+        try app_local_objs.append(a, loc_path);
+
+        var ctor_runner_sym: ?[]const u8 = null;
+        if (loc.ctor_names.len > 0) {
+            const runner_sym = try std.fmt.allocPrint(a, "kw_prog_{s}_run_ctors", .{id});
+            const casm_path = try std.fmt.allocPrint(a, "{s}/app_{d}_ctors.S", .{ tmp, idx });
+            const cobj_path = try std.fmt.allocPrint(a, "{s}/app_{d}_ctors.o", .{ tmp, idx });
+            const casm = try wasm_obj.generateCtorsAsm(a, runner_sym, loc.ctor_names);
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = casm_path, .data = casm });
+            try compileWasmAsm(a, io, clang, casm_path, cobj_path, is_smp);
+            try app_local_objs.append(a, cobj_path);
+            ctor_runner_sym = runner_sym;
+        }
+
+        try prog_specs.append(a, .{
+            .guest_path = app.guest_path,
+            .name = app.name,
+            .id = id,
+            .entry_symbol = entry_sym,
+            .entry_arity = loc.main_arity,
+            .ctor_runner_symbol = ctor_runner_sym,
+        });
+    }
+
+    // Generate & compile multicall dispatcher (includes native wasm64 netd thread).
+    const disp_c = try std.fmt.allocPrint(a, "{s}/multicall_dispatch.c", .{tmp});
+    const disp_o = try std.fmt.allocPrint(a, "{s}/multicall_dispatch.o", .{tmp});
+    const disp_src = try multicall.generateMulticallDispatchC(a, .{
+        .programs = prog_specs.items,
+        .binary_name = opts.binary_name,
+        .default_cmd = opts.default_cmd,
+        .env = opts.env,
+        .ports = opts.ports,
+    });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = disp_c, .data = disp_src });
+    try compileWasmC(a, io, clang, sysroot_inc, disp_c, disp_o, opts.opt, is_smp);
+
+    // Relocatable-link user bundle (dispatcher + localized apps + musl libc.a + compiler_rt.a).
+    const user_reloc = try std.fmt.allocPrint(a, "{s}/user_bundle.o", .{tmp});
+    var r_argv: std.ArrayList([]const u8) = .empty;
+    try r_argv.appendSlice(a, &.{ wasm_ld, "-mwasm64", "-r" });
+    if (is_smp) try r_argv.append(a, "--no-check-features");
+    try r_argv.append(a, disp_o);
+    try r_argv.appendSlice(a, app_local_objs.items);
+    try r_argv.append(a, libc_a);
+    if (native.fileExists(io, compiler_rt_a)) try r_argv.append(a, compiler_rt_a);
+    try r_argv.appendSlice(a, &.{ "-o", user_reloc });
+    try native.runChecked(a, io, r_argv.items);
+
+    // Localize the entire user bundle so ZERO symbols collide with Linux 7.3 vmlinux.o!
+    const bundle_raw = try std.Io.Dir.cwd().readFileAlloc(io, user_reloc, a, .unlimited);
+    const bundle_loc = try wasm_obj.localizeWasmObject(a, bundle_raw, .{
+        .keep = &.{"kw_unikernel_entry"},
+        .ctor_prefix = "__uk_user_ctor_",
+        .tag_user_cow_segments = kit.cow_fork,
+    });
+    total_localized += bundle_loc.localized_count;
+
+    const bundle_local = try std.fmt.allocPrint(a, "{s}/user_bundle_local.o", .{tmp});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = bundle_local, .data = bundle_loc.bytes });
+
+    // Generate __uk_run_user_ctors.o
+    const uctors_asm = try std.fmt.allocPrint(a, "{s}/user_ctors.S", .{tmp});
+    const uctors_o = try std.fmt.allocPrint(a, "{s}/user_ctors.o", .{tmp});
+    const uctors_src = try wasm_obj.generateCtorsAsm(a, "__uk_run_user_ctors", bundle_loc.ctor_names);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = uctors_asm, .data = uctors_src });
+    try compileWasmAsm(a, io, clang, uctors_asm, uctors_o, is_smp);
+
+    // Final link with Linux 7.3 arch/wasm vmlinux.o using link-kit.json!
+    if (std.fs.path.dirname(opts.output_wasm)) |parent| {
+        if (parent.len > 0) std.Io.Dir.cwd().createDirPath(io, parent) catch {};
+    }
+    const lds_path = if (std.fs.path.isAbsolute(kit.lds))
+        kit.lds
+    else
+        try std.fmt.allocPrint(a, "{s}/{s}", .{ kernel_dir, kit.lds });
+
+    var f_argv: std.ArrayList([]const u8) = .empty;
+    try f_argv.appendSlice(a, &.{
+        wasm_ld,
+        "-mwasm64",
+        try std.fmt.allocPrint(a, "--script={s}", .{lds_path}),
+    });
+    if (is_smp) try f_argv.append(a, "--no-check-features");
+    try f_argv.appendSlice(a, kit.flags);
+    for (kit.inputs) |inp| {
+        if (std.mem.startsWith(u8, inp, "-") or std.fs.path.isAbsolute(inp)) {
+            try f_argv.append(a, inp);
+        } else {
+            try f_argv.append(a, try std.fmt.allocPrint(a, "{s}/{s}", .{ kernel_dir, inp }));
+        }
+    }
+    try f_argv.appendSlice(a, &.{ bundle_local, uctors_o, "-o", opts.output_wasm });
+    try native.runChecked(a, io, f_argv.items);
+
+    const st = try std.Io.Dir.cwd().statFile(io, opts.output_wasm, .{});
+    return .{
+        .wasm_path = try gpa.dupe(u8, opts.output_wasm),
+        .wasm_bytes = st.size,
+        .is_smp = is_smp,
+        .localized_symbols = total_localized,
+    };
+}

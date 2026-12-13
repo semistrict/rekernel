@@ -378,10 +378,25 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\
         \\#include <setjmp.h>
         \\#include <stdlib.h>
+        \\#include <unistd.h>
         \\#include <sys/mman.h>
+        \\#if defined(__APPLE__) || defined(__GLIBC__)
+        \\#include <execinfo.h>
+        \\#endif
         \\#include "uk.h"
         \\#include "wasm-rt-exceptions.h"
         \\#include "wasm-rt-impl.h"
+        \\static _Thread_local wasm_rt_jmp_buf uk_meta_trap_jmp;
+        \\void uk_meta_trap_handler(wasm_rt_trap_t code) {
+        \\  if (getenv("REKERNEL_TRAP_BT")) {
+        \\#if defined(__APPLE__) || defined(__GLIBC__)
+        \\    void *bt[24];
+        \\    int n = backtrace(bt, 24);
+        \\    backtrace_symbols_fd(bt, n, STDERR_FILENO);
+        \\#endif
+        \\  }
+        \\  WASM_RT_LONGJMP(uk_meta_trap_jmp, code);
+        \\}
         \\extern const unsigned char uk_embedded_initrd[];
         \\size_t uk_meta_sizeof_inst(void) { return sizeof(w2c_uk); }
         \\void *uk_meta_alloc_mem(uint64_t pages, uint64_t max_pages) {
@@ -473,7 +488,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\  siglongjmp(tls_exit_jmp, kind);
         \\}
         \\int uk_meta_run_guarded(void (*fn)(void *), void *arg, int *trap_out, int *exit_code_out) {
-        \\  int trap = WASM_RT_SETJMP(g_wasm_rt_jmp_buf);
+        \\  int trap = WASM_RT_SETJMP(uk_meta_trap_jmp);
         \\  if (trap != 0) { if (trap_out) *trap_out = trap; return -1; }
         \\  int ex = sigsetjmp(tls_exit_jmp, 0);
         \\  if (ex != 0) { if (exit_code_out) *exit_code_out = tls_exit_code; return ex; }
@@ -523,6 +538,9 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
     if (opts.harden) {
         try base_flags.append(a, "-fstack-protector-strong");
         try base_flags.append(a, "-ftrivial-auto-var-init=zero");
+    }
+    if (is_zig_host and opts.snapshot_blob == null) {
+        try base_flags.append(a, "-DWASM_RT_TRAP_HANDLER=uk_meta_trap_handler");
     }
     if (opts.lib) {
         try base_flags.append(a, "-DKW_W2C_LIB=1");
