@@ -83,6 +83,55 @@ rekernel start pg
 rekernel rm -f pg
 ```
 
+## Host-File FS-DAX (`--dax` + XFS `-o dax=always`)
+
+Attach host disk images directly into Wasm64 linear memory at `>= 4 GiB` via
+`MAP_SHARED` (`kwdax0`, `kwdax1`, ...) so guest XFS mounts (`mount -o dax=always
+/dev/kwdax0 /mnt`) bypass the guest page cache completely and share physical host
+file pages across concurrent `rekernel` processes with zero per-process RAM
+duplication:
+
+```sh
+./result/bin/my-unikernel --cpus 4 --mem 256 --dax data.xfs        # read-write
+./result/bin/my-unikernel --cpus 4 --mem 256 --dax shared.xfs:ro   # shared read-only
+```
+
+## Custom Guest Kernel Patches (`mkKernelKit` / `patch-kernel`)
+
+Downstream projects can apply custom guest Linux 7.3 patches and Kconfig
+overrides declaratively in Nix without modifying `rekernel`:
+
+```nix
+customKit = rekernel.lib.${system}.mkKernelKit {
+  name = "custom-kernel-kit";
+  linuxSrc = ./path/to/linux-7.3-wasm;
+  baseKitDir = /path/to/unikernel-smp; # reuses sysroot/ and uctors.o
+  extraPatches = [
+    ./kernel-patches/0001-custom-driver.patch
+    ./kernel-patches/0002-custom-dax.patch
+  ];
+  extraConfig = {
+    CONFIG_MY_DRIVER = "y";
+  };
+  extraConfigFragments = [ ./kernel-patches/extra.config ];
+};
+
+packages.${system}.default = rekernel.lib.${system}.mkUnikernel {
+  name = "my-app";
+  kitDir = customKit;
+  apps = [ ... ];
+};
+```
+
+Or directly from the CLI against a local Linux source tree:
+
+```sh
+rekernel patch-kernel /path/to/linux-7.3-wasm \
+  --extra-patch ./kernel-patches/ \
+  --extra-config CONFIG_MY_DRIVER=y \
+  --extra-config ./kernel-patches/extra.config
+```
+
 ## Security Model
 
 See [SECURITY.md](SECURITY.md): **Wasm64 AOT SFI (`wasm2c`) + Typed CFI + Zero

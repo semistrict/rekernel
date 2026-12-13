@@ -7,17 +7,51 @@
 # CONFIG_HOTPLUG_CPU=y). Zero ARM, zero unsandboxed native execution.
 #
 # Usage: python3 patch-wasm64-smp.py <linux-src-dir>
+#          [--extra-patch <file-or-dir>]...
+#          [--extra-config <CONFIG_FOO=y|file>]...
 
+import argparse
+import glob
 import os
+import subprocess
 import sys
 
-L = sys.argv[1]
+parser = argparse.ArgumentParser(
+    description="Patch Linux 7.3 arch/wasm for pure Wasm64 SFI SMP + COW fork + XFS FS-DAX (kwdax)."
+)
+parser.add_argument("linux_src", help="Path to the Linux 7.3 source tree (with unkernel arch/wasm).")
+parser.add_argument(
+    "--extra-patch",
+    action="append",
+    default=[],
+    metavar="PATH",
+    help="Additional unified .patch file or directory of patches (or directory with a series file) to apply.",
+)
+parser.add_argument(
+    "--extra-config",
+    action="append",
+    default=[],
+    metavar="SPEC",
+    help="Additional Kconfig override (CONFIG_FOO=y, CONFIG_FOO=n, CONFIG_FOO=\"val\", or path to a config fragment file).",
+)
+ARGS = parser.parse_args()
+L = ARGS.linux_src
 
 
 def patch(rel: str, old: str, new: str) -> None:
     p = os.path.join(L, rel)
     s = open(p).read()
     if new in s:
+        return
+    assert old in s, f"Pattern not found in {rel}:\n{old}"
+    s = s.replace(old, new, 1)
+    open(p, "w").write(s)
+
+
+def patch_if_missing(rel: str, marker: str, old: str, new: str) -> None:
+    p = os.path.join(L, rel)
+    s = open(p).read()
+    if marker in s or new in s:
         return
     assert old in s, f"Pattern not found in {rel}:\n{old}"
     s = s.replace(old, new, 1)
@@ -32,9 +66,16 @@ def write(rel: str, content: str) -> None:
     open(p, "w").write(content)
 
 
-# 1. arch/wasm/Kconfig: HOTPLUG_CPU + NR_CPUS up to 64 + !ARCH_TASKS_STAY_ON_CPU under KW_UNIKERNEL
-patch(
+# 1. arch/wasm/Kconfig: HOTPLUG_CPU + NR_CPUS up to 64 + SPARSEMEM + MEMORY_HOTPLUG
+patch_if_missing(
     "arch/wasm/Kconfig",
+    "select ARCH_ENABLE_MEMORY_HOTPLUG",
+    "\tselect GENERIC_SMP_IDLE_THREAD if SMP\n",
+    "\tselect ARCH_ENABLE_MEMORY_HOTPLUG\n\tselect GENERIC_SMP_IDLE_THREAD if SMP\n",
+)
+patch_if_missing(
+    "arch/wasm/Kconfig",
+    "select HOTPLUG_CPU if SMP",
     "\tselect GENERIC_SMP_IDLE_THREAD if SMP\n"
     "\tselect ARCH_USE_QUEUED_RWLOCKS if SMP\n"
     "\tselect ARCH_TASKS_STAY_ON_CPU if SMP",
@@ -42,6 +83,16 @@ patch(
     "\tselect ARCH_USE_QUEUED_RWLOCKS if SMP\n"
     "\tselect ARCH_TASKS_STAY_ON_CPU if SMP\n"
     "\tselect HOTPLUG_CPU if SMP",
+)
+
+patch_if_missing(
+    "arch/wasm/Kconfig",
+    "config ARCH_SPARSEMEM_ENABLE",
+    "config PGTABLE_LEVELS\n\tint\n\tdefault 4\n\nendmenu",
+    "config PGTABLE_LEVELS\n\tint\n\tdefault 4\n\n"
+    "config ARCH_FLATMEM_ENABLE\n\tdef_bool y\n\n"
+    "config ARCH_SPARSEMEM_ENABLE\n\tdef_bool y\n\n"
+    "config ARCH_SELECT_MEMORY_MODEL\n\tdef_bool y\n\nendmenu",
 )
 
 patch(
@@ -136,7 +187,50 @@ patch(
     "#endif\n",
 )
 
-# 5. arch/wasm/kernel/setup.c: reserve contiguous 64 KiB-aligned MAP_PRIVATE COW arena right after _end
+# 5. arch/wasm/kernel/setup.c: wasm_linear_end, mem= early_param, 4 GiB RAM cap, COW arena
+patch_if_missing(
+    "arch/wasm/kernel/setup.c",
+    "#include <linux/sizes.h>",
+    "#include <linux/sched/task.h>\n#include <asm/processor.h>",
+    "#include <linux/sched/task.h>\n#include <linux/sizes.h>\n#include <asm/processor.h>",
+)
+patch_if_missing(
+    "arch/wasm/kernel/setup.c",
+    "wasm_linear_end",
+    "unsigned long memory_end;\nEXPORT_SYMBOL(memory_end);\n",
+    "unsigned long memory_end;\nEXPORT_SYMBOL(memory_end);\n\n"
+    "unsigned long wasm_linear_end;\nEXPORT_SYMBOL(wasm_linear_end);\n\n"
+    "static unsigned long mem_limit __initdata;\n\n"
+    "static int __init early_mem(char *p)\n{\n"
+    "\tunsigned long lim, min_end = PAGE_ALIGN(__pa(_end));\n\n"
+    "\tif (!p)\n\t\treturn -EINVAL;\n"
+    "\tlim = PAGE_ALIGN_DOWN(memparse(p, &p));\n"
+    "\tif (lim <= min_end) {\n"
+    "\t\tpr_warn(\"wasm: ignoring mem=%lu below kernel end %#lx\\n\", lim, min_end);\n"
+    "\t\treturn 0;\n"
+    "\t}\n"
+    "\tif (!mem_limit || lim < mem_limit)\n"
+    "\t\tmem_limit = lim;\n"
+    "\treturn 0;\n}\n"
+    "early_param(\"mem\", early_mem);\n",
+)
+patch_if_missing(
+    "arch/wasm/kernel/setup.c",
+    "wasm_linear_end = memory_end;",
+    "\tsetup_initial_init_mm(_stext, _etext, _edata, _end);\n\n"
+    "\twasm_setup_cmdline();\n"
+    "\t*cmdline_p = boot_command_line;\n"
+    "\tparse_early_param();\n",
+    "\tsetup_initial_init_mm(_stext, _etext, _edata, _end);\n\n"
+    "\twasm_linear_end = memory_end;\n\n"
+    "\twasm_setup_cmdline();\n"
+    "\t*cmdline_p = boot_command_line;\n"
+    "\tparse_early_param();\n\n"
+    "\tif (mem_limit && mem_limit < memory_end)\n"
+    "\t\tmemory_end = mem_limit;\n"
+    "\tif (memory_end > SZ_4G)\n"
+    "\t\tmemory_end = SZ_4G;\n",
+)
 patch(
     "arch/wasm/kernel/setup.c",
     "\tmemblock_add(memory_start, memory_end - memory_start);\n"
@@ -614,8 +708,11 @@ write("arch/wasm/kernel/unikernel.c", r"""// SPDX-License-Identifier: GPL-2.0-on
 
 #include <linux/cpuhotplug.h>
 #include <linux/context_tracking.h>
+#include <linux/blkdev.h>
+#include <linux/dax.h>
 #include <linux/delay.h>
 #include <linux/errno.h>
+#include <linux/fiemap.h>
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <uapi/linux/eventpoll.h>
@@ -821,6 +918,65 @@ static void uk_free_pages_raw(void *addr, size_t size, bool exact)
 		vfree(addr);
 }
 
+#ifdef CONFIG_FS_DAX
+static void *uk_dax_mmap_file(struct file *f, unsigned long off, unsigned long len)
+{
+	struct inode *inode = file_inode(f);
+	struct block_device *bdev;
+	struct dax_device *dax_dev;
+	struct fiemap_extent_info fieinfo;
+	struct fiemap_extent ext;
+	u64 start_off = 0;
+	u64 phys_off;
+	pgoff_t pgoff;
+	long nr_pages, got;
+	void *kaddr = NULL;
+	int id, ret;
+
+	if (!inode || !IS_DAX(inode) || !inode->i_op || !inode->i_op->fiemap)
+		return NULL;
+	if (!inode->i_sb || !inode->i_sb->s_bdev)
+		return NULL;
+	bdev = inode->i_sb->s_bdev;
+
+	memset(&ext, 0, sizeof(ext));
+	memset(&fieinfo, 0, sizeof(fieinfo));
+	fieinfo.fi_flags = FIEMAP_FLAG_SYNC;
+	fieinfo.fi_extents_max = 1;
+	fieinfo.fi_extents_start = (struct fiemap_extent __user *)&ext;
+
+	ret = inode->i_op->fiemap(inode, &fieinfo, off, len);
+	if (ret || fieinfo.fi_extents_mapped < 1)
+		return NULL;
+	if (ext.fe_flags & (FIEMAP_EXTENT_UNKNOWN | FIEMAP_EXTENT_DELALLOC |
+			    FIEMAP_EXTENT_ENCODED | FIEMAP_EXTENT_NOT_ALIGNED |
+			    FIEMAP_EXTENT_UNWRITTEN))
+		return NULL;
+	if (off < ext.fe_logical ||
+	    (off - ext.fe_logical) + len > ext.fe_length)
+		return NULL;
+
+	phys_off = ext.fe_physical + (off - ext.fe_logical);
+	if (offset_in_page(phys_off))
+		return NULL;
+
+	dax_dev = fs_dax_get_by_bdev(bdev, &start_off, NULL, NULL);
+	if (!dax_dev)
+		return NULL;
+
+	pgoff = (start_off + phys_off) >> PAGE_SHIFT;
+	nr_pages = len >> PAGE_SHIFT;
+	id = dax_read_lock();
+	got = dax_direct_access(dax_dev, pgoff, nr_pages, DAX_ACCESS, &kaddr, NULL);
+	dax_read_unlock(id);
+	fs_put_dax(dax_dev, NULL);
+
+	if (got < nr_pages || !kaddr)
+		return NULL;
+	return kaddr;
+}
+#endif
+
 static long uk_sys_mmap(unsigned long addr, unsigned long len,
 			unsigned long prot, unsigned long flags,
 			unsigned long fd, unsigned long off)
@@ -829,7 +985,6 @@ static long uk_sys_mmap(unsigned long addr, unsigned long len,
 	bool exact = false;
 	void *ptr;
 
-	(void)prot;
 	if (!len)
 		return -EINVAL;
 	len = PAGE_ALIGN(len);
@@ -841,6 +996,25 @@ static long uk_sys_mmap(unsigned long addr, unsigned long len,
 			memset((void *)addr, 0, len);
 		return (long)addr;
 	}
+
+#ifdef CONFIG_FS_DAX
+	/* Zero-copy FS-DAX file mmap directly into the host MAP_SHARED window at >= 4 GiB.
+	 * Safe for MAP_SHARED (RO or RW) and read-only MAP_PRIVATE; writable MAP_PRIVATE
+	 * falls through to private copy so guest writes never mutate the backing file. */
+	if (!(flags & MAP_ANONYMOUS) && (long)fd >= 0 &&
+	    ((flags & MAP_SHARED) || !(prot & PROT_WRITE))) {
+		struct file *f = fget(fd);
+		void *kaddr;
+		if (!f)
+			return -EBADF;
+		kaddr = uk_dax_mmap_file(f, off, len);
+		fput(f);
+		if (kaddr)
+			return (long)kaddr;
+	}
+#else
+	(void)prot;
+#endif
 
 	if (!(flags & MAP_SHARED) && uk_priv_cur) {
 		ptr = uk_priv_alloc(len);
@@ -899,6 +1073,10 @@ static long uk_sys_munmap(unsigned long addr, unsigned long len)
 
 	if (!addr)
 		return 0;
+#ifdef CONFIG_BLK_DEV_KWDAX
+	if (addr >= memory_end)
+		return 0;
+#endif
 	if (uk_priv_owns(addr)) {
 		uk_priv_free(addr, len);
 		return 0;
@@ -2218,6 +2396,15 @@ restart:
 	case __NR_mremap:
 		ret = uk_sys_mremap(u->a0, u->a1, u->a2, u->a3);
 		goto out;
+	case __NR_msync:
+#ifdef CONFIG_BLK_DEV_KWDAX
+		if (u->a0 >= memory_end && (u->a2 & MS_SYNC)) {
+			extern void kwdax_sync_all(void);
+			kwdax_sync_all();
+		}
+#endif
+		ret = 0;
+		goto out;
 	case __NR_mprotect:
 	case __NR_madvise:
 	case __NR_set_robust_list:
@@ -2587,13 +2774,906 @@ int kw_unikernel_exec(void)
 		vfree(stack);
 
 	ksys_sync();
+#ifdef CONFIG_BLK_DEV_KWDAX
+	{
+		extern void kwdax_sync_all(void);
+		kwdax_sync_all();
+	}
+#endif
 	wasm_halt((int)(rc & 0xff));
 	return 0;
 }
 """)
 
-# 11. arch/wasm/configs/kw_unikernel_smp_defconfig
-write("arch/wasm/configs/kw_unikernel_smp_defconfig", r"""# rekernel: pure wasm64 SFI SMP + Process-Split COW fork() unikernel (zero ARM)
+# 11. SPARSEMEM + MEMORY_HOTPLUG + ZONE_DEVICE + FS_DAX + XFS + kwdax
+write(
+    "arch/wasm/include/asm/sparsemem.h",
+    """/* SPDX-License-Identifier: GPL-2.0-only */
+
+#ifndef _ASM_WASM_SPARSEMEM_H
+#define _ASM_WASM_SPARSEMEM_H
+
+#ifdef CONFIG_SPARSEMEM
+#define MAX_PHYSMEM_BITS\t40
+#define SECTION_SIZE_BITS\t27
+#endif
+
+#endif /* _ASM_WASM_SPARSEMEM_H */
+""",
+)
+
+# Ensure WASM_IRQ_DAX is defined right after WASM_IRQ_BT (or WASM_IRQ_USB if older tree)
+irq_h_path = os.path.join(L, "arch/wasm/include/asm/irq.h")
+irq_h_txt = open(irq_h_path).read()
+if "WASM_IRQ_DAX" not in irq_h_txt:
+    for anchor in ("#define WASM_IRQ_BT", "#define WASM_IRQ_USB", "#define WASM_IRQ_SERIAL"):
+        idx = irq_h_txt.find(anchor)
+        if idx >= 0:
+            eol = irq_h_txt.find("\n", idx)
+            irq_h_txt = (
+                irq_h_txt[: eol + 1]
+                + "#define WASM_IRQ_DAX\t\t\t15\t/* host: kwdax async completions or online resize */\n"
+                + irq_h_txt[eol + 1 :]
+            )
+            open(irq_h_path, "w").write(irq_h_txt)
+            break
+
+patch_if_missing(
+    "arch/wasm/include/asm/page.h",
+    "wasm_linear_end",
+    "extern unsigned long memory_start;\nextern unsigned long memory_end;\n\n"
+    "#define virt_addr_valid(kaddr)\t((unsigned long)(kaddr) >= memory_start && \\\n"
+    "\t\t\t\t (unsigned long)(kaddr) < memory_end)",
+    "extern unsigned long memory_start;\nextern unsigned long memory_end;\n"
+    "extern unsigned long wasm_linear_end;\n\n"
+    "#ifdef CONFIG_SPARSEMEM\n"
+    "#define virt_addr_valid(kaddr)\t({ \\\n"
+    "\tunsigned long __addr = (unsigned long)(kaddr); \\\n"
+    "\t__addr >= memory_start && pfn_valid(virt_to_pfn(__addr)); \\\n"
+    "})\n"
+    "#else\n"
+    "#define virt_addr_valid(kaddr)\t((unsigned long)(kaddr) >= memory_start && \\\n"
+    "\t\t\t\t (unsigned long)(kaddr) < memory_end)\n"
+    "#endif",
+)
+
+patch_if_missing(
+    "arch/wasm/mm/init.c",
+    "memory_hotplug.h",
+    "#include <linux/memblock.h>\n#include <linux/mm.h>",
+    "#include <linux/memblock.h>\n#include <linux/memory_hotplug.h>\n#include <linux/mm.h>",
+)
+patch_if_missing(
+    "arch/wasm/mm/init.c",
+    "arch_add_memory",
+    "void __init paging_init(void)\n{\n}\n",
+    "void __init paging_init(void)\n{\n}\n\n"
+    "#ifdef CONFIG_MEMORY_HOTPLUG\n"
+    "/* Linear memory is already directly mapped (__va(p) == (void *)p). */\n"
+    "int arch_add_memory(int nid, u64 start, u64 size, struct mhp_params *params)\n"
+    "{\n"
+    "\treturn add_pages(nid, start >> PAGE_SHIFT, size >> PAGE_SHIFT, params);\n"
+    "}\n\n"
+    "void arch_remove_memory(u64 start, u64 size, struct vmem_altmap *altmap,\n"
+    "\t\t\tstruct dev_pagemap *pgmap)\n"
+    "{\n"
+    "\t__remove_pages(start >> PAGE_SHIFT, size >> PAGE_SHIFT, altmap, pgmap);\n"
+    "}\n"
+    "#endif\n",
+)
+
+patch_if_missing(
+    "arch/wasm/mm/fault.c",
+    "CONFIG_BLK_DEV_KWDAX",
+    "#ifdef CONFIG_KW_UNIKERNEL\n"
+    "static inline bool kw_uk_ptr_ok(unsigned long addr, unsigned long len)\n"
+    "{\n"
+    "\treturn addr >= memory_start && addr <= memory_end &&\n"
+    "\t       len <= memory_end - addr;\n"
+    "}\n"
+    "#endif",
+    "#ifdef CONFIG_KW_UNIKERNEL\n"
+    "#include <linux/sizes.h>\n"
+    "static inline bool kw_uk_ptr_ok(unsigned long addr, unsigned long len)\n"
+    "{\n"
+    "\tif (addr >= memory_start && addr <= memory_end &&\n"
+    "\t    len <= memory_end - addr)\n"
+    "\t\treturn true;\n"
+    "#ifdef CONFIG_BLK_DEV_KWDAX\n"
+    "\tif (wasm_linear_end > SZ_4G && addr >= SZ_4G &&\n"
+    "\t    addr <= wasm_linear_end && len <= wasm_linear_end - addr)\n"
+    "\t\treturn true;\n"
+    "#endif\n"
+    "\treturn false;\n"
+    "}\n"
+    "#endif",
+)
+
+patch_if_missing(
+    "arch/wasm/kernel/sync.c",
+    "kwdax_sync_all",
+    "static void wasm_sync_work_fn(struct work_struct *work)\n{\n\tksys_sync();\n}",
+    "#ifdef CONFIG_BLK_DEV_KWDAX\nvoid kwdax_sync_all(void);\n#else\nstatic inline void kwdax_sync_all(void) {}\n#endif\n\n"
+    "static void wasm_sync_work_fn(struct work_struct *work)\n{\n\tksys_sync();\n\tkwdax_sync_all();\n}",
+)
+
+patch_if_missing(
+    "mm/Kconfig",
+    "SPARSEMEM && VMALLOC_FLAT",
+    "\tselect MEMORY_ISOLATION\n\tdepends on SPARSEMEM_VMEMMAP\n\tdepends on ARCH_ENABLE_MEMORY_HOTPLUG",
+    "\tselect MEMORY_ISOLATION\n\tdepends on SPARSEMEM_VMEMMAP || (SPARSEMEM && VMALLOC_FLAT)\n\tdepends on ARCH_ENABLE_MEMORY_HOTPLUG",
+)
+
+patch_if_missing(
+    "mm/sparse.c",
+    "#else\nunsigned long section_map_size(void)",
+    "#else\nunsigned long __init section_map_size(void)\n{\n\treturn PAGE_ALIGN(sizeof(struct page) * PAGES_PER_SECTION);\n}",
+    "#else\nunsigned long section_map_size(void)\n{\n\treturn PAGE_ALIGN(sizeof(struct page) * PAGES_PER_SECTION);\n}",
+)
+
+sparse_c_path = os.path.join(L, "mm/sparse.c")
+sparse_c_txt = open(sparse_c_path).read()
+if "CONFIG_MEMORY_HOTPLUG) && !defined(CONFIG_SPARSEMEM_VMEMMAP)" not in sparse_c_txt:
+    sparse_c_txt += r"""
+#if defined(CONFIG_MEMORY_HOTPLUG) && !defined(CONFIG_SPARSEMEM_VMEMMAP)
+void online_mem_sections(unsigned long start_pfn, unsigned long end_pfn)
+{
+	unsigned long pfn;
+
+	for (pfn = start_pfn; pfn < end_pfn; pfn += PAGES_PER_SECTION) {
+		unsigned long section_nr = pfn_to_section_nr(pfn);
+		struct mem_section *ms = __nr_to_section(section_nr);
+
+		ms->section_mem_map |= SECTION_IS_ONLINE;
+	}
+}
+
+void offline_mem_sections(unsigned long start_pfn, unsigned long end_pfn)
+{
+	unsigned long pfn;
+
+	for (pfn = start_pfn; pfn < end_pfn; pfn += PAGES_PER_SECTION) {
+		unsigned long section_nr = pfn_to_section_nr(pfn);
+		struct mem_section *ms = __nr_to_section(section_nr);
+
+		ms->section_mem_map &= ~SECTION_IS_ONLINE;
+	}
+}
+
+int __meminit sparse_add_section(int nid, unsigned long start_pfn,
+		unsigned long nr_pages, struct vmem_altmap *altmap,
+		struct dev_pagemap *pgmap)
+{
+	unsigned long section_nr = pfn_to_section_nr(start_pfn);
+	unsigned long size = section_map_size();
+	struct mem_section_usage *usage;
+	struct mem_section *ms;
+	struct page *memmap;
+	int ret;
+
+	ret = sparse_index_init(section_nr, nid);
+	if (ret < 0)
+		return ret;
+
+	ms = __nr_to_section(section_nr);
+	if (valid_section(ms))
+		return -EEXIST;
+
+	usage = kzalloc_node(mem_section_usage_size(), GFP_KERNEL, nid);
+	if (!usage)
+		return -ENOMEM;
+
+	memmap = alloc_pages_exact_nid(nid, size, GFP_KERNEL | __GFP_ZERO);
+	if (!memmap) {
+		kfree(usage);
+		return -ENOMEM;
+	}
+
+	memmap_pages_add(size >> PAGE_SHIFT);
+	page_init_poison(memmap + (start_pfn - section_nr_to_pfn(section_nr)),
+			 sizeof(struct page) * nr_pages);
+
+	__section_mark_present(ms, section_nr);
+	sparse_init_one_section(ms, section_nr, memmap, usage, 0);
+	return 0;
+}
+
+void sparse_remove_section(unsigned long pfn, unsigned long nr_pages,
+		struct vmem_altmap *altmap, struct dev_pagemap *pgmap)
+{
+	unsigned long section_nr = pfn_to_section_nr(pfn);
+	struct mem_section *ms = __nr_to_section(section_nr);
+	struct page *memmap;
+
+	if (WARN_ON_ONCE(!valid_section(ms)))
+		return;
+
+	memmap = __section_mem_map_addr(ms) + section_nr_to_pfn(section_nr);
+	ms->section_mem_map &= ~SECTION_HAS_MEM_MAP;
+
+	if (ms->usage && !PageReserved(virt_to_page(ms->usage))) {
+		kfree_rcu(ms->usage, rcu);
+		WRITE_ONCE(ms->usage, NULL);
+	}
+
+	if (!early_section(ms)) {
+		unsigned long size = section_map_size();
+
+		free_pages_exact(memmap, size);
+		memmap_pages_add(-(long)(size >> PAGE_SHIFT));
+	}
+
+	ms->section_mem_map = 0;
+}
+#endif /* CONFIG_MEMORY_HOTPLUG && !CONFIG_SPARSEMEM_VMEMMAP */
+"""
+    open(sparse_c_path, "w").write(sparse_c_txt)
+
+patch_if_missing(
+    "fs/xfs/xfs_buf.c",
+    "_XBF_KMEM",
+    "\ttrace_xfs_buf_backing_vmalloc(bp, _RET_IP_);",
+    "\tif (IS_ENABLED(CONFIG_VMALLOC_FLAT))\n\t\txfs_buf_set_flags(bp, _XBF_KMEM);\n\ttrace_xfs_buf_backing_vmalloc(bp, _RET_IP_);",
+)
+patch_if_missing(
+    "fs/xfs/xfs_platform.h",
+    "CONFIG_WASM",
+    "#define __this_address\t({ __label__ __here; __here: barrier(); &&__here; })",
+    "#ifdef CONFIG_WASM\n#define __this_address\t((void *)_THIS_IP_)\n#else\n"
+    "#define __this_address\t({ __label__ __here; __here: barrier(); &&__here; })\n#endif",
+)
+
+patch_if_missing(
+    "drivers/block/Kconfig",
+    "config BLK_DEV_KWDAX",
+    "config BLK_DEV_RAM\n\ttristate \"RAM block device support\"",
+    "config BLK_DEV_KWDAX\n"
+    "\tbool \"unkernel DAX-backed block devices\"\n"
+    "\tdepends on WASM && FS_DAX\n"
+    "\thelp\n"
+    "\t  Block devices backed directly by DAX windows in Wasm memory64\n"
+    "\t  linear memory at >= 4 GiB, mapped lazily with ZONE_DEVICE / FS_DAX\n"
+    "\t  so filesystems such as XFS (-o dax=always) and user mmap() access\n"
+    "\t  the window without page-cache copies. The disks are named kwdax0,\n"
+    "\t  kwdax1, ...\n\n"
+    "config BLK_DEV_RAM\n\ttristate \"RAM block device support\"",
+)
+
+patch_if_missing(
+    "drivers/block/Makefile",
+    "CONFIG_BLK_DEV_KWDAX",
+    "obj-$(CONFIG_BLK_DEV_KWBLK)\t+= kwblk.o\n",
+    "obj-$(CONFIG_BLK_DEV_KWBLK)\t+= kwblk.o\nobj-$(CONFIG_BLK_DEV_KWDAX)\t+= kwdax.o\n",
+)
+
+write(
+    "drivers/block/kwdax.c",
+    r"""// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * kwdax: DAX-backed block devices inside Wasm memory64 linear memory.
+ *
+ * Each device occupies a slice of the kernel's Wasm linear memory at
+ * phys_base >= 4 GiB (above guest RAM, keeping WASI preview-1 pointers
+ * 32-bit). Struct pages for the window are populated lazily one SPARSEMEM
+ * section (128 MiB) at a time on first dax_direct_access() via
+ * memremap_pages(MEMORY_DEVICE_FS_DAX), so large windows do not pay upfront
+ * boot time or RAM cost for untouched sections.
+ */
+
+#include <linux/bio.h>
+#include <linux/bitmap.h>
+#include <linux/blkdev.h>
+#include <linux/completion.h>
+#include <linux/dax.h>
+#include <linux/init.h>
+#include <linux/interrupt.h>
+#include <linux/ioport.h>
+#include <linux/ktime.h>
+#include <linux/log2.h>
+#include <linux/memremap.h>
+#include <linux/mm.h>
+#include <linux/mutex.h>
+#include <linux/rwsem.h>
+#include <linux/sched/mm.h>
+#include <linux/slab.h>
+#include <linux/workqueue.h>
+#include <asm/irq.h>
+#include <asm/page.h>
+#include <asm/wasm.h>
+
+#define KWDAX_MAX_DEVS		16
+#define KWDAX_MINORS		16
+
+#define KWDAX_F_RO		(1U << 0)
+
+struct kwdax_info {
+	u64 phys_base;		/*  0: linear (= physical = kernel virtual) base */
+	u64 window_len;		/*  8: total window ceiling in bytes */
+	u64 disk_size;		/* 16: current logical disk size in bytes */
+	u32 page_size;		/* 24: host page / discard alignment in bytes */
+	u32 flags;		/* 28: KWDAX_F_* */
+} __packed;
+
+struct kwdax_done {
+	u64 tag;		/*  0 */
+	s32 status;		/*  8 */
+	u32 pad;		/* 12 */
+} __packed;
+
+int wasm_driver_dax_info(u32 idx, struct kwdax_info *info)
+	__unkernel_import(wasm_driver_dax_info);
+int wasm_driver_dax_commit(u32 idx, u64 tag)
+	__unkernel_import(wasm_driver_dax_commit);
+int wasm_driver_dax_unmap(u32 idx, u64 off, u64 len, u64 tag)
+	__unkernel_import(wasm_driver_dax_unmap);
+int wasm_driver_dax_reap(struct kwdax_done *done)
+	__unkernel_import(wasm_driver_dax_reap);
+u32 wasm_driver_dax_changed(void)
+	__unkernel_import(wasm_driver_dax_changed);
+
+struct kwdax_wait {
+	struct completion done;
+	int status;
+};
+
+struct kwdax_dev {
+	u32 index;
+	phys_addr_t phys;
+	u64 window_len;
+	u64 disk_size;
+	u32 page_size;
+	u32 flags;
+	void *kaddr;
+	struct dax_device *dax;
+	struct gendisk *disk;
+	struct dev_pagemap *parts;
+	unsigned long *made_parts;
+	unsigned int nr_parts;
+	struct mutex map_lock;
+	struct rw_semaphore copying;
+	struct work_struct resize_work;
+};
+
+static int kwdax_major;
+static struct kwdax_dev *kwdax_devs[KWDAX_MAX_DEVS];
+static unsigned int kwdax_ndevs;
+
+#if defined(CONFIG_SMP) && !defined(CONFIG_KW_UNIKERNEL)
+struct kwdax_info_call {
+	u32 idx;
+	struct kwdax_info *info;
+};
+
+static long kwdax_info_cpu0(void *arg)
+{
+	struct kwdax_info_call *c = arg;
+	return wasm_driver_dax_info(c->idx, c->info);
+}
+
+static int kwdax_host_info(u32 idx, struct kwdax_info *info)
+{
+	struct kwdax_info_call c = { .idx = idx, .info = info };
+	return (int)kw_host_call(kwdax_info_cpu0, &c);
+}
+
+struct kwdax_commit_call {
+	u32 idx;
+	u64 tag;
+};
+
+static long kwdax_commit_cpu0(void *arg)
+{
+	struct kwdax_commit_call *c = arg;
+	return wasm_driver_dax_commit(c->idx, c->tag);
+}
+
+static int kwdax_host_commit(u32 idx, u64 tag)
+{
+	struct kwdax_commit_call c = { .idx = idx, .tag = tag };
+	return (int)kw_host_call(kwdax_commit_cpu0, &c);
+}
+
+struct kwdax_unmap_call {
+	u32 idx;
+	u64 off;
+	u64 len;
+	u64 tag;
+};
+
+static long kwdax_unmap_cpu0(void *arg)
+{
+	struct kwdax_unmap_call *c = arg;
+	return wasm_driver_dax_unmap(c->idx, c->off, c->len, c->tag);
+}
+
+static int kwdax_host_unmap(u32 idx, u64 off, u64 len, u64 tag)
+{
+	struct kwdax_unmap_call c = { .idx = idx, .off = off, .len = len, .tag = tag };
+	return (int)kw_host_call(kwdax_unmap_cpu0, &c);
+}
+#else
+static int kwdax_host_info(u32 idx, struct kwdax_info *info)
+{
+	return wasm_driver_dax_info(idx, info);
+}
+
+static int kwdax_host_commit(u32 idx, u64 tag)
+{
+	return wasm_driver_dax_commit(idx, tag);
+}
+
+static int kwdax_host_unmap(u32 idx, u64 off, u64 len, u64 tag)
+{
+	return wasm_driver_dax_unmap(idx, off, len, tag);
+}
+#endif
+
+static int kwdax_commit_sync(struct kwdax_dev *kd)
+{
+	struct kwdax_wait w;
+	int ret;
+
+	init_completion(&w.done);
+	w.status = 0;
+	ret = kwdax_host_commit(kd->index, (u64)(unsigned long)&w);
+	if (ret <= 0)
+		return ret;
+	wait_for_completion(&w.done);
+	return w.status;
+}
+
+static int kwdax_unmap_sync(struct kwdax_dev *kd, u64 off, u64 len)
+{
+	struct kwdax_wait w;
+	int ret;
+
+	init_completion(&w.done);
+	w.status = 0;
+	ret = kwdax_host_unmap(kd->index, off, len, (u64)(unsigned long)&w);
+	if (ret <= 0)
+		return ret;
+	wait_for_completion(&w.done);
+	return w.status;
+}
+
+static unsigned int kwdax_part(const struct kwdax_dev *kd, u64 offset)
+{
+	return ((kd->phys + offset) >> PA_SECTION_SHIFT) -
+	       (kd->phys >> PA_SECTION_SHIFT);
+}
+
+static int kwdax_make_part(struct kwdax_dev *kd, unsigned int part)
+{
+	struct dev_pagemap *pgmap = &kd->parts[part];
+	unsigned int nofs;
+	void *kaddr;
+
+	nofs = memalloc_nofs_save();
+	kaddr = memremap_pages(pgmap, NUMA_NO_NODE);
+	memalloc_nofs_restore(nofs);
+	if (IS_ERR(kaddr))
+		return PTR_ERR(kaddr);
+	WARN_ON_ONCE(kaddr != kd->kaddr + (pgmap->range.start - kd->phys));
+	smp_mb__before_atomic();
+	set_bit(part, kd->made_parts);
+	return 0;
+}
+
+static int kwdax_make_parts(struct kwdax_dev *kd, u64 offset, u64 len)
+{
+	unsigned int part = kwdax_part(kd, offset);
+	unsigned int last = kwdax_part(kd, offset + len - 1);
+	int err = 0;
+
+	for (; part <= last && !err; part++) {
+		if (test_bit_acquire(part, kd->made_parts))
+			continue;
+		mutex_lock(&kd->map_lock);
+		if (!test_bit(part, kd->made_parts))
+			err = kwdax_make_part(kd, part);
+		mutex_unlock(&kd->map_lock);
+	}
+	return err;
+}
+
+static long kwdax_dax_direct_access(struct dax_device *dax_dev, pgoff_t pgoff,
+				    long nr_pages, enum dax_access_mode mode,
+				    void **kaddr, unsigned long *pfn)
+{
+	struct kwdax_dev *kd = dax_get_private(dax_dev);
+	phys_addr_t offset = PFN_PHYS(pgoff);
+	long pages = min_t(long, nr_pages, (kd->window_len >> PAGE_SHIFT) - pgoff);
+	int err;
+
+	might_sleep();
+	if (pages <= 0)
+		return pages;
+	err = kwdax_make_parts(kd, offset, PFN_PHYS(pages));
+	if (err)
+		return err;
+	if (kaddr)
+		*kaddr = kd->kaddr + offset;
+	if (pfn)
+		*pfn = PHYS_PFN(kd->phys + offset);
+	return pages;
+}
+
+static int kwdax_dax_zero_page_range(struct dax_device *dax_dev, pgoff_t pgoff,
+				     size_t nr_pages)
+{
+	void *kaddr;
+	long rc = dax_direct_access(dax_dev, pgoff, nr_pages, DAX_ACCESS,
+				    &kaddr, NULL);
+
+	if (rc < 0)
+		return dax_mem2blk_err(rc);
+	memset(kaddr, 0, nr_pages << PAGE_SHIFT);
+	dax_flush(dax_dev, kaddr, nr_pages << PAGE_SHIFT);
+	return 0;
+}
+
+static const struct dax_operations kwdax_dax_ops = {
+	.direct_access		= kwdax_dax_direct_access,
+	.zero_page_range	= kwdax_dax_zero_page_range,
+};
+
+static int kwdax_flush(struct kwdax_dev *kd)
+{
+	int err;
+
+	down_write(&kd->copying);
+	err = kwdax_commit_sync(kd);
+	up_write(&kd->copying);
+	return err;
+}
+
+static int kwdax_discard(struct kwdax_dev *kd, u64 offset, u64 len)
+{
+	u64 start = round_up(offset, kd->page_size);
+	u64 end = round_down(offset + len, kd->page_size);
+
+	if (start >= end)
+		return 0;
+	return kwdax_unmap_sync(kd, start, end - start);
+}
+
+static int kwdax_copy(struct kwdax_dev *kd, struct bio_vec *bvec, u64 offset,
+		      bool write)
+{
+	pgoff_t pgoff = offset >> PAGE_SHIFT;
+	long pages = DIV_ROUND_UP(offset_in_page(offset) + bvec->bv_len, PAGE_SIZE);
+	void *kaddr;
+	long got;
+	int id;
+
+	id = dax_read_lock();
+	got = dax_direct_access(kd->dax, pgoff, pages, DAX_ACCESS, &kaddr, NULL);
+	if (got >= pages) {
+		kaddr += offset_in_page(offset);
+		if (write)
+			memcpy_from_bvec(kaddr, bvec);
+		else
+			memcpy_to_bvec(bvec, kaddr);
+	}
+	dax_read_unlock(id);
+	if (got < 0)
+		return got;
+	return got < pages ? -EIO : 0;
+}
+
+static int kwdax_rw_locked(struct kwdax_dev *kd, struct bio *bio)
+{
+	bool write = op_is_write(bio_op(bio));
+	struct bvec_iter iter;
+	struct bio_vec bvec;
+	int err = 0;
+
+	bio_for_each_segment(bvec, bio, iter) {
+		err = kwdax_copy(kd, &bvec, (u64)iter.bi_sector << SECTOR_SHIFT,
+				 write);
+		if (err)
+			break;
+	}
+	return err;
+}
+
+static int kwdax_rw(struct kwdax_dev *kd, struct bio *bio)
+{
+	int err;
+
+	down_read(&kd->copying);
+	err = kwdax_rw_locked(kd, bio);
+	up_read(&kd->copying);
+	return err;
+}
+
+static int kwdax_write_zeroes(struct kwdax_dev *kd, u64 offset, u64 len)
+{
+	pgoff_t pgoff = offset >> PAGE_SHIFT;
+	long pages = DIV_ROUND_UP(offset_in_page(offset) + len, PAGE_SIZE);
+	void *kaddr;
+	long got;
+	int id;
+
+	if (!len)
+		return 0;
+	down_read(&kd->copying);
+	id = dax_read_lock();
+	got = dax_direct_access(kd->dax, pgoff, pages, DAX_ACCESS, &kaddr, NULL);
+	if (got >= pages)
+		memset(kaddr + offset_in_page(offset), 0, len);
+	dax_read_unlock(id);
+	up_read(&kd->copying);
+	if (got < 0)
+		return got;
+	return got < pages ? -EIO : 0;
+}
+
+static void kwdax_submit_bio(struct bio *bio)
+{
+	struct kwdax_dev *kd = bio->bi_bdev->bd_disk->private_data;
+	bool preflush = bio->bi_opf & REQ_PREFLUSH;
+	bool fua = bio->bi_opf & REQ_FUA;
+	int err = 0;
+
+	if (preflush || bio_op(bio) == REQ_OP_FLUSH)
+		err = kwdax_flush(kd);
+	if (!err) {
+		switch (bio_op(bio)) {
+		case REQ_OP_READ:
+		case REQ_OP_WRITE:
+			err = kwdax_rw(kd, bio);
+			break;
+		case REQ_OP_DISCARD:
+			err = kwdax_discard(kd,
+					    (u64)bio->bi_iter.bi_sector << SECTOR_SHIFT,
+					    bio->bi_iter.bi_size);
+			break;
+		case REQ_OP_WRITE_ZEROES:
+			err = kwdax_write_zeroes(kd,
+						 (u64)bio->bi_iter.bi_sector << SECTOR_SHIFT,
+						 bio->bi_iter.bi_size);
+			break;
+		case REQ_OP_FLUSH:
+			break;
+		default:
+			err = -EOPNOTSUPP;
+		}
+	}
+	if (!err && fua)
+		err = kwdax_flush(kd);
+	if (err)
+		bio->bi_status = errno_to_blk_status(err);
+	bio_endio(bio);
+}
+
+static const struct block_device_operations kwdax_fops = {
+	.owner		= THIS_MODULE,
+	.submit_bio	= kwdax_submit_bio,
+};
+
+static void kwdax_resize_work(struct work_struct *work)
+{
+	struct kwdax_dev *kd = container_of(work, struct kwdax_dev, resize_work);
+	struct kwdax_info info;
+
+	memset(&info, 0, sizeof(info));
+	if (kwdax_host_info(kd->index, &info) < 0)
+		return;
+	if (info.disk_size > kd->disk_size && info.disk_size <= kd->window_len &&
+	    IS_ALIGNED(info.disk_size, kd->page_size)) {
+		kd->disk_size = info.disk_size;
+		set_capacity_and_notify(kd->disk, kd->disk_size >> SECTOR_SHIFT);
+		pr_info("kwdax: %s resized to %llu bytes\n",
+			kd->disk->disk_name, kd->disk_size);
+	}
+}
+
+static irqreturn_t kwdax_irq(int irq, void *dev_id)
+{
+	struct kwdax_done done;
+	bool any = false;
+	u32 mask;
+
+	while (wasm_driver_dax_reap(&done)) {
+		struct kwdax_wait *w = (struct kwdax_wait *)(unsigned long)done.tag;
+
+		w->status = done.status;
+		complete(&w->done);
+		any = true;
+	}
+
+	mask = wasm_driver_dax_changed();
+	if (mask) {
+		unsigned int i;
+
+		for (i = 0; i < KWDAX_MAX_DEVS; i++) {
+			struct kwdax_dev *kd = READ_ONCE(kwdax_devs[i]);
+
+			if ((mask & BIT(i)) && kd)
+				schedule_work(&kd->resize_work);
+		}
+		any = true;
+	}
+	return any ? IRQ_HANDLED : IRQ_NONE;
+}
+
+static int __init kwdax_add(u32 index, const struct kwdax_info *info)
+{
+	struct queue_limits lim = {
+		.logical_block_size	= SECTOR_SIZE,
+		.physical_block_size	= PAGE_SIZE,
+		.max_hw_sectors		= UINT_MAX,
+		.max_hw_discard_sectors	= UINT_MAX >> SECTOR_SHIFT,
+		.max_write_zeroes_sectors = UINT_MAX >> SECTOR_SHIFT,
+		.discard_granularity	= info->page_size,
+		.features		= BLK_FEAT_WRITE_CACHE | BLK_FEAT_FUA |
+					  BLK_FEAT_DAX,
+	};
+	struct kwdax_dev *kd;
+	u64 end, region_len;
+	unsigned int part;
+	int err;
+
+	if (info->page_size < PAGE_SIZE || !is_power_of_2(info->page_size))
+		return -EINVAL;
+	if (info->window_len < SUBSECTION_SIZE ||
+	    !IS_ALIGNED(info->window_len, SUBSECTION_SIZE) ||
+	    !IS_ALIGNED(info->window_len, info->page_size))
+		return -EINVAL;
+	if (!info->disk_size || info->disk_size > info->window_len ||
+	    !IS_ALIGNED(info->disk_size, info->page_size))
+		return -EINVAL;
+	end = info->phys_base + info->window_len;
+	region_len = ALIGN(info->window_len, 1ULL << PA_SECTION_SHIFT);
+	if (end <= info->phys_base || info->phys_base + region_len <= info->phys_base ||
+	    info->phys_base < memory_end || end > wasm_linear_end ||
+	    !IS_ALIGNED(info->phys_base, 1ULL << PA_SECTION_SHIFT)) {
+		pr_err("kwdax: kwdax%u window [%#llx, %#llx) outside linear memory [%#lx, %#lx) or unaligned\n",
+		       index, info->phys_base, end, memory_end, wasm_linear_end);
+		return -EINVAL;
+	}
+
+	if (!request_mem_region(info->phys_base, region_len, "kwdax")) {
+		pr_err("kwdax: kwdax%u section region [%#llx, %#llx) in use\n",
+		       index, info->phys_base, info->phys_base + region_len);
+		return -EBUSY;
+	}
+
+	kd = kzalloc(sizeof(*kd), GFP_KERNEL);
+	if (!kd) {
+		err = -ENOMEM;
+		goto out_release;
+	}
+	kd->index = index;
+	kd->phys = info->phys_base;
+	kd->window_len = info->window_len;
+	kd->disk_size = info->disk_size;
+	kd->page_size = info->page_size;
+	kd->flags = info->flags;
+	kd->kaddr = __va(info->phys_base);
+	mutex_init(&kd->map_lock);
+	init_rwsem(&kd->copying);
+	INIT_WORK(&kd->resize_work, kwdax_resize_work);
+
+	kd->nr_parts = kwdax_part(kd, info->window_len - 1) + 1;
+	kd->parts = kcalloc(kd->nr_parts, sizeof(*kd->parts), GFP_KERNEL);
+	kd->made_parts = bitmap_zalloc(kd->nr_parts, GFP_KERNEL);
+	if (!kd->parts || !kd->made_parts) {
+		err = -ENOMEM;
+		goto out_free;
+	}
+	for (part = 0; part < kd->nr_parts; part++) {
+		u64 section = (kd->phys >> PA_SECTION_SHIFT) + part;
+		struct dev_pagemap *pgmap = &kd->parts[part];
+
+		pgmap->type = MEMORY_DEVICE_FS_DAX;
+		pgmap->range = (struct range) {
+			.start = max_t(u64, kd->phys, section << PA_SECTION_SHIFT),
+			.end = min_t(u64, end, (section + 1) << PA_SECTION_SHIFT) - 1,
+		};
+		pgmap->nr_range = 1;
+	}
+
+	kd->dax = alloc_dax(kd, &kwdax_dax_ops);
+	if (IS_ERR(kd->dax)) {
+		err = PTR_ERR(kd->dax);
+		goto out_free;
+	}
+
+	kd->disk = blk_alloc_disk(&lim, NUMA_NO_NODE);
+	if (IS_ERR(kd->disk)) {
+		err = PTR_ERR(kd->disk);
+		goto out_dax;
+	}
+	kd->disk->major = kwdax_major;
+	kd->disk->first_minor = index * KWDAX_MINORS;
+	kd->disk->minors = KWDAX_MINORS;
+	kd->disk->fops = &kwdax_fops;
+	kd->disk->private_data = kd;
+	snprintf(kd->disk->disk_name, DISK_NAME_LEN, "kwdax%u", index);
+	set_capacity(kd->disk, info->disk_size >> SECTOR_SHIFT);
+	if (info->flags & KWDAX_F_RO)
+		set_disk_ro(kd->disk, true);
+
+	err = dax_add_host(kd->dax, kd->disk);
+	if (err)
+		goto out_disk;
+
+	err = add_disk(kd->disk);
+	if (err)
+		goto out_host;
+
+	WRITE_ONCE(kwdax_devs[index], kd);
+	schedule_work(&kd->resize_work);
+
+	pr_info("kwdax: %s: %llu MiB (window %llu MiB @ %#llx)%s\n",
+		kd->disk->disk_name, info->disk_size >> 20,
+		info->window_len >> 20, info->phys_base,
+		info->flags & KWDAX_F_RO ? ", ro" : "");
+	return 0;
+
+out_host:
+	dax_remove_host(kd->disk);
+out_disk:
+	put_disk(kd->disk);
+out_dax:
+	kill_dax(kd->dax);
+	put_dax(kd->dax);
+out_free:
+	bitmap_free(kd->made_parts);
+	kfree(kd->parts);
+	kfree(kd);
+out_release:
+	release_mem_region(info->phys_base, region_len);
+	return err;
+}
+
+void kwdax_sync_all(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < KWDAX_MAX_DEVS; i++) {
+		struct kwdax_dev *kd = READ_ONCE(kwdax_devs[i]);
+
+		if (kd && !(kd->flags & KWDAX_F_RO))
+			kwdax_flush(kd);
+	}
+}
+
+static int __init kwdax_init(void)
+{
+	struct kwdax_info info;
+	u32 i;
+	int err;
+
+	kwdax_major = register_blkdev(0, "kwdax");
+	if (kwdax_major < 0)
+		return kwdax_major;
+
+	err = request_irq(WASM_IRQ_DAX, kwdax_irq, 0, "kwdax", NULL);
+	if (err) {
+		unregister_blkdev(kwdax_major, "kwdax");
+		return err;
+	}
+
+	for (i = 0; i < KWDAX_MAX_DEVS; i++) {
+		memset(&info, 0, sizeof(info));
+		if (wasm_driver_dax_info(i, &info) < 0)
+			break;
+		if (!info.disk_size)
+			continue;
+		if (!kwdax_add(i, &info))
+			kwdax_ndevs++;
+	}
+	return 0;
+}
+device_initcall(kwdax_init);
+""",
+)
+
+# 12. arch/wasm/configs/kw_unikernel_smp_defconfig (SMP + COW fork + XFS + FS-DAX kwdax)
+defconfig_text = r"""# rekernel: pure wasm64 SFI SMP + Process-Split COW fork() + XFS FS-DAX (zero ARM)
 # CONFIG_LOCALVERSION_AUTO is not set
 CONFIG_DEFAULT_HOSTNAME="rekernel"
 CONFIG_SMP=y
@@ -2602,6 +3682,12 @@ CONFIG_HOTPLUG_CPU=y
 CONFIG_KW_UNIKERNEL=y
 CONFIG_SYSVIPC=y
 CONFIG_POSIX_MQUEUE=y
+CONFIG_SPARSEMEM=y
+CONFIG_SPARSEMEM_MANUAL=y
+CONFIG_MEMORY_HOTPLUG=y
+CONFIG_MEMORY_HOTREMOVE=y
+CONFIG_ZONE_DEVICE=y
+CONFIG_FS_DAX=y
 CONFIG_PAGE_BLOCK_MAX_ORDER=10
 CONFIG_CONTIG_ALLOC=y
 CONFIG_NO_HZ_IDLE=y
@@ -2639,7 +3725,10 @@ CONFIG_KWVSOCK=y
 CONFIG_BLOCK=y
 CONFIG_BLK_DEV=y
 CONFIG_BLK_DEV_KWBLK=y
+CONFIG_BLK_DEV_KWDAX=y
 CONFIG_EXT4_FS=y
+CONFIG_XFS_FS=y
+CONFIG_XFS_POSIX_ACL=y
 CONFIG_KWSHM=y
 CONFIG_TTY=y
 # CONFIG_VT is not set
@@ -2658,6 +3747,93 @@ CONFIG_DEVTMPFS=y
 CONFIG_DEVTMPFS_MOUNT=y
 CONFIG_PRINTK=y
 CONFIG_FRAME_WARN=3072
-""")
+"""
+
+
+def merge_kconfig_lines(base_text: str, specs: list[str]) -> str:
+    lines = base_text.splitlines()
+    raw_entries: list[str] = []
+    for spec in specs:
+        if os.path.isfile(spec):
+            raw_entries.extend(open(spec).read().splitlines())
+        else:
+            raw_entries.append(spec)
+    for raw in raw_entries:
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("# CONFIG_") and line.endswith(" is not set"):
+            sym = line[2:].split()[0]
+            rendered = line
+        elif line.startswith("#"):
+            continue
+        elif "=" in line:
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            sym = k if k.startswith("CONFIG_") else f"CONFIG_{k}"
+            if v in ("n", "N"):
+                rendered = f"# {sym} is not set"
+            else:
+                rendered = f"{sym}={v}"
+        else:
+            raise SystemExit(f"patch-wasm64-smp: invalid --extra-config entry: {raw!r}")
+        replaced = False
+        for i, existing in enumerate(lines):
+            if existing.startswith(sym + "=") or existing == f"# {sym} is not set":
+                lines[i] = rendered
+                replaced = True
+                break
+        if not replaced:
+            lines.append(rendered)
+    return "\n".join(lines) + "\n"
+
+
+def expand_patch_paths(specs: list[str]) -> list[str]:
+    result: list[str] = []
+    for spec in specs:
+        if os.path.isdir(spec):
+            series = os.path.join(spec, "series")
+            if os.path.isfile(series):
+                for raw in open(series).read().splitlines():
+                    name = raw.split("#", 1)[0].strip()
+                    if name:
+                        result.append(os.path.join(spec, name))
+            else:
+                result.extend(sorted(glob.glob(os.path.join(spec, "*.patch"))))
+        elif os.path.isfile(spec):
+            result.append(spec)
+        else:
+            raise SystemExit(f"patch-wasm64-smp: --extra-patch not found: {spec}")
+    return result
+
+
+def apply_extra_patch(patch_file: str) -> None:
+    # Check if already applied (reverse dry-run succeeds).
+    rev = subprocess.run(
+        ["patch", "-p1", "--dry-run", "-R", "--batch", "--silent", "-i", patch_file],
+        cwd=L,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if rev.returncode == 0:
+        print(f"patch-wasm64-smp: extra patch already applied: {os.path.basename(patch_file)}")
+        return
+    res = subprocess.run(
+        ["patch", "-p1", "--forward", "--batch", "-i", patch_file],
+        cwd=L,
+    )
+    if res.returncode != 0:
+        raise SystemExit(f"patch-wasm64-smp: failed to apply extra patch {patch_file}")
+    print(f"patch-wasm64-smp: applied extra patch: {os.path.basename(patch_file)}")
+
+
+if ARGS.extra_config:
+    defconfig_text = merge_kconfig_lines(defconfig_text, ARGS.extra_config)
+
+write("arch/wasm/configs/kw_unikernel_smp_defconfig", defconfig_text)
+
+for pfile in expand_patch_paths(ARGS.extra_patch):
+    apply_extra_patch(pfile)
 
 print("patch-wasm64-smp: ALL_PATCHES_OK")

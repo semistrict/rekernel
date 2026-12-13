@@ -35,6 +35,7 @@ pub const ContainerState = struct {
     root_disk: []const u8,
     root_size_mib: u32,
     extra_disks: []const []const u8,
+    dax_disks: []const []const u8 = &.{},
     ports: []const []const u8 = &.{},
     socket_path: []const u8,
     cpus: u32 = 0,
@@ -48,6 +49,7 @@ pub const RunContainerOptions = struct {
     binary: []const u8,
     root_size_mib: u32 = 256,
     extra_disks: []const []const u8 = &.{},
+    dax_disks: []const []const u8 = &.{},
     ports: []const []const u8 = &.{},
     cpus: u32 = 0,
     detach: bool = false,
@@ -483,6 +485,9 @@ pub fn superviseContainer(
     for (state.extra_disks) |d| {
         try argv.appendSlice(a, &.{ "--disk", d });
     }
+    for (state.dax_disks) |d| {
+        try argv.appendSlice(a, &.{ "--dax", d });
+    }
     const vsock_fd_str = try std.fmt.allocPrint(a, "{d}", .{guest_vsock_fd});
     try argv.appendSlice(a, &.{ "--vsock-fd", vsock_fd_str });
     if (guest_ports_env.items.len > 0) {
@@ -602,7 +607,7 @@ pub fn runContainer(
     const root_disk = try std.fmt.allocPrint(a, "{s}/root.img", .{cdir});
     const sock_path = try std.fmt.allocPrint(a, "{s}/{s}.sock", .{ run_dir, opts.name });
 
-    // Resolve extra disk paths (preserving optional :ro suffix).
+    // Resolve extra disk and DAX paths (preserving optional :ro suffix).
     var resolved_disks: std.ArrayList([]const u8) = .empty;
     for (opts.extra_disks) |spec| {
         if (std.mem.endsWith(u8, spec, ":ro")) {
@@ -610,6 +615,15 @@ pub fn runContainer(
             try resolved_disks.append(a, try std.fmt.allocPrint(a, "{s}:ro", .{p}));
         } else {
             try resolved_disks.append(a, try std.fs.path.resolve(a, &.{spec}));
+        }
+    }
+    var resolved_dax: std.ArrayList([]const u8) = .empty;
+    for (opts.dax_disks) |spec| {
+        if (std.mem.endsWith(u8, spec, ":ro")) {
+            const p = try std.fs.path.resolve(a, &.{spec[0 .. spec.len - 3]});
+            try resolved_dax.append(a, try std.fmt.allocPrint(a, "{s}:ro", .{p}));
+        } else {
+            try resolved_dax.append(a, try std.fs.path.resolve(a, &.{spec}));
         }
     }
 
@@ -624,6 +638,7 @@ pub fn runContainer(
         .root_disk = root_disk,
         .root_size_mib = opts.root_size_mib,
         .extra_disks = resolved_disks.items,
+        .dax_disks = resolved_dax.items,
         .ports = opts.ports,
         .socket_path = sock_path,
         .cpus = opts.cpus,
@@ -717,6 +732,7 @@ pub fn startContainer(
         .binary = state.binary,
         .root_size_mib = state.root_size_mib,
         .extra_disks = state.extra_disks,
+        .dax_disks = state.dax_disks,
         .ports = state.ports,
         .cpus = state.cpus,
         .detach = true,

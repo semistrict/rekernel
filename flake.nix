@@ -71,8 +71,9 @@
               zig build -Doptimize=ReleaseSafe --prefix "$out"
             '';
             installPhase = ''
-              mkdir -p "$out/share/rekernel/runtime" "$out/share/rekernel/wabt/wasm2c" "$out/share/rekernel/wabt/third_party"
+              mkdir -p "$out/share/rekernel/runtime" "$out/share/rekernel/scripts" "$out/share/rekernel/wabt/wasm2c" "$out/share/rekernel/wabt/third_party"
               cp -r runtime/* "$out/share/rekernel/runtime/"
+              cp -r scripts/* "$out/share/rekernel/scripts/"
               cp -r "${wabt}/wasm2c/"* "$out/share/rekernel/wabt/wasm2c/"
               cp -r "${pkgs.simde}/include" "$out/share/rekernel/wabt/third_party/simde"
             '';
@@ -100,6 +101,11 @@
             inherit pkgs;
             rekernel = pkgSet.rekernel;
             wasm2c = pkgSet.wasm2c;
+          };
+
+          mkKernelKit = import ./nix/mkKernelKit.nix {
+            inherit pkgs;
+            rekernel = pkgSet.rekernel;
           };
         });
 

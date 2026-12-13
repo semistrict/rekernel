@@ -119,10 +119,11 @@ guest process** while keeping every Wasm SFI and CFI guarantee intact:
 ### Layer 3 — Unconditional Host OS Sandbox
 
 Before entering guest execution (and after opening only the explicitly configured
-`--disk` / `--blk-fd` / `--vsock-fd` descriptors and pre-binding declared `-p`
-listeners), the host process unconditionally and irreversibly drops OS
-privileges (there is no opt-out flag; failure to apply the sandbox aborts
-startup):
+`--disk` / `--blk-fd` / `--dax` / `--dax-fd` / `--vsock-fd` descriptors, mapping
+any `--dax` files into `[4 GiB, 16 GiB)` with `[ram_bytes, 4 GiB)` left
+`PROT_NONE`, and pre-binding declared `-p` listeners), the host process
+unconditionally and irreversibly drops OS privileges (there is no opt-out flag;
+failure to apply the sandbox aborts startup):
 
 - **macOS (Seatbelt):**
   - Default-deny policy (`(version 1)(deny default)`).

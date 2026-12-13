@@ -1,0 +1,152 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 rekernel contributors
+#
+# Declarative Nix builder for custom pure-Wasm64 SMP + XFS FS-DAX guest Linux 7.3
+# kernel kits (`vmlinux.o` + optional sysroot/uctors copied from `baseKitDir`).
+#
+# Downstream projects can apply arbitrary guest kernel `.patch` files and Kconfig
+# overrides without forking `rekernel`:
+#
+#   customKit = rekernel.lib.${system}.mkKernelKit {
+#     name = "my-custom-kernel-kit";
+#     linuxSrc = ./vendor/linux-wasm;        # Linux 7.3 tree with unkernel arch/wasm
+#     baseKitDir = ./vendor/unikernel-smp;   # optional: reuse sysroot/ and uctors.o
+#     extraPatches = [
+#       ./kernel-patches/0001-my-block-dev.patch
+#       ./kernel-patches/0002-my-dax-driver.patch
+#     ];
+#     extraConfig = {
+#       CONFIG_MY_CUSTOM_DRIVER = "y";
+#     };
+#     extraConfigFragments = [ ./kernel-patches/my.config ];
+#   };
+#
+#   myApp = rekernel.lib.${system}.mkUnikernel {
+#     name = "my-app";
+#     kitDir = customKit;
+#     apps = [ ... ];
+#   };
+{
+  pkgs,
+  rekernel,
+}:
+let
+  lib = pkgs.lib;
+  llvmPkgs = pkgs.llvmPackages_22 or pkgs.llvmPackages_21 or pkgs.llvmPackages;
+in
+{
+  name ? "rekernel-kernel-kit",
+  # Linux 7.3 source tree (with arch/wasm already applied, e.g. unkernel's patched Linux tree).
+  linuxSrc,
+  # Optional base kit directory providing `sysroot/`, `uctors.o`, etc. to link into `$out`.
+  baseKitDir ? null,
+  # List of `.patch` files or directories of patches (supports a `series` file per directory).
+  extraPatches ? [ ],
+  # Attrset of Kconfig overrides, e.g. { CONFIG_FOO = "y"; CONFIG_BAR = "n"; }.
+  extraConfig ? { },
+  # List of Kconfig fragment files to merge on top of `kw_unikernel_smp_defconfig`.
+  extraConfigFragments ? [ ],
+  # Optional custom LLVM toolchain prefix (directory containing clang, wasm-ld, llvm-ar, ...).
+  llvmBinDir ? null,
+  # Optional path to unkernel's `kernel/tools/fake-llvm` Kbuild wrapper directory.
+  fakeLlvmDir ? null,
+  # Optional shell snippet run in the patched Linux source tree right before `olddefconfig`.
+  postPatch ? "",
+}:
+let
+  realLlvmPrefix =
+    if llvmBinDir != null then
+      "${llvmBinDir}/"
+    else
+      "${pkgs.symlinkJoin {
+        name = "rekernel-kernel-llvm";
+        paths = [
+          llvmPkgs.clang-unwrapped
+          llvmPkgs.lld
+          llvmPkgs.llvm
+        ];
+      }}/bin/";
+
+  kbuildLlvmFlags =
+    if fakeLlvmDir != null then
+      [
+        "LLVM=${fakeLlvmDir}/"
+        "REAL_LLVM=${realLlvmPrefix}"
+        "CROSS_COMPILE=wasm64-unknown-unknown-"
+        "HOSTCC=${pkgs.stdenv.cc}/bin/cc"
+      ]
+    else
+      [
+        "LLVM=${realLlvmPrefix}"
+        "CROSS_COMPILE=wasm64-unknown-unknown-"
+        "HOSTCC=${pkgs.stdenv.cc}/bin/cc"
+      ];
+
+  extraConfigArgs =
+    (lib.mapAttrsToList (k: v: "${k}=${toString v}") extraConfig)
+    ++ (map toString extraConfigFragments);
+
+  patchFlags =
+    (lib.concatMap (p: [ "--extra-patch" "${p}" ]) extraPatches)
+    ++ (lib.concatMap (c: [ "--extra-config" c ]) extraConfigArgs);
+in
+pkgs.stdenv.mkDerivation {
+  pname = name;
+  version = "7.3-wasm64-smp";
+  src = linuxSrc;
+
+  nativeBuildInputs = [
+    pkgs.bc
+    pkgs.bison
+    pkgs.flex
+    pkgs.gnumake
+    pkgs.patch
+    pkgs.perl
+    pkgs.python3
+    llvmPkgs.clang-unwrapped
+    llvmPkgs.lld
+    llvmPkgs.llvm
+  ];
+
+  dontConfigure = true;
+  dontPatchELF = true;
+  dontStrip = true;
+
+  buildPhase = ''
+    runHook preBuild
+
+    # Make source tree writable so rekernel + extra patches apply cleanly.
+    chmod -R u+w .
+
+    python3 "${rekernel}/share/rekernel/scripts/patch-wasm64-smp.py" "$PWD" \
+      ${lib.escapeShellArgs patchFlags}
+
+    ${postPatch}
+
+    mkdir -p "$TMPDIR/kbuild"
+    cp arch/wasm/configs/kw_unikernel_smp_defconfig "$TMPDIR/kbuild/.config"
+
+    make O="$TMPDIR/kbuild" ARCH=wasm ${lib.escapeShellArgs kbuildLlvmFlags} olddefconfig
+    make O="$TMPDIR/kbuild" ARCH=wasm ${lib.escapeShellArgs kbuildLlvmFlags} -j"$NIX_BUILD_CORES" vmlinux
+
+    runHook postBuild
+  '';
+
+  installPhase = ''
+    runHook preInstall
+
+    mkdir -p "$out/kernel"
+    cp "$TMPDIR/kbuild/vmlinux.o" "$out/kernel/vmlinux.o"
+    cp "$TMPDIR/kbuild/.config" "$out/kernel/vmlinux.config"
+
+    ${lib.optionalString (baseKitDir != null) ''
+      for entry in sysroot uctors.o uapi-headers bin; do
+        if [ -e "${baseKitDir}/$entry" ]; then
+          ln -s "${baseKitDir}/$entry" "$out/$entry"
+        fi
+      done
+    ''}
+
+    runHook postInstall
+  '';
+}

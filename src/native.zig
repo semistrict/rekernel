@@ -474,6 +474,13 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\  (void)mem; (void)cow_offset; (void)cow_size; return -1;
         \\#endif
         \\}
+        \\int uk_meta_map_dax(void *mem, uint64_t phys_base, uint64_t map_len, uint64_t window_len, int fd, int ro) {
+        \\#ifdef WASM_SMP
+        \\  return wasm_rt_map_dax_shared((wasm_rt_shared_memory_t *)mem, phys_base, map_len, window_len, fd, ro);
+        \\#else
+        \\  (void)mem; (void)phys_base; (void)map_len; (void)window_len; (void)fd; (void)ro; return -1;
+        \\#endif
+        \\}
         \\void uk_meta_instantiate(void *inst, void *env, void *uk, void *wasi) {
         \\  wasm2c_uk_instantiate((w2c_uk *)inst, (struct w2c_env *)env, (struct w2c_unkernel *)uk, (struct w2c_wasi__snapshot__preview1 *)wasi);
         \\}

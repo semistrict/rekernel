@@ -63,12 +63,19 @@ const KWBLK_OP_WRITE: u32 = 1;
 const KWBLK_OP_FLUSH: u32 = 2;
 const KWBLK_OP_DISCARD: u32 = 3;
 const KWBLK_OP_WRITE_ZEROES: u32 = 4;
-const KWBLK_MAX_SEGS: u32 = 64;
+const KWBLK_MAX_SEGS: u32 = 256;
 
 const KW_W2C_MAX_DISKS: usize = 16;
+const KW_W2C_MAX_DAX: usize = 16;
 const KW_W2C_BLK_F_RO: u32 = 1 << 0;
 const KW_W2C_BLK_F_FLUSH: u32 = 1 << 1;
 const KWBLK_F_ANY_CPU: u32 = 1 << 4;
+const KWDAX_F_RO: u32 = 1 << 0;
+const KWDAX_BASE_MIN: u64 = 4 * 1024 * 1024 * 1024;
+const KWDAX_SECTION_SIZE: u64 = 128 * 1024 * 1024;
+const KWDAX_SUBSECTION_SIZE: u64 = 2 * 1024 * 1024;
+const KWDAX_VA_LIMIT: u64 = 16 * 1024 * 1024 * 1024;
+const MS_SYNC_FLAG: c_int = if (is_macos) 0x0010 else 4;
 const KW_W2C_IRQ_VSOCK: u32 = 6;
 
 const KW_W2C_ERR_INVALID: c_int = -1;
@@ -117,6 +124,8 @@ extern "c" fn shutdown(fd: c_int, how: c_int) c_int;
 extern "c" fn pread(fd: c_int, buf: [*]u8, count: usize, offset: i64) isize;
 extern "c" fn pwrite(fd: c_int, buf: [*]const u8, count: usize, offset: i64) isize;
 extern "c" fn fsync(fd: c_int) c_int;
+extern "c" fn msync(addr: *anyopaque, len: usize, flags: c_int) c_int;
+extern "c" fn fallocate(fd: c_int, mode: c_int, offset: i64, len: i64) c_int;
 
 // Platform-specific externs
 extern "c" fn arc4random_buf(buf: *anyopaque, nbytes: usize) void;
@@ -142,6 +151,7 @@ extern "c" fn uk_meta_max_mem_pages() u64;
 extern "c" fn uk_meta_atomic_wait32(mem: *anyopaque, addr: u64, expected: u32, timeout_ns: i64) u32;
 extern "c" fn uk_meta_atomic_notify(mem: *anyopaque, addr: u64, count: u32) u32;
 extern "c" fn uk_meta_configure_cow(mem: *anyopaque, cow_offset: u64, cow_size: u64) c_int;
+extern "c" fn uk_meta_map_dax(mem: *anyopaque, phys_base: u64, map_len: u64, window_len: u64, fd: c_int, ro: c_int) c_int;
 extern "c" fn uk_meta_instantiate(inst: *anyopaque, env: *anyopaque, uk: *anyopaque, wasi: *anyopaque) void;
 extern "c" fn uk_meta_free_inst(inst: *anyopaque) void;
 extern "c" fn uk_meta_start(inst: *anyopaque) void;
@@ -189,6 +199,11 @@ pub const KwW2cVsockOps = extern struct {
     on_send: ?*const fn (?*anyopaque, [*]const u8, ?[*]const u8, u32) callconv(.c) c_int = null,
 };
 
+pub const KwW2cDaxSpec = extern struct {
+    fd: c_int = -1,
+    ro: c_int = 0,
+};
+
 pub const KwW2cConfig = extern struct {
     mem_mib: usize = 0,
     cmdline: ?[*:0]const u8 = null,
@@ -200,6 +215,8 @@ pub const KwW2cConfig = extern struct {
     console_write: ?*const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void = null,
     console_ctx: ?*anyopaque = null,
     stdin_fd: c_int = -1,
+    dax_devs: ?[*]const KwW2cDaxSpec = null,
+    num_dax: usize = 0,
 };
 
 // ---- Native fibers for arch/wasm task switching ----
@@ -348,6 +365,16 @@ const W2cWasi = extern struct {
     vm: ?*KwW2cVm = null,
 };
 
+const DaxDev = struct {
+    fd: c_int = -1,
+    phys_base: u64 = 0,
+    window_len: u64 = 0,
+    disk_size: u64 = 0,
+    page_size: u32 = 4096,
+    flags: u32 = 0,
+    active: bool = false,
+};
+
 pub const KwW2cVm = struct {
     env: W2cEnv = .{},
     uk_env: W2cUnkernel = .{},
@@ -372,6 +399,9 @@ pub const KwW2cVm = struct {
 
     disks: [KW_W2C_MAX_DISKS]KwW2cBlkOps = @splat(.{}),
     num_disks: usize = 0,
+
+    dax_devs: [KW_W2C_MAX_DAX]DaxDev = @splat(.{}),
+    num_dax: usize = 0,
 
     vsock_enabled: bool = false,
     vsock_ops: KwW2cVsockOps = .{},
@@ -1491,6 +1521,62 @@ export fn w2c_unkernel_wasm_stack_drop(uk: *W2cUnkernel, task: u64) callconv(.c)
     }
 }
 
+// ---- kwdax: Zero-copy FS-DAX host imports (direct MAP_SHARED window at >= 4 GiB) ----
+
+export fn w2c_unkernel_wasm_driver_dax_info(uk: *W2cUnkernel, idx: u32, info_ptr: u64) callconv(.c) i32 {
+    const vm = uk.vm.?;
+    if (idx >= vm.num_dax or !vm.dax_devs[idx].active) return -KW_ENODEV;
+    const d = &vm.dax_devs[idx];
+    const dst = memPtr(vm, info_ptr, 32);
+    std.mem.writeInt(u64, dst[0..8], d.phys_base, .little);
+    std.mem.writeInt(u64, dst[8..16], d.window_len, .little);
+    std.mem.writeInt(u64, dst[16..24], d.disk_size, .little);
+    std.mem.writeInt(u32, dst[24..28], d.page_size, .little);
+    std.mem.writeInt(u32, dst[28..32], d.flags, .little);
+    return 0;
+}
+
+export fn w2c_unkernel_wasm_driver_dax_commit(uk: *W2cUnkernel, idx: u32, tag: u64) callconv(.c) i32 {
+    _ = tag;
+    const vm = uk.vm.?;
+    if (idx >= vm.num_dax or !vm.dax_devs[idx].active) return -KW_ENODEV;
+    const d = &vm.dax_devs[idx];
+    if ((d.flags & KWDAX_F_RO) != 0) return 0;
+    const base = vm.mem_data orelse return -KW_EIO;
+    if (d.disk_size > 0) {
+        if (msync(@ptrCast(base + @as(usize, @intCast(d.phys_base))), @intCast(d.disk_size), MS_SYNC_FLAG) != 0) {
+            return -KW_EIO;
+        }
+    }
+    if (d.fd >= 0 and fsync(d.fd) != 0) return -KW_EIO;
+    return 0;
+}
+
+export fn w2c_unkernel_wasm_driver_dax_unmap(uk: *W2cUnkernel, idx: u32, off: u64, len: u64, tag: u64) callconv(.c) i32 {
+    _ = tag;
+    const vm = uk.vm.?;
+    if (idx >= vm.num_dax or !vm.dax_devs[idx].active) return -KW_ENODEV;
+    const d = &vm.dax_devs[idx];
+    if ((d.flags & KWDAX_F_RO) != 0) return -KW_EROFS;
+    if (off > d.disk_size or len > d.disk_size - off) return -KW_EINVAL;
+    if (comptime is_linux) {
+        if (len > 0 and d.fd >= 0) {
+            const FALLOC_FL_KEEP_SIZE: c_int = 0x01;
+            const FALLOC_FL_PUNCH_HOLE: c_int = 0x02;
+            _ = fallocate(d.fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, @intCast(off), @intCast(len));
+        }
+    }
+    return 0;
+}
+
+export fn w2c_unkernel_wasm_driver_dax_reap(_: *W2cUnkernel, _: u64) callconv(.c) i32 {
+    return 0;
+}
+
+export fn w2c_unkernel_wasm_driver_dax_changed(_: *W2cUnkernel) callconv(.c) u32 {
+    return 0;
+}
+
 // ---- Optional host device stubs (disabled in pure AOT builds) ----
 
 export fn w2c_unkernel_kw_host_jit_caps(_: *W2cUnkernel) callconv(.c) u32 { return 0; }
@@ -1758,6 +1844,69 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
     vm.mem_data = uk_meta_mem_data(vm.env.mem.?);
     vm.mem_size = uk_meta_mem_size(vm.env.mem.?);
 
+    if (cfg_opt) |co| {
+        if (co.dax_devs != null and co.num_dax > 0) {
+            const n = @min(co.num_dax, KW_W2C_MAX_DAX);
+            const dax_ps: u64 = @intCast(vm.page_size);
+            var next_base: u64 = KWDAX_BASE_MIN;
+            for (0..n) |di| {
+                const spec = co.dax_devs.?[di];
+                if (spec.fd < 0) {
+                    writeStderr("rekernel-host: invalid dax fd\n");
+                    kw_w2c_destroy(vm);
+                    return null;
+                }
+                const raw_size = fdFileSize(spec.fd) orelse {
+                    perror("rekernel-host: lseek dax");
+                    kw_w2c_destroy(vm);
+                    return null;
+                };
+                const disk_size: u64 = raw_size & ~(dax_ps - 1);
+                if (disk_size == 0) {
+                    writeStderr("rekernel-host: dax image smaller than host page size\n");
+                    kw_w2c_destroy(vm);
+                    return null;
+                }
+                const window_len: u64 = (disk_size + KWDAX_SUBSECTION_SIZE - 1) & ~(KWDAX_SUBSECTION_SIZE - 1);
+                const section_span: u64 = (window_len + KWDAX_SECTION_SIZE - 1) & ~(KWDAX_SECTION_SIZE - 1);
+                if (next_base > KWDAX_VA_LIMIT or section_span > KWDAX_VA_LIMIT - next_base) {
+                    writeStderr("rekernel-host: dax windows exceed 16 GiB linear VA limit\n");
+                    kw_w2c_destroy(vm);
+                    return null;
+                }
+                if (uk_meta_map_dax(vm.env.mem.?, next_base, disk_size, window_len, spec.fd, spec.ro) != 0) {
+                    perror("rekernel-host: mmap dax window");
+                    kw_w2c_destroy(vm);
+                    return null;
+                }
+                vm.dax_devs[di] = .{
+                    .fd = spec.fd,
+                    .phys_base = next_base,
+                    .window_len = window_len,
+                    .disk_size = disk_size,
+                    .page_size = @intCast(dax_ps),
+                    .flags = if (spec.ro != 0) KWDAX_F_RO else 0,
+                    .active = true,
+                };
+                vm.num_dax = di + 1;
+                next_base += section_span;
+            }
+            vm.mem_data = uk_meta_mem_data(vm.env.mem.?);
+            vm.mem_size = uk_meta_mem_size(vm.env.mem.?);
+
+            // Cap Linux guest RAM to vm.mem_mib so [ram_bytes, 4 GiB) stays PROT_NONE
+            // while wasm_linear_end covers all mapped DAX windows at >= 4 GiB.
+            const cur_cmd = cmdlineSlice(vm);
+            if (std.mem.indexOf(u8, cur_cmd, "mem=") == null) {
+                var new_cmd: [16384]u8 = @splat(0);
+                const prefixed = std.fmt.bufPrint(&new_cmd, "mem={d}M {s}", .{ vm.mem_mib, cur_cmd }) catch cur_cmd;
+                const copy_n = @min(prefixed.len, vm.cmdline.len - 1);
+                @memcpy(vm.cmdline[0..copy_n], prefixed[0..copy_n]);
+                vm.cmdline[copy_n] = 0;
+            }
+        }
+    }
+
     vm.inst = calloc(1, uk_meta_sizeof_inst()) orelse {
         kw_w2c_destroy(vm);
         return null;
@@ -1876,16 +2025,16 @@ export fn kw_w2c_apply_sandbox() callconv(.c) c_int {
         const SockFilter = extern struct { code: u16, jt: u8, jf: u8, k: u32 };
         const SockFprog = extern struct { len: u16, filter: [*]const SockFilter };
         const syscalls = if (is_arm64) [_]u32{
-            63, 64, 67, 68, 62, 82, 83, 57, 80, 73, 25, // read/write/pread64/pwrite64/lseek/fsync/fdatasync/close/fstat/ppoll/fcntl
+            63, 64, 67, 68, 62, 82, 83, 47, 57, 80, 73, 25, // read/write/pread64/pwrite64/lseek/fsync/fdatasync/fallocate/close/fstat/ppoll/fcntl
             202, 242, 206, 207, 204, 205, 210, 208, 209, // accept/accept4/sendto/recvfrom/getsockname/getpeername/shutdown/setsockopt/getsockopt (pre-bound listeners only; socket/bind/connect denied)
-            222, 215, 226, 233, 214, // mmap/munmap/mprotect/madvise/brk
+            222, 215, 226, 227, 233, 214, // mmap/munmap/mprotect/msync/madvise/brk
             113, 101, 115, 278, 98, 134, 135, 139, 124, // clock_gettime/nanosleep/clock_nanosleep/getrandom/futex/rt_sigaction/rt_sigprocmask/rt_sigreturn/sched_yield
             220, 132, 260, 129, 131, 172, 178, 99, 293, // clone/sigaltstack/wait4/kill/tgkill/getpid/gettid/set_robust_list/rseq
             93, 94, // exit/exit_group
         } else [_]u32{
-            0, 1, 17, 18, 8, 74, 75, 3, 5, 7, 271, 72, // read/write/pread64/pwrite64/lseek/fsync/fdatasync/close/fstat/poll/ppoll/fcntl
+            0, 1, 17, 18, 8, 74, 75, 285, 3, 5, 7, 271, 72, // read/write/pread64/pwrite64/lseek/fsync/fdatasync/fallocate/close/fstat/poll/ppoll/fcntl
             43, 288, 44, 45, 51, 52, 48, 54, 55, // accept/accept4/sendto/recvfrom/getsockname/getpeername/shutdown/setsockopt/getsockopt (pre-bound listeners only; socket/bind/connect denied)
-            9, 11, 10, 28, 12, // mmap/munmap/mprotect/madvise/brk
+            9, 11, 10, 26, 28, 12, // mmap/munmap/mprotect/msync/madvise/brk
             228, 35, 230, 318, 202, 13, 14, 15, 24, // clock_gettime/nanosleep/clock_nanosleep/getrandom/futex/rt_sigaction/rt_sigprocmask/rt_sigreturn/sched_yield
             56, 131, 61, 62, 234, 39, 186, 273, 334, // clone/sigaltstack/wait4/kill/tgkill/getpid/gettid/set_robust_list/rseq
             60, 231, // exit/exit_group
@@ -3178,6 +3327,10 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     var blk_ops: [KW_W2C_MAX_DISKS]KwW2cBlkOps = @splat(.{});
     var num_disks: usize = 0;
 
+    var dax_specs: [KW_W2C_MAX_DAX]KwW2cDaxSpec = @splat(.{});
+    var dax_close: [KW_W2C_MAX_DAX]bool = @splat(false);
+    var num_dax: usize = 0;
+
     var initrd_buf: ?[*]u8 = null;
     var initrd_len: usize = 0;
     defer if (initrd_buf) |b| free(b);
@@ -3269,6 +3422,51 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
             const fd: c_int = @intCast(strtol(argv[i].?, &end, 10));
             const ro = end != null and std.mem.eql(u8, cSpan(end.?), ":ro");
             if (fd < 0 or !addFdDisk(&fd_disks, &blk_ops, &num_disks, fd, ro, false)) return 1;
+            continue;
+        }
+        if (!passthrough and std.mem.eql(u8, arg, "--dax") and i + 1 < uargc) {
+            i += 1;
+            if (num_dax >= KW_W2C_MAX_DAX) {
+                writeStderr("rekernel-host: too many --dax devices\n");
+                return 1;
+            }
+            const spec = cSpan(argv[i].?);
+            var ro = false;
+            var path = spec;
+            if (std.mem.endsWith(u8, spec, ":ro")) {
+                ro = true;
+                path = spec[0 .. spec.len - 3];
+            }
+            var pbuf: [4096]u8 = undefined;
+            if (path.len >= pbuf.len) {
+                writeStderr("rekernel-host: dax path too long\n");
+                return 1;
+            }
+            @memcpy(pbuf[0..path.len], path);
+            pbuf[path.len] = 0;
+            const fd = c.open(@ptrCast(&pbuf), if (ro) .{ .ACCMODE = .RDONLY } else .{ .ACCMODE = .RDWR });
+            if (fd < 0) {
+                perror("rekernel-host: open dax");
+                return 1;
+            }
+            dax_specs[num_dax] = .{ .fd = fd, .ro = if (ro) 1 else 0 };
+            dax_close[num_dax] = true;
+            num_dax += 1;
+            continue;
+        }
+        if (!passthrough and std.mem.eql(u8, arg, "--dax-fd") and i + 1 < uargc) {
+            i += 1;
+            if (num_dax >= KW_W2C_MAX_DAX) {
+                writeStderr("rekernel-host: too many --dax devices\n");
+                return 1;
+            }
+            var end: ?[*:0]u8 = null;
+            const fd: c_int = @intCast(strtol(argv[i].?, &end, 10));
+            const ro = end != null and std.mem.eql(u8, cSpan(end.?), ":ro");
+            if (fd < 0) return 1;
+            dax_specs[num_dax] = .{ .fd = fd, .ro = if (ro) 1 else 0 };
+            dax_close[num_dax] = false;
+            num_dax += 1;
             continue;
         }
         if (!passthrough and std.mem.eql(u8, arg, "--vsock-fd") and i + 1 < uargc) {
@@ -3381,6 +3579,8 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         .disks = if (num_disks > 0) &blk_ops else null,
         .num_disks = num_disks,
         .stdin_fd = 0,
+        .dax_devs = if (num_dax > 0) &dax_specs else null,
+        .num_dax = num_dax,
     };
 
     if (vsock_fd >= 0) {
@@ -3486,6 +3686,9 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     kw_w2c_destroy(vm);
     for (0..num_disks) |k| {
         if (fd_disks[k].close_on_exit) _ = c.close(fd_disks[k].fd);
+    }
+    for (0..num_dax) |k| {
+        if (dax_close[k]) _ = c.close(dax_specs[k].fd);
     }
     return exit_code;
 }

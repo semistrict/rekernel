@@ -24,7 +24,8 @@ const USAGE =
     \\Usage:
     \\  rekernel build [flake-ref] [nix-build-args...]
     \\  rekernel seal -o <out> [--spec manifest.json] [--kit DIR] [--app NAME=PATH]... [options]
-    \\  rekernel run [-d] --name <name> [--cpus N] [-p [HOST:]GUEST] [--root-size MiB] [--disk PATH[:ro]] <binary>
+    \\  rekernel patch-kernel <linux-src> [--extra-patch PATH]... [--extra-config K=V|FILE]...
+    \\  rekernel run [-d] --name <name> [--cpus N] [-p [HOST:]GUEST] [--root-size MiB] [--disk PATH[:ro]] [--dax PATH[:ro]] <binary>
     \\  rekernel exec [-e K=V] [-w DIR] <name> <cmd> [args...]
     \\  rekernel ps
     \\  rekernel stop <name>
@@ -198,6 +199,28 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (std.mem.eql(u8, sub, "patch-kernel")) {
+        if (rest.len == 0) {
+            try std.Io.File.stderr().writeStreamingAll(
+                io,
+                "usage: rekernel patch-kernel <linux-src> [--extra-patch PATH]... [--extra-config K=V|FILE]...\n",
+            );
+            c._exit(1);
+        }
+        const repo_root = try findRepoRoot(arena, io, env_map, self_exe);
+        const script = try std.fmt.allocPrint(arena, "{s}/scripts/patch-wasm64-smp.py", .{repo_root});
+        var py_argv: std.ArrayList([]const u8) = .empty;
+        try py_argv.appendSlice(arena, &.{ "python3", script });
+        try py_argv.appendSlice(arena, rest);
+        var child = try std.process.spawn(io, .{ .argv = py_argv.items });
+        const term = try child.wait(io);
+        switch (term) {
+            .exited => |code| if (code != 0) c._exit(code),
+            else => c._exit(1),
+        }
+        return;
+    }
+
     if (std.mem.eql(u8, sub, "run")) {
         var name: []const u8 = "";
         var binary: []const u8 = "";
@@ -207,6 +230,7 @@ pub fn main(init: std.process.Init) !void {
         var detach = false;
         var home_override: ?[]const u8 = null;
         var extra_disks: std.ArrayList([]const u8) = .empty;
+        var dax_disks: std.ArrayList([]const u8) = .empty;
         var run_ports: std.ArrayList([]const u8) = .empty;
 
         var i: usize = 0;
@@ -233,6 +257,9 @@ pub fn main(init: std.process.Init) !void {
             } else if (std.mem.eql(u8, a, "--disk") and i + 1 < rest.len) {
                 i += 1;
                 try extra_disks.append(arena, rest[i]);
+            } else if (std.mem.eql(u8, a, "--dax") and i + 1 < rest.len) {
+                i += 1;
+                try dax_disks.append(arena, rest[i]);
             } else if (std.mem.eql(u8, a, "--home") and i + 1 < rest.len) {
                 i += 1;
                 home_override = rest[i];
@@ -253,6 +280,7 @@ pub fn main(init: std.process.Init) !void {
             .binary = binary,
             .root_size_mib = root_size_mib,
             .extra_disks = extra_disks.items,
+            .dax_disks = dax_disks.items,
             .ports = run_ports.items,
             .cpus = cpus,
             .detach = detach,

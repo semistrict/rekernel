@@ -20,10 +20,18 @@ emulation, and zero Node.js dependency.
      that writes a JSON manifest and invokes `rekernel seal` to fuse apps +
      Linux 7.3 SMP COW-fork kernel + `wasm2c` AOT into a standalone native
      Mach-O/ELF binary (or static `.a` library).
-2. **Real-disk container lifecycle (`run` / `exec` / `ps` / `stop` / `start` / `rm`):**
+   - `lib.<system>.mkKernelKit`: declarative Nix guest kernel builder accepting
+     `linuxSrc`, optional `baseKitDir`, `extraPatches` (files or directories
+     with `series`), `extraConfig`, and `extraConfigFragments` so downstream
+     projects can apply custom guest kernel patches cleanly without forking
+     `rekernel`.
+2. **Real-disk & Host-File FS-DAX container lifecycle (`run` / `exec` / `ps` / `stop` / `start` / `rm`):**
    - Backed by persistent sparse `ext2`/`ext4` block device images (`kwblk`
      `/dev/wda`, formatted in pure Zig via `src/ext2.zig`) under
-     `~/.rekernel/containers/<name>/root.img` + extra `--disk` volumes.
+     `~/.rekernel/containers/<name>/root.img`, extra `--disk` volumes, and
+     zero-copy host-file FS-DAX images (`--dax PATH[:ro]` -> `/dev/kwdax0`,
+     mapped `MAP_SHARED` at `>= 4 GiB` for XFS `-o dax=always` with zero guest
+     page-cache duplication across processes).
    - Control socket (`~/.rekernel/run/<name>.sock`) bridged over `AF_VSOCK`
      (`--vsock-fd`) so multiple `rekernel exec` calls enter the live running
      container against its real disk.
@@ -36,10 +44,11 @@ emulation, and zero Node.js dependency.
 
 ## Layout
 
-- `flake.nix` — Nix flake (`packages.{rekernel,wasm2c}`, `overlays.wasm64`, `lib.{mkUnikernelPkgs,mkUnikernel}`, `devShells.default`)
+- `flake.nix` — Nix flake (`packages.{rekernel,wasm2c}`, `overlays.wasm64`, `lib.{mkUnikernelPkgs,mkUnikernel,mkKernelKit}`, `devShells.default`)
 - `nix/pkgs.nix` — SMP `wasm64-unknown-linux-musl` Nixpkgs `crossSystem` powered by `rekernel _toolchain`
 - `nix/overlay.nix` — self-contained Nixpkgs cross-overlay (multi-process `MAP_SHARED` `postgresql_17`, `lua5_4`, `sqlite`, `jq`, `curl`, `openssl`, `python3Minimal`)
 - `nix/mkUnikernel.nix` — declarative Nix unikernel builder invoking `rekernel seal --spec`
+- `nix/mkKernelKit.nix` — declarative Nix guest kernel builder with `extraPatches` / `extraConfig` / `extraConfigFragments`
 - `examples/hello/` & `examples/postgres/` — declarative Nix unikernel flake examples
 - `build.zig` / `build.zig.zon` — Zig 0.17.1 build & test definitions (`zig build`, `zig build test`)
 - `src/main.zig` — CLI entrypoint (`build`, `seal`, `run`, `exec`, `ps`, `stop`, `start`, `rm`, `mkdisk`, `_toolchain`)
