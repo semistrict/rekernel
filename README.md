@@ -48,8 +48,7 @@ The binary is installed at `zig-out/bin/rekernel`.
 ./zig-out/bin/rekernel stop app && ./zig-out/bin/rekernel rm app
 ```
 
-## Modes
+## Execution Model
 
-- **`--mode sandbox` (default):** Compiles Linux 7.3 via `wasm2c` AOT (Wasm SFI + CFI, zero JIT) + macOS Seatbelt / Linux `seccomp-bpf` (`--sandbox`), with optional `--snapshot` post-boot RAM baking + `wasm-opt` DCE.
-- **`--mode fast`:** Native Mach-O/ELF full-SMP (`src/native_smp.zig`, `rekernel kit`) + OS sandbox for peak multi-core throughput.
+- **Wasm SFI + OS Sandbox (default):** Compiles Linux 7.3 via `wasm2c` AOT (Wasm linear-memory SFI + typed CFI, zero JIT) + macOS Seatbelt / Linux `seccomp-bpf` (`--sandbox`), with optional `--snapshot` post-boot RAM baking + `wasm-opt` DCE.
 - **`--lib`:** Emits `lib<name>.a` + `unkernel_w2c.h` for direct embedding into Rust, C, Zig, or Swift apps.

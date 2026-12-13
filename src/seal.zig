@@ -12,7 +12,6 @@ const cache_mod = @import("cache.zig");
 const cpio = @import("cpio.zig");
 const dockerfile = @import("dockerfile.zig");
 const native = @import("native.zig");
-const native_smp = @import("native_smp.zig");
 const runner_mod = @import("runner.zig");
 const wasm = @import("wasm.zig");
 
@@ -58,10 +57,6 @@ pub const SealOptions = struct {
     base_initrd: ?[]const u8 = null,
     cache_dir: ?[]const u8 = null,
     no_cache: bool = false,
-    mode: []const u8 = "sandbox",
-    kit_dir: ?[]const u8 = null,
-    arch: ?[]const u8 = null,
-    apps: []const native_smp.NativeSmpApp = &.{},
     snapshot: bool = false,
     snapshot_disks: u32 = 4,
     warmup: ?[]const u8 = null,
@@ -559,65 +554,6 @@ pub fn sealRekernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Seal
     };
     const spec = try dockerfile.loadRekernelfile(a, io, file_path);
 
-    if (std.mem.eql(u8, opts.mode, "fast")) {
-        var overlay = cpio.RootfsOverlay.init(a);
-        if (opts.base_initrd) |bi| {
-            if (native.fileExists(io, bi)) {
-                const base_bytes = try std.Io.Dir.cwd().readFileAlloc(io, bi, a, .unlimited);
-                try overlay.loadBase(base_bytes);
-            }
-        }
-        for (spec.copies.items) |cp| {
-            for (cp.sources) |src_rel| {
-                const src_abs = try std.fs.path.resolve(a, &.{ context_dir, src_rel });
-                try overlay.copyHostPath(io, src_abs, cp.dest);
-            }
-        }
-        const rel = try std.fmt.allocPrint(a, "REKERNEL_FROM={s}\nREKERNEL_MODE=fast\n", .{spec.from});
-        try overlay.addFile("etc/rekernel-release", rel, 0o644);
-        const initrd_bytes = try overlay.toCpio(a);
-
-        var env_pairs: std.ArrayList(native_smp.EnvPair) = .empty;
-        for (spec.env.items) |kv| {
-            try env_pairs.append(a, .{ .key = kv.key, .value = kv.value });
-        }
-        const arch_opt: ?native_smp.NativeSmpArch = if (opts.arch) |ar| try native_smp.NativeSmpArch.parse(ar) else null;
-        const smp_opt = native_smp.NativeSmpOpt.parse(opts.opt) catch .O2;
-        const output_abs = try std.fs.path.resolve(a, &.{opts.output});
-
-        const built = try native_smp.sealNativeSmp(gpa, io, .{
-            .memory_mib = spec.memory_mib,
-            .env = env_pairs.items,
-            .entrypoint = spec.entrypoint,
-            .cmd = spec.cmd,
-            .initrd_bytes = initrd_bytes,
-            .output = output_abs,
-            .repo_root = opts.repo_root,
-            .kit_dir = opts.kit_dir,
-            .apps = opts.apps,
-            .opt = smp_opt,
-            .lto = opts.lto,
-            .cc = opts.cc,
-            .arch = arch_opt,
-        });
-        return .{
-            .output_path = built.output_path,
-            .binary_bytes = built.binary_bytes,
-            .initrd_bytes = initrd_bytes.len,
-            .rootfs_entries = overlay.count(),
-            .snapshot_used = false,
-            .cache_hits = 0,
-            .cache_misses = 0,
-            .runs_executed = 0,
-            .layer_elapsed_ms = 0,
-            .elapsed_ms = monotonicMs(io) - t0,
-        };
-    }
-
-    if (!std.mem.eql(u8, opts.mode, "sandbox")) {
-        return error.UnsupportedMode;
-    }
-
     const kernel_wasm = opts.kernel_wasm orelse return error.MissingKernelWasm;
     const base_initrd = opts.base_initrd orelse return error.MissingBaseInitrd;
     if (!native.fileExists(io, kernel_wasm)) return error.KernelNotFound;
@@ -653,7 +589,7 @@ pub fn sealRekernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Seal
         .cc_override = opts.cc,
     }, &builder_runner);
 
-    const release_txt = try std.fmt.allocPrint(a, "REKERNEL_FROM={s}\nREKERNEL_MODE={s}\n", .{ spec.from, opts.mode });
+    const release_txt = try std.fmt.allocPrint(a, "REKERNEL_FROM={s}\nREKERNEL_MODE=sandbox\n", .{spec.from});
     try built_layers.overlay.addFile("etc/rekernel-release", release_txt, 0o644);
     try built_layers.overlay.addFile("sbin/rekernel-container-main", try generateContainerMainScript(a, &spec), 0o755);
     try built_layers.overlay.addFile("sbin/rekernel-daemon", try generateDaemonScript(a), 0o755);

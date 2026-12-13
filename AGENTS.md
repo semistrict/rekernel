@@ -22,18 +22,16 @@ and zero Node.js dependency.
    - Control socket (`~/.rekernel/run/<name>.sock`) bridged over `AF_VSOCK`
      (`--vsock-fd` → `kwbox tty serve` on port `1022`) so multiple `rekernel
      exec` calls enter the live running container against its real disk.
-3. **Two execution profiles:**
-   - **`sandbox` (default):** `wasm2c` AOT (Wasm linear-memory SFI + typed CFI +
+3. **Wasm SFI + OS Sandbox (+ SMP):**
+   - Compiles Linux 7.3 via `wasm2c` AOT (Wasm linear-memory SFI + typed CFI +
      zero JIT) wrapped in macOS Seatbelt or Linux `seccomp-bpf` (`--sandbox`),
      with optional `--snapshot` post-boot RAM baking (LZ4 `RKSNAP01`, whole-module
      `wasm-opt` DCE, pre-registered `kwblk` disk slots + `AF_VSOCK`).
-   - **`fast`:** Native Mach-O/ELF full-SMP (`src/native_smp.zig`,
-     `runtime/native-smp-*`) + OS sandbox for multi-core throughput.
 
 ## Layout
 
 - `build.zig` / `build.zig.zon` — Zig 0.17.1 build & test definitions (`zig build`, `zig build test`)
-- `src/main.zig` — CLI entrypoint (`build`/`seal`, `run`, `exec`, `ps`, `stop`, `start`, `rm`, `mkdisk`, `inspect`, `kit`)
+- `src/main.zig` — CLI entrypoint (`build`/`seal`, `run`, `exec`, `ps`, `stop`, `start`, `rm`, `mkdisk`, `inspect`)
 - `src/dockerfile.zig` — `Rekernelfile` / `Dockerfile` parser
 - `src/cpio.zig` — reproducible SVR4 `newc` CPIO reader (gzip, concatenated, hardlinks), `RootfsOverlay`, `LayerDelta`
 - `src/ext2.zig` — pure-Zig sparse Linux `ext2`/`ext4`-mountable disk formatter
@@ -43,9 +41,10 @@ and zero Node.js dependency.
 - `src/runner.zig` — native cached `rekernel-builder` executor (`RUN` layers + post-boot snapshot capture)
 - `src/vsock.zig` — native `AF_VSOCK` (`kwvsock`) multiplexer + `kwtty` (port `1022`) client
 - `src/container.zig` — Docker-like real-disk container lifecycle & Unix control socket supervisor
-- `src/seal.zig` — orchestrates layers, real-disk container init (`switch_root`), `--snapshot` + DCE, and `--mode fast`
-- `src/native_smp.zig` — `--mode fast` native-SMP Mach-O/ELF sealer & kit builder
-- `runtime/` — C host runtimes (`rekernel-builder-host.c`, `rekernel-snapshot-host.c`, `native-smp-host.c`, `native-smp-init.c`, `native-smp-kernel/`)
+- `src/seal.zig` — orchestrates layers, real-disk container init (`switch_root`), and `--snapshot` + DCE
+- `SECURITY.md` — Wasm SFI + process-split SMP COW + Seatbelt/seccomp security model
+- `runtime/` — host runtimes (`rekernel-builder-host.c`, `rekernel-snapshot-host.c`)
+- `wabt/` — git submodule (`semistrict/wabt`, `wasm2c` compiler & C Wasm runtime)
 - `unkernel/` — git submodule (`semistrict/unkernel`)
 
 ## Conventions

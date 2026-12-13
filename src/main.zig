@@ -12,7 +12,6 @@ pub const ext2 = @import("ext2.zig");
 pub const cache = @import("cache.zig");
 pub const wasm = @import("wasm.zig");
 pub const native = @import("native.zig");
-pub const native_smp = @import("native_smp.zig");
 pub const runner = @import("runner.zig");
 pub const vsock = @import("vsock.zig");
 pub const container = @import("container.zig");
@@ -29,17 +28,12 @@ const USAGE =
     \\  rekernel rm [-f] <name>
     \\  rekernel mkdisk <out.img> [--size MiB] [--label NAME]
     \\  rekernel inspect [context-dir|Rekernelfile]
-    \\  rekernel kit [--arch arm64|x86_64] [--out DIR] [--linux-src DIR]
     \\
     \\Build options:
     \\  -f, --file PATH         Path to Rekernelfile/Dockerfile
     \\  -o, --output PATH       Output executable (or .a archive with --lib)
     \\  --kernel PATH           Wasm64 Linux kernel (vmlinux) [REKERNEL_KERNEL]
     \\  --initrd PATH           Base initrd cpio archive [REKERNEL_INITRD]
-    \\  --mode sandbox|fast     Execution profile (default: sandbox)
-    \\  --kit DIR               Native-SMP / fusion link kit directory [REKERNEL_KIT]
-    \\  --arch arm64|x86_64     Target architecture for --mode fast
-    \\  --app NAME=PATH         App binary for --mode fast (repeatable)
     \\  --cache-dir PATH        Layer cache dir (default: <context>/.rekernel/cache)
     \\  --no-cache              Bypass layer cache and re-execute COPY/RUN layers
     \\  --snapshot              Capture post-boot snapshot, bake into binary + kernel DCE
@@ -342,28 +336,6 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    if (std.mem.eql(u8, sub, "kit")) {
-        var kit_arch: native_smp.NativeSmpArch = .arm64;
-        var out_dir: ?[]const u8 = null;
-        var linux_src: ?[]const u8 = null;
-        var i: usize = 0;
-        while (i < rest.len) : (i += 1) {
-            if (std.mem.eql(u8, rest[i], "--arch") and i + 1 < rest.len) {
-                i += 1;
-                kit_arch = try native_smp.NativeSmpArch.parse(rest[i]);
-            } else if ((std.mem.eql(u8, rest[i], "--out") or std.mem.eql(u8, rest[i], "-o")) and i + 1 < rest.len) {
-                i += 1;
-                out_dir = rest[i];
-            } else if (std.mem.eql(u8, rest[i], "--linux-src") and i + 1 < rest.len) {
-                i += 1;
-                linux_src = rest[i];
-            }
-        }
-        const repo_root = try findRepoRoot(arena, io, self_exe);
-        try native_smp.buildNativeSmpKit(gpa, io, repo_root, kit_arch, out_dir, linux_src);
-        return;
-    }
-
     if (!std.mem.eql(u8, sub, "build") and !std.mem.eql(u8, sub, "seal")) {
         const msg = try std.fmt.allocPrint(arena, "rekernel: unknown command '{s}'\n", .{sub});
         try std.Io.File.stderr().writeStreamingAll(io, msg);
@@ -378,10 +350,6 @@ pub fn main(init: std.process.Init) !void {
     var base_initrd: ?[]const u8 = env_map.get("REKERNEL_INITRD");
     var cache_dir: ?[]const u8 = env_map.get("REKERNEL_CACHE_DIR");
     var no_cache = false;
-    var mode: []const u8 = "sandbox";
-    var kit_dir: ?[]const u8 = env_map.get("REKERNEL_KIT");
-    var arch: ?[]const u8 = null;
-    var apps: std.ArrayList(native_smp.NativeSmpApp) = .empty;
     var snapshot = false;
     var snapshot_disks: u32 = 4;
     var warmup: ?[]const u8 = null;
@@ -415,23 +383,6 @@ pub fn main(init: std.process.Init) !void {
             cache_dir = rest[i];
         } else if (std.mem.eql(u8, a, "--no-cache")) {
             no_cache = true;
-        } else if (std.mem.eql(u8, a, "--mode") and i + 1 < rest.len) {
-            i += 1;
-            mode = rest[i];
-        } else if (std.mem.eql(u8, a, "--kit") and i + 1 < rest.len) {
-            i += 1;
-            kit_dir = rest[i];
-        } else if (std.mem.eql(u8, a, "--arch") and i + 1 < rest.len) {
-            i += 1;
-            arch = rest[i];
-        } else if (std.mem.eql(u8, a, "--app") and i + 1 < rest.len) {
-            i += 1;
-            const spec_s = rest[i];
-            const eq = std.mem.indexOfScalar(u8, spec_s, '=') orelse {
-                try std.Io.File.stderr().writeStreamingAll(io, "rekernel: --app expects NAME=PATH\n");
-                c._exit(1);
-            };
-            try apps.append(arena, .{ .name = spec_s[0..eq], .source = spec_s[eq + 1 ..] });
         } else if (std.mem.eql(u8, a, "--snapshot")) {
             snapshot = true;
         } else if (std.mem.eql(u8, a, "--snapshot-disks") and i + 1 < rest.len) {
@@ -489,10 +440,6 @@ pub fn main(init: std.process.Init) !void {
         .base_initrd = base_initrd,
         .cache_dir = cache_dir,
         .no_cache = no_cache,
-        .mode = mode,
-        .kit_dir = kit_dir,
-        .arch = arch,
-        .apps = apps.items,
         .snapshot = snapshot,
         .snapshot_disks = snapshot_disks,
         .warmup = warmup,
