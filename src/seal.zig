@@ -169,6 +169,28 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
     const ports_str = try formatPortsSpec(a, spec.ports.items);
     const binary_name = spec.name orelse std.fs.path.basename(output_abs);
 
+    var effective_cmdline: []const u8 = spec.cmdline;
+    var embedded_initrd: ?[]const u8 = null;
+
+    if (spec.apps.items.len == 0) {
+        if (spec.kernel_wasm) |kw| {
+            if (native.fileExists(io, kw)) {
+                const kw_bytes = try std.Io.Dir.cwd().readFileAlloc(io, kw, a, .unlimited);
+                if (spec.base_initrd == null) {
+                    if (wasm_mod.readCustomSection(kw_bytes, "unkernel.initrd")) |sec| {
+                        if (sec.len > 0) embedded_initrd = sec;
+                    }
+                }
+                if (std.mem.eql(u8, spec.cmdline, "console=hvc0 quiet")) {
+                    if (wasm_mod.readCustomSection(kw_bytes, "unkernel.cmdline")) |sec| {
+                        const trimmed = std.mem.trim(u8, sec, " \t\r\n\x00");
+                        if (trimmed.len > 0) effective_cmdline = trimmed;
+                    }
+                }
+            }
+        }
+    }
+
     // Pack optional base initrd + declarative assets + guest_path stubs into CPIO.
     var asset_overlay = cpio.RootfsOverlay.init(a);
     if (spec.base_initrd) |bi| {
@@ -184,10 +206,21 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
             try asset_overlay.addFile(app.guest_path, "#!rekernel-wasm64\n", 0o100755);
         }
     }
-    const initrd_bytes: []const u8 = if (asset_overlay.count() > 0)
-        try asset_overlay.toCpio(a)
-    else
-        &.{};
+    const initrd_bytes: []const u8 = blk: {
+        if (asset_overlay.count() > 0) {
+            if (embedded_initrd) |ei| {
+                // Append overlay CPIO right after bundled initrd (Linux unpacks concatenated CPIOs!).
+                const ov = try asset_overlay.toCpio(a);
+                var merged = try a.alloc(u8, ei.len + ov.len);
+                @memcpy(merged[0..ei.len], ei);
+                @memcpy(merged[ei.len..], ov);
+                break :blk merged;
+            }
+            break :blk try asset_overlay.toCpio(a);
+        }
+        if (embedded_initrd) |ei| break :blk ei;
+        break :blk &.{};
+    };
 
     var is_smp = false;
     var wasm_to_seal: []const u8 = "";
@@ -262,7 +295,7 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
 
         // 1. Build a fast -O1 capture binary to execute Linux boot + initrd + kwdax init.
         const cap_bin = try std.fmt.allocPrint(a, "{s}/capture-bin", .{snap_tmp});
-        const cap_cmdline = try std.fmt.allocPrint(a, "mem={d}M {s} kw.snap=1", .{ spec.memory_mib, spec.cmdline });
+        const cap_cmdline = try std.fmt.allocPrint(a, "mem={d}M {s} kw.snap=1", .{ spec.memory_mib, effective_cmdline });
         const cap_built = try native.buildNative(gpa, io, .{
             .wasm_path = wasm_to_seal,
             .output_path = cap_bin,
@@ -392,7 +425,7 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
         .repo_root = opts.repo_root,
         .host_src = host_src,
         .initrd_bytes = if (initrd_bytes.len > 0) initrd_bytes else null,
-        .cmdline = spec.cmdline,
+        .cmdline = effective_cmdline,
         .ports = ports_str,
         .memory_mib = spec.memory_mib,
         .binary_name = binary_name,

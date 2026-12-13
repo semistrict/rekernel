@@ -18,9 +18,11 @@ const wasm = @import("wasm.zig");
 const wasm_obj = @import("wasm_obj.zig");
 const vsock = @import("vsock.zig");
 const xfs = @import("xfs.zig");
-const host_wire = @import("host_wire");
 const a64_aot = @import("a64_aot");
 const a64_step = @import("a64_step");
+const display_wire = @import("display_wire");
+const kwnet_broker = @import("kwnet_broker");
+const host_wire = kwnet_broker.wire;
 
 fn seedSlice(comptime data: []const u8) []const u8 {
     return comptime blk: {
@@ -748,4 +750,81 @@ test "fuzz a64 elf lifter" {
             seedSlice(""),
         },
     });
+}
+
+test "display_wire parses modes, validates fb_attach bounds, maps macOS keycodes, and encodes PNG" {
+    const def = display_wire.parseDisplaySpec("") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 1024), def.width);
+    try std.testing.expectEqual(@as(u32, 768), def.height);
+    const custom = display_wire.parseDisplaySpec("1280x800@144") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 1280), custom.width);
+    try std.testing.expectEqual(@as(u32, 800), custom.height);
+    try std.testing.expectEqual(@as(u32, 144), custom.dpi);
+    try std.testing.expect(display_wire.parseDisplaySpec("10x10") == null);
+    try std.testing.expect(display_wire.parseDisplaySpec("bogus") == null);
+
+    // Valid XRGB8888 640x480 framebuffer inside 256 MiB RAM
+    const mem_sz: u64 = 256 * 1024 * 1024;
+    const total = display_wire.validateFbAttach(0x100000, 640, 480, 640 * 4, display_wire.FOURCC_XRGB8888, mem_sz) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u64, 640 * 480 * 4), total);
+    // Reject bad fourcc, unaligned pixels, overflow past SHM cap or RAM
+    try std.testing.expect(display_wire.validateFbAttach(0x100000, 640, 480, 640 * 4, 0x12345678, mem_sz) == null);
+    try std.testing.expect(display_wire.validateFbAttach(0x100001, 640, 480, 640 * 4, display_wire.FOURCC_XRGB8888, mem_sz) == null);
+    try std.testing.expect(display_wire.validateFbAttach(0x100000, 2048, 2048, 2048 * 4, display_wire.FOURCC_XRGB8888, mem_sz) == null);
+    try std.testing.expect(display_wire.validateFbAttach(mem_sz - 16, 640, 480, 640 * 4, display_wire.FOURCC_XRGB8888, mem_sz) == null);
+
+    // Keycode spot checks (macOS Carbon -> Linux evdev)
+    try std.testing.expectEqual(@as(u16, 30), display_wire.macKeyCodeToLinux(0x00)); // A
+    try std.testing.expectEqual(@as(u16, 28), display_wire.macKeyCodeToLinux(0x24)); // Return
+    try std.testing.expectEqual(@as(u16, 1), display_wire.macKeyCodeToLinux(0x35)); // Escape
+    try std.testing.expectEqual(@as(u16, 103), display_wire.macKeyCodeToLinux(0x7E)); // UpArrow
+
+    // Pure-Zig PNG writer produces a valid PNG header + IHDR + IDAT + IEND
+    var pipe_fds: [2]std.c.fd_t = .{ -1, -1 };
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&pipe_fds));
+    defer {
+        _ = std.c.close(pipe_fds[0]);
+        _ = std.c.close(pipe_fds[1]);
+    }
+    var fb: [4 * 4 * 4]u8 = @splat(0x7f);
+    try std.testing.expect(display_wire.writeFramebufferPngFd(pipe_fds[1], &fb, 4, 4, 16));
+    var png_buf: [256]u8 = undefined;
+    const nr = std.c.read(pipe_fds[0], &png_buf, png_buf.len);
+    try std.testing.expect(nr > 64);
+    try std.testing.expectEqualSlices(u8, &.{ 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a }, png_buf[0..8]);
+}
+
+test "kwnet_broker checksum and DNS QNAME parser handle valid and malformed inputs" {
+    // RFC 1071 IPv4 header checksum example
+    const hdr = [_]u8{ 0x45, 0x00, 0x00, 0x73, 0x00, 0x00, 0x40, 0x00, 0x40, 0x11, 0x00, 0x00, 0xc0, 0xa8, 0x00, 0x01, 0xc0, 0xa8, 0x00, 0xc7 };
+    try std.testing.expectEqual(@as(u16, 0xb861), kwnet_broker.ipv4Checksum(&hdr));
+
+    // DNS QNAME "deb.debian.org"
+    const dns_pkt = "\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03deb\x06debian\x03org\x00\x00\x01\x00\x01";
+    var out: [256]u8 = @splat(0);
+    const parsed = kwnet_broker.parseDnsQname(dns_pkt, 12, &out) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("deb.debian.org", out[0..parsed.len]);
+
+    // Compression pointer loop must terminate and return null
+    const bad_loop = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xc0\x0c";
+    try std.testing.expect(kwnet_broker.parseDnsQname(bad_loop, 12, &out) == null);
+
+    // PolicyCtx: --allow-host domain:port must preserve port restriction on recordDns and fail closed
+    const specs_port = [_][*:0]const u8{"example.com:443"};
+    var pol = kwnet_broker.PolicyCtx.initWithResolve(&specs_port, false);
+    try std.testing.expect(pol.isDomainAllowed("example.com"));
+    try std.testing.expect(pol.isDomainAllowed("EXAMPLE.COM."));
+    try std.testing.expect(!pol.isDomainAllowed("evil.com"));
+    pol.recordDns(.{ 93, 184, 216, 34 }, "example.com.", 0);
+    try std.testing.expect(pol.isIpPortAllowed(.{ 93, 184, 216, 34 }, 443, 0));
+    try std.testing.expect(!pol.isIpPortAllowed(.{ 93, 184, 216, 34 }, 80, 0));
+    // Virtual subnet 10.0.2.0/24 and host loopback 127.0.0.0/8 always denied
+    try std.testing.expect(!pol.isIpPortAllowed(.{ 127, 0, 0, 1 }, 443, 0));
+    try std.testing.expect(!pol.isIpPortAllowed(.{ 10, 0, 2, 2 }, 443, 0));
+
+    // Invalid --allow-host spec must fail closed
+    const specs_bad = [_][*:0]const u8{":bad"};
+    const pol_bad = kwnet_broker.PolicyCtx.initWithResolve(&specs_bad, false);
+    try std.testing.expect(!pol_bad.isDomainAllowed("example.com"));
+    try std.testing.expect(!pol_bad.isIpPortAllowed(.{ 1, 1, 1, 1 }, 443, 0));
 }

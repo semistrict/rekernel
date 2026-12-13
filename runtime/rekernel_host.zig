@@ -17,6 +17,8 @@ const c = std.c;
 const cfg = @import("uk_cfg");
 const wire = @import("host_wire.zig");
 const exec_broker = @import("exec_broker.zig");
+const disp = @import("display_wire.zig");
+const kwnet = @import("kwnet_broker.zig");
 
 const is_macos = builtin.os.tag == .macos;
 const is_linux = builtin.os.tag == .linux;
@@ -82,6 +84,8 @@ const KWDAX_SECTION_SIZE: u64 = 128 * 1024 * 1024;
 const KWDAX_SUBSECTION_SIZE: u64 = 2 * 1024 * 1024;
 const KWDAX_VA_LIMIT: u64 = 16 * 1024 * 1024 * 1024;
 const MS_SYNC_FLAG: c_int = if (is_macos) 0x0010 else 4;
+const KW_W2C_IRQ_NET: u32 = 2;
+const KW_W2C_IRQ_INPUT: u32 = 5;
 const KW_W2C_IRQ_VSOCK: u32 = 6;
 
 const KW_W2C_ERR_INVALID: c_int = -1;
@@ -2704,10 +2708,376 @@ export fn w2c_unkernel_wasm_driver_wasm_ready(_: *W2cUnkernel) callconv(.c) u32 
 export fn w2c_unkernel_wasm_driver_wasm_reply(_: *W2cUnkernel, _: u32, _: u64, _: u32) callconv(.c) void {}
 export fn w2c_unkernel_wasm_driver_wasm_start(_: *W2cUnkernel, _: u32, _: u32, _: u64, _: u32, _: u64) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
 
-export fn w2c_unkernel_wasm_driver_net_init(_: *W2cUnkernel, _: u64) callconv(.c) u64 { return @bitCast(@as(i64, -KW_ENODEV)); }
-export fn w2c_unkernel_wasm_driver_net_send(_: *W2cUnkernel, _: u64, _: u64) callconv(.c) u64 { return 0; }
-export fn w2c_unkernel_wasm_driver_net_rx_len(_: *W2cUnkernel) callconv(.c) u64 { return 0; }
-export fn w2c_unkernel_wasm_driver_net_recv(_: *W2cUnkernel, _: u64, _: u64) callconv(.c) u64 { return 0; }
+// ---- kwfb (framebuffer), kwinput (evdev), and kwnet (Ethernet) host drivers ----
+
+const macos_display_extern = struct {
+    extern "c" fn rekernel_display_run_macos(shm_base: *anyopaque, ev_fd: c_int, child_pid: c.pid_t, title: [*:0]const u8) c_int;
+};
+
+export fn rk_mac_keycode_to_linux(vk: u16) callconv(.c) u16 {
+    return disp.macKeyCodeToLinux(vk);
+}
+
+const INPUT_RING_CAP: usize = 512;
+const NET_RX_MAX_PACKETS: usize = 1024;
+const NET_RX_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+const NetRxPkt = struct {
+    next: ?*NetRxPkt = null,
+    len: u32 = 0,
+};
+
+fn netRxPktData(pkt: *NetRxPkt) [*]u8 {
+    return @as([*]u8, @ptrCast(pkt)) + @sizeOf(NetRxPkt);
+}
+
+var g_display_enabled: bool = false;
+var g_display_req: disp.DisplayModeReq = .{};
+var g_display_shm: ?[*]u8 = null;
+var g_display_ev_fd: c_int = -1;
+var g_screenshot_fd: c_int = -1;
+var g_display_mu: c.pthread_mutex_t = std.mem.zeroes(c.pthread_mutex_t);
+var g_display_mu_init: bool = false;
+var g_display_vm: ?*KwW2cVm = null;
+var g_display_stop: i32 = 0;
+var g_display_pump_thread: c.pthread_t = undefined;
+var g_display_pump_started: bool = false;
+var g_display_ev_thread: c.pthread_t = undefined;
+var g_display_ev_started: bool = false;
+
+var g_fb_attached: bool = false;
+var g_fb_addr: u64 = 0;
+var g_fb_w: u32 = 0;
+var g_fb_h: u32 = 0;
+var g_fb_stride: u32 = 0;
+var g_fb_format: u32 = disp.FOURCC_XRGB8888;
+var g_fb_has_frame: bool = false;
+var g_screenshot_has_nonblank: bool = false;
+
+var g_input_ring: [INPUT_RING_CAP]disp.KwInputEvent = undefined;
+var g_input_head: usize = 0;
+var g_input_tail: usize = 0;
+var g_input_count: usize = 0;
+var g_input_mask: u32 = 0;
+
+var g_kwnet_fd: c_int = -1;
+var g_kwnet_broker_pid: c.pid_t = 0;
+var g_kwnet_rx_mu: c.pthread_mutex_t = std.mem.zeroes(c.pthread_mutex_t);
+var g_kwnet_tx_mu: c.pthread_mutex_t = std.mem.zeroes(c.pthread_mutex_t);
+var g_kwnet_mu_init: bool = false;
+var g_kwnet_rx_head: ?*NetRxPkt = null;
+var g_kwnet_rx_tail: ?*NetRxPkt = null;
+var g_kwnet_rx_count: usize = 0;
+var g_kwnet_rx_bytes: usize = 0;
+var g_kwnet_rx_thread: c.pthread_t = undefined;
+var g_kwnet_rx_started: bool = false;
+var g_kwnet_vm: ?*KwW2cVm = null;
+
+fn displayCopyFrameLocked(vm: *KwW2cVm, force: bool) bool {
+    if (!g_fb_attached) return false;
+    const shm = g_display_shm orelse return false;
+    const mem = vm.env.mem orelse return false;
+    const mem_sz = uk_meta_mem_size(mem);
+    const total = disp.validateFbAttach(g_fb_addr, g_fb_w, g_fb_h, g_fb_stride, g_fb_format, mem_sz) orelse return false;
+    const src = uk_meta_mem_data(mem) + @as(usize, @intCast(g_fb_addr));
+    const dst = shm + disp.DISPLAY_SHM_HDR_BYTES;
+    const n: usize = @intCast(total);
+    if (!force and std.mem.eql(u8, dst[0..n], src[0..n])) return false;
+    const hdr: *disp.DisplayShmHdr = @ptrCast(@alignCast(shm));
+    // Seqlock write: odd seq while updating header + pixels, even seq when complete.
+    const cur_seq = @atomicLoad(u32, &hdr.seq, .monotonic);
+    const odd_seq = (cur_seq + 1) | 1;
+    @atomicStore(u32, &hdr.seq, odd_seq, .release);
+    @memcpy(dst[0..n], src[0..n]);
+    hdr.width = g_fb_w;
+    hdr.height = g_fb_h;
+    hdr.stride = g_fb_stride;
+    hdr.format = g_fb_format;
+    @atomicStore(u32, &hdr.attached, 1, .release);
+    @atomicStore(u32, &hdr.seq, odd_seq +% 1, .release);
+    g_fb_has_frame = true;
+    return true;
+}
+
+fn frameHasNonZeroPixels(pixels: []const u8) bool {
+    for (pixels) |b| {
+        if (b != 0) return true;
+    }
+    return false;
+}
+
+fn flushScreenshotFromShmLocked() void {
+    if (g_screenshot_fd < 0 or !g_fb_has_frame) return;
+    const shm = g_display_shm orelse return;
+    const hdr: *const disp.DisplayShmHdr = @ptrCast(@alignCast(shm));
+    const w = hdr.width;
+    const h = hdr.height;
+    const stride = hdr.stride;
+    if (w == 0 or h == 0 or @as(u64, stride) * @as(u64, h) > disp.DISPLAY_MAX_PIXELS_BYTES) return;
+    const pixels = (shm + disp.DISPLAY_SHM_HDR_BYTES)[0..@intCast(@as(u64, stride) * @as(u64, h))];
+    const nonblank = frameHasNonZeroPixels(pixels);
+    // Avoid overwriting an already-captured rendered desktop frame with a cleared black frame on shutdown/detach.
+    if (!nonblank and g_screenshot_has_nonblank) return;
+    _ = c.lseek(g_screenshot_fd, 0, c.SEEK.SET);
+    if (disp.writeFramebufferPngFd(g_screenshot_fd, pixels, w, h, stride) and nonblank) {
+        g_screenshot_has_nonblank = true;
+    }
+}
+
+fn displayPumpLoop(_: ?*anyopaque) callconv(.c) ?*anyopaque {
+    var ticks: u32 = 0;
+    var dirty_for_shot = false;
+    while (@atomicLoad(i32, &g_display_stop, .acquire) == 0) {
+        if (g_display_vm) |vm| {
+            _ = pthread_mutex_lock(&g_display_mu);
+            if (displayCopyFrameLocked(vm, false)) {
+                dirty_for_shot = true;
+            }
+            if (dirty_for_shot and g_screenshot_fd >= 0 and (ticks % 30) == 0) {
+                flushScreenshotFromShmLocked();
+                dirty_for_shot = false;
+            }
+            const want_close = if (g_display_shm) |shm| blk: {
+                const hdr: *disp.DisplayShmHdr = @ptrCast(@alignCast(shm));
+                break :blk @atomicLoad(u32, &hdr.want_close, .acquire) != 0;
+            } else false;
+            _ = pthread_mutex_unlock(&g_display_mu);
+            if (want_close) {
+                kw_w2c_request_stop(vm);
+                break;
+            }
+        }
+        ticks +%= 1;
+        var ts: c.timespec = .{ .sec = 0, .nsec = 16_000_000 }; // ~60 Hz
+        _ = c.nanosleep(&ts, null);
+    }
+    if (g_screenshot_fd >= 0) {
+        _ = pthread_mutex_lock(&g_display_mu);
+        if (g_display_vm) |vm| _ = displayCopyFrameLocked(vm, false);
+        flushScreenshotFromShmLocked();
+        _ = pthread_mutex_unlock(&g_display_mu);
+    }
+    return null;
+}
+
+fn displayInputLoop(_: ?*anyopaque) callconv(.c) ?*anyopaque {
+    var ev: disp.KwInputEvent = undefined;
+    while (@atomicLoad(i32, &g_display_stop, .acquire) == 0 and g_display_ev_fd >= 0) {
+        var pfd = [_]c.pollfd{.{ .fd = g_display_ev_fd, .events = c.POLL.IN, .revents = 0 }};
+        const pr = c.poll(&pfd, 1, 50);
+        if (pr == 0) continue;
+        if (pr < 0) {
+            if (c._errno().* == @intFromEnum(c.E.INTR)) continue;
+            break;
+        }
+        if ((pfd[0].revents & (c.POLL.ERR | c.POLL.NVAL | c.POLL.HUP)) != 0 and (pfd[0].revents & c.POLL.IN) == 0) break;
+        if (!readAllFd(g_display_ev_fd, @ptrCast(&ev), @sizeOf(disp.KwInputEvent))) break;
+
+        _ = pthread_mutex_lock(&g_display_mu);
+        if (g_input_count < INPUT_RING_CAP) {
+            g_input_ring[g_input_tail] = ev;
+            g_input_tail = (g_input_tail + 1) % INPUT_RING_CAP;
+            g_input_count += 1;
+        }
+        _ = pthread_mutex_unlock(&g_display_mu);
+        if (g_display_vm) |vm| kw_w2c_raise_irq(vm, KW_W2C_IRQ_INPUT);
+    }
+    return null;
+}
+
+fn kwnetRxLoop(_: ?*anyopaque) callconv(.c) ?*anyopaque {
+    var len_buf: [4]u8 = undefined;
+    while (g_kwnet_fd >= 0) {
+        if (!readAllFd(g_kwnet_fd, &len_buf, 4)) break;
+        const flen = std.mem.readInt(u32, &len_buf, .little);
+        if (flen == 0 or flen > kwnet.MAX_FRAME_LEN) break;
+        const raw = malloc(@sizeOf(NetRxPkt) + flen) orelse break;
+        const pkt: *NetRxPkt = @ptrCast(@alignCast(raw));
+        pkt.* = .{ .next = null, .len = flen };
+        if (!readAllFd(g_kwnet_fd, netRxPktData(pkt), flen)) {
+            free(raw);
+            break;
+        }
+        _ = pthread_mutex_lock(&g_kwnet_rx_mu);
+        if (g_kwnet_rx_count >= NET_RX_MAX_PACKETS or g_kwnet_rx_bytes + flen > NET_RX_MAX_BYTES) {
+            _ = pthread_mutex_unlock(&g_kwnet_rx_mu);
+            free(raw);
+            continue;
+        }
+        if (g_kwnet_rx_tail) |tail| {
+            tail.next = pkt;
+        } else {
+            g_kwnet_rx_head = pkt;
+        }
+        g_kwnet_rx_tail = pkt;
+        g_kwnet_rx_count += 1;
+        g_kwnet_rx_bytes += flen;
+        _ = pthread_mutex_unlock(&g_kwnet_rx_mu);
+        if (g_kwnet_vm) |vm| kw_w2c_raise_irq(vm, KW_W2C_IRQ_NET);
+    }
+    return null;
+}
+
+fn spawnKwnetBroker(allow_specs: []const [*:0]const u8) bool {
+    var pair: [2]c_int = .{ -1, -1 };
+    if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair) != 0) return false;
+    const sock_buf_sz: c_int = 1024 * 1024;
+    _ = c.setsockopt(pair[0], c.SOL.SOCKET, c.SO.SNDBUF, &sock_buf_sz, @sizeOf(c_int));
+    _ = c.setsockopt(pair[0], c.SOL.SOCKET, c.SO.RCVBUF, &sock_buf_sz, @sizeOf(c_int));
+    _ = c.setsockopt(pair[1], c.SOL.SOCKET, c.SO.SNDBUF, &sock_buf_sz, @sizeOf(c_int));
+    _ = c.setsockopt(pair[1], c.SOL.SOCKET, c.SO.RCVBUF, &sock_buf_sz, @sizeOf(c_int));
+    _ = c.fcntl(pair[0], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+    _ = c.fcntl(pair[1], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+
+    const pid = c.fork();
+    if (pid < 0) {
+        _ = c.close(pair[0]);
+        _ = c.close(pair[1]);
+        return false;
+    }
+    if (pid == 0) {
+        if (is_linux) {
+            const PR_SET_PDEATHSIG: c_int = 1;
+            _ = prctl(PR_SET_PDEATHSIG, @as(c_long, @intFromEnum(c.SIG.KILL)), @as(c_long, 0), @as(c_long, 0), @as(c_long, 0));
+        }
+        _ = c.close(pair[1]);
+        if (g_exec_mem_fd >= 0) _ = c.close(g_exec_mem_fd);
+        if (g_egress_fd >= 0) _ = c.close(g_egress_fd);
+        if (g_display_shm) |shm| {
+            _ = c.munmap(@ptrCast(@alignCast(shm)), disp.DISPLAY_SHM_TOTAL_BYTES);
+            g_display_shm = null;
+        }
+        closeHostOnlyFdsInChild();
+        kwnet.brokerLoop(pair[0], allow_specs);
+    }
+    _ = c.close(pair[0]);
+    g_kwnet_fd = pair[1];
+    g_kwnet_broker_pid = pid;
+    registerHostOnlyFd(g_kwnet_fd);
+    return true;
+}
+
+fn stopDisplay() void {
+    if (!g_display_enabled) return;
+    @atomicStore(i32, &g_display_stop, 1, .release);
+    if (g_display_ev_fd >= 0) _ = shutdown(g_display_ev_fd, c.SHUT.RDWR);
+    if (g_display_pump_started) {
+        _ = pthread_join(g_display_pump_thread, null);
+        g_display_pump_started = false;
+    }
+    if (g_display_ev_started) {
+        _ = pthread_join(g_display_ev_thread, null);
+        g_display_ev_started = false;
+    }
+    if (g_display_ev_fd >= 0) {
+        _ = c.close(g_display_ev_fd);
+        g_display_ev_fd = -1;
+    }
+    if (g_screenshot_fd >= 0) {
+        _ = c.close(g_screenshot_fd);
+        g_screenshot_fd = -1;
+    }
+    if (g_display_shm) |shm| {
+        _ = c.munmap(@ptrCast(@alignCast(shm)), disp.DISPLAY_SHM_TOTAL_BYTES);
+        g_display_shm = null;
+    }
+    if (g_display_mu_init) {
+        _ = pthread_mutex_destroy(&g_display_mu);
+        g_display_mu_init = false;
+    }
+    g_display_enabled = false;
+}
+
+fn stopKwnetBroker() void {
+    if (g_kwnet_rx_started) {
+        if (g_kwnet_fd >= 0) _ = shutdown(g_kwnet_fd, c.SHUT.RDWR);
+        _ = pthread_join(g_kwnet_rx_thread, null);
+        g_kwnet_rx_started = false;
+    }
+    if (g_kwnet_fd >= 0) {
+        _ = c.close(g_kwnet_fd);
+        g_kwnet_fd = -1;
+    }
+    if (g_kwnet_broker_pid > 0) {
+        _ = waitpid(g_kwnet_broker_pid, null, 0);
+        g_kwnet_broker_pid = 0;
+    }
+    if (g_kwnet_mu_init) {
+        _ = pthread_mutex_lock(&g_kwnet_rx_mu);
+        var cur = g_kwnet_rx_head;
+        while (cur) |p| {
+            const nxt = p.next;
+            free(p);
+            cur = nxt;
+        }
+        g_kwnet_rx_head = null;
+        g_kwnet_rx_tail = null;
+        g_kwnet_rx_count = 0;
+        g_kwnet_rx_bytes = 0;
+        _ = pthread_mutex_unlock(&g_kwnet_rx_mu);
+        _ = pthread_mutex_destroy(&g_kwnet_rx_mu);
+        _ = pthread_mutex_destroy(&g_kwnet_tx_mu);
+        g_kwnet_mu_init = false;
+    }
+}
+
+export fn w2c_unkernel_wasm_driver_net_init(uk: *W2cUnkernel, mac_ptr: u64) callconv(.c) u64 {
+    if (g_kwnet_fd < 0) return @bitCast(@as(i64, -KW_ENODEV));
+    const vm = uk.vm orelse return @bitCast(@as(i64, -KW_ENODEV));
+    const mem = vm.env.mem orelse return @bitCast(@as(i64, -KW_ENODEV));
+    const mem_sz = uk_meta_mem_size(mem);
+    if (mac_ptr > mem_sz or 6 > mem_sz - mac_ptr) return @bitCast(@as(i64, -KW_EINVAL));
+    const dst = uk_meta_mem_data(mem) + @as(usize, @intCast(mac_ptr));
+    @memcpy(dst[0..6], &kwnet.GUEST_MAC);
+    return 0;
+}
+
+export fn w2c_unkernel_wasm_driver_net_send(uk: *W2cUnkernel, buf_ptr: u64, len: u64) callconv(.c) u64 {
+    if (!g_kwnet_mu_init or g_kwnet_fd < 0 or len < 14 or len > kwnet.MAX_FRAME_LEN) return 0;
+    const vm = uk.vm orelse return 0;
+    const mem = vm.env.mem orelse return 0;
+    const mem_sz = uk_meta_mem_size(mem);
+    if (buf_ptr > mem_sz or len > mem_sz - buf_ptr) return 0;
+    const src = uk_meta_mem_data(mem) + @as(usize, @intCast(buf_ptr));
+    var hdr: [4]u8 = undefined;
+    std.mem.writeInt(u32, &hdr, @intCast(len), .little);
+    _ = pthread_mutex_lock(&g_kwnet_tx_mu);
+    const ok = writeAllFd(g_kwnet_fd, &hdr, 4) and writeAllFd(g_kwnet_fd, src, @intCast(len));
+    _ = pthread_mutex_unlock(&g_kwnet_tx_mu);
+    return if (ok) len else 0;
+}
+
+export fn w2c_unkernel_wasm_driver_net_rx_len(_: *W2cUnkernel) callconv(.c) u64 {
+    if (!g_kwnet_mu_init) return 0;
+    _ = pthread_mutex_lock(&g_kwnet_rx_mu);
+    const n: u64 = if (g_kwnet_rx_head) |h| h.len else 0;
+    _ = pthread_mutex_unlock(&g_kwnet_rx_mu);
+    return n;
+}
+
+export fn w2c_unkernel_wasm_driver_net_recv(uk: *W2cUnkernel, buf_ptr: u64, max_len: u64) callconv(.c) u64 {
+    if (!g_kwnet_mu_init) return 0;
+    const vm = uk.vm orelse return 0;
+    const mem = vm.env.mem orelse return 0;
+    const mem_sz = uk_meta_mem_size(mem);
+    _ = pthread_mutex_lock(&g_kwnet_rx_mu);
+    const pkt = g_kwnet_rx_head orelse {
+        _ = pthread_mutex_unlock(&g_kwnet_rx_mu);
+        return 0;
+    };
+    g_kwnet_rx_head = pkt.next;
+    if (g_kwnet_rx_head == null) g_kwnet_rx_tail = null;
+    if (g_kwnet_rx_count > 0) g_kwnet_rx_count -= 1;
+    if (g_kwnet_rx_bytes >= pkt.len) g_kwnet_rx_bytes -= pkt.len;
+    _ = pthread_mutex_unlock(&g_kwnet_rx_mu);
+    defer free(pkt);
+
+    const copy_len: u64 = @min(@as(u64, pkt.len), max_len);
+    if (copy_len == 0 or buf_ptr > mem_sz or copy_len > mem_sz - buf_ptr) return 0;
+    const dst = uk_meta_mem_data(mem) + @as(usize, @intCast(buf_ptr));
+    @memcpy(dst[0..@intCast(copy_len)], netRxPktData(pkt)[0..@intCast(copy_len)]);
+    return copy_len;
+}
 
 export fn w2c_unkernel_wasm_driver_shm_init(_: *W2cUnkernel, _: u32) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
 export fn w2c_unkernel_wasm_driver_shm_request(_: *W2cUnkernel, _: u64, _: u32) callconv(.c) u32 { return 0; }
@@ -2715,13 +3085,86 @@ export fn w2c_unkernel_wasm_driver_shm_attach(_: *W2cUnkernel, _: u32, _: u32, _
 export fn w2c_unkernel_wasm_driver_shm_detach(_: *W2cUnkernel, _: u32) callconv(.c) void {}
 export fn w2c_unkernel_wasm_driver_shm_reply(_: *W2cUnkernel, _: u32, _: u32) callconv(.c) void {}
 
-export fn w2c_unkernel_wasm_driver_fb_init(_: *W2cUnkernel) callconv(.c) u64 { return 0; }
-export fn w2c_unkernel_wasm_driver_fb_mode(_: *W2cUnkernel) callconv(.c) u32 { return 0; }
-export fn w2c_unkernel_wasm_driver_fb_attach(_: *W2cUnkernel, _: u64, _: u32, _: u32, _: u32, _: u32) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
+export fn w2c_unkernel_wasm_driver_fb_init(_: *W2cUnkernel) callconv(.c) u64 {
+    return if (g_display_enabled) 0 else @bitCast(@as(i64, -KW_ENODEV));
+}
 
-export fn w2c_unkernel_wasm_driver_input_init(_: *W2cUnkernel) callconv(.c) u64 { return @bitCast(@as(i64, -KW_ENODEV)); }
-export fn w2c_unkernel_wasm_driver_input_read(_: *W2cUnkernel, _: u64, _: u64) callconv(.c) u64 { return 0; }
-export fn w2c_unkernel_wasm_driver_input_state(_: *W2cUnkernel, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_driver_fb_mode(_: *W2cUnkernel) callconv(.c) u32 {
+    if (!g_display_enabled) return 0;
+    return (g_display_req.width << 16) | g_display_req.height;
+}
+
+export fn w2c_unkernel_wasm_driver_fb_attach(uk: *W2cUnkernel, pixels: u64, width: u32, height: u32, stride: u32, format: u32) callconv(.c) u32 {
+    if (!g_display_enabled or !g_display_mu_init) return 0;
+    const vm = uk.vm orelse return 0;
+    const mem = vm.env.mem orelse return 0;
+    const mem_sz = uk_meta_mem_size(mem);
+
+    _ = pthread_mutex_lock(&g_display_mu);
+    defer _ = pthread_mutex_unlock(&g_display_mu);
+
+    if (pixels == 0) {
+        if (g_fb_attached) {
+            _ = displayCopyFrameLocked(vm, false);
+            flushScreenshotFromShmLocked();
+        }
+        g_fb_attached = false;
+        g_fb_addr = 0;
+        if (g_display_shm) |shm| {
+            const hdr: *disp.DisplayShmHdr = @ptrCast(@alignCast(shm));
+            @atomicStore(u32, &hdr.attached, 0, .release);
+        }
+        return 0;
+    }
+
+    if (disp.validateFbAttach(pixels, width, height, stride, format, mem_sz) == null) return 0;
+    g_fb_addr = pixels;
+    g_fb_w = width;
+    g_fb_h = height;
+    g_fb_stride = stride;
+    g_fb_format = format;
+    g_fb_attached = true;
+    _ = displayCopyFrameLocked(vm, true);
+    return disp.physicalMmPacked(width, height, g_display_req.dpi);
+}
+
+export fn w2c_unkernel_wasm_driver_input_init(_: *W2cUnkernel) callconv(.c) u64 {
+    return if (g_display_enabled) 0 else @bitCast(@as(i64, -KW_ENODEV));
+}
+
+export fn w2c_unkernel_wasm_driver_input_read(uk: *W2cUnkernel, buf_ptr: u64, max_events: u64) callconv(.c) u64 {
+    if (!g_display_enabled or !g_display_mu_init or max_events == 0) return 0;
+    const vm = uk.vm orelse return 0;
+    const mem = vm.env.mem orelse return 0;
+    const mem_sz = uk_meta_mem_size(mem);
+
+    _ = pthread_mutex_lock(&g_display_mu);
+    defer _ = pthread_mutex_unlock(&g_display_mu);
+
+    const n: usize = @intCast(@min(max_events, @as(u64, g_input_count)));
+    if (n == 0) return 0;
+    const need_bytes: u64 = @as(u64, n) * @sizeOf(disp.KwInputEvent);
+    if (buf_ptr > mem_sz or need_bytes > mem_sz - buf_ptr) return 0;
+    const dst = uk_meta_mem_data(mem) + @as(usize, @intCast(buf_ptr));
+    for (0..n) |i| {
+        const ev = g_input_ring[g_input_head];
+        g_input_head = (g_input_head + 1) % INPUT_RING_CAP;
+        g_input_count -= 1;
+        @memcpy(dst[i * 12 ..][0..12], std.mem.asBytes(&ev));
+    }
+    return n;
+}
+
+export fn w2c_unkernel_wasm_driver_input_state(_: *W2cUnkernel, mask: u32) callconv(.c) void {
+    if (!g_display_enabled or !g_display_mu_init) return;
+    _ = pthread_mutex_lock(&g_display_mu);
+    g_input_mask = mask;
+    if (g_display_shm) |shm| {
+        const hdr: *disp.DisplayShmHdr = @ptrCast(@alignCast(shm));
+        @atomicStore(u32, &hdr.input_mask, mask, .release);
+    }
+    _ = pthread_mutex_unlock(&g_display_mu);
+}
 
 export fn w2c_unkernel_wasm_driver_sound_init(_: *W2cUnkernel) callconv(.c) u64 { return @bitCast(@as(i64, -KW_ENODEV)); }
 export fn w2c_unkernel_wasm_driver_sound_event(_: *W2cUnkernel, _: u32, _: u32, _: u32, _: u32) callconv(.c) void {}
@@ -2943,7 +3386,9 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
         vm.num_cpus = def_cpus;
         const sc_raw = c.mmap(null, @sizeOf(SmpCtrl), .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0);
         if (sc_raw == c.MAP_FAILED) {
-            stopExecBroker();
+            stopDisplay();
+    stopKwnetBroker();
+    stopExecBroker();
     stopEgressBroker();
     kw_w2c_destroy(vm);
             return null;
@@ -2996,14 +3441,18 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
                 const spec = co.dax_devs.?[di];
                 if (spec.fd < 0) {
                     writeStderr("rekernel-host: invalid dax fd\n");
-                    stopExecBroker();
+                    stopDisplay();
+    stopKwnetBroker();
+    stopExecBroker();
     stopEgressBroker();
     kw_w2c_destroy(vm);
                     return null;
                 }
                 const raw_size = fdFileSize(spec.fd) orelse {
                     perror("rekernel-host: lseek dax");
-                    stopExecBroker();
+                    stopDisplay();
+    stopKwnetBroker();
+    stopExecBroker();
     stopEgressBroker();
     kw_w2c_destroy(vm);
                     return null;
@@ -3011,7 +3460,9 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
                 const disk_size: u64 = raw_size & ~(dax_ps - 1);
                 if (disk_size == 0) {
                     writeStderr("rekernel-host: dax image smaller than host page size\n");
-                    stopExecBroker();
+                    stopDisplay();
+    stopKwnetBroker();
+    stopExecBroker();
     stopEgressBroker();
     kw_w2c_destroy(vm);
                     return null;
@@ -3020,14 +3471,18 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
                 const section_span: u64 = (window_len + KWDAX_SECTION_SIZE - 1) & ~(KWDAX_SECTION_SIZE - 1);
                 if (next_base > KWDAX_VA_LIMIT or section_span > KWDAX_VA_LIMIT - next_base) {
                     writeStderr("rekernel-host: dax windows exceed 16 GiB linear VA limit\n");
-                    stopExecBroker();
+                    stopDisplay();
+    stopKwnetBroker();
+    stopExecBroker();
     stopEgressBroker();
     kw_w2c_destroy(vm);
                     return null;
                 }
                 if (uk_meta_map_dax(vm.env.mem.?, next_base, disk_size, window_len, spec.fd, spec.ro) != 0) {
                     perror("rekernel-host: mmap dax window");
-                    stopExecBroker();
+                    stopDisplay();
+    stopKwnetBroker();
+    stopExecBroker();
     stopEgressBroker();
     kw_w2c_destroy(vm);
                     return null;
@@ -3065,7 +3520,9 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
         const snap_blob = uk_meta_embedded_snapshot()[0..snap_len];
         if (!restoreRksnap01(vm, snap_blob)) {
             writeStderr("rekernel-host: failed to restore RKSNAP01 snapshot\n");
-            stopExecBroker();
+            stopDisplay();
+    stopKwnetBroker();
+    stopExecBroker();
     stopEgressBroker();
     kw_w2c_destroy(vm);
             return null;
@@ -3073,7 +3530,9 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
     }
 
     vm.inst = calloc(1, uk_meta_sizeof_inst()) orelse {
-        stopExecBroker();
+        stopDisplay();
+    stopKwnetBroker();
+    stopExecBroker();
     stopEgressBroker();
     kw_w2c_destroy(vm);
         return null;
@@ -4567,6 +5026,10 @@ fn spawnEgressBroker(allow_specs: []const [*:0]const u8, dns_info: HostDnsInfo) 
         }
         _ = c.close(pair[1]);
         if (g_exec_mem_fd >= 0) _ = c.close(g_exec_mem_fd);
+        if (g_display_shm) |shm| {
+            _ = c.munmap(@ptrCast(@alignCast(shm)), disp.DISPLAY_SHM_TOTAL_BYTES);
+            g_display_shm = null;
+        }
         closeHostOnlyFdsInChild();
         egressBrokerLoop(pair[0], allow_specs, dns_info);
     }
@@ -4626,6 +5089,10 @@ fn spawnExecBroker(
         }
         _ = c.close(pair[1]);
         if (g_egress_fd >= 0) _ = c.close(g_egress_fd);
+        if (g_display_shm) |shm| {
+            _ = c.munmap(@ptrCast(@alignCast(shm)), disp.DISPLAY_SHM_TOTAL_BYTES);
+            g_display_shm = null;
+        }
         closeHostOnlyFdsInChild();
         exec_broker.brokerLoop(pair[0], bcfg);
     }
@@ -5394,6 +5861,9 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     var snapshot_out_fd: c_int = -1;
     var no_ports = false;
     var no_net = false;
+    var display_mode: enum { none, gui, headless } = .none;
+    var display_req: disp.DisplayModeReq = .{};
+    var screenshot_path: ?[*:0]const u8 = null;
     var enable_wasm_exec = false;
     var enable_arm64_exec = false;
     var wasm_exec_cache: ?[]const u8 = null;
@@ -5654,6 +6124,44 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
             det_enabled = true;
             continue;
         }
+        if (!passthrough and (std.mem.eql(u8, arg, "--display") or std.mem.startsWith(u8, arg, "--display="))) {
+            display_mode = .gui;
+            if (std.mem.startsWith(u8, arg, "--display=")) {
+                display_req = disp.parseDisplaySpec(arg["--display=".len..]) orelse {
+                    writeStderr("rekernel-host: invalid --display mode (expected WxH or WxH@DPI)\n");
+                    return 1;
+                };
+            } else if (i + 1 < uargc) {
+                const next_arg = cSpan(argv[i + 1].?);
+                if (disp.parseDisplaySpec(next_arg)) |parsed| {
+                    display_req = parsed;
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if (!passthrough and (std.mem.eql(u8, arg, "--display-headless") or std.mem.startsWith(u8, arg, "--display-headless="))) {
+            display_mode = .headless;
+            if (std.mem.startsWith(u8, arg, "--display-headless=")) {
+                display_req = disp.parseDisplaySpec(arg["--display-headless=".len..]) orelse {
+                    writeStderr("rekernel-host: invalid --display-headless mode (expected WxH or WxH@DPI)\n");
+                    return 1;
+                };
+            } else if (i + 1 < uargc) {
+                const next_arg = cSpan(argv[i + 1].?);
+                if (disp.parseDisplaySpec(next_arg)) |parsed| {
+                    display_req = parsed;
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if (!passthrough and std.mem.eql(u8, arg, "--display-screenshot") and i + 1 < uargc) {
+            i += 1;
+            screenshot_path = argv[i].?;
+            if (display_mode == .none) display_mode = .headless;
+            continue;
+        }
         if (!passthrough and std.mem.eql(u8, arg, "--enable-wasm-exec")) {
             enable_wasm_exec = true;
             continue;
@@ -5745,13 +6253,84 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     }
 
     if (det_enabled) {
-        // Isolate deterministic execution from host network, DNS, ports, and TTY stdin.
+        // Isolate deterministic execution from host network, DNS, ports, display, and TTY stdin.
         no_net = true;
         no_ports = true;
         num_ports = 0;
+        display_mode = .none;
         enable_wasm_exec = false;
         enable_arm64_exec = false;
         if (req_cpus == 0) req_cpus = if (cfg.is_smp) 4 else 1;
+    }
+
+    // Set up kwfb + kwinput display SHM (and on macOS --display, fork the Seatbelt-sandboxed
+    // VM into a child while the pre-sandbox parent process runs the native Cocoa NSWindow!).
+    if (display_mode != .none and snapshot_out_fd < 0) {
+        const shm_raw = c.mmap(null, disp.DISPLAY_SHM_TOTAL_BYTES, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0);
+        if (shm_raw == c.MAP_FAILED) {
+            perror("rekernel-host: mmap display shm");
+            return 1;
+        }
+        const shm_bytes: [*]u8 = @ptrCast(shm_raw);
+        const hdr: *disp.DisplayShmHdr = @ptrCast(@alignCast(shm_bytes));
+        hdr.* = .{
+            .req_width = display_req.width,
+            .req_height = display_req.height,
+            .req_dpi = display_req.dpi,
+        };
+        g_display_shm = shm_bytes;
+        g_display_req = display_req;
+        g_display_enabled = true;
+
+        if (display_mode == .gui) {
+            if (is_macos and !cfg.is_lib) {
+                var disp_pair: [2]c_int = .{ -1, -1 };
+                if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &disp_pair) != 0) {
+                    perror("rekernel-host: display socketpair");
+                    return 1;
+                }
+                const vm_pid = c.fork();
+                if (vm_pid < 0) {
+                    perror("rekernel-host: display fork");
+                    _ = c.close(disp_pair[0]);
+                    _ = c.close(disp_pair[1]);
+                    return 1;
+                }
+                if (vm_pid > 0) {
+                    // Pre-sandbox parent host process: close VM-only disk/dax FDs and run native macOS Cocoa window on main thread!
+                    _ = c.close(disp_pair[1]);
+                    for (0..num_disks) |k| {
+                        if (fd_disks[k].close_on_exit) _ = c.close(fd_disks[k].fd);
+                    }
+                    for (0..num_dax) |k| {
+                        if (dax_close[k]) _ = c.close(dax_specs[k].fd);
+                    }
+                    const ui_rc = macos_display_extern.rekernel_display_run_macos(shm_raw, disp_pair[0], vm_pid, "rekernel Display");
+                    _ = c.close(disp_pair[0]);
+                    _ = c.munmap(@alignCast(shm_raw), disp.DISPLAY_SHM_TOTAL_BYTES);
+                    return ui_rc;
+                }
+                // Sandboxed VM child process: keep only the input RX socket end!
+                _ = c.close(disp_pair[0]);
+                g_display_ev_fd = disp_pair[1];
+                _ = c.fcntl(g_display_ev_fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+                registerHostOnlyFd(g_display_ev_fd);
+            } else {
+                writeStderr("rekernel-host: --display GUI window is currently macOS-only; running headless\n");
+            }
+        }
+        if (screenshot_path) |sp| {
+            const sfd = c.open(sp, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(c.mode_t, 0o644));
+            if (sfd < 0) {
+                perror("rekernel-host: open --display-screenshot");
+                return 1;
+            }
+            _ = c.fcntl(sfd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+            g_screenshot_fd = sfd;
+            registerHostOnlyFd(sfd);
+        }
+        _ = pthread_mutex_init(&g_display_mu, null);
+        g_display_mu_init = true;
     }
 
     // Set up built-in TCP port forwarding when --vsock-fd is not supplied by an external supervisor.
@@ -5944,10 +6523,24 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         }
     }
 
-    // Spawn pre-sandbox outbound egress broker (default-allow unless --no-net or --snapshot-out).
+    // Spawn all pre-sandbox broker child processes BEFORE starting helper threads so fork()
+    // never runs while helper threads hold mutexes.
     if (!no_net and snapshot_out_fd < 0) {
         if (!spawnEgressBroker(allow_hosts[0..num_allow_hosts], host_dns)) {
             perror("rekernel-host: spawn egress broker");
+            stopDisplay();
+            stopExecBroker();
+            stopEgressBroker();
+            kw_w2c_destroy(vm);
+            return 255;
+        }
+        _ = pthread_mutex_init(&g_kwnet_rx_mu, null);
+        _ = pthread_mutex_init(&g_kwnet_tx_mu, null);
+        g_kwnet_mu_init = true;
+        if (!spawnKwnetBroker(allow_hosts[0..num_allow_hosts])) {
+            perror("rekernel-host: spawn kwnet broker");
+            stopDisplay();
+            stopKwnetBroker();
             stopExecBroker();
             stopEgressBroker();
             kw_w2c_destroy(vm);
@@ -5959,6 +6552,8 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     if ((enable_wasm_exec or enable_arm64_exec) and snapshot_out_fd < 0 and g_exec_mem_fd >= 0) {
         if (!spawnExecBroker(g_exec_mem_fd, vm.ram_bytes, @intCast(vm.page_size), wasm_exec_cache, wasm_exec_builder, enable_wasm_exec, enable_arm64_exec)) {
             perror("rekernel-host: spawn dynamic exec broker");
+            stopDisplay();
+            stopKwnetBroker();
             stopExecBroker();
             stopEgressBroker();
             kw_w2c_destroy(vm);
@@ -5966,10 +6561,32 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         }
     }
 
+    if (!no_net and snapshot_out_fd < 0 and g_kwnet_fd >= 0) {
+        g_kwnet_vm = vm;
+        if (pthread_create(&g_kwnet_rx_thread, null, kwnetRxLoop, null) == 0) {
+            g_kwnet_rx_started = true;
+        }
+    }
+
+    if (g_display_enabled) {
+        g_display_vm = vm;
+        @atomicStore(i32, &g_display_stop, 0, .release);
+        if (pthread_create(&g_display_pump_thread, null, displayPumpLoop, null) == 0) {
+            g_display_pump_started = true;
+        }
+        if (g_display_ev_fd >= 0) {
+            if (pthread_create(&g_display_ev_thread, null, displayInputLoop, null) == 0) {
+                g_display_ev_started = true;
+            }
+        }
+    }
+
     uk_meta_pgo_init();
 
     if (kw_w2c_apply_sandbox() != 0) {
         perror("rekernel-host: sandbox failed");
+        stopDisplay();
+        stopKwnetBroker();
         stopExecBroker();
         stopEgressBroker();
         kw_w2c_destroy(vm);
@@ -6011,6 +6628,8 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         _ = c.close(internal_vsock_pair[0]);
         _ = c.close(internal_vsock_pair[1]);
     }
+    stopDisplay();
+    stopKwnetBroker();
     stopExecBroker();
     stopEgressBroker();
     kw_w2c_destroy(vm);

@@ -153,19 +153,35 @@ failure to apply the sandbox aborts startup):
 - **Control / Exec (`kwvsock`):** `rekernel exec` talks to the container over a
   pre-connected Unix domain socket (`~/.rekernel/run/<name>.sock`) bridged
   through `--vsock-fd`.
-- **Outbound Networking (Pre-Sandbox `SCM_RIGHTS` Egress Broker):**
+- **Outbound Networking (Pre-Sandbox `SCM_RIGHTS` Egress & `kwnet` Ethernet Brokers):**
   - Unless `--no-net` is passed (or during Wizer `--snapshot` capture, where
-    egress is unconditionally disabled), the host spawns a minimal pre-sandbox
-    egress broker process connected over a private `AF_UNIX` `socketpair`
-    before entering Seatbelt / `seccomp-bpf`.
+    egress is unconditionally disabled), the host spawns two minimal pre-sandbox
+    broker processes connected over private `AF_UNIX` `socketpair`s before
+    entering Seatbelt / `seccomp-bpf`:
+    - **Direct-socket Egress Broker (`wasm_hnet_*`):** receives outbound
+      TCP/UDP/DNS requests over its pre-opened `socketpair`, enforces policy
+      (default: allow outbound; `--no-net`: deny all; `--allow-host HOST[:PORT]`
+      repeatable IP/CIDR/hostname allowlist, fail-closed), and passes connected
+      FDs back via `SCM_RIGHTS` (`sendmsg`/`recvmsg` on pre-opened FDs only).
+    - **Virtual Ethernet NAT Broker (`kwnet`, `10.0.2.0/24`):** exchanges raw
+      length-prefixed Ethernet frames with guest Linux `eth0` (`kw_net`),
+      providing ARP/DHCP/ICMP/DNS/TCP/UDP NAT while enforcing the exact same
+      `--allow-host` policy (preserving port restrictions on resolved domains)
+      and unconditionally blocking `10.0.2.0/24`, `127.0.0.0/8`, and `0.0.0.0/8`.
   - The sandboxed Wasm host process itself still holds **zero** `socket()`,
-    `bind()`, or `connect()` syscall authority: outbound TCP/UDP/DNS requests
-    go over the pre-opened `socketpair` to the broker, which enforces policy
-    (default: allow outbound; `--no-net`: deny all; `--allow-host HOST[:PORT]`
-    repeatable IP/CIDR/hostname allowlist) and passes connected FDs back via
-    `SCM_RIGHTS` (`sendmsg`/`recvmsg` on pre-opened FDs only).
-  - Subsequent `send`/`recv`/`kqueue`/`epoll` operations execute directly on
-    those capability FDs at 1-hop native speed.
+    `bind()`, or `connect()` syscall authority.
+- **Display & Input (`--display` / `--display-headless` — `kwfb` & `kwinput`):**
+  - Disabled by default (guests receive `-ENODEV` for `kwfb`/`kwinput` unless
+    explicitly enabled).
+  - On macOS `--display [WxH]`, the native Cocoa/CoreGraphics display window
+    runs in the **pre-sandbox parent process**, while the guest VM runs in a
+    forked child under the exact same strict Seatbelt profile (zero AppKit,
+    WindowServer, Mach, or IOKit permissions inside the VM!).
+  - The two processes share only a bounded 4 MiB `MAP_SHARED` seqlock
+    framebuffer region (with integer-overflow-checked header bounds on the
+    parent side) and a pre-opened `AF_UNIX` input socket carrying fixed 12-byte
+    `kwinput` evdev events. The parent closes all guest disk/DAX file
+    descriptors immediately after `fork()`.
 - **Snapshots (`--snapshot`):** Post-boot snapshots (`RKSNAP01`) are captured at
   build time with outbound networking and interactive stdin strictly disabled
   (blocking any non-deterministic external I/O boundary while allowing

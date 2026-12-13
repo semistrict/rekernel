@@ -189,6 +189,48 @@ pub fn loadSpecFile(arena: std.mem.Allocator, io: std.Io, file_path: []const u8)
     return parseSpecJson(arena, content);
 }
 
+/// Normalize a C optimization level accepted by `--opt` or `-O<n>` flags
+/// (e.g. `2`, `O2`, `-O2`, `s`, `Os`, `-Os`, `fast`, `Ofast`) into the canonical
+/// `"O<level>"` form (without leading `-`), or return null if invalid.
+pub fn normalizeOptLevel(raw: []const u8) ?[]const u8 {
+    var s = raw;
+    if (std.mem.startsWith(u8, s, "-O")) {
+        s = s[2..];
+    } else if (std.mem.startsWith(u8, s, "O")) {
+        s = s[1..];
+    }
+    if (std.mem.eql(u8, s, "0")) return "O0";
+    if (std.mem.eql(u8, s, "1")) return "O1";
+    if (std.mem.eql(u8, s, "2")) return "O2";
+    if (std.mem.eql(u8, s, "3")) return "O3";
+    if (std.mem.eql(u8, s, "s")) return "Os";
+    if (std.mem.eql(u8, s, "z")) return "Oz";
+    if (std.mem.eql(u8, s, "g")) return "Og";
+    if (std.mem.eql(u8, s, "fast")) return "Ofast";
+    return null;
+}
+
+/// Parse a standalone `-O<level>` flag (e.g. `-O0`, `-O1`, `-O2`, `-O3`, `-Os`, `-Oz`, `-Og`, `-Ofast`).
+pub fn parseDashOFlag(arg: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, arg, "-O") or arg.len < 3) return null;
+    return normalizeOptLevel(arg);
+}
+
+test "normalizeOptLevel and parseDashOFlag" {
+    try std.testing.expectEqualStrings("O0", normalizeOptLevel("0").?);
+    try std.testing.expectEqualStrings("O2", normalizeOptLevel("2").?);
+    try std.testing.expectEqualStrings("O2", normalizeOptLevel("O2").?);
+    try std.testing.expectEqualStrings("O2", normalizeOptLevel("-O2").?);
+    try std.testing.expectEqualStrings("O3", parseDashOFlag("-O3").?);
+    try std.testing.expectEqualStrings("Os", parseDashOFlag("-Os").?);
+    try std.testing.expectEqualStrings("Oz", parseDashOFlag("-Oz").?);
+    try std.testing.expectEqualStrings("Ofast", parseDashOFlag("-Ofast").?);
+    try std.testing.expect(parseDashOFlag("-O") == null);
+    try std.testing.expect(parseDashOFlag("-o") == null);
+    try std.testing.expect(parseDashOFlag("-O9") == null);
+    try std.testing.expect(normalizeOptLevel("bogus") == null);
+}
+
 test "parseSpecJson parses Nix mkUnikernel manifest" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();

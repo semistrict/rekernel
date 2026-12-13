@@ -61,7 +61,7 @@ const USAGE =
     \\  --pgo-use PATH          Optimize sealed binary with merged LLVM PGO profile (.profdata)
     \\  --pgo-cmd CMD           1-step auto PGO: instrument, run CMD ($REKERNEL_PGO_BIN), merge, reseal
     \\  --deterministic-fuel    Insert wasm2c fuel checks for exact deterministic replay
-    \\  --opt O0|O1|O2|O3       C compiler optimization level (default: O3)
+    \\  --opt O0|O1|O2|O3       C compiler optimization level (default: O3; also accepts -O0..-O3/-Os/-Oz)
     \\  --shards N              Number of wasm2c C shards
     \\  --wasm2c PATH           Path to wasm2c binary [REKERNEL_WASM2C]
     \\  --wasm-ld PATH          Path to wasm-ld [REKERNEL_WASM_LD]
@@ -337,7 +337,13 @@ pub fn main(init: std.process.Init) !void {
                 out_dir = rest[i];
             } else if (std.mem.eql(u8, a, "--opt") and i + 1 < rest.len) {
                 i += 1;
-                opt = rest[i];
+                opt = spec_mod.normalizeOptLevel(rest[i]) orelse {
+                    const msg = try std.fmt.allocPrint(arena, "rekernel build-builder: invalid --opt level '{s}'\n", .{rest[i]});
+                    try std.Io.File.stderr().writeStreamingAll(io, msg);
+                    c._exit(1);
+                };
+            } else if (spec_mod.parseDashOFlag(a)) |dash_o| {
+                opt = dash_o;
             } else if (std.mem.eql(u8, a, "--snapshot")) {
                 snapshot = true;
             } else if (std.mem.eql(u8, a, "--wasm2c") and i + 1 < rest.len) {
@@ -764,7 +770,13 @@ pub fn main(init: std.process.Init) !void {
             deterministic_fuel = true;
         } else if (std.mem.eql(u8, a, "--opt") and i + 1 < rest.len) {
             i += 1;
-            opt = rest[i];
+            opt = spec_mod.normalizeOptLevel(rest[i]) orelse {
+                const msg = try std.fmt.allocPrint(arena, "rekernel seal: invalid --opt level '{s}'\n", .{rest[i]});
+                try std.Io.File.stderr().writeStreamingAll(io, msg);
+                c._exit(1);
+            };
+        } else if (spec_mod.parseDashOFlag(a)) |dash_o| {
+            opt = dash_o;
         } else if (std.mem.eql(u8, a, "--shards") and i + 1 < rest.len) {
             i += 1;
             shards = try std.fmt.parseInt(u32, rest[i], 10);

@@ -1295,6 +1295,17 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         try zargv.appendSlice(a, &.{ zopt, "--dep", "uk_cfg", mroot, zopt, mcfg, "-lc", femit });
         try jobs.append(a, .{ .argv = try zargv.toOwnedSlice(a) });
         try objs.append(a, host_obj);
+        if (builtin.os.tag == .macos and !opts.lib) {
+            const disp_m = try std.fmt.allocPrint(a, "{s}/runtime/rekernel_display_macos.m", .{opts.repo_root});
+            if (fileExists(io, disp_m)) {
+                const disp_o = try std.fmt.allocPrint(a, "{s}/display_macos.o", .{tmp});
+                const rt_inc = try std.fmt.allocPrint(a, "-I{s}/runtime", .{opts.repo_root});
+                try jobs.append(a, .{ .argv = try a.dupe([]const u8, &.{
+                    cc, "-O2", "-fobjc-arc", "-fstack-protector-strong", "-Wno-deprecated-declarations", rt_inc, "-c", disp_m, "-o", disp_o,
+                }) });
+                try objs.append(a, disp_o);
+            }
+        }
     } else {
         var extra: std.ArrayList([]const u8) = .empty;
         try extra.appendSlice(a, c_only_flags.items);
@@ -1379,6 +1390,12 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         try link_argv.append(a, try std.fmt.allocPrint(a, "-{s}", .{opts.opt}));
         try link_argv.appendSlice(a, link_flags.items);
         try link_argv.appendSlice(a, objs.items);
+        if (builtin.os.tag == .macos and is_zig_host) {
+            const disp_m = try std.fmt.allocPrint(a, "{s}/runtime/rekernel_display_macos.m", .{opts.repo_root});
+            if (fileExists(io, disp_m)) {
+                try link_argv.appendSlice(a, &.{ "-framework", "Cocoa", "-framework", "CoreGraphics", "-framework", "QuartzCore" });
+            }
+        }
         try link_argv.appendSlice(a, &.{ "-lm", "-lpthread", "-o", opts.output_path });
         try runChecked(a, io, link_argv.items);
 

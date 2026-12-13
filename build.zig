@@ -47,6 +47,18 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    const display_wire_mod = b.createModule(.{
+        .root_source_file = b.path("runtime/display_wire.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const kwnet_mod = b.createModule(.{
+        .root_source_file = b.path("runtime/kwnet_broker.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
 
     const unit_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -69,9 +81,10 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .sanitize_thread = tsan,
         .imports = &.{
-            .{ .name = "host_wire", .module = host_wire_mod },
             .{ .name = "a64_aot", .module = a64_aot_mod },
             .{ .name = "a64_step", .module = a64_step_mod },
+            .{ .name = "display_wire", .module = display_wire_mod },
+            .{ .name = "kwnet_broker", .module = kwnet_mod },
         },
     });
 
