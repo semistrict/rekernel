@@ -1876,22 +1876,22 @@ export fn kw_w2c_apply_sandbox() callconv(.c) c_int {
         const SockFilter = extern struct { code: u16, jt: u8, jf: u8, k: u32 };
         const SockFprog = extern struct { len: u16, filter: [*]const SockFilter };
         const syscalls = if (is_arm64) [_]u32{
-            63, 64, 67, 68, 82, 83, 57, 80, 73, 25, // read/write/pread64/pwrite64/fsync/fdatasync/close/fstat/ppoll/fcntl
+            63, 64, 67, 68, 62, 82, 83, 57, 80, 73, 25, // read/write/pread64/pwrite64/lseek/fsync/fdatasync/close/fstat/ppoll/fcntl
             202, 242, 206, 207, 204, 205, 210, 208, 209, // accept/accept4/sendto/recvfrom/getsockname/getpeername/shutdown/setsockopt/getsockopt (pre-bound listeners only; socket/bind/connect denied)
             222, 215, 226, 233, 214, // mmap/munmap/mprotect/madvise/brk
-            113, 101, 115, 278, 98, 135, 139, 124, // clock_gettime/nanosleep/clock_nanosleep/getrandom/futex/rt_sigprocmask/rt_sigreturn/sched_yield
-            220, 132, 260, 129, 131, // clone/sigaltstack/wait4/kill/tgkill
+            113, 101, 115, 278, 98, 134, 135, 139, 124, // clock_gettime/nanosleep/clock_nanosleep/getrandom/futex/rt_sigaction/rt_sigprocmask/rt_sigreturn/sched_yield
+            220, 132, 260, 129, 131, 172, 178, 99, 293, // clone/sigaltstack/wait4/kill/tgkill/getpid/gettid/set_robust_list/rseq
             93, 94, // exit/exit_group
         } else [_]u32{
-            0, 1, 17, 18, 74, 75, 3, 5, 7, 271, 72, // read/write/pread64/pwrite64/fsync/fdatasync/close/fstat/poll/ppoll/fcntl
+            0, 1, 17, 18, 8, 74, 75, 3, 5, 7, 271, 72, // read/write/pread64/pwrite64/lseek/fsync/fdatasync/close/fstat/poll/ppoll/fcntl
             43, 288, 44, 45, 51, 52, 48, 54, 55, // accept/accept4/sendto/recvfrom/getsockname/getpeername/shutdown/setsockopt/getsockopt (pre-bound listeners only; socket/bind/connect denied)
             9, 11, 10, 28, 12, // mmap/munmap/mprotect/madvise/brk
-            228, 35, 230, 318, 202, 14, 15, 24, // clock_gettime/nanosleep/clock_nanosleep/getrandom/futex/rt_sigprocmask/rt_sigreturn/sched_yield
-            56, 131, 61, 62, 234, // clone/sigaltstack/wait4/kill/tgkill
+            228, 35, 230, 318, 202, 13, 14, 15, 24, // clock_gettime/nanosleep/clock_nanosleep/getrandom/futex/rt_sigaction/rt_sigprocmask/rt_sigreturn/sched_yield
+            56, 131, 61, 62, 234, 39, 186, 273, 334, // clone/sigaltstack/wait4/kill/tgkill/getpid/gettid/set_robust_list/rseq
             60, 231, // exit/exit_group
         };
 
-        var filter: [4 + syscalls.len * 2 + 1]SockFilter = undefined;
+        var filter: [4 + syscalls.len * 2 + 3]SockFilter = undefined;
         var idx: usize = 0;
         filter[idx] = .{ .code = BPF_LD | BPF_W | BPF_ABS, .jt = 0, .jf = 0, .k = 4 }; // offsetof(seccomp_data, arch)
         idx += 1;
@@ -1907,6 +1907,11 @@ export fn kw_w2c_apply_sandbox() callconv(.c) c_int {
             filter[idx] = .{ .code = BPF_RET | BPF_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_ALLOW };
             idx += 1;
         }
+        // Return ENOSYS (38) for clone3 (435) so glibc cleanly falls back to clone().
+        filter[idx] = .{ .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = 0, .jf = 1, .k = 435 };
+        idx += 1;
+        filter[idx] = .{ .code = BPF_RET | BPF_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_ERRNO | 38 };
+        idx += 1;
         filter[idx] = .{ .code = BPF_RET | BPF_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_ERRNO | 1 }; // EPERM
         idx += 1;
 
