@@ -1,0 +1,50 @@
+{
+  "suite": "sqlite-3.54.0-xfs-dax",
+  "date": "2026-12-13",
+  "platforms": {
+    "linux_amd64": {
+      "node": "vultr-cdg-9cd1",
+      "arch": "x86_64",
+      "security": "wasm64-aot-sfi + typed-cfi + zero-jit + seccomp-bpf",
+      "build_flags": ["--opt", "O3", "--lto", "--pgo-cmd"],
+      "binary_mib": 17.2,
+      "memory_ms": {
+        "bulk_insert_100k": { "native": 157.58, "rekernel_pgo": 118.88 },
+        "point_pk_100k": { "native": 73.79, "rekernel_pgo": 57.41 },
+        "range_agg_10k": { "native": 577.02, "rekernel_pgo": 242.58 },
+        "join_group_5x100k": { "native": 131.98, "rekernel_pgo": 36.18 },
+        "oltp_rw_10k": { "native": 57.20, "rekernel_pgo": 64.15 }
+      },
+      "tmpfs_wal_ms": {
+        "bulk_insert_100k": { "native": 203.48, "rekernel_pgo": 134.14, "rekernel_xfs_dax": 146.10 },
+        "point_pk_100k": { "native": 173.06, "rekernel_pgo": 148.86, "rekernel_xfs_dax": 104.31 },
+        "range_agg_10k": { "native": 630.18, "rekernel_pgo": 285.49, "rekernel_xfs_dax": 249.43 },
+        "join_group_5x100k": { "native": 135.67, "rekernel_pgo": 38.12, "rekernel_xfs_dax": 38.55 },
+        "oltp_rw_10k": { "native": 123.03, "rekernel_pgo": 119.28 },
+        "smp_4proc_pk_400k": { "native": 493.10, "rekernel_pgo": 317.48 }
+      }
+    },
+    "macos_arm64": {
+      "arch": "aarch64",
+      "security": "wasm64-aot-sfi + typed-cfi + zero-jit + seatbelt",
+      "build_flags": ["--opt", "O3", "--lto", "--pgo-cmd"],
+      "binary_mib": 14.9,
+      "xfs_creator": "rekernel mkdisk --fs xfs (pure-Zig static XFS v5 template)",
+      "memory_ms": {
+        "bulk_insert_100k": { "native": 80.16, "rekernel_pgo": 64.52 },
+        "point_pk_100k": { "native": 57.19, "rekernel_pgo": 36.40 },
+        "range_agg_10k": { "native": 141.32, "rekernel_pgo": 138.41 },
+        "join_group_5x100k": { "native": 21.82, "rekernel_pgo": 20.81 },
+        "oltp_rw_10k": { "native": 26.87, "rekernel_pgo": 28.26 }
+      },
+      "tmpfs_wal_ms": {
+        "bulk_insert_100k": { "native": 70.83, "rekernel_pgo": 63.46, "rekernel_xfs_dax": 71.15 },
+        "point_pk_100k": { "native": 255.81, "rekernel_pgo": 56.37, "rekernel_xfs_dax": 62.19 },
+        "range_agg_10k": { "native": 141.74, "rekernel_pgo": 131.18, "rekernel_xfs_dax": 132.32 },
+        "join_group_5x100k": { "native": 19.33, "rekernel_pgo": 19.64, "rekernel_xfs_dax": 20.45 },
+        "oltp_rw_10k": { "native": 210.68, "rekernel_pgo": 47.47 },
+        "smp_4proc_pk_400k": { "native": 550.28, "rekernel_pgo": 201.93 }
+      }
+    }
+  }
+}

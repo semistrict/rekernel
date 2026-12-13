@@ -77,6 +77,47 @@ pub fn findCompiler(gpa: std.mem.Allocator, io: std.Io, override: ?[]const u8) !
     return error.NoCompilerFound;
 }
 
+pub fn findLld(gpa: std.mem.Allocator, io: std.Io, cc: []const u8) ?[]u8 {
+    if (c.getenv("REKERNEL_LLD")) |env_c| {
+        const s = std.mem.span(env_c);
+        if (s.len > 0 and fileExists(io, s)) return gpa.dupe(u8, s) catch null;
+    }
+    if (std.fs.path.dirname(cc)) |cc_dir| {
+        const sibling = std.fmt.allocPrint(gpa, "{s}/ld.lld", .{cc_dir}) catch null;
+        if (sibling) |p| {
+            if (fileExists(io, p)) return p;
+            gpa.free(p);
+        }
+    }
+    const cands = [_][]const u8{ "ld.lld", "/usr/lib/llvm-22/bin/ld.lld" };
+    for (cands) |cand| {
+        if (findInPath(gpa, io, cand)) |found| return found;
+    }
+    return null;
+}
+
+pub fn findProfdata(gpa: std.mem.Allocator, io: std.Io, cc: []const u8) ?[]u8 {
+    if (c.getenv("REKERNEL_LLVM_PROFDATA")) |env_c| {
+        const s = std.mem.span(env_c);
+        if (s.len > 0 and fileExists(io, s)) return gpa.dupe(u8, s) catch null;
+    }
+    if (builtin.os.tag == .macos) {
+        if (findInPath(gpa, io, "xcrun")) |found| return found;
+    }
+    if (std.fs.path.dirname(cc)) |cc_dir| {
+        const sibling = std.fmt.allocPrint(gpa, "{s}/llvm-profdata", .{cc_dir}) catch null;
+        if (sibling) |p| {
+            if (fileExists(io, p)) return p;
+            gpa.free(p);
+        }
+    }
+    const cands = [_][]const u8{ "/usr/lib/llvm-22/bin/llvm-profdata", "llvm-profdata-22", "llvm-profdata" };
+    for (cands) |cand| {
+        if (findInPath(gpa, io, cand)) |found| return found;
+    }
+    return null;
+}
+
 pub fn findZig(gpa: std.mem.Allocator, io: std.Io) ![]u8 {
     if (c.getenv("REKERNEL_ZIG")) |z| {
         const s = std.mem.span(z);
@@ -917,9 +958,23 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
 
     var c_only_flags: std.ArrayList([]const u8) = .empty;
     var link_flags: std.ArrayList([]const u8) = .empty;
+    const is_clang = std.mem.indexOf(u8, cc, "clang") != null;
     if (opts.lto) {
         try c_only_flags.append(a, "-flto=thin");
         try link_flags.append(a, "-flto=thin");
+    }
+    if (builtin.os.tag == .linux and is_clang and !std.mem.eql(u8, opts.opt, "O0")) {
+        // Use ld.lld on Linux when available so LLVM PGO `.llvm.call-graph-profile`
+        // (hot-function contiguous layout), `--icf=safe`, and `-z keep-text-section-prefix`
+        // all take effect (GNU ld ignores `.llvm.call-graph-profile`).
+        if (findLld(a, io, cc)) |lld_path| {
+            try link_flags.append(a, try std.fmt.allocPrint(a, "--ld-path={s}", .{lld_path}));
+            try link_flags.append(a, "-Wl,--icf=safe");
+            try link_flags.append(a, "-Wl,-z,keep-text-section-prefix");
+            if (opts.lto and std.mem.eql(u8, opts.opt, "O3")) {
+                try link_flags.append(a, "-Wl,--lto-O3");
+            }
+        }
     }
     if (opts.pgo_generate) |pg| {
         try std.Io.Dir.cwd().createDirPath(io, pg);
@@ -1017,6 +1072,12 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         try extra.appendSlice(a, c_only_flags.items);
         if (!std.mem.eql(u8, opts.opt, "O0")) {
             try extra.append(a, "-fomit-frame-pointer");
+            try extra.append(a, "-fno-math-errno");
+            // With PGO profiles on x86_64 Linux, split cold TRAP(OOB)/error blocks
+            // into `.text.split` so hot functions stay compact in L1i & iTLB.
+            if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64 and is_clang and opts.pgo_use != null) {
+                try extra.append(a, "-fsplit-machine-functions");
+            }
         }
         try extra.append(a, "-w");
         // Compile shards from `cwd = tmp` with relative basename (`uk_0.c`) so Clang IR PGO

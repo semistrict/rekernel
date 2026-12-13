@@ -56,6 +56,30 @@ Cached:             2628 kB   # initramfs share/etc only; 0 bytes of PGDATA/WAL
   - Native PG 17.12: `27,331` syscalls (`10,065 lseek`, `7,009 sendto`, `7,019 recvfrom`, `1,001 fdatasync`, `830 pread64`, `1,021 pwrite64`)
   - `rekernel` XFS-DAX: `15,229` syscalls (`7,009 sendto`, `7,013 recvfrom`, `1,001 fdatasync` — zero host `lseek`/`pread64`/`pwrite64` syscalls)
 
+## PGO v2 (`ld.lld` + `-fsplit-machine-functions` + 2 µs Adaptive Wait Spin)
+
+Switching Linux `x86_64` linking to `ld.lld` (`-Wl,--icf=safe -Wl,-z,keep-text-section-prefix -Wl,--lto-O3`), enabling `-fsplit-machine-functions` on PGO shards (splitting cold `TRAP(OOB)`/error blocks into `.text.unlikely` and packing `.llvm.call-graph-profile` hot functions into `.text.hot`), adding `-fno-math-errno`, and reducing `wasm_rt_atomic_wait32`'s default spin cap from `15 µs` to `2 µs` produced a major microarchitectural jump on `perf stat` (TPC-B `-c 4`, 3 s):
+
+| Hardware PMU Metric | PGO v1 (GNU `ld`, 15 µs spin) | **PGO v2 (`ld.lld` + MFS, 2 µs spin)** | Delta |
+|---|---:|---:|---:|
+| **IPC (instructions / cycle)** | `1.19` | **`1.65`** | **`+38.7%`** |
+| **CPU Cycles** | `11.74 B` | **`9.16 B`** | **`-22.0%`** |
+| **Branch Miss Rate** | `0.76%` (`21.5 M`) | **`0.58%` (`17.5 M`)** | **`-23.7%`** |
+| **L1-icache MPKI** | `11.05` (`154.1 M`) | **`8.40` (`126.7 M`)** | **`-24.0%`** |
+| **iTLB Load Misses** | `560,817` | **`289,124`** | **`-48.5%`** |
+
+### Back-to-Back Head-to-Head (`fsync=off`, Same Machine, 5 s per test)
+
+| Workload | Native `amd64` PG 17.12 | **`rekernel` PGO v2** | % of Native |
+|---|---:|---:|---:|
+| `pgbench -i -s 1` | `0.09 s` | **`0.07 s`** | **`128.6%`** |
+| `-c 1 -j 1 -S` | `43,093 TPS` (`0.023 ms`) | **`43,510 TPS`** (peak **`46,686 TPS`**) | **`101.0%`** (peak **`108.3%`**) |
+| `-c 4 -j 4 -S` | `193,127 TPS` (`0.021 ms`) | `189,952 TPS` (`0.021 ms`) | `98.4%` |
+| `-c 4 -j 4 -S -M prepared` | `197,379 TPS` (`0.020 ms`) | **`200,525 TPS`** (`0.020 ms`) | **`101.6%`** |
+| `-c 8 -j 8 -S -M prepared` | `456,601 TPS` (`0.018 ms`) | `444,160 TPS` (`0.018 ms`, peak **`487,589`**) | `97.3%` |
+| TPC-B `-c 1 -j 1` | `6,173 TPS` (`0.162 ms`) | `6,101 TPS` (`0.164 ms`) | `98.8%` |
+| TPC-B `-c 4 -j 4` | `18,187 TPS` (`0.220 ms`) | `17,195 TPS` (`0.233 ms`) | `94.5%` |
+
 ## Key Optimizations That Closed the Gap
 
 1. **Fixed Zig 0.17.1 per-module `-OReleaseFast` ordering** in `src/native.zig`
@@ -70,5 +94,10 @@ Cached:             2628 kB   # initramfs share/etc only; 0 bytes of PGDATA/WAL
    `IS_SINGLE_SHARED_MEMORY64`** + plain `wasm_rt_memcpy` for non-atomic shared
    loads/stores (keeping all `memory.atomic.*` ops `seq_cst`).
 5. **Two-stage LLVM IR PGO under `seccomp-bpf`** via pre-opened `FILE*` slots
-   (`__llvm_profile_set_file_object(fp, 0)`) and deterministic relative shard
-   compilation (`uk_0.c;wrap_w2c_uk_f*`) + `-fomit-frame-pointer` on shards.
+   (`__llvm_profile_set_file_object(fp, 0)`), deterministic relative shard
+   compilation (`uk_0.c;wrap_w2c_uk_f*`), `-fomit-frame-pointer`, and 1-step
+   `rekernel seal --pgo-cmd`.
+6. **`ld.lld` + `-fsplit-machine-functions` + 2 µs `wasm_rt_atomic_wait32` spin**:
+   `ld.lld` consumes `.llvm.call-graph-profile` (which GNU `ld` ignores) and
+   groups `.text.hot` contiguously while `-fsplit-machine-functions` moves cold
+   `TRAP(OOB)`/error paths into `.text.unlikely` (+38.7% IPC, -48.5% iTLB misses).

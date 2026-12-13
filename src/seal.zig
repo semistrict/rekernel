@@ -28,6 +28,7 @@ pub const SealOptions = struct {
     snapshot_dax_mib: u32 = 0,
     pgo_generate: ?[]const u8 = null,
     pgo_use: ?[]const u8 = null,
+    pgo_cmd: ?[]const u8 = null,
     opt: []const u8 = "O3",
     shards: ?u32 = null,
     wasm2c: ?[]const u8 = null,
@@ -59,6 +60,101 @@ fn formatPortsSpec(arena: std.mem.Allocator, ports: []const spec_mod.PortSpec) !
         try out.appendSlice(arena, item);
     }
     return try out.toOwnedSlice(arena);
+}
+
+fn buildFinalOrAutoPgo(
+    gpa: std.mem.Allocator,
+    a: std.mem.Allocator,
+    io: std.Io,
+    base_opts: native.NativeBuildOptions,
+    pgo_cmd: ?[]const u8,
+) !native.NativeBuildResult {
+    const cmd = pgo_cmd orelse return native.buildNative(gpa, io, base_opts);
+    if (base_opts.pgo_generate != null or base_opts.pgo_use != null or base_opts.lib) {
+        return native.buildNative(gpa, io, base_opts);
+    }
+
+    const cc = try native.findCompiler(a, io, base_opts.cc_override);
+    const profdata_bin = native.findProfdata(a, io, cc) orelse return error.LlvmProfdataNotFound;
+
+    var rand_buf: [6]u8 = undefined;
+    io.random(&rand_buf);
+    const hex = std.fmt.bytesToHex(rand_buf, .lower);
+    const pgo_tmp = try std.fmt.allocPrint(a, "{s}/rekernel-pgo-{d}-{s}", .{ native.tempBase(), c.getpid(), hex });
+    const raw_dir = try std.fmt.allocPrint(a, "{s}/raw", .{pgo_tmp});
+    try std.Io.Dir.cwd().createDirPath(io, raw_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, pgo_tmp) catch {};
+
+    // Stage 1: build instrumented binary
+    const gen_bin = try std.fmt.allocPrint(a, "{s}/pgo-gen-bin", .{pgo_tmp});
+    var gen_opts = base_opts;
+    gen_opts.output_path = gen_bin;
+    gen_opts.pgo_generate = raw_dir;
+    gen_opts.pgo_use = null;
+    gen_opts.strip = false;
+    const gen_res = try native.buildNative(gpa, io, gen_opts);
+    gpa.free(gen_res.output_path);
+    if (gen_res.header_path) |h| gpa.free(h);
+
+    // Stage 2: run user-provided PGO training workload with REKERNEL_PGO_BIN & REKERNEL_PGO_DIR
+    var train_child = try std.process.spawn(io, .{
+        .argv = &.{
+            "/bin/sh",
+            "-c",
+            "export REKERNEL_PGO_BIN=\"$1\" REKERNEL_PGO_DIR=\"$2\"; eval \"$3\"",
+            "--",
+            gen_bin,
+            raw_dir,
+            cmd,
+        },
+        .stdin = .inherit,
+        .stdout = .inherit,
+        .stderr = .inherit,
+    });
+    const train_term = try train_child.wait(io);
+    switch (train_term) {
+        .exited => |code| if (code != 0) return error.PgoWorkloadFailed,
+        else => return error.PgoWorkloadFailed,
+    }
+
+    // Stage 3: filter valid non-empty .profraw files and merge into .profdata
+    const is_xcrun = std.mem.eql(u8, std.fs.path.basename(profdata_bin), "xcrun");
+    var valid_raws: std.ArrayList([]const u8) = .empty;
+    {
+        var dir = try std.Io.Dir.cwd().openDir(io, raw_dir, .{ .iterate = true });
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (try it.next(io)) |ent| {
+            if (!std.mem.endsWith(u8, ent.name, ".profraw")) continue;
+            const full = try std.fmt.allocPrint(a, "{s}/{s}", .{ raw_dir, ent.name });
+            const st = std.Io.Dir.cwd().statFile(io, full, .{}) catch continue;
+            if (st.size == 0) continue;
+            var show_argv: std.ArrayList([]const u8) = .empty;
+            try show_argv.append(a, profdata_bin);
+            if (is_xcrun) try show_argv.append(a, "llvm-profdata");
+            try show_argv.appendSlice(a, &.{ "show", full });
+            const check = std.process.run(a, io, .{ .argv = show_argv.items }) catch continue;
+            switch (check.term) {
+                .exited => |code| if (code == 0) try valid_raws.append(a, full),
+                else => {},
+            }
+        }
+    }
+    if (valid_raws.items.len == 0) return error.NoValidPgoProfiles;
+
+    const merged_path = try std.fmt.allocPrint(a, "{s}/merged.profdata", .{pgo_tmp});
+    var merge_argv: std.ArrayList([]const u8) = .empty;
+    try merge_argv.append(a, profdata_bin);
+    if (is_xcrun) try merge_argv.append(a, "llvm-profdata");
+    try merge_argv.appendSlice(a, &.{ "merge", "-o", merged_path });
+    try merge_argv.appendSlice(a, valid_raws.items);
+    try native.runChecked(a, io, merge_argv.items);
+
+    // Stage 4: build final PGO-optimized binary
+    var use_opts = base_opts;
+    use_opts.pgo_generate = null;
+    use_opts.pgo_use = merged_path;
+    return native.buildNative(gpa, io, use_opts);
 }
 
 pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !SealResult {
@@ -253,7 +349,7 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
         } else |_| {}
 
         // 5. Build final snapshot-baked native binary (enters kw_resume() directly!).
-        const built = try native.buildNative(gpa, io, .{
+        const built = try buildFinalOrAutoPgo(gpa, a, io, .{
             .wasm_path = final_wasm_path,
             .output_path = output_abs,
             .repo_root = opts.repo_root,
@@ -273,7 +369,7 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
             .strip = opts.strip,
             .wasm2c_override = opts.wasm2c,
             .cc_override = opts.cc,
-        });
+        }, opts.pgo_cmd);
 
         return .{
             .output_path = built.output_path,
@@ -288,7 +384,7 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
         };
     }
 
-    const built = try native.buildNative(gpa, io, .{
+    const built = try buildFinalOrAutoPgo(gpa, a, io, .{
         .wasm_path = wasm_to_seal,
         .output_path = output_abs,
         .repo_root = opts.repo_root,
@@ -307,7 +403,7 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
         .strip = opts.strip,
         .wasm2c_override = opts.wasm2c,
         .cc_override = opts.cc,
-    });
+    }, opts.pgo_cmd);
 
     return .{
         .output_path = built.output_path,

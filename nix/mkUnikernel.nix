@@ -171,22 +171,12 @@ pkgs.stdenv.mkDerivation {
     export REKERNEL_SHARE_DIR="${rekernel}/share/rekernel"
 
     ${if hasPgoWorkload then ''
-      mkdir -p "$TMPDIR/pgo-raw"
-      rekernel seal ${sealCommonStr} --pgo-gen "$TMPDIR/pgo-raw" -o "$TMPDIR/pgo-gen-bin"
-      export REKERNEL_PGO_BIN="$TMPDIR/pgo-gen-bin"
-      export REKERNEL_PGO_DIR="$TMPDIR/pgo-raw"
-      (
-        ${pgoWorkload}
-      )
-      PGO_VALID=()
-      for f in "$TMPDIR/pgo-raw"/*.profraw; do
-        [ -s "$f" ] || continue
-        if llvm-profdata show "$f" >/dev/null 2>&1; then
-          PGO_VALID+=("$f")
-        fi
-      done
-      llvm-profdata merge -o "$TMPDIR/pgo.profdata" "''${PGO_VALID[@]}"
-      rekernel seal ${sealCommonStr} --pgo-use "$TMPDIR/pgo.profdata" -o "${outTarget}"
+      cat > "$TMPDIR/pgo-workload.sh" <<'REKERNEL_PGO_EOF'
+      set -euo pipefail
+      ${pgoWorkload}
+      REKERNEL_PGO_EOF
+      chmod +x "$TMPDIR/pgo-workload.sh"
+      rekernel seal ${sealCommonStr} --pgo-cmd "$TMPDIR/pgo-workload.sh" -o "${outTarget}"
     '' else ''
       rekernel seal ${sealCommonStr} ${lib.optionalString (pgoProfile != null) "--pgo-use ${lib.escapeShellArg (toString pgoProfile)}"} -o "${outTarget}"
     ''}

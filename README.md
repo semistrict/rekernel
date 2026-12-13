@@ -271,7 +271,21 @@ packages.${system}.default = rekernel.lib.${system}.mkUnikernel {
 
 Or pass a pre-merged profile offline with `pgoProfile = ./my-app.profdata;`.
 
-### Manual PGO via CLI (`rekernel seal`)
+### 1-Step PGO via CLI (`rekernel seal --pgo-cmd`)
+
+```sh
+rekernel seal --kit "$KIT" --app postgres=postgres_smp.o --lto --opt O3 \
+  --pgo-cmd './scripts/train-pg.sh' \
+  -o build/app
+```
+
+`--pgo-cmd` automatically seals an instrumented binary, exports `$REKERNEL_PGO_BIN`
+and `$REKERNEL_PGO_DIR`, executes your training command, merges all valid
+`.profraw` profiles via `llvm-profdata`, and seals the final PGO + ThinLTO
+binary (with `ld.lld` call-graph hot-function layout and `-fsplit-machine-functions`
+hot/cold block splitting on Linux `x86_64`).
+
+### Manual Multi-Step PGO via CLI (`rekernel seal`)
 
 ```sh
 # 1. Seal an instrumented training binary
