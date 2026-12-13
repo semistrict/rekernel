@@ -31,6 +31,7 @@ import {
 } from "./cache.ts";
 import { diffRootfs, RootfsOverlay } from "./cpio.ts";
 import { loadRekernelfile, type RekernelSpec } from "./dockerfile.ts";
+import { fuseUnikernel, type FuseResult, type ProgramInput } from "./fuse.ts";
 import { type RunExecutor, UnkernelBuilderRunner } from "./runner.ts";
 import {
 	capturePostBootSnapshot,
@@ -75,11 +76,29 @@ export interface SealOptions {
 	contextDir: string;
 	file?: string;
 	output: string;
-	kernelWasm: string;
-	baseInitrd: string;
+	kernelWasm?: string;
+	baseInitrd?: string;
 	cacheDir?: string;
 	noCache?: boolean;
 	runner?: RunExecutor;
+	/** Optional multicall programs to fuse directly into CONFIG_KW_UNIKERNEL. */
+	programs?: Record<string, ProgramInput>;
+	/** Optional layer/rootfs directory containing bitcode-embedded binaries (`rekernel-cc`). */
+	bitcodeLayerDir?: string;
+	/** Path to CONFIG_KW_UNIKERNEL link kit (`kernel/` + `sysroot/`). */
+	kitDir?: string;
+	/** Optional kernel LLVM bitcode (`vmlinux.bc`) for cross-kernel ThinLTO. */
+	vmlinuxBc?: string;
+	/** Enable closed-world syscall pruning in fused mode (default: true). */
+	pruneSyscalls?: boolean;
+	forcePruneSyscalls?: boolean;
+	keepSyscalls?: number[];
+	emitPrunedSyscallTable?: string;
+	/** Enable/disable Binaryen `wasm-opt` (boolean) or pass path to `wasm-opt` binary (string). */
+	wasmOpt?: boolean | string;
+	wasmOptBin?: string;
+	emitWasm?: string;
+	wasmOnly?: boolean;
 	mode?: "sandbox" | "fast";
 	lib?: boolean;
 	pgo?: boolean;
@@ -90,7 +109,6 @@ export interface SealOptions {
 	opt?: "O0" | "O1" | "O2" | "O3";
 	shards?: number;
 	wasm2c?: string;
-	wasmOpt?: string;
 	cc?: string;
 }
 
@@ -122,6 +140,7 @@ export interface SealResult {
 	runsExecuted: number;
 	layerElapsedMs: number;
 	elapsedMs: number;
+	fusion?: FuseResult;
 }
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -773,17 +792,93 @@ export async function sealRekernel(opts: SealOptions): Promise<SealResult> {
 		: (existsSync(path.join(contextDir, "Rekernelfile"))
 			? path.join(contextDir, "Rekernelfile")
 			: path.join(contextDir, "Dockerfile"));
-	if (!existsSync(filePath)) {
-		throw new Error(`Rekernelfile/Dockerfile not found in ${contextDir}`);
-	}
-	if (!existsSync(opts.kernelWasm)) {
-		throw new Error(`kernel wasm not found: ${opts.kernelWasm}`);
-	}
-	if (!existsSync(opts.baseInitrd)) {
-		throw new Error(`base initrd not found: ${opts.baseInitrd}`);
+
+	const hasSpec = existsSync(filePath);
+	const spec: RekernelSpec = hasSpec
+		? loadRekernelfile(filePath)
+		: {
+			from: "unkernel/unikernel",
+			memoryMiB: 64,
+			env: {},
+			copies: [],
+			runs: [],
+			steps: [],
+			programs: {},
+			entrypoint: [],
+			cmd: [],
+		};
+
+	// Merged multicall programs (explicit opts.programs overrides Rekernelfile PROGRAM lines)
+	const mergedPrograms: Record<string, ProgramInput> = {
+		...spec.programs,
+		...(opts.programs ?? {}),
+	};
+	const useFusion =
+		Object.keys(mergedPrograms).length > 0 ||
+		Boolean(opts.bitcodeLayerDir) ||
+		Boolean(opts.vmlinuxBc);
+
+	const resolvedWasmOptBin = opts.wasmOptBin ?? (typeof opts.wasmOpt === "string" ? opts.wasmOpt : undefined);
+
+	if (useFusion) {
+		const fusion = await fuseUnikernel({
+			programs: Object.keys(mergedPrograms).length > 0 ? mergedPrograms : undefined,
+			bitcodeLayerDir: opts.bitcodeLayerDir,
+			output: opts.output,
+			kitDir: opts.kitDir ?? spec.kernel,
+			vmlinuxBc: opts.vmlinuxBc,
+			baseInitrd: opts.baseInitrd,
+			copies: spec.copies,
+			contextDir,
+			entrypoint: spec.entrypoint,
+			cmd: spec.cmd,
+			env: spec.env,
+			memoryMiB: spec.memoryMiB,
+			pruneSyscalls: opts.pruneSyscalls,
+			forcePruneSyscalls: opts.forcePruneSyscalls,
+			keepSyscalls: opts.keepSyscalls,
+			emitPrunedSyscallTable: opts.emitPrunedSyscallTable,
+			wasmOpt: opts.wasmOpt === false ? false : true,
+			wasmOptBin: resolvedWasmOptBin,
+			emitWasm: opts.emitWasm,
+			wasmOnly: opts.wasmOnly,
+			lib: opts.lib,
+			lto: opts.lto,
+			pgo: opts.pgo,
+			profile: spec.profile,
+			opt: opts.opt,
+			shards: opts.shards,
+			wasm2c: opts.wasm2c,
+			cc: opts.cc,
+		});
+		return {
+			outputPath: fusion.outputPath,
+			headerPath: fusion.headerPath,
+			binaryBytes: fusion.binaryBytes,
+			initrdBytes: fusion.initrdBytes,
+			rootfsEntries: fusion.programs.length,
+			pgoUsed: fusion.pgoUsed,
+			snapshotUsed: false,
+			layers: [],
+			cacheHits: 0,
+			cacheMisses: 0,
+			runsExecuted: 0,
+			layerElapsedMs: 0,
+			elapsedMs: fusion.elapsedMs,
+			fusion,
+		};
 	}
 
-	const spec = loadRekernelfile(filePath);
+	if (!hasSpec) {
+		throw new Error(`Rekernelfile/Dockerfile not found in ${contextDir}`);
+	}
+	if (!opts.kernelWasm || !existsSync(opts.kernelWasm)) {
+		throw new Error(`kernel wasm not found: ${opts.kernelWasm ?? "(not specified)"}`);
+	}
+	if (!opts.baseInitrd || !existsSync(opts.baseInitrd)) {
+		throw new Error(`base initrd not found: ${opts.baseInitrd ?? "(not specified)"}`);
+	}
+
 	const outputPath = path.resolve(opts.output);
 	const vmlinuxBytes = new Uint8Array(readFileSync(opts.kernelWasm));
 	const baseInitrdBytes = new Uint8Array(readFileSync(opts.baseInitrd));
@@ -827,7 +922,7 @@ export async function sealRekernel(opts: SealOptions): Promise<SealResult> {
 			const encoded = encodeSnapshotBlob(captured.memory, captured.monotonicNs);
 
 			// 2c. Rewrite entry to kw_resume (removing _start & boot data) and run Binaryen DCE
-			const dce = optimizeSnapshotWasm(vmlinuxBytes, tmp, opts.wasmOpt);
+			const dce = optimizeSnapshotWasm(vmlinuxBytes, tmp, resolvedWasmOptBin);
 			const dceWasmPath = path.join(tmp, "kernel-post-boot-dce.wasm");
 			writeFileSync(dceWasmPath, dce.wasm);
 

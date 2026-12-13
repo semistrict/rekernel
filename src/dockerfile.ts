@@ -18,12 +18,14 @@ export type BuildStep =
 
 export interface RekernelSpec {
 	from: string;
+	kernel?: string;
 	memoryMiB: number;
 	env: Record<string, string>;
 	workdir?: string;
 	copies: CopyStep[];
 	runs: string[];
 	steps: BuildStep[];
+	programs: Record<string, string[]>;
 	profile?: string;
 	entrypoint: string[];
 	cmd: string[];
@@ -79,6 +81,7 @@ export function parseRekernelfile(content: string): RekernelSpec {
 		copies: [],
 		runs: [],
 		steps: [],
+		programs: {},
 		entrypoint: [],
 		cmd: [],
 	};
@@ -106,6 +109,9 @@ export function parseRekernelfile(content: string): RekernelSpec {
 		switch (op) {
 		case "FROM":
 			spec.from = rest;
+			break;
+		case "KERNEL":
+			spec.kernel = rest;
 			break;
 		case "MEMORY": {
 			const n = Number.parseInt(rest.replace(/MiB$/i, "").trim(), 10);
@@ -160,6 +166,13 @@ export function parseRekernelfile(content: string): RekernelSpec {
 			spec.runs.push(rest);
 			spec.steps.push({ kind: "run", command: rest });
 			break;
+		case "PROGRAM": {
+			const toks = splitTokens(rest);
+			if (toks.length < 2) throw new Error(`line ${lineNo}: PROGRAM needs <guest-path> <src...>`);
+			const guestPath = toks[0]!;
+			spec.programs[guestPath] = [...(spec.programs[guestPath] ?? []), ...toks.slice(1)];
+			break;
+		}
 		case "PROFILE":
 			spec.profile = rest;
 			break;

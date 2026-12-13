@@ -5,7 +5,9 @@
   "type": "module",
   "description": "Re-kernel any Linux software stack or Dockerfile into a single fused, sandboxed macOS/Linux multicall executable or embeddable C library.",
   "bin": {
-    "rekernel": "./src/cli.ts"
+    "rekernel": "./src/cli.ts",
+    "rekernel-cc": "./bin/rekernel-cc",
+    "rekernel-c++": "./bin/rekernel-c++"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

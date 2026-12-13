@@ -37,12 +37,25 @@ of the [`unkernel/`](unkernel/) git submodule.
 ## Layout
 
 - `src/dockerfile.ts` — `Rekernelfile` / `Dockerfile` parser (`FROM`, `COPY`,
-  `RUN`, `ENV`, `PROFILE`, `ENTRYPOINT`, `CMD`, `KERNEL`, `MEMORY`)
+  `RUN`, `ENV`, `PROGRAM`, `PROFILE`, `ENTRYPOINT`, `CMD`, `KERNEL`, `MEMORY`)
 - `src/cpio.ts` — reproducible SVR4 `newc` initrd reader/merger/writer (overlays
   baked layers + `/init` multicall dispatcher cleanly onto any base initrd)
+- `src/wasm-obj.ts` — Wasm64 relocatable object localizer (`kw_prog_<name>_*`
+  prefixing + `main` -> `kw_prog_<name>_main`), embedded `.llvmbc`/`rekernel.bc`
+  extractor, interprocedural constant `kw_uk_syscall(NR, ...)` scanner, and
+  `sys_call_table` pruner
+- `src/cc-wrapper.ts` + `bin/rekernel-{cc,c++}` — `wllvm`-style `-fembed-bitcode`
+  compiler wrapper and layer bitcode binary discovery for `RUN make`/`cargo`
+- `src/multicall.ts` — C multicall dispatch table generator (`kw_unikernel_main`,
+  typed trampolines, `argv[0]` symlink dispatch, in-guest `execve` lookup)
+- `src/fuse.ts` — multicall bitcode ThinLTO fusion, closed-world syscall pruning,
+  Binaryen `wasm-opt` DCE, and `wasm2c` ThinLTO + PGO pipeline
+- `src/host/rekernel-host.c` — native host runner linked against `libunkernel_w2c.a`
+  forwarding `kw.argv0=<basename(argv[0])>` for BusyBox symlink dispatch
 - `src/seal.ts` — seals a `Rekernelfile` into a standalone multicall binary or
-  `.a` library using `unkernel/unikernel/tools/native.ts` (+ optional PGO)
-- `src/cli.ts` — `rekernel build`, `rekernel inspect` CLI
+  `.a` library (automatically delegating to `fuseUnikernel` when programs or
+  bitcode layers are present)
+- `src/cli.ts` — `rekernel build`, `rekernel fuse`, `rekernel inspect` CLI
 - `unkernel/` — git submodule (`semistrict/unkernel`, `t3/build-wasm-unikernels`)
 
 ## Conventions

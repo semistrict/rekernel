@@ -11,23 +11,39 @@ Turn a Linux software collection (`Rekernelfile` / `Dockerfile`) into a **single
 ## Example `Rekernelfile`
 
 ```dockerfile
-FROM unkernel/fs-hardened
-COPY scripts/ /usr/local/bin/
-ENV APP_MODE=sealed
-ENTRYPOINT ["/bin/sh"]
+FROM unkernel/unikernel
+MEMORY 64
+ENV COLLECTION=fused-collection
+PROGRAM /usr/bin/calc src/calc.c src/calc_ops.c
+PROGRAM /usr/bin/textool src/textool.c
+PROGRAM /usr/bin/probe src/probe.c
+PROFILE calc add 20 22 && textool fs && probe
+ENTRYPOINT ["calc", "info"]
 ```
 
-Build and run:
+Build and run (fused `CONFIG_KW_UNIKERNEL` multicall mode):
+
+```sh
+# Direct source/object/bitcode fusion into Linux 7.3 with syscall pruning + Binaryen DCE + ThinLTO + PGO
+node src/cli.ts build examples/fused-collection -o build/fused-box --kit /path/to/vendor/build/unikernel --lto --pgo
+
+# Or wrap existing make/cargo builds with `rekernel-cc` (-fembed-bitcode) and auto-discover binaries:
+CC="$PWD/bin/rekernel-cc" REKERNEL_KIT=/path/to/vendor/build/unikernel \
+  make -C examples/fused-collection install DESTDIR=build/layer
+node src/cli.ts fuse --bitcode-dir build/layer --kit /path/to/vendor/build/unikernel -o build/fused-box
+
+# Run default ENTRYPOINT, subcommands, in-guest execve chains, or BusyBox-style symlinks:
+./build/fused-box
+./build/fused-box textool upper hello
+./build/fused-box calc chain probe
+ln -sf ./fused-box textool && ./textool fs
+```
+
+Legacy initrd overlay mode is also supported:
 
 ```sh
 node src/cli.ts build examples/hello-collection -o build/hello-box --kernel /path/to/vmlinux --initrd /path/to/base-test.cpio
-
-# Run default ENTRYPOINT or invoke any command in the image as a subcommand:
 ./build/hello-box sh -c 'uname -a; cat /etc/rekernel-release'
-./build/hello-box --sandbox --disk data.img sh -c 'mount -t ext4 /dev/wda /mnt && ls /mnt'
-
-# Or symlink any command name (BusyBox-style argv[0] dispatch):
-ln -sf ./hello-box uname && ./uname -a
 ```
 
 ## Modes
