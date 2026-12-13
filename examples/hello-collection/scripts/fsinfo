@@ -1,0 +1,4 @@
+#!/bin/sh
+echo "filesystems:"
+grep -E 'ext4|xfs|tmpfs' /proc/filesystems
+cat /etc/rekernel-release

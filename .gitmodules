@@ -1,0 +1,4 @@
+[submodule "unkernel"]
+	path = unkernel
+	url = https://github.com/semistrict/unkernel.git
+	branch = t3/build-wasm-unikernels

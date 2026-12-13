@@ -1,0 +1,6 @@
+FROM unkernel/fs-hardened
+MEMORY 128
+ENV COLLECTION=hello-collection
+COPY scripts/ /usr/local/bin/
+PROFILE greet pgo-warmup && fsinfo
+ENTRYPOINT ["greet", "rekernel"]

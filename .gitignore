@@ -1,0 +1,9 @@
+.rekernel/
+build/
+dist/
+node_modules/
+*.wasm
+*.img
+*.profraw
+*.profdata
+.DS_Store
