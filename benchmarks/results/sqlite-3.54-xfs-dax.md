@@ -35,6 +35,27 @@ against native host SQLite 3.54.0 on the exact same machine.
 | OLTP R/W Txns (10k / 2k sync) | `123.03 ms` (`81.3k tx/s`) | **`119.28 ms` (`83.8k tx/s`)** | **`103.1%`** | `94.63 ms` (`21.1k tx/s`, 2k durable) |
 | **SMP 4-proc Parallel PK 400k** | `493.10 ms` (`811k q/s`) | **`317.48 ms` (`1.26M q/s`, `bad=0`)** | **`155.3%`** | — |
 
+### Linux `amd64` PGO v3 (with Static Compact `CALL_INDIRECT` Table, `15.38 MiB` binary)
+
+Adding `wabt`'s Static Compact `CALL_INDIRECT` Table (L1d-resident `uint16_t[]`
+type table + direct `.rodata` function table, 0 `wrap_*` trampolines) shrank the
+sealed binary from `17.20 MiB` to **`15.38 MiB`** (`-10.6%`) and lifted every
+Linux `amd64` SQLite workload to **`101%–562%` of native**:
+
+| Workload | Native `amd64` SQLite 3.54.0 | `rekernel` PGO v3 (`seccomp-bpf`) | % of Native |
+|---|---:|---:|---:|
+| `:memory:` Bulk INSERT 100k + index | `158.62 ms` (`630k rows/s`) | **`100.71 ms` (`993k rows/s`)** | **`157.5%`** |
+| `:memory:` Point PK SELECT 100k | `72.88 ms` (`1.37M q/s`) | **`51.26 ms` (`1.95M q/s`)** | **`142.2%`** |
+| `:memory:` Index Range + Agg 10k | `540.93 ms` (`18.5k q/s`) | **`227.93 ms` (`43.9k q/s`)** | **`237.3%`** |
+| `:memory:` Analytical JOIN + GROUP 5×100k | `116.54 ms` (`23.3 ms/pass`) | **`36.91 ms` (`7.4 ms/pass`)** | **`315.7%`** |
+| `:memory:` OLTP R/W Txns (10,000 tx) | `37.13 ms` (`269.4k tx/s`) | **`36.64 ms` (`272.9k tx/s`)** | **`101.3%`** |
+| `tmpfs-wal` Bulk INSERT 100k + index | `166.79 ms` (`600k rows/s`) | **`83.81 ms` (`1.19M rows/s`)** | **`199.0%`** |
+| `tmpfs-wal` Point PK SELECT 100k | `143.76 ms` (`696k q/s`) | **`75.51 ms` (`1.32M q/s`)** | **`190.4%`** |
+| `tmpfs-wal` Index Range + Agg 10k | `518.03 ms` (`19.3k q/s`) | **`171.28 ms` (`58.4k q/s`)** | **`302.5%`** |
+| `tmpfs-wal` Analytical JOIN + GROUP 5×100k | `130.01 ms` (`26.0 ms/pass`) | **`23.15 ms` (`4.6 ms/pass`)** | **`561.6%`** |
+| `tmpfs-wal` OLTP R/W Txns (10,000 tx) | `111.34 ms` (`89.8k tx/s`) | **`69.05 ms` (`144.8k tx/s`)** | **`161.3%`** |
+| **`tmpfs-wal` SMP 4-proc Parallel PK 400k** | `762.80 ms` (`524k q/s`) | **`230.55 ms` (`1.735M q/s`, `bad=0`)** | **`330.9%`** |
+
 ## macOS `arm64` (Apple Silicon, Back-to-Back Head-to-Head)
 
 ### `:memory:`

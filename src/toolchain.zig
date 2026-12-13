@@ -44,6 +44,9 @@ const ALLOWED_KERNEL_UNDEFS = [_][]const u8{
     "__tls_align",
     "__wasm_init_tls",
     "__uk_run_user_ctors",
+    "__cp_begin",
+    "__cp_end",
+    "__cp_cancel",
     "memory",
 };
 

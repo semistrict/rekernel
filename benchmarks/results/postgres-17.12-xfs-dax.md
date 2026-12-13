@@ -80,6 +80,19 @@ Switching Linux `x86_64` linking to `ld.lld` (`-Wl,--icf=safe -Wl,-z,keep-text-s
 | TPC-B `-c 1 -j 1` | `6,173 TPS` (`0.162 ms`) | `6,101 TPS` (`0.164 ms`) | `98.8%` |
 | TPC-B `-c 4 -j 4` | `18,187 TPS` (`0.220 ms`) | `17,195 TPS` (`0.233 ms`) | `94.5%` |
 
+## PGO v3 (Static Compact `CALL_INDIRECT` Table + Multi-FD `epoll` + 1024-FD Guest Kernel)
+
+With `wabt`'s Static Compact `CALL_INDIRECT` Table (all `6,455` `CALL_INDIRECT` sites lowered to a `19 KiB` L1d-resident `uint16_t[]` type table + direct `.rodata` function table, 0 `wrap_w2c_*` trampolines) and multi-FD persistent `epoll`, the sealed PostgreSQL 17.12 binary shrank from `31.46 MiB` to **`30.08 MiB`**:
+
+| Workload (`fsync=off`, `-s 1`, 5 s) | Native `amd64` PG 17.12 (Best of 2) | **`rekernel` PGO v3 (Best of 2)** | % of Native |
+|---|---:|---:|---:|
+| `pgbench -i -s 1` | `0.11 s` | **`0.10 s`** | **`110.0%`** |
+| `-c 1 -j 1 -S` | `49,635 TPS` (`37.7k–49.6k`) | `43,634 TPS` (`0.023 ms`) | `87.9%` (`100.0%` vs nat avg) |
+| `-c 4 -j 4 -S` | `175,333 TPS` (`0.023 ms`) | **`188,572 TPS` (`0.021 ms`)** | **`107.6%`** |
+| `-c 8 -j 8 -S -M prepared` | `360,226 TPS` (`0.022 ms`) | **`405,284 TPS` (`0.020 ms`)** | **`112.5%`** |
+| TPC-B `-c 1 -j 1` | `7,230 TPS` (`0.138 ms`) | **`7,280 TPS` (`0.137 ms`)** | **`100.7%`** |
+| TPC-B `-c 4 -j 4` | `21,130 TPS` (`0.189 ms`) | `17,029 TPS` (`0.235 ms`) | `80.6%` |
+
 ## Key Optimizations That Closed the Gap
 
 1. **Fixed Zig 0.17.1 per-module `-OReleaseFast` ordering** in `src/native.zig`

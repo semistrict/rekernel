@@ -73,6 +73,19 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\extern void __init_libc(char **envp, char *pn);
         \\extern char **environ;
         \\extern void __uk_run_user_ctors(void);
+        \\extern void __wasm_init_tls(void *memory) __attribute__((weak));
+        \\
+        \\/* Satisfy musl pthread_cancel.o references on wasm64 (no signal ucontext PC jump). */
+        \\__attribute__((weak)) const char __cp_begin[1];
+        \\__attribute__((weak)) const char __cp_end[1];
+        \\__attribute__((weak)) const char __cp_cancel[1];
+        \\
+        \\/* Main-process Wasm TLS block (lives in .uk.user.bss -> COW-private per fork). */
+        \\static unsigned char __uk_main_tls[65536] __attribute__((aligned(64)));
+        \\
+        \\static void rk_init_wasm_tls(void) {
+        \\    if (__wasm_init_tls) __wasm_init_tls(__uk_main_tls);
+        \\}
         \\
         \\int __uk_argc;
         \\char **__uk_argv;
@@ -863,6 +876,7 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\
         \\    char *prog = (argc > 0 && argv && argv[0]) ? argv[0] : (char *)kw_binary_name;
         \\    __init_libc((char **)block, prog);
+        \\    rk_init_wasm_tls();
         \\    __uk_argc = argc;
         \\    __uk_argv = argv;
         \\    __uk_envp = environ;

@@ -272,4 +272,46 @@ PYEOF
     doCheck = false;
     doInstallCheck = false;
   });
+
+  # Redis 8: pure wasm64 userspace with COW fork() BGSAVE and multi-FD host epoll/kqueue.
+  redis = (prev.redis.override {
+    withSystemd = false;
+    useSystemJemalloc = false;
+  }).overrideAttrs (old: {
+    postPatch = (old.postPatch or "") + ''
+      # LLVM 22 MCWasmStreamer does not implement local common symbols (.comm); use weak linkage.
+      sed -i 's/__attribute__((__common__))/__attribute__((weak))/g; s/__attribute__((common))/__attribute__((weak))/g' src/redismodule.h
+      sed -i 's/__attribute__ ((__common__))/__attribute__((weak))/g; s/__attribute__ ((common))/__attribute__((weak))/g' src/redismodule.h
+      # Build only static libxxhash.a (wasm64 unikernels link statically, no .so),
+      # and avoid xxhash.h picking Clang's <arm_neon.h> on wasm_simd128 via __has_include.
+      sed -i 's/cd xxhash && $(MAKE) lib /cd xxhash \&\& $(MAKE) libxxhash.a /' deps/Makefile
+      sed -i 's/defined(__wasm_simd128__) && XXH_HAS_INCLUDE(<arm_neon.h>)/0/' deps/xxhash/xxhash.h
+      # unkernel lld/wasm --script appends .<uid> to output sections, preventing .tdata TLS matching.
+      find src modules -name '*.c' -o -name '*.h' | xargs sed -i 's/\b__thread\b//g; s/\b_Thread_local\b//g'
+    '';
+    makeFlags = [
+      "uname_S=Linux"
+      "uname_M=wasm64"
+      "CC=${final.stdenv.cc.targetPrefix}cc"
+      "AR=${final.stdenv.cc.targetPrefix}ar"
+      "RANLIB=${final.stdenv.cc.targetPrefix}ranlib"
+      "MALLOC=libc"
+      "USE_SYSTEMD=no"
+      "BUILD_TLS=no"
+      "USE_FAST_FLOAT=no"
+      "OPTIMIZATION=-O3"
+      "PREFIX=${placeholder "out"}"
+      "REDIS_CFLAGS=-Wno-error"
+    ];
+    buildFlags = [ "redis-server" "redis-cli" ];
+    installPhase = ''
+      runHook preInstall
+      mkdir -p "$out/bin"
+      cp src/redis-server "$out/bin/redis-server"
+      if [ -f src/redis-cli ]; then cp src/redis-cli "$out/bin/redis-cli"; fi
+      runHook postInstall
+    '';
+    doCheck = false;
+    doInstallCheck = false;
+  });
 }

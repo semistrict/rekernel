@@ -243,9 +243,14 @@ fn isReadonlySegment(name: []const u8) bool {
     return std.mem.eql(u8, name, ".rodata") or std.mem.startsWith(u8, name, ".rodata.");
 }
 
-fn isBssSegment(name: []const u8) bool {
-    return std.mem.eql(u8, name, ".bss") or std.mem.startsWith(u8, name, ".bss.") or
+fn isTlsSegment(name: []const u8, flags: u64) bool {
+    return (flags & WASM_SEG_FLAG_TLS) != 0 or
+        std.mem.eql(u8, name, ".tdata") or std.mem.startsWith(u8, name, ".tdata.") or
         std.mem.eql(u8, name, ".tbss") or std.mem.startsWith(u8, name, ".tbss.");
+}
+
+fn isBssSegment(name: []const u8) bool {
+    return std.mem.eql(u8, name, ".bss") or std.mem.startsWith(u8, name, ".bss.");
 }
 
 fn sanitizeIdent(gpa: std.mem.Allocator, s: []const u8) ![]u8 {
@@ -376,9 +381,13 @@ pub fn localizeWasmObject(arena: std.mem.Allocator, input: []const u8, opts: Loc
                             const seg_name = try readStr(sub_slice, &r);
                             const align_p2 = try readUleb(sub_slice, &r);
                             const seg_flags = try readUleb(sub_slice, &r);
-                            const is_tls = (seg_flags & WASM_SEG_FLAG_TLS) != 0;
+                            const is_tls = isTlsSegment(seg_name, seg_flags);
                             const out_name: []const u8 = blk: {
                                 if (opts.tag_user_cow_segments) {
+                                    // TLS templates (.tdata/.tbss) are immutable templates copied
+                                    // per-thread by __wasm_init_tls; renaming them breaks
+                                    // R_WASM_MEMORY_ADDR_TLS_SLEB64 relocations in wasm-ld.
+                                    if (is_tls) break :blk seg_name;
                                     if (isReadonlySegment(seg_name)) break :blk seg_name;
                                     if (isBssSegment(seg_name)) break :blk ".uk.user.bss";
                                     break :blk ".uk.user.data";
@@ -396,7 +405,8 @@ pub fn localizeWasmObject(arena: std.mem.Allocator, input: []const u8, opts: Loc
                             };
                             try appendStr(arena, &seg_body, out_name);
                             try appendUleb(arena, &seg_body, align_p2);
-                            try appendUleb(arena, &seg_body, seg_flags);
+                            const out_flags: u64 = if (is_tls) (seg_flags | WASM_SEG_FLAG_TLS) else seg_flags;
+                            try appendUleb(arena, &seg_body, out_flags);
                         }
                         try new_sec.append(arena, sub.id);
                         try appendUleb(arena, &new_sec, seg_body.items.len);
@@ -758,4 +768,46 @@ test "localizeWasmObject deduplicates main + __main_void renames" {
     try std.testing.expectEqual(@as(usize, 1), res.localized_count);
     const first = std.mem.indexOf(u8, res.bytes, "kw_prog_synth_main").?;
     try std.testing.expect(std.mem.indexOfPos(u8, res.bytes, first + 1, "kw_prog_synth_main") == null);
+}
+
+test "localizeWasmObject preserves TLS segments when tagging COW segments" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var obj: std.ArrayList(u8) = .empty;
+    try obj.appendSlice(a, "\x00asm\x01\x00\x00\x00");
+
+    var seg_info: std.ArrayList(u8) = .empty;
+    try appendUleb(a, &seg_info, 3);
+    // 0: .data -> .uk.user.data
+    try appendStr(a, &seg_info, ".data.foo");
+    try appendUleb(a, &seg_info, 3);
+    try appendUleb(a, &seg_info, 0);
+    // 1: .tdata (TLS flag set) -> must remain .tdata.my_tls
+    try appendStr(a, &seg_info, ".tdata.my_tls");
+    try appendUleb(a, &seg_info, 3);
+    try appendUleb(a, &seg_info, WASM_SEG_FLAG_TLS);
+    // 2: .tbss (even without flag) -> must remain .tbss.my_tbss
+    try appendStr(a, &seg_info, ".tbss.my_tbss");
+    try appendUleb(a, &seg_info, 3);
+    try appendUleb(a, &seg_info, 0);
+
+    var link_body: std.ArrayList(u8) = .empty;
+    try appendStr(a, &link_body, "linking");
+    try appendUleb(a, &link_body, 2);
+    try link_body.append(a, LINKING_SEGMENT_INFO);
+    try appendUleb(a, &link_body, seg_info.items.len);
+    try link_body.appendSlice(a, seg_info.items);
+
+    try obj.append(a, 0);
+    try appendUleb(a, &obj, link_body.items.len);
+    try obj.appendSlice(a, link_body.items);
+
+    const res = try localizeWasmObject(a, obj.items, .{
+        .tag_user_cow_segments = true,
+    });
+    try std.testing.expect(std.mem.indexOf(u8, res.bytes, ".uk.user.data") != null);
+    try std.testing.expect(std.mem.indexOf(u8, res.bytes, ".tdata.my_tls") != null);
+    try std.testing.expect(std.mem.indexOf(u8, res.bytes, ".tbss.my_tbss") != null);
 }
