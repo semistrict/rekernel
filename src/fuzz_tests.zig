@@ -17,6 +17,7 @@ const cpio = @import("cpio.zig");
 const wasm = @import("wasm.zig");
 const wasm_obj = @import("wasm_obj.zig");
 const vsock = @import("vsock.zig");
+const xfs = @import("xfs.zig");
 const host_wire = @import("host_wire");
 
 fn seedSlice(comptime data: []const u8) []const u8 {
@@ -394,6 +395,84 @@ test "fuzz host wire parsers, vsock header, resolv.conf, and egress policy" {
             seedSlice("8080:80/tcp,5432,12345:5432"),
             seedSlice("192.168.1.1"),
             seedSlice("\x02\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\xfe\x03\x00\x00\x00\x00\x00\x00\x01\x00\x01\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\x00"),
+            seedSlice(""),
+        },
+    });
+}
+
+// ---- 7. XFS v5 sparse template parser, superblock/log stamper & Castagnoli CRC32C ----
+
+fn fuzzXfsOne(_: void, smith: *std.testing.Smith) !void {
+    @disableInstrumentation();
+    var buf: [8192]u8 = undefined;
+    const input = buf[0..smith.slice(&buf)];
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // Derive arbitrary UUID and label from fuzz input.
+    var uuid: [16]u8 = @splat(0x5a);
+    const ucopy = @min(input.len, uuid.len);
+    @memcpy(uuid[0..ucopy], input[0..ucopy]);
+    const label = if (input.len > 16) input[16..@min(input.len, 36)] else input;
+
+    // A) Untrusted raw RKXFS001 template parser + stamper.
+    if (xfs.parseTemplateRaw(a, input)) |parsed_const| {
+        var parsed = parsed_const;
+        if (xfs.stampTemplateBlocks(&parsed, uuid, label)) |_| {
+            const sb0 = try xfs.inspectSuperblock(parsed.findBlock(0).?.data[0..xfs.XFS_SB_SECTOR_SIZE]);
+            try std.testing.expect(sb0.crc_valid);
+            try std.testing.expectEqualSlices(u8, &uuid, &sb0.uuid);
+        } else |_| {}
+    } else |_| {}
+
+    // B) Untrusted zlib-compressed RKXFS001 template parser + stamper (512 KiB cap).
+    if (xfs.parseTemplateCompressed(a, input, 512 * 1024)) |parsed_const| {
+        var parsed = parsed_const;
+        if (xfs.stampTemplateBlocks(&parsed, uuid, label)) |_| {
+            const sb0 = try xfs.inspectSuperblock(parsed.findBlock(0).?.data[0..xfs.XFS_SB_SECTOR_SIZE]);
+            try std.testing.expect(sb0.crc_valid);
+            try std.testing.expectEqualSlices(u8, &uuid, &sb0.uuid);
+            try std.testing.expect((sb0.features_incompat & xfs.XFS_SB_FEAT_INCOMPAT_META_UUID) != 0);
+        } else |_| {}
+    } else |_| {}
+
+    // C) Untrusted 512-byte superblock inspector & in-place stamper invariants.
+    _ = xfs.inspectSuperblock(input) catch {};
+    if (input.len >= xfs.XFS_SB_SECTOR_SIZE) {
+        var sb: [xfs.XFS_SB_SECTOR_SIZE]u8 = input[0..xfs.XFS_SB_SECTOR_SIZE].*;
+        if (xfs.stampSuperblock(&sb, uuid, label)) |_| {
+            const info = try xfs.inspectSuperblock(&sb);
+            try std.testing.expect(info.crc_valid);
+            try std.testing.expectEqualSlices(u8, &uuid, &info.uuid);
+            try std.testing.expect((info.features_incompat & xfs.XFS_SB_FEAT_INCOMPAT_META_UUID) != 0);
+            const clean = if (std.mem.indexOfScalar(u8, label, 0)) |nul| label[0..nul] else label;
+            const exp = clean[0..@min(clean.len, xfs.XFS_SB_FNAME_LEN)];
+            try std.testing.expectEqualStrings(exp, info.labelSlice());
+        } else |_| {}
+    }
+
+    // D) Castagnoli CRC32C bit-flip sensitivity invariant.
+    if (input.len >= 8) {
+        const mut = try a.dupe(u8, input);
+        const crc_off: usize = @as(usize, input[0]) % (mut.len - 4);
+        const crc = try xfs.computeXfsCrc(mut, crc_off);
+        std.mem.writeInt(u32, mut[crc_off..][0..4], crc, .little);
+        try std.testing.expect(xfs.verifyXfsCrc(mut, crc_off));
+        const flip_idx: usize = if (crc_off > 0) 0 else crc_off + 4;
+        mut[flip_idx] ^= 0x80;
+        try std.testing.expect(!xfs.verifyXfsCrc(mut, crc_off));
+    }
+}
+
+test "fuzz XFS template parser, superblock stamper, and Castagnoli CRC32C" {
+    try std.testing.fuzz({}, fuzzXfsOne, .{
+        .corpus = &.{
+            seedSlice(xfs.TEMPLATE_COMPRESSED),
+            seedSlice("RKXFS001\x01\x00\x00\x00\x00\x10\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\xff\xff\xff\xff\x00\x00\x00\x00"),
+            seedSlice("RKXFS001\x01\x00\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00"),
+            seedSlice("XFSB\x00\x00\x10\x00"),
             seedSlice(""),
         },
     });

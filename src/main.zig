@@ -10,6 +10,7 @@ const c = std.c;
 pub const spec_mod = @import("spec.zig");
 pub const cpio = @import("cpio.zig");
 pub const ext2 = @import("ext2.zig");
+pub const xfs = @import("xfs.zig");
 pub const wasm = @import("wasm.zig");
 pub const wasm_obj = @import("wasm_obj.zig");
 pub const multicall = @import("multicall.zig");
@@ -31,7 +32,7 @@ const USAGE =
     \\  rekernel stop <name>
     \\  rekernel start <name>
     \\  rekernel rm [-f] <name>
-    \\  rekernel mkdisk <out.img> [--size MiB] [--label NAME] [--fs auto|xfs|ext4|ext2]
+    \\  rekernel mkdisk <out.img> [--size MiB] [--label NAME] [--fs xfs|ext4|ext2]
     \\
     \\Seal options:
     \\  -o, --output PATH       Output executable (.wasm, native binary, or .a with --lib)
@@ -160,7 +161,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, sub, "mkdisk")) {
         if (rest.len < 1) {
-            try std.Io.File.stderr().writeStreamingAll(io, "usage: rekernel mkdisk <out.img> [--size MiB] [--label NAME] [--fs auto|xfs|ext4|ext2]\n");
+            try std.Io.File.stderr().writeStreamingAll(io, "usage: rekernel mkdisk <out.img> [--size MiB] [--label NAME] [--fs xfs|ext4|ext2]\n");
             c._exit(1);
         }
         const out_path = rest[0];
@@ -183,7 +184,14 @@ pub fn main(init: std.process.Init) !void {
                 c._exit(1);
             }
         }
-        const created_fs = try container.mkfsDaxImage(gpa, io, out_path, size_mib, label, fs_opt);
+        const created_fs = container.mkfsDaxImage(gpa, io, out_path, size_mib, label, fs_opt) catch |err| switch (err) {
+            error.ImageTooSmall => {
+                const emsg = try std.fmt.allocPrint(arena, "rekernel mkdisk: XFS requires --size >= {d} MiB (or pass --fs ext4|ext2 for smaller images)\n", .{xfs.MIN_SIZE_MIB});
+                try std.Io.File.stderr().writeStreamingAll(io, emsg);
+                c._exit(1);
+            },
+            else => return err,
+        };
         const msg = try std.fmt.allocPrint(arena, "rekernel: created {d} MiB sparse {s} FS-DAX disk {s} (label={s})\n", .{ size_mib, created_fs, out_path, label });
         try std.Io.File.stdout().writeStreamingAll(io, msg);
         return;

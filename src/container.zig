@@ -8,6 +8,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const c = std.c;
 const ext2 = @import("ext2.zig");
+const xfs = @import("xfs.zig");
 const native = @import("native.zig");
 const spec_mod = @import("spec.zig");
 const vsock = @import("vsock.zig");
@@ -53,6 +54,7 @@ pub const RunContainerOptions = struct {
     binary: []const u8,
     root_size_mib: u32 = 256,
     root_mode: []const u8 = "dax",
+    root_fs: ?[]const u8 = null,
     extra_disks: []const []const u8 = &.{},
     dax_disks: []const []const u8 = &.{},
     ports: []const []const u8 = &.{},
@@ -64,24 +66,11 @@ pub const RunContainerOptions = struct {
     home_override: ?[]const u8 = null,
 };
 
-pub fn findMkfsXfs(gpa: std.mem.Allocator, io: std.Io) ?[]u8 {
-    if (native.findInPath(gpa, io, "mkfs.xfs")) |p| return p;
-    const fallbacks = [_][]const u8{
-        "/sbin/mkfs.xfs",
-        "/usr/sbin/mkfs.xfs",
-        "/opt/homebrew/sbin/mkfs.xfs",
-        "/usr/local/sbin/mkfs.xfs",
-    };
-    for (fallbacks) |cand| {
-        if (native.fileExists(io, cand)) return gpa.dupe(u8, cand) catch null;
-    }
-    return null;
-}
-
-/// Format a DAX-ready sparse filesystem image (prefers XFS `-b size=4096 -m reflink=0`
-/// when `mkfs.xfs` is available; otherwise formats a 4 KiB-block ext4-mountable image
-/// in pure Zig so FS-DAX `-o dax=always` works out of the box with zero external tools).
-/// Returns the filesystem type string ("xfs" or "ext4").
+/// Format a DAX-ready sparse filesystem image in pure Zig with zero external tools.
+/// Defaults to XFS v5 (materialized from the embedded sparse 64 MiB template and
+/// grown online inside the Linux 7.3 guest via `XFS_IOC_FSGROWFSDATA`) on both
+/// macOS and Linux. Formats `ext2`/`ext4` only when explicitly requested.
+/// Returns the filesystem type string ("xfs", "ext4", or "ext2").
 pub fn mkfsDaxImage(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -90,29 +79,28 @@ pub fn mkfsDaxImage(
     label: []const u8,
     preferred_fs: ?[]const u8,
 ) ![]const u8 {
-    const want_xfs = if (preferred_fs) |fs| std.mem.eql(u8, fs, "xfs") else true;
-    if (want_xfs) {
-        if (findMkfsXfs(gpa, io)) |mkfs_xfs| {
-            defer gpa.free(mkfs_xfs);
-            const eff_mib = @max(size_mib, 64);
-            const d_opt = try std.fmt.allocPrint(gpa, "file,name={s},size={d}m,agcount=2", .{ path, eff_mib });
-            defer gpa.free(d_opt);
-            const lbl = if (label.len > 12) label[0..12] else label;
-            const res = try std.process.run(gpa, io, .{
-                .argv = &.{ mkfs_xfs, "-q", "-f", "-b", "size=4096", "-m", "reflink=0", "-L", lbl, "-d", d_opt },
-            });
-            defer gpa.free(res.stdout);
-            defer gpa.free(res.stderr);
-            switch (res.term) {
-                .exited => |code| if (code == 0) return "xfs",
-                else => {},
-            }
-            if (preferred_fs != null) return error.MkfsXfsFailed;
-        } else if (preferred_fs != null) {
-            return error.MkfsXfsNotFound;
-        }
+    const fs = preferred_fs orelse "xfs";
+    if (std.mem.eql(u8, fs, "xfs") or std.mem.eql(u8, fs, "auto")) {
+        try xfs.mkfsXfs(gpa, io, path, size_mib, label);
+        return "xfs";
     }
-    try ext2.mkfsExt2(gpa, io, path, size_mib, label);
+    if (std.mem.eql(u8, fs, "ext4")) {
+        try ext2.mkfsExt2(gpa, io, path, size_mib, label);
+        return "ext4";
+    }
+    if (std.mem.eql(u8, fs, "ext2")) {
+        try ext2.mkfsExt2(gpa, io, path, size_mib, label);
+        return "ext2";
+    }
+    return error.UnsupportedFilesystem;
+}
+
+fn detectDiskFs(io: std.Io, path: []const u8) []const u8 {
+    var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return "xfs";
+    defer file.close(io);
+    var magic: [4]u8 = undefined;
+    const n = file.readPositionalAll(io, &magic, 0) catch return "xfs";
+    if (n == 4 and std.mem.eql(u8, &magic, "XFSB")) return "xfs";
     return "ext4";
 }
 
@@ -712,15 +700,17 @@ pub fn runContainer(
         }
     }
 
-    // Create sparse persistent root image (FS-DAX XFS/ext4 by default to avoid guest page cache).
-    var root_fs: []const u8 = "ext4";
+    // Create sparse persistent root image (FS-DAX XFS v5 by default to avoid guest page cache).
+    var root_fs: []const u8 = opts.root_fs orelse if (use_dax_root) "xfs" else "ext4";
     if (!native.fileExists(io, root_disk)) {
         if (use_dax_root) {
-            root_fs = try mkfsDaxImage(gpa, io, root_disk, opts.root_size_mib, "rekernel-rt", null);
+            root_fs = try mkfsDaxImage(gpa, io, root_disk, opts.root_size_mib, "rekernel-rt", opts.root_fs);
         } else {
             try ext2.mkfsExt2(gpa, io, root_disk, opts.root_size_mib, "rekernel-root");
             root_fs = "ext4";
         }
+    } else if (opts.root_fs == null and use_dax_root) {
+        root_fs = detectDiskFs(io, root_disk);
     }
 
     const state: ContainerState = .{
@@ -829,6 +819,7 @@ pub fn startContainer(
         .binary = state.binary,
         .root_size_mib = state.root_size_mib,
         .root_mode = state.root_mode,
+        .root_fs = state.root_fs,
         .extra_disks = state.extra_disks,
         .dax_disks = state.dax_disks,
         .ports = state.ports,
@@ -996,17 +987,28 @@ pub fn listContainers(
     try std.Io.File.stdout().writeStreamingAll(io, out.items);
 }
 
-test "container defaults to FS-DAX root mode and mkfsDaxImage ext4 succeeds" {
+test "container defaults to FS-DAX XFS root mode and mkfsDaxImage supports xfs and ext4" {
     const opts: RunContainerOptions = .{ .name = "demo", .binary = "/bin/true" };
     try std.testing.expectEqualStrings("dax", opts.root_mode);
 
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    const tmp_path = "/tmp/rekernel-test-dax-root.img";
-    defer std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
 
-    const fs = try mkfsDaxImage(gpa, io, tmp_path, 8, "dax-test", "ext4");
-    try std.testing.expectEqualStrings("ext4", fs);
-    const st = try std.Io.Dir.cwd().statFile(io, tmp_path, .{});
-    try std.testing.expectEqual(@as(u64, 8 * 1024 * 1024), st.size);
+    const tmp_xfs = "/tmp/rekernel-test-dax-root-xfs.img";
+    defer std.Io.Dir.cwd().deleteFile(io, tmp_xfs) catch {};
+    const fs_xfs = try mkfsDaxImage(gpa, io, tmp_xfs, 128, "dax-xfs", null);
+    try std.testing.expectEqualStrings("xfs", fs_xfs);
+    const st_xfs = try std.Io.Dir.cwd().statFile(io, tmp_xfs, .{});
+    try std.testing.expectEqual(@as(u64, 128 * 1024 * 1024), st_xfs.size);
+    try std.testing.expectEqualStrings("xfs", detectDiskFs(io, tmp_xfs));
+
+    const tmp_ext4 = "/tmp/rekernel-test-dax-root-ext4.img";
+    defer std.Io.Dir.cwd().deleteFile(io, tmp_ext4) catch {};
+    const fs_ext4 = try mkfsDaxImage(gpa, io, tmp_ext4, 8, "dax-test", "ext4");
+    try std.testing.expectEqualStrings("ext4", fs_ext4);
+    const st_ext4 = try std.Io.Dir.cwd().statFile(io, tmp_ext4, .{});
+    try std.testing.expectEqual(@as(u64, 8 * 1024 * 1024), st_ext4.size);
+    try std.testing.expectEqualStrings("ext4", detectDiskFs(io, tmp_ext4));
+
+    try std.testing.expectError(error.UnsupportedFilesystem, mkfsDaxImage(gpa, io, tmp_ext4, 64, "bad", "btrfs"));
 }

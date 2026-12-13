@@ -111,15 +111,17 @@ zig build test
 ## Real-Disk & FS-DAX Persistent Containers (`run` / `exec` / `stop` / `start`)
 
 By default, `rekernel run` and `rekernel mkdisk` back container storage with
-**host-file FS-DAX** (`/dev/kwdax0`, mounted with `-o dax=always`, preferring
-`xfs` when `mkfs.xfs` is installed and falling back to a pure-Zig sparse
-4 KiB-block `ext4`-mountable image with zero external tools on macOS) so guests
-bypass the Linux page cache and share physical host pages across concurrent
-processes with zero per-process RAM duplication. Pass `--root-mode blk` to use
-traditional `kwblk` (`/dev/wda`) block storage instead.
+**host-file FS-DAX** (`/dev/kwdax0`, mounted with XFS `-o dax=always`) using a
+pure-Zig XFS v5 materializer (embedded sparse 64 MiB XFS v5 template stamped
+with a fresh random UUID + label + Castagnoli CRC32C and grown online inside the
+Linux 7.3 guest via `XFS_IOC_FSGROWFSDATA`) — zero `mkfs.xfs` / `xfsprogs`
+dependency on macOS or Linux — so guests bypass the Linux page cache and share
+physical host pages across concurrent processes with zero per-process RAM
+duplication. Pass `--fs ext4`/`--fs ext2` for ext images or `--root-mode blk` to
+use traditional `kwblk` (`/dev/wda`) block storage instead.
 
 ```sh
-# Create a sparse FS-DAX volume (auto: XFS if mkfs.xfs is present, else pure-Zig ext4)
+# Create a sparse XFS v5 FS-DAX volume (pure Zig, zero xfsprogs needed)
 rekernel mkdisk vol.img --size 256 --label pgdata
 
 # Start a detached container backed by persistent FS-DAX storage & exposed ports

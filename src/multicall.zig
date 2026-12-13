@@ -60,9 +60,11 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\#include <stdio.h>
         \\#include <stdlib.h>
         \\#include <string.h>
+        \\#include <sys/ioctl.h>
         \\#include <sys/mount.h>
         \\#include <sys/socket.h>
         \\#include <sys/stat.h>
+        \\#include <sys/statvfs.h>
         \\#include <sys/syscall.h>
         \\#include <unistd.h>
         \\#include "kw_unikernel.h"
@@ -475,16 +477,109 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\    return (*a == '=' && *b == '=');
         \\}
         \\
-        \\static void rk_maybe_mount_dax(void) {
-        \\    const char *mnt = getenv("REKERNEL_DAX_MOUNT");
-        \\    if (!mnt || !mnt[0]) return;
-        \\    mkdir(mnt, 0755);
-        \\    const char *fs = getenv("REKERNEL_ROOT_FS");
-        \\    if (fs && fs[0]) {
-        \\        if (mount("/dev/kwdax0", mnt, fs, MS_NOATIME, "dax=always") == 0) return;
+        \\#define RK_BLKGETSIZE64 _IOR(0x12, 114, uint64_t)
+        \\struct rk_xfs_growfs_data {
+        \\    uint64_t newblocks;
+        \\    uint32_t imaxpct;
+        \\};
+        \\#define RK_XFS_IOC_FSGROWFSDATA _IOW('X', 110, struct rk_xfs_growfs_data)
+        \\
+        \\static void rk_maybe_grow_xfs(const char *dev_path, const char *mnt_path) {
+        \\    int dfd = open(dev_path, O_RDONLY);
+        \\    if (dfd < 0) return;
+        \\    uint64_t dev_bytes = 0;
+        \\    int rc = ioctl(dfd, RK_BLKGETSIZE64, &dev_bytes);
+        \\    close(dfd);
+        \\    if (rc != 0 || dev_bytes == 0) return;
+        \\
+        \\    int mfd = open(mnt_path, O_RDONLY | O_DIRECTORY);
+        \\    if (mfd < 0) return;
+        \\    struct statvfs stv;
+        \\    memset(&stv, 0, sizeof(stv));
+        \\    if (fstatvfs(mfd, &stv) == 0 && (stv.f_flag & ST_RDONLY) == 0) {
+        \\        uint64_t bsize = stv.f_frsize ? (uint64_t)stv.f_frsize
+        \\                       : (stv.f_bsize ? (uint64_t)stv.f_bsize : 4096ULL);
+        \\        uint64_t dev_blocks = dev_bytes / bsize;
+        \\        if (dev_blocks > (uint64_t)stv.f_blocks) {
+        \\            struct rk_xfs_growfs_data gd;
+        \\            gd.newblocks = dev_blocks;
+        \\            gd.imaxpct = 25;
+        \\            (void)ioctl(mfd, RK_XFS_IOC_FSGROWFSDATA, &gd);
+        \\        }
         \\    }
-        \\    if (mount("/dev/kwdax0", mnt, "xfs", MS_NOATIME, "dax=always") == 0) return;
-        \\    (void)mount("/dev/kwdax0", mnt, "ext4", MS_NOATIME, "dax=always");
+        \\    close(mfd);
+        \\}
+        \\
+        \\static void rk_mkdir_p(const char *path) {
+        \\    char tmp[256];
+        \\    size_t len = strlen(path);
+        \\    if (len == 0 || len >= sizeof(tmp)) return;
+        \\    memcpy(tmp, path, len + 1);
+        \\    for (char *p = tmp + 1; *p; p++) {
+        \\        if (*p == '/') {
+        \\            *p = '\0';
+        \\            (void)mkdir(tmp, 0755);
+        \\            *p = '/';
+        \\        }
+        \\    }
+        \\    (void)mkdir(tmp, 0755);
+        \\}
+        \\
+        \\static int rk_mount_and_grow(const char *dev, const char *mnt, const char *fs_hint, const char *opts) {
+        \\    rk_mkdir_p(mnt);
+        \\    if (fs_hint && fs_hint[0]) {
+        \\        if (mount(dev, mnt, fs_hint, MS_NOATIME, opts) == 0) {
+        \\            if (strcmp(fs_hint, "xfs") == 0) rk_maybe_grow_xfs(dev, mnt);
+        \\            return 1;
+        \\        }
+        \\        if (mount(dev, mnt, fs_hint, MS_NOATIME | MS_RDONLY, opts) == 0) return 1;
+        \\    }
+        \\    if (mount(dev, mnt, "xfs", MS_NOATIME, opts) == 0) {
+        \\        rk_maybe_grow_xfs(dev, mnt);
+        \\        return 1;
+        \\    }
+        \\    if (mount(dev, mnt, "xfs", MS_NOATIME | MS_RDONLY, opts) == 0) return 1;
+        \\    if (mount(dev, mnt, "ext4", MS_NOATIME, opts) == 0) return 1;
+        \\    if (mount(dev, mnt, "ext4", MS_NOATIME | MS_RDONLY, opts) == 0) return 1;
+        \\    return 0;
+        \\}
+        \\
+        \\static char rk_mounted_dax_path[256];
+        \\static char rk_mounted_disk_path[256];
+        \\
+        \\static void rk_maybe_mount_dax(void) {
+        \\    const char *fs = getenv("REKERNEL_ROOT_FS");
+        \\    const char *mnt = getenv("REKERNEL_DAX_MOUNT");
+        \\    if (mnt && mnt[0] && strlen(mnt) < sizeof(rk_mounted_dax_path)) {
+        \\        const char *dev = getenv("REKERNEL_DAX_DEV");
+        \\        if (!dev || !dev[0]) dev = "/dev/kwdax0";
+        \\        if (rk_mount_and_grow(dev, mnt, fs, "dax=always")) {
+        \\            strcpy(rk_mounted_dax_path, mnt);
+        \\        }
+        \\    }
+        \\    const char *disk_mnt = getenv("REKERNEL_DISK_MOUNT");
+        \\    if (disk_mnt && disk_mnt[0] && strlen(disk_mnt) < sizeof(rk_mounted_disk_path)) {
+        \\        const char *dev = getenv("REKERNEL_DISK_DEV");
+        \\        if (!dev || !dev[0]) dev = "/dev/wda";
+        \\        if (rk_mount_and_grow(dev, disk_mnt, fs, "")) {
+        \\            strcpy(rk_mounted_disk_path, disk_mnt);
+        \\        }
+        \\    }
+        \\}
+        \\
+        \\static void rk_maybe_unmount_dax(void) {
+        \\    if (rk_mounted_dax_path[0] || rk_mounted_disk_path[0]) {
+        \\        sync();
+        \\        if (rk_mounted_dax_path[0]) {
+        \\            (void)umount(rk_mounted_dax_path);
+        \\            rk_mounted_dax_path[0] = '\0';
+        \\        }
+        \\        if (rk_mounted_disk_path[0]) {
+        \\            (void)umount(rk_mounted_disk_path);
+        \\            rk_mounted_disk_path[0] = '\0';
+        \\        }
+        \\        sync();
+        \\    }
         \\}
         \\
         \\__attribute__((visibility("default")))
@@ -528,6 +623,8 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\    rk_maybe_mount_dax();
         \\    rk_maybe_start_netd();
         \\    int rc = kw_unikernel_main(argc, argv, environ);
+        \\    fflush(NULL);
+        \\    rk_maybe_unmount_dax();
         \\    exit(rc);
         \\}
         \\
@@ -553,5 +650,7 @@ test "generateMulticallDispatchC emits entry and netd" {
     });
     try std.testing.expect(std.mem.indexOf(u8, src, "kw_unikernel_entry") != null);
     try std.testing.expect(std.mem.indexOf(u8, src, "rk_maybe_start_netd") != null);
+    try std.testing.expect(std.mem.indexOf(u8, src, "RK_XFS_IOC_FSGROWFSDATA") != null);
+    try std.testing.expect(std.mem.indexOf(u8, src, "RK_BLKGETSIZE64") != null);
     try std.testing.expect(std.mem.indexOf(u8, src, "\"5432\"") != null);
 }

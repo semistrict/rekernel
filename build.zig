@@ -75,6 +75,7 @@ pub fn build(b: *std.Build) void {
         "fuzz relocatable wasm64",
         "fuzz LZ4 differential",
         "fuzz host wire",
+        "fuzz XFS template",
     };
     const fuzz_step = b.step("fuzz", "Run all coverage-guided Zig fuzz targets (pass --fuzz or --fuzz=50K)");
     var prev_fuzz: ?*std.Build.Step = null;
