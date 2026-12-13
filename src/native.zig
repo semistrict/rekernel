@@ -1,0 +1,518 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 rekernel contributors
+// Pure-Zig wasm2c AOT compiler driver: transpiles wasm64 Linux kernels to
+// sharded C, compiles shards in parallel across CPU cores, and links native
+// Mach-O/ELF executables (normal, builder, or snapshot-baked) or .a libraries.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const c = std.c;
+const wasm = @import("wasm.zig");
+
+pub const NativeBuildOptions = struct {
+    wasm_path: []const u8,
+    output_path: []const u8,
+    repo_root: []const u8,
+    host_src: []const u8,
+    initrd_bytes: ?[]const u8 = null,
+    cmdline: []const u8 = "console=hvc0 quiet",
+    memory_mib: u32 = 128,
+    /// When set, embeds RKSNAP01 post-boot snapshot instead of initrd/cmdline.
+    snapshot_blob: ?[]const u8 = null,
+    binary_name: []const u8 = "rekernel-box",
+    opt: []const u8 = "O3",
+    shards: ?u32 = null,
+    lto: bool = false,
+    lib: bool = false,
+    strip: bool = false,
+    harden: bool = true,
+    pgo_generate: ?[]const u8 = null,
+    pgo_use: ?[]const u8 = null,
+    wasm2c_override: ?[]const u8 = null,
+    cc_override: ?[]const u8 = null,
+};
+
+pub const NativeBuildResult = struct {
+    output_path: []u8,
+    header_path: ?[]u8 = null,
+    binary_bytes: u64,
+    shards: u32,
+};
+
+pub fn fileExists(io: std.Io, p: []const u8) bool {
+    std.Io.Dir.cwd().access(io, p, .{}) catch return false;
+    return true;
+}
+
+pub fn findInPath(gpa: std.mem.Allocator, io: std.Io, name: []const u8) ?[]u8 {
+    if (std.mem.indexOfScalar(u8, name, '/') != null) {
+        if (fileExists(io, name)) return gpa.dupe(u8, name) catch null;
+        return null;
+    }
+    const res = std.process.run(gpa, io, .{ .argv = &.{ "which", name } }) catch return null;
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    switch (res.term) {
+        .exited => |code| if (code != 0) return null,
+        else => return null,
+    }
+    const trimmed = std.mem.trim(u8, res.stdout, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    return gpa.dupe(u8, trimmed) catch null;
+}
+
+pub fn findCompiler(gpa: std.mem.Allocator, io: std.Io, override: ?[]const u8) ![]u8 {
+    if (override) |cc| return try gpa.dupe(u8, cc);
+    const cands = [_][]const u8{ "/usr/lib/llvm-22/bin/clang", "clang", "gcc", "cc" };
+    for (cands) |cand| {
+        if (findInPath(gpa, io, cand)) |found| return found;
+    }
+    return error.NoCompilerFound;
+}
+
+pub fn findWasm2c(gpa: std.mem.Allocator, io: std.Io, repo_root: []const u8, override: ?[]const u8) ![]u8 {
+    if (override) |p| {
+        if (!fileExists(io, p)) return error.Wasm2cNotFound;
+        return try gpa.dupe(u8, p);
+    }
+    const local_built = try std.fmt.allocPrint(gpa, "{s}/unkernel/vendor/build/wabt/wasm2c", .{repo_root});
+    if (fileExists(io, local_built)) return local_built;
+    gpa.free(local_built);
+
+    if (findInPath(gpa, io, "wasm2c")) |p| return p;
+    return error.Wasm2cNotFound;
+}
+
+fn wasmOptVersion(gpa: std.mem.Allocator, io: std.Io, bin: []const u8) u32 {
+    const res = std.process.run(gpa, io, .{ .argv = &.{ bin, "--version" } }) catch return 0;
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    const out = if (res.stdout.len > 0) res.stdout else res.stderr;
+    if (std.mem.indexOf(u8, out, "version ")) |idx| {
+        const rest = out[idx + 8 ..];
+        var end: usize = 0;
+        while (end < rest.len and std.ascii.isDigit(rest[end])) end += 1;
+        if (end > 0) return std.fmt.parseInt(u32, rest[0..end], 10) catch 0;
+    }
+    return 0;
+}
+
+pub fn findWasmOpt(gpa: std.mem.Allocator, io: std.Io, override: ?[]const u8) ![]u8 {
+    if (override) |p| {
+        if (!fileExists(io, p)) return error.WasmOptNotFound;
+        return try gpa.dupe(u8, p);
+    }
+    var cands: std.ArrayList([]u8) = .empty;
+    defer {
+        for (cands.items) |p| gpa.free(p);
+        cands.deinit(gpa);
+    }
+    const static_cands = [_][]const u8{
+        "/opt/homebrew/bin/wasm-opt",
+        "/usr/local/bin/wasm-opt",
+        "/usr/bin/wasm-opt",
+    };
+    for (static_cands) |cand| {
+        if (fileExists(io, cand)) try cands.append(gpa, try gpa.dupe(u8, cand));
+    }
+    if (std.Io.Dir.cwd().openDir(io, "/opt/homebrew/Cellar/binaryen", .{ .iterate = true })) |dir_val| {
+        var dir = dir_val;
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (it.next(io) catch null) |ent| {
+            const p = std.fmt.allocPrint(gpa, "/opt/homebrew/Cellar/binaryen/{s}/bin/wasm-opt", .{ent.name}) catch continue;
+            if (fileExists(io, p)) {
+                try cands.append(gpa, p);
+            } else {
+                gpa.free(p);
+            }
+        }
+    } else |_| {}
+    if (findInPath(gpa, io, "wasm-opt")) |p| {
+        try cands.append(gpa, p);
+    }
+
+    var best_idx: ?usize = null;
+    var best_ver: u32 = 0;
+    for (cands.items, 0..) |cand, i| {
+        const ver = wasmOptVersion(gpa, io, cand);
+        if (best_idx == null or ver > best_ver) {
+            best_idx = i;
+            best_ver = ver;
+        }
+    }
+    if (best_idx) |idx| {
+        return try gpa.dupe(u8, cands.items[idx]);
+    }
+    return error.WasmOptNotFound;
+}
+
+pub fn runChecked(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
+    const res = try std.process.run(gpa, io, .{ .argv = argv });
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    switch (res.term) {
+        .exited => |code| if (code == 0) return,
+        else => {},
+    }
+    if (res.stderr.len > 0) {
+        _ = std.Io.File.stderr().writeStreamingAll(io, res.stderr) catch {};
+    }
+    return error.SubprocessFailed;
+}
+
+fn cEscapeString(gpa: std.mem.Allocator, s: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.append(gpa, '"');
+    for (s) |ch| {
+        switch (ch) {
+            '\\' => try out.appendSlice(gpa, "\\\\"),
+            '"' => try out.appendSlice(gpa, "\\\""),
+            '\n' => try out.appendSlice(gpa, "\\n"),
+            '\r' => try out.appendSlice(gpa, "\\r"),
+            '\t' => try out.appendSlice(gpa, "\\t"),
+            else => try out.append(gpa, ch),
+        }
+    }
+    try out.append(gpa, '"');
+    return try out.toOwnedSlice(gpa);
+}
+
+fn makeTempDir(gpa: std.mem.Allocator, io: std.Io, prefix: []const u8) ![]u8 {
+    var rand_buf: [6]u8 = undefined;
+    io.random(&rand_buf);
+    const hex = std.fmt.bytesToHex(rand_buf, .lower);
+    const dir = try std.fmt.allocPrint(gpa, "/tmp/{s}-{d}-{s}", .{ prefix, c.getpid(), hex });
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    return dir;
+}
+
+fn buildIncbinAsm(gpa: std.mem.Allocator, sym: []const u8, bin_path: []const u8) ![]u8 {
+    const escaped = try cEscapeString(gpa, bin_path);
+    defer gpa.free(escaped);
+    if (builtin.os.tag == .macos) {
+        return std.fmt.allocPrint(gpa,
+            \\.section __TEXT,__const
+            \\.globl _{s}
+            \\.p2align 4
+            \\_{s}:
+            \\    .incbin {s}
+            \\
+        , .{ sym, sym, escaped });
+    }
+    return std.fmt.allocPrint(gpa,
+        \\.section .rodata
+        \\.globl {s}
+        \\.p2align 4
+        \\{s}:
+        \\    .incbin {s}
+        \\.section .note.GNU-stack,"",@progbits
+        \\
+    , .{ sym, sym, escaped });
+}
+
+const CompileJob = struct {
+    argv: []const []const u8,
+};
+
+const PoolCtx = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    jobs: []const CompileJob,
+    next_idx: std.atomic.Value(usize),
+    failed: std.atomic.Value(bool),
+};
+
+fn workerFn(ctx: *PoolCtx) void {
+    while (true) {
+        if (ctx.failed.load(.acquire)) return;
+        const idx = ctx.next_idx.fetchAdd(1, .acq_rel);
+        if (idx >= ctx.jobs.len) return;
+        runChecked(ctx.gpa, ctx.io, ctx.jobs[idx].argv) catch {
+            ctx.failed.store(true, .release);
+            return;
+        };
+    }
+}
+
+pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions) !NativeBuildResult {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const cc = try findCompiler(a, io, opts.cc_override);
+    const wasm2c_bin = try findWasm2c(a, io, opts.repo_root, opts.wasm2c_override);
+    const wabt_dir = try std.fmt.allocPrint(a, "{s}/unkernel/unikernel/wabt", .{opts.repo_root});
+    const runtime_dir = try std.fmt.allocPrint(a, "{s}/wasm2c", .{wabt_dir});
+    const simde_dir = try std.fmt.allocPrint(a, "{s}/third_party/simde", .{wabt_dir});
+    const include_dir = try std.fmt.allocPrint(a, "{s}/unkernel/unikernel/include", .{opts.repo_root});
+
+    // Determine shard count from wasm file size.
+    const wasm_stat = try std.Io.Dir.cwd().statFile(io, opts.wasm_path, .{});
+    const default_shards: u32 = if (wasm_stat.size >= 12 * 1024 * 1024) 32 else if (wasm_stat.size >= 4 * 1024 * 1024) 16 else 8;
+    const shards: u32 = @max(@as(u32, 1), opts.shards orelse default_shards);
+
+    const tmp = try makeTempDir(a, io, "rekernel-native");
+    defer std.Io.Dir.cwd().deleteTree(io, tmp) catch {};
+
+    // 1. Transpile wasm64 -> sharded C via wasm2c.
+    const uk_c = try std.fmt.allocPrint(a, "{s}/uk.c", .{tmp});
+    const num_outputs_arg = try std.fmt.allocPrint(a, "--num-outputs={d}", .{shards});
+    try runChecked(a, io, &.{
+        wasm2c_bin,
+        opts.wasm_path,
+        "--no-debug-names",
+        "--module-name=uk",
+        num_outputs_arg,
+        "-o",
+        uk_c,
+    });
+
+    // 2. Generate embedded asset C + assembly (.incbin).
+    var extra_sources: std.ArrayList([]const u8) = .empty;
+    const meta_c = try std.fmt.allocPrint(a, "{s}/uk_embedded_meta.c", .{tmp});
+    try extra_sources.append(a, meta_c);
+
+    if (opts.snapshot_blob) |snap_blob| {
+        const snap_bin = try std.fmt.allocPrint(a, "{s}/snapshot.bin", .{tmp});
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = snap_bin, .data = snap_blob });
+        const snap_asm = try std.fmt.allocPrint(a, "{s}/uk_embedded_snapshot.S", .{tmp});
+        try std.Io.Dir.cwd().writeFile(io, .{
+            .sub_path = snap_asm,
+            .data = try buildIncbinAsm(a, "uk_embedded_snapshot", snap_bin),
+        });
+        try extra_sources.append(a, snap_asm);
+
+        const esc_bin = try cEscapeString(a, opts.binary_name);
+        const meta_src = try std.fmt.allocPrint(a,
+            \\#include <stddef.h>
+            \\const size_t uk_embedded_snapshot_len = {d}ULL;
+            \\const size_t uk_embedded_mem_mib = {d}ULL;
+            \\const char uk_embedded_binary_name[] = {s};
+            \\
+        , .{ snap_blob.len, opts.memory_mib, esc_bin });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = meta_c, .data = meta_src });
+    } else if (opts.initrd_bytes) |initrd| {
+        if (initrd.len > 0) {
+            const initrd_bin = try std.fmt.allocPrint(a, "{s}/initrd.bin", .{tmp});
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = initrd_bin, .data = initrd });
+            const initrd_asm = try std.fmt.allocPrint(a, "{s}/uk_embedded_initrd.S", .{tmp});
+            try std.Io.Dir.cwd().writeFile(io, .{
+                .sub_path = initrd_asm,
+                .data = try buildIncbinAsm(a, "uk_embedded_initrd", initrd_bin),
+            });
+            try extra_sources.append(a, initrd_asm);
+
+            const esc_cmd = try cEscapeString(a, opts.cmdline);
+            const meta_src = try std.fmt.allocPrint(a,
+                \\#include <stddef.h>
+                \\const size_t uk_embedded_initrd_len = {d}ULL;
+                \\const char uk_embedded_cmdline[] = {s};
+                \\const size_t uk_embedded_mem_mib = {d}ULL;
+                \\
+            , .{ initrd.len, esc_cmd, opts.memory_mib });
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = meta_c, .data = meta_src });
+        } else {
+            const esc_cmd = try cEscapeString(a, opts.cmdline);
+            const meta_src = try std.fmt.allocPrint(a,
+                \\#include <stddef.h>
+                \\const unsigned char uk_embedded_initrd[1] = {{0}};
+                \\const size_t uk_embedded_initrd_len = 0ULL;
+                \\const char uk_embedded_cmdline[] = {s};
+                \\const size_t uk_embedded_mem_mib = {d}ULL;
+                \\
+            , .{ esc_cmd, opts.memory_mib });
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = meta_c, .data = meta_src });
+        }
+    } else {
+        const esc_cmd = try cEscapeString(a, opts.cmdline);
+        const meta_src = try std.fmt.allocPrint(a,
+            \\#include <stddef.h>
+            \\const unsigned char uk_embedded_initrd[1] = {{0}};
+            \\const size_t uk_embedded_initrd_len = 0ULL;
+            \\const char uk_embedded_cmdline[] = {s};
+            \\const size_t uk_embedded_mem_mib = {d}ULL;
+            \\
+        , .{ esc_cmd, opts.memory_mib });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = meta_c, .data = meta_src });
+    }
+
+    // 3. Collect all shard .c files generated by wasm2c.
+    var shard_files: std.ArrayList([]const u8) = .empty;
+    {
+        var dir = try std.Io.Dir.cwd().openDir(io, tmp, .{ .iterate = true });
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (try it.next(io)) |ent| {
+            if (std.mem.startsWith(u8, ent.name, "uk") and std.mem.endsWith(u8, ent.name, ".c")) {
+                if (std.mem.eql(u8, ent.name, "uk.c") or std.mem.startsWith(u8, ent.name, "uk_")) {
+                    if (!std.mem.eql(u8, ent.name, "uk_embedded_meta.c")) {
+                        try shard_files.append(a, try std.fmt.allocPrint(a, "{s}/{s}", .{ tmp, ent.name }));
+                    }
+                }
+            }
+        }
+    }
+    std.mem.sort([]const u8, shard_files.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.order(u8, x, y) == .lt;
+        }
+    }.lt);
+
+    // 4. Build compile job list (runtime, host, embedded assets, shards).
+    var base_flags: std.ArrayList([]const u8) = .empty;
+    try base_flags.append(a, try std.fmt.allocPrint(a, "-{s}", .{opts.opt}));
+    if (opts.harden) {
+        try base_flags.append(a, "-fstack-protector-strong");
+        try base_flags.append(a, "-ftrivial-auto-var-init=zero");
+    }
+    if (opts.lib) {
+        try base_flags.append(a, "-DKW_W2C_LIB=1");
+        try base_flags.append(a, "-DWASM_RT_SKIP_SIGNAL_RECOVERY=1");
+    }
+    try base_flags.append(a, try std.fmt.allocPrint(a, "-I{s}", .{runtime_dir}));
+    try base_flags.append(a, try std.fmt.allocPrint(a, "-I{s}", .{include_dir}));
+    try base_flags.append(a, try std.fmt.allocPrint(a, "-I{s}", .{tmp}));
+    if (fileExists(io, simde_dir)) {
+        try base_flags.append(a, try std.fmt.allocPrint(a, "-I{s}", .{simde_dir}));
+    }
+
+    var c_only_flags: std.ArrayList([]const u8) = .empty;
+    var link_flags: std.ArrayList([]const u8) = .empty;
+    if (opts.lto) {
+        try c_only_flags.append(a, "-flto=thin");
+        try link_flags.append(a, "-flto=thin");
+    }
+    if (opts.pgo_generate) |pg| {
+        try std.Io.Dir.cwd().createDirPath(io, pg);
+        const f = try std.fmt.allocPrint(a, "-fprofile-generate={s}", .{pg});
+        try c_only_flags.append(a, f);
+        try link_flags.append(a, f);
+    } else if (opts.pgo_use) |pu| {
+        const f = try std.fmt.allocPrint(a, "-fprofile-use={s}", .{pu});
+        try c_only_flags.append(a, f);
+        try c_only_flags.append(a, "-Wno-profile-instr-out-of-date");
+        try c_only_flags.append(a, "-Wno-profile-instr-unprofiled");
+        try link_flags.append(a, f);
+    }
+
+    var jobs: std.ArrayList(CompileJob) = .empty;
+    var objs: std.ArrayList([]const u8) = .empty;
+
+    const addJob = struct {
+        fn add(
+            alloc: std.mem.Allocator,
+            jlist: *std.ArrayList(CompileJob),
+            olist: *std.ArrayList([]const u8),
+            compiler: []const u8,
+            bflags: []const []const u8,
+            extra: []const []const u8,
+            src: []const u8,
+            obj: []const u8,
+        ) !void {
+            var argv: std.ArrayList([]const u8) = .empty;
+            try argv.append(alloc, compiler);
+            try argv.appendSlice(alloc, bflags);
+            try argv.appendSlice(alloc, extra);
+            try argv.appendSlice(alloc, &.{ "-c", src, "-o", obj });
+            try jlist.append(alloc, .{ .argv = try argv.toOwnedSlice(alloc) });
+            try olist.append(alloc, obj);
+        }
+    }.add;
+
+    const rt_files = [_][]const u8{
+        try std.fmt.allocPrint(a, "{s}/wasm-rt-impl.c", .{runtime_dir}),
+        try std.fmt.allocPrint(a, "{s}/wasm-rt-mem-impl.c", .{runtime_dir}),
+        try std.fmt.allocPrint(a, "{s}/wasm-rt-exceptions-impl.c", .{runtime_dir}),
+    };
+    const darwin_warn: []const []const u8 = if (builtin.os.tag == .macos) &.{"-Wno-deprecated-declarations"} else &.{};
+
+    for (rt_files, 0..) |src, i| {
+        var extra: std.ArrayList([]const u8) = .empty;
+        try extra.appendSlice(a, c_only_flags.items);
+        try extra.appendSlice(a, darwin_warn);
+        try addJob(a, &jobs, &objs, cc, base_flags.items, extra.items, src, try std.fmt.allocPrint(a, "{s}/rt_{d}.o", .{ tmp, i }));
+    }
+    {
+        var extra: std.ArrayList([]const u8) = .empty;
+        try extra.appendSlice(a, c_only_flags.items);
+        try extra.appendSlice(a, darwin_warn);
+        try addJob(a, &jobs, &objs, cc, base_flags.items, extra.items, opts.host_src, try std.fmt.allocPrint(a, "{s}/host.o", .{tmp}));
+    }
+    for (extra_sources.items, 0..) |src, i| {
+        const extra = if (std.mem.endsWith(u8, src, ".c")) c_only_flags.items else &.{};
+        try addJob(a, &jobs, &objs, cc, base_flags.items, extra, src, try std.fmt.allocPrint(a, "{s}/emb_{d}.o", .{ tmp, i }));
+    }
+    for (shard_files.items, 0..) |src, i| {
+        var extra: std.ArrayList([]const u8) = .empty;
+        try extra.appendSlice(a, c_only_flags.items);
+        try extra.append(a, "-Wno-everything");
+        try addJob(a, &jobs, &objs, cc, base_flags.items, extra.items, src, try std.fmt.allocPrint(a, "{s}/shard_{d}.o", .{ tmp, i }));
+    }
+
+    // 5. Compile all C/S files in parallel across CPU cores.
+    const cpu_count = std.Thread.getCpuCount() catch 4;
+    const worker_count = @min(cpu_count, jobs.items.len);
+    var pool_ctx: PoolCtx = .{
+        .gpa = gpa,
+        .io = io,
+        .jobs = jobs.items,
+        .next_idx = std.atomic.Value(usize).init(0),
+        .failed = std.atomic.Value(bool).init(false),
+    };
+    const threads = try a.alloc(std.Thread, worker_count);
+    for (0..worker_count) |ti| {
+        threads[ti] = try std.Thread.spawn(.{}, workerFn, .{&pool_ctx});
+    }
+    for (threads) |t| t.join();
+    if (pool_ctx.failed.load(.acquire)) return error.CompileFailed;
+
+    // 6. Link executable or archive static library (.a + unkernel_w2c.h).
+    if (std.fs.path.dirname(opts.output_path)) |parent| {
+        if (parent.len > 0) try std.Io.Dir.cwd().createDirPath(io, parent);
+    }
+    var header_out: ?[]u8 = null;
+    if (opts.lib) {
+        std.Io.Dir.cwd().deleteFile(io, opts.output_path) catch {};
+        var ar_argv: std.ArrayList([]const u8) = .empty;
+        try ar_argv.appendSlice(a, &.{ "ar", "rcs", opts.output_path });
+        try ar_argv.appendSlice(a, objs.items);
+        try runChecked(a, io, ar_argv.items);
+
+        const pub_hdr = try std.fmt.allocPrint(a, "{s}/unkernel_w2c.h", .{include_dir});
+        if (fileExists(io, pub_hdr)) {
+            const out_dir = std.fs.path.dirname(opts.output_path) orelse ".";
+            const dst_hdr = try std.fmt.allocPrint(gpa, "{s}/unkernel_w2c.h", .{out_dir});
+            const hdr_bytes = try std.Io.Dir.cwd().readFileAlloc(io, pub_hdr, a, .unlimited);
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dst_hdr, .data = hdr_bytes });
+            header_out = dst_hdr;
+        }
+    } else {
+        var link_argv: std.ArrayList([]const u8) = .empty;
+        try link_argv.append(a, cc);
+        try link_argv.append(a, try std.fmt.allocPrint(a, "-{s}", .{opts.opt}));
+        try link_argv.appendSlice(a, link_flags.items);
+        try link_argv.appendSlice(a, objs.items);
+        try link_argv.appendSlice(a, &.{ "-lm", "-lpthread", "-o", opts.output_path });
+        try runChecked(a, io, link_argv.items);
+
+        if (opts.strip) {
+            if (findInPath(a, io, "strip")) |strip_bin| {
+                const strip_argv: []const []const u8 = if (builtin.os.tag == .macos)
+                    &.{ strip_bin, "-x", opts.output_path }
+                else
+                    &.{ strip_bin, "--strip-unneeded", opts.output_path };
+                runChecked(a, io, strip_argv) catch {};
+            }
+        }
+    }
+
+    const out_stat = try std.Io.Dir.cwd().statFile(io, opts.output_path, .{});
+    return .{
+        .output_path = try gpa.dupe(u8, opts.output_path),
+        .header_path = header_out,
+        .binary_bytes = out_stat.size,
+        .shards = shards,
+    };
+}

@@ -1,0 +1,12 @@
+.{
+    .name = .rekernel,
+    .version = "0.2.0",
+    .fingerprint = 0xbec911ceadc68bf0,
+    .minimum_zig_version = "0.17.0",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "runtime",
+    },
+}

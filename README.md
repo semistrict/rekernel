@@ -1,53 +1,55 @@
 # rekernel
 
-Turn a Linux software collection (`Rekernelfile` / `Dockerfile`) into a **single, fast, sandboxed native executable (or embeddable `.a` library)** for **macOS and Linux** — with BusyBox-style multicall subcommands and zero Docker/VM daemon.
+Turn a Linux `Rekernelfile` / `Dockerfile` into a **single, fast, sandboxed native executable (or embeddable `.a` library)** for **macOS and Linux**, and run persistent real-disk containers with `rekernel run` / `rekernel exec` — zero Docker or VM daemon, written as a native **Zig 0.17.1** CLI.
 
-## How it works
-
-1. **Build layers (flexible, cached):** `FROM`, `RUN`, `COPY`, `ENV` execute in a normal Linux 7.3 (`unkernel`) environment on macOS or Linux.
-2. **Profile (`PROFILE`):** Optional representative workload to capture PGO profiles and hot paths.
-3. **Seal (`rekernel build`):** Fuses the image + Linux 7.3 into a single standalone binary (or static C library with `--lib`), applying closed-world optimizations (cross-kernel LTO, PGO, syscall/DCE pruning, and OS + Wasm sandboxing).
-
-## Example `Rekernelfile`
-
-```dockerfile
-FROM unkernel/unikernel
-MEMORY 64
-ENV COLLECTION=fused-collection
-PROGRAM /usr/bin/calc src/calc.c src/calc_ops.c
-PROGRAM /usr/bin/textool src/textool.c
-PROGRAM /usr/bin/probe src/probe.c
-PROFILE calc add 20 22 && textool fs && probe
-ENTRYPOINT ["calc", "info"]
-```
-
-Build and run (fused `CONFIG_KW_UNIKERNEL` multicall mode):
+## Build the CLI
 
 ```sh
-# Direct source/object/bitcode fusion into Linux 7.3 with syscall pruning + Binaryen DCE + ThinLTO + PGO
-node src/cli.ts build examples/fused-collection -o build/fused-box --kit /path/to/vendor/build/unikernel --lto --pgo
-
-# Or wrap existing make/cargo builds with `rekernel-cc` (-fembed-bitcode) and auto-discover binaries:
-CC="$PWD/bin/rekernel-cc" REKERNEL_KIT=/path/to/vendor/build/unikernel \
-  make -C examples/fused-collection install DESTDIR=build/layer
-node src/cli.ts fuse --bitcode-dir build/layer --kit /path/to/vendor/build/unikernel -o build/fused-box
-
-# Run default ENTRYPOINT, subcommands, in-guest execve chains, or BusyBox-style symlinks:
-./build/fused-box
-./build/fused-box textool upper hello
-./build/fused-box calc chain probe
-ln -sf ./fused-box textool && ./textool fs
+zig build -Doptimize=ReleaseSafe
+zig build test
 ```
 
-Legacy initrd overlay mode is also supported:
+The binary is installed at `zig-out/bin/rekernel`.
+
+## Build & Seal an Image
 
 ```sh
-node src/cli.ts build examples/hello-collection -o build/hello-box --kernel /path/to/vmlinux --initrd /path/to/base-test.cpio
-./build/hello-box sh -c 'uname -a; cat /etc/rekernel-release'
+# Seal with cached RUN layers (real Linux 7.3 builder, zero Docker)
+./zig-out/bin/rekernel build examples/hello-collection -o build/hello-box \
+  --kernel /path/to/vmlinux --initrd /path/to/base-test.cpio
+
+# Seal with Wizer-style post-boot snapshot baking + kernel DCE (supports --disk and --vsock-fd)
+./zig-out/bin/rekernel build examples/hello-collection -o build/hello-snap \
+  --kernel /path/to/vmlinux --initrd /path/to/base-test.cpio --snapshot --strip
+
+# Run one-shot under macOS Seatbelt / Linux seccomp-bpf sandbox
+./build/hello-snap --sandbox
+./build/hello-snap --sandbox --disk data.ext4:ro -- sh -c 'mount -o ro -t ext4 /dev/wda /mnt && ls /mnt'
+```
+
+## Real-Disk Persistent Containers (`run` / `exec` / `stop` / `start`)
+
+```sh
+# Optional extra persistent volume (pure-Zig sparse ext2/ext4, no mkfs.ext4 required)
+./zig-out/bin/rekernel mkdisk vol.img --size 64 --label myvol
+
+# Start detached container backed by persistent real ext4 root disk (~/.rekernel/containers/app/root.img)
+./zig-out/bin/rekernel run -d --name app --root-size 256 --disk vol.img --sandbox ./build/hello-box
+
+# Exec into the live running container over AF_VSOCK (kwbox tty serve)
+./zig-out/bin/rekernel ps
+./zig-out/bin/rekernel exec app /bin/sh -c 'mount | grep /dev/wda && echo hello > /root/state.txt'
+./zig-out/bin/rekernel exec app /bin/cat /root/state.txt
+
+# Stop cleanly (flushes ext4 disk) and restart with all disk state intact
+./zig-out/bin/rekernel stop app
+./zig-out/bin/rekernel start app
+./zig-out/bin/rekernel exec app /bin/cat /root/state.txt
+./zig-out/bin/rekernel stop app && ./zig-out/bin/rekernel rm app
 ```
 
 ## Modes
 
-- **`--mode sandbox` (default):** Compiles Linux 7.3 via `wasm2c` AOT (Wasm SFI + CFI, zero JIT, FSKit / macOS App Sandbox friendly) + macOS Seatbelt / Linux `seccomp-bpf` (`--sandbox`).
-- **`--mode fast` (planned):** Direct native Mach-O/ELF full-SMP (`native-smp`) + OS sandbox for peak multi-core throughput.
-- **`--lib`:** Emits `lib<name>.a` + `unkernel_w2c.h` for direct embedding into Rust, C, or Swift apps.
+- **`--mode sandbox` (default):** Compiles Linux 7.3 via `wasm2c` AOT (Wasm SFI + CFI, zero JIT) + macOS Seatbelt / Linux `seccomp-bpf` (`--sandbox`), with optional `--snapshot` post-boot RAM baking + `wasm-opt` DCE.
+- **`--mode fast`:** Native Mach-O/ELF full-SMP (`src/native_smp.zig`, `rekernel kit`) + OS sandbox for peak multi-core throughput.
+- **`--lib`:** Emits `lib<name>.a` + `unkernel_w2c.h` for direct embedding into Rust, C, Zig, or Swift apps.

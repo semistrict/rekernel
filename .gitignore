@@ -1,4 +1,6 @@
 .rekernel/
+.zig-cache/
+zig-out/
 build/
 dist/
 node_modules/

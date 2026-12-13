@@ -1,66 +1,55 @@
 # AGENTS.md
 
-`rekernel` builds single-binary (or static-library) Linux 7.3 unikernels from
-`Rekernelfile` / `Dockerfile` recipes for **macOS** and **Linux**, built on top
-of the [`unkernel/`](unkernel/) git submodule.
+`rekernel` is a native **Zig 0.17.1** CLI that builds and runs single-binary
+(or static-library) Linux 7.3 unikernels and real-disk persistent containers
+from `Rekernelfile` / `Dockerfile` recipes on **macOS** and **Linux**, built on
+top of the [`unkernel/`](unkernel/) git submodule with zero Docker/VM daemon
+and zero Node.js dependency.
 
 ## Core Design
 
-1. **Two-phase pipeline:**
-   - **Layer execution:** Flexible, cached Linux layers (`FROM`, `RUN`, `COPY`,
-     `ENV`) executed on macOS or Linux without Docker Desktop or a hypervisor.
-   - **Seal / Fuse pass:** Freezes the final rootfs + executables + Linux 7.3
-     into a single native Mach-O/ELF binary (or `.a` + `unkernel_w2c.h` library).
-2. **BusyBox-style multicall UX:**
-   - Default invocation runs `ENTRYPOINT` / `CMD`.
-   - Subcommand invocation (`./my-box <cmd> [args...]`) dispatches to any
-     executable baked into the image.
-   - Symlink invocation (`ln -s ./my-box <cmd> && ./<cmd>`) dispatches by
-     `argv[0]` when `basename(argv[0])` differs from the sealed binary name.
+1. **Two-phase build pipeline:**
+   - **Layer execution & cache:** Ordered `FROM`, `ENV`, `WORKDIR`, `COPY`, and
+     `RUN` steps executed in a cached native Linux 7.3 builder binary
+     (`.rekernel/cache/builders/`) with content-addressed CPIO delta caching
+     under `.rekernel/cache/layers/`.
+   - **Seal pass:** Freezes the rootfs + Linux 7.3 into a single native
+     Mach-O/ELF binary (or `.a` + `unkernel_w2c.h` library).
+2. **Real-disk container lifecycle (`run` / `exec` / `ps` / `stop` / `start` / `rm`):**
+   - Backed by persistent sparse `ext2`/`ext4` block device images (`kwblk`
+     `/dev/wda`, formatted in pure Zig via `src/ext2.zig`) under
+     `~/.rekernel/containers/<name>/root.img` + extra `--disk` volumes.
+   - Control socket (`~/.rekernel/run/<name>.sock`) bridged over `AF_VSOCK`
+     (`--vsock-fd` → `kwbox tty serve` on port `1022`) so multiple `rekernel
+     exec` calls enter the live running container against its real disk.
 3. **Two execution profiles:**
    - **`sandbox` (default):** `wasm2c` AOT (Wasm linear-memory SFI + typed CFI +
-     zero JIT) wrapped in macOS Seatbelt or Linux `seccomp-bpf`. Safe for
-     untrusted inputs (e.g. untrusted ext4/XFS images) and macOS App Sandbox.
-   - **`fast`:** Native Mach-O/ELF full-SMP + OS sandbox for trusted workloads
-     or Linux `seccomp-bpf` + namespace jails.
-4. **Closed-world optimization roadmap (in `seal`):**
-   - **Bitcode fusion:** Wrap `CC`/`rustc` in builder layers with
-     `-fembed-bitcode`, localize per-program symbols into a multicall dispatch
-     table, and link directly into Linux 7.3 (`vmlinux.bc`) with ThinLTO + PGO.
-   - **Pre-boot partial evaluation (Wizer-style):** Snapshot post-boot memory via
-     `kwparkd` / `wasm_snapshot_point`, bake into data segments, enter at
-     `kw_resume()`, and DCE unreachable `__init` / probe code.
-   - **Syscall pruning & VFS devirtualization:** Prune unreachable
-     `sys_call_table[]` slots, run PGO indirect-call promotion on VFS `f_op` /
-     `i_op` / `sock->ops`, and crunch Wasm with `wasm-opt -O3 --converge`.
+     zero JIT) wrapped in macOS Seatbelt or Linux `seccomp-bpf` (`--sandbox`),
+     with optional `--snapshot` post-boot RAM baking (LZ4 `RKSNAP01`, whole-module
+     `wasm-opt` DCE, pre-registered `kwblk` disk slots + `AF_VSOCK`).
+   - **`fast`:** Native Mach-O/ELF full-SMP (`src/native_smp.zig`,
+     `runtime/native-smp-*`) + OS sandbox for multi-core throughput.
 
 ## Layout
 
-- `src/dockerfile.ts` — `Rekernelfile` / `Dockerfile` parser (`FROM`, `COPY`,
-  `RUN`, `ENV`, `PROGRAM`, `PROFILE`, `ENTRYPOINT`, `CMD`, `KERNEL`, `MEMORY`)
-- `src/cpio.ts` — reproducible SVR4 `newc` initrd reader/merger/writer (overlays
-  baked layers + `/init` multicall dispatcher cleanly onto any base initrd)
-- `src/wasm-obj.ts` — Wasm64 relocatable object localizer (`kw_prog_<name>_*`
-  prefixing + `main` -> `kw_prog_<name>_main`), embedded `.llvmbc`/`rekernel.bc`
-  extractor, interprocedural constant `kw_uk_syscall(NR, ...)` scanner, and
-  `sys_call_table` pruner
-- `src/cc-wrapper.ts` + `bin/rekernel-{cc,c++}` — `wllvm`-style `-fembed-bitcode`
-  compiler wrapper and layer bitcode binary discovery for `RUN make`/`cargo`
-- `src/multicall.ts` — C multicall dispatch table generator (`kw_unikernel_main`,
-  typed trampolines, `argv[0]` symlink dispatch, in-guest `execve` lookup)
-- `src/fuse.ts` — multicall bitcode ThinLTO fusion, closed-world syscall pruning,
-  Binaryen `wasm-opt` DCE, and `wasm2c` ThinLTO + PGO pipeline
-- `src/host/rekernel-host.c` — native host runner linked against `libunkernel_w2c.a`
-  forwarding `kw.argv0=<basename(argv[0])>` for BusyBox symlink dispatch
-- `src/seal.ts` — seals a `Rekernelfile` into a standalone multicall binary or
-  `.a` library (automatically delegating to `fuseUnikernel` when programs or
-  bitcode layers are present)
-- `src/cli.ts` — `rekernel build`, `rekernel fuse`, `rekernel inspect` CLI
-- `unkernel/` — git submodule (`semistrict/unkernel`, `t3/build-wasm-unikernels`)
+- `build.zig` / `build.zig.zon` — Zig 0.17.1 build & test definitions (`zig build`, `zig build test`)
+- `src/main.zig` — CLI entrypoint (`build`/`seal`, `run`, `exec`, `ps`, `stop`, `start`, `rm`, `mkdisk`, `inspect`, `kit`)
+- `src/dockerfile.zig` — `Rekernelfile` / `Dockerfile` parser
+- `src/cpio.zig` — reproducible SVR4 `newc` CPIO reader (gzip, concatenated, hardlinks), `RootfsOverlay`, `LayerDelta`
+- `src/ext2.zig` — pure-Zig sparse Linux `ext2`/`ext4`-mountable disk formatter
+- `src/cache.zig` — content-addressed `.rekernel/cache/` layer store
+- `src/wasm.zig` — Wasm custom sections, LZ4 block codec, `RKSNAP01` snapshot encoder, post-boot DCE rewrite
+- `src/native.zig` — pure-Zig parallel `wasm2c` + C shard compiler driver
+- `src/runner.zig` — native cached `rekernel-builder` executor (`RUN` layers + post-boot snapshot capture)
+- `src/vsock.zig` — native `AF_VSOCK` (`kwvsock`) multiplexer + `kwtty` (port `1022`) client
+- `src/container.zig` — Docker-like real-disk container lifecycle & Unix control socket supervisor
+- `src/seal.zig` — orchestrates layers, real-disk container init (`switch_root`), `--snapshot` + DCE, and `--mode fast`
+- `src/native_smp.zig` — `--mode fast` native-SMP Mach-O/ELF sealer & kit builder
+- `runtime/` — C host runtimes (`rekernel-builder-host.c`, `rekernel-snapshot-host.c`, `native-smp-host.c`, `native-smp-init.c`, `native-smp-kernel/`)
+- `unkernel/` — git submodule (`semistrict/unkernel`)
 
 ## Conventions
 
-- TypeScript targeting Node 24/26+ native TS execution (`node src/cli.ts`), zero
-  external npm dependencies.
+- Zig 0.17.1 (`zig build`, `zig build test`), zero external runtime dependencies.
 - Keep `rekernel` generic; never hardcode downstream project names.
 - No `Signed-off-by` or `Co-Authored-By` trailers in commits.
