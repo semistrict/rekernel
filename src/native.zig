@@ -50,20 +50,27 @@ pub fn findInPath(gpa: std.mem.Allocator, io: std.Io, name: []const u8) ?[]u8 {
         if (fileExists(io, name)) return gpa.dupe(u8, name) catch null;
         return null;
     }
-    const res = std.process.run(gpa, io, .{ .argv = &.{ "which", name } }) catch return null;
-    defer gpa.free(res.stdout);
-    defer gpa.free(res.stderr);
-    switch (res.term) {
-        .exited => |code| if (code != 0) return null,
-        else => return null,
+    if (c.getenv("PATH")) |path_c| {
+        const path_env = std.mem.span(path_c);
+        var it = std.mem.splitScalar(u8, path_env, ':');
+        while (it.next()) |dir| {
+            if (dir.len == 0) continue;
+            const full = std.fmt.allocPrint(gpa, "{s}/{s}", .{ dir, name }) catch continue;
+            if (fileExists(io, full)) return full;
+            gpa.free(full);
+        }
     }
-    const trimmed = std.mem.trim(u8, res.stdout, " \t\r\n");
-    if (trimmed.len == 0) return null;
-    return gpa.dupe(u8, trimmed) catch null;
+    return null;
 }
 
 pub fn findCompiler(gpa: std.mem.Allocator, io: std.Io, override: ?[]const u8) ![]u8 {
     if (override) |cc| return try gpa.dupe(u8, cc);
+    if (c.getenv("CC")) |cc_c| {
+        const s = std.mem.span(cc_c);
+        if (s.len > 0) {
+            if (findInPath(gpa, io, s)) |found| return found;
+        }
+    }
     const cands = [_][]const u8{ "/usr/lib/llvm-22/bin/clang", "clang", "gcc", "cc" };
     for (cands) |cand| {
         if (findInPath(gpa, io, cand)) |found| return found;
@@ -199,11 +206,19 @@ fn cEscapeString(gpa: std.mem.Allocator, s: []const u8) ![]u8 {
     return try out.toOwnedSlice(gpa);
 }
 
+pub fn tempBase() []const u8 {
+    if (c.getenv("TMPDIR")) |td| {
+        const s = std.mem.span(td);
+        if (s.len > 0) return std.mem.trimEnd(u8, s, "/");
+    }
+    return "/tmp";
+}
+
 fn makeTempDir(gpa: std.mem.Allocator, io: std.Io, prefix: []const u8) ![]u8 {
     var rand_buf: [6]u8 = undefined;
     io.random(&rand_buf);
     const hex = std.fmt.bytesToHex(rand_buf, .lower);
-    const dir = try std.fmt.allocPrint(gpa, "/tmp/{s}-{d}-{s}", .{ prefix, c.getpid(), hex });
+    const dir = try std.fmt.allocPrint(gpa, "{s}/{s}-{d}-{s}", .{ tempBase(), prefix, c.getpid(), hex });
     try std.Io.Dir.cwd().createDirPath(io, dir);
     return dir;
 }
@@ -535,9 +550,24 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
     // 4. Build compile job list (runtime, host, embedded assets, shards).
     var base_flags: std.ArrayList([]const u8) = .empty;
     try base_flags.append(a, try std.fmt.allocPrint(a, "-{s}", .{opts.opt}));
+    if (!std.mem.eql(u8, opts.opt, "O0")) {
+        // Unlock ARMv8.1+ LSE atomics (casal/ldaddal) and host microarch tuning.
+        // Inside Nix sandbox builds (`NIX_BUILD_TOP`), stay portable instead of `-mcpu=native`.
+        const in_nix = c.getenv("NIX_BUILD_TOP") != null;
+        if (!in_nix) {
+            if (builtin.cpu.arch == .aarch64) {
+                try base_flags.append(a, "-mcpu=native");
+            } else if (builtin.cpu.arch == .x86_64) {
+                try base_flags.append(a, "-march=native");
+            }
+        } else if (builtin.cpu.arch == .aarch64) {
+            try base_flags.append(a, "-march=armv8.2-a+lse");
+        }
+    }
+    var host_harden_flags: std.ArrayList([]const u8) = .empty;
     if (opts.harden) {
-        try base_flags.append(a, "-fstack-protector-strong");
-        try base_flags.append(a, "-ftrivial-auto-var-init=zero");
+        try host_harden_flags.append(a, "-fstack-protector-strong");
+        try host_harden_flags.append(a, "-ftrivial-auto-var-init=zero");
     }
     if (is_zig_host and opts.snapshot_blob == null) {
         try base_flags.append(a, "-DWASM_RT_TRAP_HANDLER=uk_meta_trap_handler");
@@ -548,6 +578,11 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
     }
     if (is_smp) {
         try base_flags.append(a, "-DWASM_SMP=1");
+        try base_flags.append(a, "-DWASM_RT_FAST_SHARED_MEM=1");
+        try base_flags.append(a, "-DWASM_RT_MEM64_GUARD_PAGES=1");
+        try base_flags.append(a, "-DWASM_RT_MEM64_VIRTUAL_GUARD=1");
+        try base_flags.append(a, "-DWASM_RT_SINGLE_GLOBAL_MEM_BASE=1");
+        try base_flags.append(a, "-DWASM_RT_FIXED_MEMORY_SIZE=1");
     }
     try base_flags.append(a, try std.fmt.allocPrint(a, "-I{s}", .{runtime_dir}));
     try base_flags.append(a, try std.fmt.allocPrint(a, "-I{s}", .{include_dir}));
@@ -609,6 +644,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
     for (rt_files, 0..) |src, i| {
         var extra: std.ArrayList([]const u8) = .empty;
         try extra.appendSlice(a, c_only_flags.items);
+        try extra.appendSlice(a, host_harden_flags.items);
         try extra.appendSlice(a, darwin_warn);
         try addJob(a, &jobs, &objs, cc, base_flags.items, extra.items, src, try std.fmt.allocPrint(a, "{s}/rt_{d}.o", .{ tmp, i }));
     }
@@ -626,23 +662,28 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         const femit = try std.fmt.allocPrint(a, "-femit-bin={s}", .{host_obj});
         const zopt: []const u8 = if (std.mem.eql(u8, opts.opt, "O0")) "-ODebug" else "-OReleaseFast";
         var zargv: std.ArrayList([]const u8) = .empty;
-        try zargv.appendSlice(a, &.{ zig_bin, "build-obj", "--dep", "uk_cfg", mroot, mcfg, "-lc", zopt, femit });
+        try zargv.appendSlice(a, &.{ zig_bin, "build-obj", "-fllvm", "-fno-stack-check", "--dep", "uk_cfg", mroot, mcfg, "-lc", zopt, femit });
         try jobs.append(a, .{ .argv = try zargv.toOwnedSlice(a) });
         try objs.append(a, host_obj);
     } else {
         var extra: std.ArrayList([]const u8) = .empty;
         try extra.appendSlice(a, c_only_flags.items);
+        try extra.appendSlice(a, host_harden_flags.items);
         try extra.appendSlice(a, darwin_warn);
         try addJob(a, &jobs, &objs, cc, base_flags.items, extra.items, opts.host_src, try std.fmt.allocPrint(a, "{s}/host.o", .{tmp}));
     }
     for (extra_sources.items, 0..) |src, i| {
-        const extra = if (std.mem.endsWith(u8, src, ".c")) c_only_flags.items else &.{};
-        try addJob(a, &jobs, &objs, cc, base_flags.items, extra, src, try std.fmt.allocPrint(a, "{s}/emb_{d}.o", .{ tmp, i }));
+        var extra: std.ArrayList([]const u8) = .empty;
+        if (std.mem.endsWith(u8, src, ".c")) {
+            try extra.appendSlice(a, c_only_flags.items);
+            try extra.appendSlice(a, host_harden_flags.items);
+        }
+        try addJob(a, &jobs, &objs, cc, base_flags.items, extra.items, src, try std.fmt.allocPrint(a, "{s}/emb_{d}.o", .{ tmp, i }));
     }
     for (shard_files.items, 0..) |src, i| {
         var extra: std.ArrayList([]const u8) = .empty;
         try extra.appendSlice(a, c_only_flags.items);
-        try extra.append(a, "-Wno-everything");
+        try extra.append(a, "-w");
         try addJob(a, &jobs, &objs, cc, base_flags.items, extra.items, src, try std.fmt.allocPrint(a, "{s}/shard_{d}.o", .{ tmp, i }));
     }
 

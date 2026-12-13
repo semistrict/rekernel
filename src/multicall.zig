@@ -6,7 +6,7 @@
 // wasm64 unikernels with zero arm64 ELF helpers).
 
 const std = @import("std");
-const dockerfile = @import("dockerfile.zig");
+const spec = @import("spec.zig");
 const wasm_obj = @import("wasm_obj.zig");
 
 pub const MulticallProgramSpec = struct {
@@ -22,8 +22,8 @@ pub const MulticallDispatchOptions = struct {
     programs: []const MulticallProgramSpec,
     binary_name: []const u8,
     default_cmd: []const []const u8 = &.{},
-    env: []const dockerfile.EnvPair = &.{},
-    ports: []const dockerfile.PortSpec = &.{},
+    env: []const spec.EnvPair = &.{},
+    ports: []const spec.PortSpec = &.{},
 };
 
 fn appendCEscaped(arena: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {

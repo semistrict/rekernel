@@ -1,0 +1,817 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 rekernel contributors
+// Pure-Zig wasm64-unknown-linux-musl SMP cross-toolchain driver invoked by
+// Nixpkgs `crossSystem` (`nix/pkgs.nix`) and standalone builds.
+// Zero Node.js dependency, sub-millisecond startup, emits clean relocatable
+// wasm64 .o executables ready to fuse into multi-app unikernels via `rekernel seal`.
+
+const std = @import("std");
+const c = std.c;
+const native = @import("native.zig");
+const wasm_obj = @import("wasm_obj.zig");
+
+const TARGET_TRIPLE = "wasm64-unknown-linux-musl";
+const CLANG_TARGET = "wasm64-unknown-unknown";
+
+const WASM_FEATURE_FLAGS = [_][]const u8{
+    "-mbulk-memory",
+    "-matomics",
+    "-msimd128",
+    "-mtail-call",
+    "-mextended-const",
+    "-mexception-handling",
+    "-mllvm",
+    "-wasm-enable-sjlj",
+    "-mllvm",
+    "-wasm-use-legacy-eh=false",
+};
+
+const ALLOWED_KERNEL_UNDEFS = [_][]const u8{
+    "kw_uk_syscall",
+    "kw_uk_clone",
+    "kw_uk_tls_set",
+    "kw_uk_tls_get",
+    "kw_uk_current_tls",
+    "kw_uk_poll",
+    "kw_uk_exit_on_kstack",
+    "kw_uk_unmap_exit",
+    "__stack_pointer",
+    "__indirect_function_table",
+    "__memory_base",
+    "__table_base",
+    "__tls_base",
+    "__tls_size",
+    "__tls_align",
+    "__wasm_init_tls",
+    "__uk_run_user_ctors",
+    "memory",
+};
+
+fn isAllowedKernelUndef(sym: []const u8) bool {
+    for (ALLOWED_KERNEL_UNDEFS) |allowed| {
+        if (std.mem.eql(u8, sym, allowed)) return true;
+    }
+    return false;
+}
+
+const ToolchainEnv = struct {
+    kit_dir: []const u8,
+    sysroot_dir: []const u8,
+    clang: []const u8,
+    llvm_bin: []const u8,
+    wasm_ld: []const u8,
+    pkg_config: ?[]const u8,
+};
+
+fn getEnvOpt(env_map: *const std.process.Environ.Map, key: []const u8) ?[]const u8 {
+    if (env_map.get(key)) |v| {
+        if (v.len > 0) return v;
+    }
+    return null;
+}
+
+fn resolveToolchainEnv(arena: std.mem.Allocator, io: std.Io, env_map: *const std.process.Environ.Map) !ToolchainEnv {
+    const kit_dir = getEnvOpt(env_map, "REKERNEL_KIT") orelse
+        getEnvOpt(env_map, "KW_UK_KIT") orelse
+        return error.MissingUnikernelKit;
+    const sysroot_dir = getEnvOpt(env_map, "REKERNEL_SYSROOT") orelse
+        getEnvOpt(env_map, "KW_UK_SYSROOT") orelse
+        try std.fmt.allocPrint(arena, "{s}/sysroot", .{kit_dir});
+
+    const clang = getEnvOpt(env_map, "REKERNEL_WASM_CLANG") orelse
+        getEnvOpt(env_map, "KW_UK_CLANG") orelse
+        native.findInPath(arena, io, "/usr/lib/llvm-22/bin/clang") orelse
+        native.findInPath(arena, io, "clang-22") orelse
+        native.findInPath(arena, io, "clang") orelse
+        return error.WasmClangNotFound;
+
+    const llvm_bin = getEnvOpt(env_map, "REKERNEL_LLVM_BIN") orelse
+        getEnvOpt(env_map, "KW_UK_LLVM_BIN") orelse
+        (std.fs.path.dirname(clang) orelse "/usr/bin");
+
+    const wasm_ld = getEnvOpt(env_map, "REKERNEL_WASM_LD") orelse
+        getEnvOpt(env_map, "KW_UK_WASM_LD") orelse
+        native.findInPath(arena, io, try std.fmt.allocPrint(arena, "{s}/bin/wasm-ld", .{kit_dir})) orelse
+        native.findInPath(arena, io, try std.fmt.allocPrint(arena, "{s}/wasm-ld", .{llvm_bin})) orelse
+        native.findInPath(arena, io, "wasm-ld") orelse
+        return error.WasmLdNotFound;
+
+    const pkg_config = getEnvOpt(env_map, "REKERNEL_PKG_CONFIG") orelse
+        getEnvOpt(env_map, "KW_UK_PKG_CONFIG") orelse
+        native.findInPath(arena, io, "pkg-config") orelse
+        native.findInPath(arena, io, "pkgconf");
+
+    return .{
+        .kit_dir = kit_dir,
+        .sysroot_dir = sysroot_dir,
+        .clang = clang,
+        .llvm_bin = llvm_bin,
+        .wasm_ld = wasm_ld,
+        .pkg_config = pkg_config,
+    };
+}
+
+fn splitShellWords(arena: std.mem.Allocator, s: []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var cur: std.ArrayList(u8) = .empty;
+    var quote: u8 = 0;
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        const ch = s[i];
+        if (quote != 0) {
+            if (ch == '\\' and quote == '"' and i + 1 < s.len) {
+                i += 1;
+                try cur.append(arena, s[i]);
+            } else if (ch == quote) {
+                quote = 0;
+            } else {
+                try cur.append(arena, ch);
+            }
+        } else if (ch == '"' or ch == '\'') {
+            quote = ch;
+        } else if (ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n') {
+            if (cur.items.len > 0) try out.append(arena, try cur.toOwnedSlice(arena));
+        } else {
+            try cur.append(arena, ch);
+        }
+    }
+    if (cur.items.len > 0) try out.append(arena, try cur.toOwnedSlice(arena));
+    return try out.toOwnedSlice(arena);
+}
+
+fn expandResponseFiles(arena: std.mem.Allocator, io: std.Io, argv: []const []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (argv) |a| {
+        if (a.len > 1 and a[0] == '@') {
+            const p = a[1..];
+            if (native.fileExists(io, p)) {
+                const content = try std.Io.Dir.cwd().readFileAlloc(io, p, arena, .unlimited);
+                const words = try splitShellWords(arena, content);
+                try out.appendSlice(arena, words);
+                continue;
+            }
+        }
+        try out.append(arena, a);
+    }
+    return try out.toOwnedSlice(arena);
+}
+
+fn runPassthrough(io: std.Io, argv: []const []const u8, env_map: ?*const std.process.Environ.Map) !u8 {
+    var child = try std.process.spawn(io, .{
+        .argv = argv,
+        .environ_map = env_map,
+        .stdin = .inherit,
+        .stdout = .inherit,
+        .stderr = .inherit,
+    });
+    const term = try child.wait(io);
+    return switch (term) {
+        .exited => |code| code,
+        else => 1,
+    };
+}
+
+fn getClangResourceDir(arena: std.mem.Allocator, io: std.Io, compiler: []const u8) ?[]const u8 {
+    const res = std.process.run(arena, io, .{
+        .argv = &.{ compiler, "--print-resource-dir" },
+    }) catch return null;
+    switch (res.term) {
+        .exited => |code| if (code != 0) return null,
+        else => return null,
+    }
+    const trimmed = std.mem.trim(u8, res.stdout, " \t\r\n");
+    return if (trimmed.len > 0) trimmed else null;
+}
+
+fn isWasmMagic(io: std.Io, path: []const u8) bool {
+    var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return false;
+    defer file.close(io);
+    var hdr: [4]u8 = undefined;
+    var r = file.reader(io, &.{});
+    const n = r.interface.readSliceShort(&hdr) catch return false;
+    return n == 4 and std.mem.eql(u8, &hdr, "\x00asm");
+}
+
+const FilteredLdFlags = struct {
+    flags: []const []const u8,
+    allow_undefined: bool,
+};
+
+fn isTwoArgElfLdFlag(f: []const u8) bool {
+    const flags = [_][]const u8{
+        "-z",             "-rpath",      "-rpath-link", "-soname",
+        "-h",             "-Map",        "--version-script", "--dynamic-list",
+        "--dynamic-linker", "-dynamic-linker", "-e", "--entry",
+        "-T",             "--script",    "--auxiliary", "-f",
+        "-m",
+    };
+    for (flags) |x| {
+        if (std.mem.eql(u8, f, x)) return true;
+    }
+    return false;
+}
+
+fn filterLinkerFlags(arena: std.mem.Allocator, raw: []const []const u8) !FilteredLdFlags {
+    var out: std.ArrayList([]const u8) = .empty;
+    var allow_undef = false;
+    var i: usize = 0;
+    while (i < raw.len) : (i += 1) {
+        const f = raw[i];
+        if (std.mem.eql(u8, f, "--allow-undefined") or std.mem.eql(u8, f, "--import-undefined")) {
+            allow_undef = true;
+            continue;
+        }
+        if (std.mem.eql(u8, f, "-r") or std.mem.eql(u8, f, "--relocatable")) {
+            try out.append(arena, "-r");
+            continue;
+        }
+        if (std.mem.eql(u8, f, "-L") or std.mem.eql(u8, f, "-l") or
+            std.mem.eql(u8, f, "-u") or std.mem.eql(u8, f, "--undefined") or
+            std.mem.eql(u8, f, "--wrap"))
+        {
+            if (i + 1 < raw.len) {
+                try out.append(arena, f);
+                i += 1;
+                try out.append(arena, raw[i]);
+            }
+            continue;
+        }
+        if (std.mem.startsWith(u8, f, "-L") or std.mem.startsWith(u8, f, "-l") or
+            std.mem.startsWith(u8, f, "-u") or std.mem.startsWith(u8, f, "--undefined=") or
+            std.mem.startsWith(u8, f, "--wrap="))
+        {
+            try out.append(arena, f);
+            continue;
+        }
+        if (std.mem.eql(u8, f, "--whole-archive") or std.mem.eql(u8, f, "--no-whole-archive")) {
+            try out.append(arena, f);
+            continue;
+        }
+        if (isTwoArgElfLdFlag(f)) {
+            i += 1;
+            continue;
+        }
+        if (std.mem.startsWith(u8, f, "-")) continue;
+        try out.append(arena, f);
+    }
+    return .{
+        .flags = try out.toOwnedSlice(arena),
+        .allow_undefined = allow_undef,
+    };
+}
+
+fn isSkipSingleCompileFlag(f: []const u8) bool {
+    const skip = [_][]const u8{
+        "-fPIC",        "-fpic",       "-fPIE",             "-fpie",
+        "-pie",         "-no-pie",     "-nopie",            "-rdynamic",
+        "-export-dynamic", "-pthread", "-pthreads",         "-static",
+        "-static-libgcc", "-static-libstdc++", "-static-pie", "-m64",
+        "-s",           "-Bstatic",    "-Bdynamic",         "-Wl,--as-needed",
+        "-Wl,--no-as-needed",
+    };
+    for (skip) |x| {
+        if (std.mem.eql(u8, f, x)) return true;
+    }
+    return false;
+}
+
+fn isTwoArgCompileFlag(f: []const u8) bool {
+    const flags = [_][]const u8{
+        "-I",           "-isystem",      "-iquote",   "-idirafter",
+        "-include",     "-imacros",      "-D",        "-U",
+        "-MT",          "-MQ",           "-MF",       "-Xpreprocessor",
+        "-Xclang",      "-mllvm",        "-target",   "--target",
+        "-isysroot",    "--sysroot",     "-B",
+    };
+    for (flags) |x| {
+        if (std.mem.eql(u8, f, x)) return true;
+    }
+    return false;
+}
+
+fn linkRelocatableOutput(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    tc: ToolchainEnv,
+    ld_args: []const []const u8,
+    out_path: []const u8,
+    nostdlib: bool,
+    nodefaultlibs: bool,
+    allow_undefined: bool,
+    relocatable: bool,
+) !u8 {
+    if (std.fs.path.dirname(out_path)) |dir| {
+        if (dir.len > 0) std.Io.Dir.cwd().createDirPath(io, dir) catch {};
+    }
+
+    const sysroot_lib_flag = try std.fmt.allocPrint(arena, "-L{s}/lib", .{tc.sysroot_dir});
+
+    // 1. Produce clean relocatable wasm64 .o containing app + its package static libs
+    //    (e.g. -lz, -lssl, -lonig), WITHOUT baking libc.a into the executable so
+    //    `rekernel seal` can fuse multiple Nix packages into one multicall unikernel.
+    var out_argv: std.ArrayList([]const u8) = .empty;
+    try out_argv.appendSlice(arena, &.{ tc.wasm_ld, "-mwasm64", "-r", "--no-check-features" });
+    for (ld_args) |arg| {
+        if (!relocatable and !nostdlib and std.mem.eql(u8, arg, "-lc")) continue;
+        try out_argv.append(arena, arg);
+    }
+    if (!nostdlib and !nodefaultlibs) try out_argv.append(arena, sysroot_lib_flag);
+    try out_argv.appendSlice(arena, &.{ "-o", out_path });
+
+    const rc1 = try runPassthrough(io, out_argv.items, null);
+    if (rc1 != 0) return rc1;
+    if (relocatable or nostdlib or allow_undefined) return 0;
+
+    // 2. Validate that all strong undefined symbols resolve against sysroot libc.a +
+    //    libcompiler_rt.a + ALLOWED_KERNEL_UNDEFS so autoconf/CMake link probes
+    //    (`AC_CHECK_FUNCS`, `AC_SEARCH_LIBS`, etc.) fail accurately on missing symbols!
+    const libc_a = try std.fmt.allocPrint(arena, "{s}/lib/libc.a", .{tc.sysroot_dir});
+    const rt_a = try std.fmt.allocPrint(arena, "{s}/lib/libcompiler_rt.a", .{tc.sysroot_dir});
+
+    var rand_buf: [6]u8 = undefined;
+    io.random(&rand_buf);
+    const hex = std.fmt.bytesToHex(rand_buf, .lower);
+    const check_path = try std.fmt.allocPrint(arena, "{s}/rk-ldchk-{d}-{s}.o", .{ native.tempBase(), c.getpid(), hex });
+    defer std.Io.Dir.cwd().deleteFile(io, check_path) catch {};
+
+    var chk_argv: std.ArrayList([]const u8) = .empty;
+    try chk_argv.appendSlice(arena, &.{ tc.wasm_ld, "-mwasm64", "-r", "--no-check-features", out_path });
+    if (!nodefaultlibs) {
+        try chk_argv.append(arena, sysroot_lib_flag);
+        if (native.fileExists(io, libc_a)) try chk_argv.append(arena, libc_a);
+        if (native.fileExists(io, rt_a)) try chk_argv.append(arena, rt_a);
+    }
+    try chk_argv.appendSlice(arena, &.{ "-o", check_path });
+
+    const rc2 = try runPassthrough(io, chk_argv.items, null);
+    if (rc2 != 0) {
+        std.Io.Dir.cwd().deleteFile(io, out_path) catch {};
+        return rc2;
+    }
+
+    const chk_bytes = try std.Io.Dir.cwd().readFileAlloc(io, check_path, arena, .unlimited);
+    const info = try wasm_obj.inspectRelocatableObject(arena, chk_bytes);
+
+    var missing_count: usize = 0;
+    for (info.strong_undefined) |sym| {
+        if (!isAllowedKernelUndef(sym)) {
+            const msg = try std.fmt.allocPrint(arena, "wasm64-unknown-linux-musl-ld: error: undefined symbol: {s}\n", .{sym});
+            try std.Io.File.stderr().writeStreamingAll(io, msg);
+            missing_count += 1;
+        }
+    }
+    if (missing_count > 0) {
+        std.Io.Dir.cwd().deleteFile(io, out_path) catch {};
+        return 1;
+    }
+    if (!info.has_main) {
+        try std.Io.File.stderr().writeStreamingAll(io, "wasm64-unknown-linux-musl-ld: error: undefined symbol: main\n");
+        std.Io.Dir.cwd().deleteFile(io, out_path) catch {};
+        return 1;
+    }
+
+    // Mark executable so install scripts / configure checks see +x bit.
+    if (std.Io.Dir.cwd().openFile(io, out_path, .{})) |f| {
+        f.setPermissions(io, std.Io.File.Permissions.fromMode(0o755)) catch {};
+        f.close(io);
+    } else |_| {}
+    return 0;
+}
+
+const CcInput = union(enum) {
+    src: []const u8,
+    obj: []const u8,
+    ldflag: []const []const u8,
+    wl: []const []const u8,
+};
+
+fn handleCc(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    env_map: *const std.process.Environ.Map,
+    is_cpp: bool,
+    raw_argv: []const []const u8,
+) !u8 {
+    const tc = try resolveToolchainEnv(arena, io, env_map);
+    const argv = try expandResponseFiles(arena, io, raw_argv);
+
+    const compiler: []const u8 = if (is_cpp) blk: {
+        const dir = std.fs.path.dirname(tc.clang) orelse "";
+        const base = std.fs.path.basename(tc.clang);
+        if (std.mem.startsWith(u8, base, "clang") and !std.mem.startsWith(u8, base, "clang++")) {
+            const suffix = base["clang".len..];
+            break :blk if (dir.len > 0)
+                try std.fmt.allocPrint(arena, "{s}/clang++{s}", .{ dir, suffix })
+            else
+                try std.fmt.allocPrint(arena, "clang++{s}", .{suffix});
+        }
+        break :blk tc.clang;
+    } else tc.clang;
+
+    // Fast-path queries used by autoconf, CMake, Meson, and Nix cc-wrapper.
+    for (argv) |a| {
+        if (std.mem.eql(u8, a, "-dumpmachine")) {
+            try std.Io.File.stdout().writeStreamingAll(io, TARGET_TRIPLE ++ "\n");
+            return 0;
+        }
+    }
+    if (argv.len == 1 and (std.mem.eql(u8, argv[0], "-v") or
+        std.mem.eql(u8, argv[0], "--version") or
+        std.mem.eql(u8, argv[0], "-dumpversion")))
+    {
+        return runPassthrough(io, &.{ compiler, argv[0] }, null);
+    }
+    for (argv) |a| {
+        if (std.mem.eql(u8, a, "-print-search-dirs") or std.mem.eql(u8, a, "--print-search-dirs") or
+            std.mem.eql(u8, a, "-print-resource-dir") or std.mem.eql(u8, a, "--print-resource-dir") or
+            std.mem.startsWith(u8, a, "-print-prog-name=") or std.mem.startsWith(u8, a, "--print-prog-name=") or
+            std.mem.startsWith(u8, a, "-print-file-name=") or std.mem.startsWith(u8, a, "--print-file-name="))
+        {
+            var q: std.ArrayList([]const u8) = .empty;
+            try q.appendSlice(arena, &.{ compiler, "--target=" ++ CLANG_TARGET });
+            try q.appendSlice(arena, argv);
+            return runPassthrough(io, q.items, null);
+        }
+    }
+    for (argv) |a| {
+        if (std.mem.eql(u8, a, "-shared")) {
+            try std.Io.File.stderr().writeStreamingAll(
+                io,
+                "wasm64-unknown-linux-musl-cc: error: shared libraries (-shared) are not supported; build static libraries\n",
+            );
+            return 1;
+        }
+    }
+
+    var compile_only = false;
+    var relocatable = false;
+    var nostdlib = false;
+    var nodefaultlibs = false;
+    var nostdinc = false;
+    var has_custom_exceptions = false;
+    var output_path: ?[]const u8 = null;
+
+    var compile_flags: std.ArrayList([]const u8) = .empty;
+    var inputs: std.ArrayList(CcInput) = .empty;
+
+    var i: usize = 0;
+    while (i < argv.len) : (i += 1) {
+        const a = argv[i];
+        if (std.mem.eql(u8, a, "-c") or std.mem.eql(u8, a, "-S") or
+            std.mem.eql(u8, a, "-fsyntax-only") or std.mem.eql(u8, a, "-E") or
+            std.mem.eql(u8, a, "-M") or std.mem.eql(u8, a, "-MM"))
+        {
+            compile_only = true;
+            try compile_flags.append(arena, a);
+            continue;
+        }
+        if (std.mem.eql(u8, a, "-r") or std.mem.eql(u8, a, "--relocatable")) {
+            relocatable = true;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "-o") and i + 1 < argv.len) {
+            i += 1;
+            output_path = argv[i];
+            continue;
+        }
+        if (std.mem.startsWith(u8, a, "-o") and a.len > 2) {
+            output_path = a[2..];
+            continue;
+        }
+        if (std.mem.eql(u8, a, "-x") and i + 1 < argv.len) {
+            i += 1;
+            try compile_flags.appendSlice(arena, &.{ "-x", argv[i] });
+            continue;
+        }
+        if (std.mem.eql(u8, a, "-nostdlib")) {
+            nostdlib = true;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "-nostartfiles")) continue;
+        if (std.mem.eql(u8, a, "-nodefaultlibs")) {
+            nodefaultlibs = true;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "-nostdinc")) {
+            nostdinc = true;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "-fwasm-exceptions") or std.mem.eql(u8, a, "-fexceptions") or std.mem.eql(u8, a, "-fno-exceptions")) {
+            has_custom_exceptions = true;
+            try compile_flags.append(arena, a);
+            continue;
+        }
+        if (isSkipSingleCompileFlag(a) or std.mem.startsWith(u8, a, "-fuse-ld=") or std.mem.startsWith(u8, a, "-Wa,--noexecstack")) {
+            continue;
+        }
+        if (std.mem.startsWith(u8, a, "--target=") or std.mem.startsWith(u8, a, "--sysroot=")) continue;
+        if (std.mem.eql(u8, a, "-target") or std.mem.eql(u8, a, "--target") or
+            std.mem.eql(u8, a, "--sysroot") or std.mem.eql(u8, a, "-isysroot") or
+            std.mem.eql(u8, a, "-B"))
+        {
+            i += 1;
+            continue;
+        }
+        if (std.mem.startsWith(u8, a, "-B") and a.len > 2) continue;
+        if ((std.mem.eql(u8, a, "-L") or std.mem.eql(u8, a, "-l") or std.mem.eql(u8, a, "-u")) and i + 1 < argv.len) {
+            i += 1;
+            const pair = try arena.dupe([]const u8, &.{ a, argv[i] });
+            try inputs.append(arena, .{ .ldflag = pair });
+            continue;
+        }
+        if (std.mem.startsWith(u8, a, "-L") or std.mem.startsWith(u8, a, "-l") or std.mem.startsWith(u8, a, "-u")) {
+            const single = try arena.dupe([]const u8, &.{a});
+            try inputs.append(arena, .{ .ldflag = single });
+            continue;
+        }
+        if (std.mem.eql(u8, a, "-Xlinker") and i + 1 < argv.len) {
+            i += 1;
+            if (std.mem.eql(u8, argv[i], "-r") or std.mem.eql(u8, argv[i], "--relocatable")) relocatable = true;
+            const single = try arena.dupe([]const u8, &.{argv[i]});
+            try inputs.append(arena, .{ .wl = single });
+            continue;
+        }
+        if (std.mem.startsWith(u8, a, "-Wl,")) {
+            var parts: std.ArrayList([]const u8) = .empty;
+            var it = std.mem.splitScalar(u8, a[4..], ',');
+            while (it.next()) |part| {
+                if (part.len == 0) continue;
+                if (std.mem.eql(u8, part, "-r") or std.mem.eql(u8, part, "--relocatable")) relocatable = true;
+                try parts.append(arena, part);
+            }
+            try inputs.append(arena, .{ .wl = try parts.toOwnedSlice(arena) });
+            continue;
+        }
+        if (std.mem.startsWith(u8, a, "-Wp,")) {
+            try compile_flags.append(arena, a);
+            continue;
+        }
+        if (isTwoArgCompileFlag(a) and i + 1 < argv.len) {
+            i += 1;
+            try compile_flags.appendSlice(arena, &.{ a, argv[i] });
+            continue;
+        }
+        if (std.mem.eql(u8, a, "-") or !std.mem.startsWith(u8, a, "-")) {
+            if (!std.mem.eql(u8, a, "-") and
+                (std.mem.endsWith(u8, a, ".o") or std.mem.endsWith(u8, a, ".a") or
+                std.mem.endsWith(u8, a, ".lo") or std.mem.endsWith(u8, a, ".obj")))
+            {
+                try inputs.append(arena, .{ .obj = a });
+            } else {
+                try inputs.append(arena, .{ .src = a });
+            }
+            continue;
+        }
+        try compile_flags.append(arena, a);
+    }
+
+    // Honor Nix stdenv NIX_CFLAGS_COMPILE / NIX_LDFLAGS when invoked inside Nix builds.
+    const nix_cflags_raw = try std.fmt.allocPrint(arena, "{s} {s}", .{
+        getEnvOpt(env_map, "NIX_CFLAGS_COMPILE") orelse "",
+        getEnvOpt(env_map, "NIX_CFLAGS_COMPILE_FOR_TARGET") orelse "",
+    });
+    const nix_cflags_words = try splitShellWords(arena, nix_cflags_raw);
+    const nix_ldflags_raw = try std.fmt.allocPrint(arena, "{s} {s}", .{
+        getEnvOpt(env_map, "NIX_LDFLAGS") orelse "",
+        getEnvOpt(env_map, "NIX_LDFLAGS_FOR_TARGET") orelse "",
+    });
+    const nix_ld = try filterLinkerFlags(arena, try splitShellWords(arena, nix_ldflags_raw));
+
+    const res_dir = getClangResourceDir(arena, io, compiler);
+
+    var base_flags: std.ArrayList([]const u8) = .empty;
+    try base_flags.append(arena, "--target=" ++ CLANG_TARGET);
+    try base_flags.appendSlice(arena, &WASM_FEATURE_FLAGS);
+    try base_flags.appendSlice(arena, &.{
+        "-D__linux__=1",
+        "-D__unix__=1",
+        "-D__unkernel__=1",
+        "-D__rekernel__=1",
+    });
+    if (is_cpp and !has_custom_exceptions) try base_flags.append(arena, "-fno-exceptions");
+    for (nix_cflags_words) |f| {
+        if (isSkipSingleCompileFlag(f) or
+            std.mem.startsWith(u8, f, "-fstack-protector") or
+            std.mem.startsWith(u8, f, "-fzero-call-used-regs") or
+            std.mem.startsWith(u8, f, "-fmacro-prefix-map=")) continue;
+        try base_flags.append(arena, f);
+    }
+    try base_flags.append(arena, "-nostdinc");
+    if (!nostdinc) {
+        try base_flags.appendSlice(arena, &.{ "-isystem", try std.fmt.allocPrint(arena, "{s}/include", .{tc.sysroot_dir}) });
+        if (res_dir) |rd| {
+            try base_flags.appendSlice(arena, &.{ "-isystem", try std.fmt.allocPrint(arena, "{s}/include", .{rd}) });
+        }
+    }
+    try base_flags.append(arena, "-Qunused-arguments");
+
+    if (compile_only or inputs.items.len == 0) {
+        var cmd: std.ArrayList([]const u8) = .empty;
+        try cmd.append(arena, compiler);
+        try cmd.appendSlice(arena, base_flags.items);
+        try cmd.appendSlice(arena, compile_flags.items);
+        for (inputs.items) |inp| {
+            switch (inp) {
+                .src => |p| try cmd.append(arena, p),
+                .obj => |p| try cmd.append(arena, p),
+                else => {},
+            }
+        }
+        if (output_path) |op| try cmd.appendSlice(arena, &.{ "-o", op });
+        return runPassthrough(io, cmd.items, null);
+    }
+
+    // Compile source files to temp .o files, preserving exact argument/library order.
+    var rand_buf: [6]u8 = undefined;
+    io.random(&rand_buf);
+    const hex = std.fmt.bytesToHex(rand_buf, .lower);
+    const work = try std.fmt.allocPrint(arena, "{s}/rk-cc-{d}-{s}", .{ native.tempBase(), c.getpid(), hex });
+    try std.Io.Dir.cwd().createDirPath(io, work);
+    defer std.Io.Dir.cwd().deleteTree(io, work) catch {};
+
+    var ld_args: std.ArrayList([]const u8) = .empty;
+    var allow_undef = nix_ld.allow_undefined;
+    var pending_wl: std.ArrayList([]const u8) = .empty;
+    var src_idx: usize = 0;
+
+    for (inputs.items) |inp| {
+        switch (inp) {
+            .wl => |parts| {
+                try pending_wl.appendSlice(arena, parts);
+                continue;
+            },
+            else => {},
+        }
+        if (pending_wl.items.len > 0) {
+            const flt = try filterLinkerFlags(arena, pending_wl.items);
+            if (flt.allow_undefined) allow_undef = true;
+            try ld_args.appendSlice(arena, flt.flags);
+            pending_wl.clearRetainingCapacity();
+        }
+        switch (inp) {
+            .src => |src_path| {
+                const obj = try std.fmt.allocPrint(arena, "{s}/u{d}.o", .{ work, src_idx });
+                src_idx += 1;
+                var c_argv: std.ArrayList([]const u8) = .empty;
+                try c_argv.append(arena, compiler);
+                try c_argv.appendSlice(arena, base_flags.items);
+                try c_argv.appendSlice(arena, compile_flags.items);
+                try c_argv.appendSlice(arena, &.{ "-c", src_path, "-o", obj });
+                const rc = try runPassthrough(io, c_argv.items, null);
+                if (rc != 0) return rc;
+                try ld_args.append(arena, obj);
+            },
+            .obj => |obj_path| try ld_args.append(arena, obj_path),
+            .ldflag => |pair| try ld_args.appendSlice(arena, pair),
+            .wl => unreachable,
+        }
+    }
+    if (pending_wl.items.len > 0) {
+        const flt = try filterLinkerFlags(arena, pending_wl.items);
+        if (flt.allow_undefined) allow_undef = true;
+        try ld_args.appendSlice(arena, flt.flags);
+    }
+    try ld_args.appendSlice(arena, nix_ld.flags);
+
+    return linkRelocatableOutput(
+        arena,
+        io,
+        tc,
+        ld_args.items,
+        output_path orelse "a.out",
+        nostdlib,
+        nodefaultlibs,
+        allow_undef,
+        relocatable,
+    );
+}
+
+fn handleLd(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    env_map: *const std.process.Environ.Map,
+    raw_argv: []const []const u8,
+) !u8 {
+    const tc = try resolveToolchainEnv(arena, io, env_map);
+    const argv = try expandResponseFiles(arena, io, raw_argv);
+    for (argv) |a| {
+        if (std.mem.eql(u8, a, "-v") or std.mem.eql(u8, a, "--version")) {
+            return runPassthrough(io, &.{ tc.wasm_ld, "--version" }, null);
+        }
+    }
+    var out_path: []const u8 = "a.out";
+    var relocatable = false;
+    var raw_flags: std.ArrayList([]const u8) = .empty;
+    var i: usize = 0;
+    while (i < argv.len) : (i += 1) {
+        const a = argv[i];
+        if ((std.mem.eql(u8, a, "-o") or std.mem.eql(u8, a, "--output")) and i + 1 < argv.len) {
+            i += 1;
+            out_path = argv[i];
+            continue;
+        }
+        if (std.mem.startsWith(u8, a, "--output=")) {
+            out_path = a["--output=".len..];
+            continue;
+        }
+        if (std.mem.eql(u8, a, "-r") or std.mem.eql(u8, a, "--relocatable")) {
+            relocatable = true;
+            continue;
+        }
+        try raw_flags.append(arena, a);
+    }
+    const flt = try filterLinkerFlags(arena, raw_flags.items);
+    return linkRelocatableOutput(arena, io, tc, flt.flags, out_path, true, true, flt.allow_undefined, relocatable);
+}
+
+fn handleBinutil(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    env_map: *const std.process.Environ.Map,
+    tool: []const u8,
+    raw_argv: []const []const u8,
+) !u8 {
+    const tc = try resolveToolchainEnv(arena, io, env_map);
+    if (std.mem.eql(u8, tool, "strip")) {
+        // Never strip wasm relocatable objects (would destroy linking custom section).
+        const argv = try expandResponseFiles(arena, io, raw_argv);
+        var has_file = false;
+        var all_wasm = true;
+        for (argv) |a| {
+            if (!std.mem.startsWith(u8, a, "-")) {
+                has_file = true;
+                if (!isWasmMagic(io, a)) all_wasm = false;
+            }
+        }
+        if (has_file and all_wasm) return 0;
+        const bin = native.findInPath(arena, io, try std.fmt.allocPrint(arena, "{s}/llvm-strip", .{tc.llvm_bin})) orelse
+            native.findInPath(arena, io, "llvm-strip") orelse return 0;
+        var cmd: std.ArrayList([]const u8) = .empty;
+        try cmd.append(arena, bin);
+        try cmd.appendSlice(arena, argv);
+        return runPassthrough(io, cmd.items, null);
+    }
+
+    if (std.mem.eql(u8, tool, "pkg-config")) {
+        const pc = tc.pkg_config orelse return error.PkgConfigNotFound;
+        var child_env = try env_map.clone(arena);
+        if (getEnvOpt(env_map, "PKG_CONFIG_LIBDIR") == null) {
+            try child_env.put("PKG_CONFIG_LIBDIR", try std.fmt.allocPrint(arena, "{s}/lib/pkgconfig", .{tc.sysroot_dir}));
+        }
+        var cmd: std.ArrayList([]const u8) = .empty;
+        try cmd.appendSlice(arena, &.{ pc, "--static" });
+        try cmd.appendSlice(arena, raw_argv);
+        return runPassthrough(io, cmd.items, &child_env);
+    }
+
+    const llvm_name = try std.fmt.allocPrint(arena, "llvm-{s}", .{tool});
+    const bin = native.findInPath(arena, io, try std.fmt.allocPrint(arena, "{s}/{s}", .{ tc.llvm_bin, llvm_name })) orelse
+        native.findInPath(arena, io, llvm_name) orelse
+        return error.LlvmToolNotFound;
+    var cmd: std.ArrayList([]const u8) = .empty;
+    try cmd.append(arena, bin);
+    try cmd.appendSlice(arena, raw_argv);
+    return runPassthrough(io, cmd.items, null);
+}
+
+pub fn runToolchainCommand(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    env_map: *const std.process.Environ.Map,
+    mode: []const u8,
+    args: []const []const u8,
+) !u8 {
+    if (std.mem.eql(u8, mode, "cc")) return handleCc(arena, io, env_map, false, args);
+    if (std.mem.eql(u8, mode, "c++")) return handleCc(arena, io, env_map, true, args);
+    if (std.mem.eql(u8, mode, "ld")) return handleLd(arena, io, env_map, args);
+    if (std.mem.eql(u8, mode, "ar") or std.mem.eql(u8, mode, "ranlib") or
+        std.mem.eql(u8, mode, "nm") or std.mem.eql(u8, mode, "strip") or
+        std.mem.eql(u8, mode, "objdump") or std.mem.eql(u8, mode, "readelf") or
+        std.mem.eql(u8, mode, "pkg-config"))
+    {
+        return handleBinutil(arena, io, env_map, mode, args);
+    }
+    try std.Io.File.stderr().writeStreamingAll(
+        io,
+        "usage: rekernel _toolchain <cc|c++|ld|ar|ranlib|nm|strip|objdump|readelf|pkg-config> [args...]\n",
+    );
+    return 2;
+}
+
+test "filterLinkerFlags strips ELF-only flags and keeps library search flags" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const flt = try filterLinkerFlags(a, &.{
+        "-z", "relro", "-rpath", "/nix/store/x/lib", "-L/tmp/lib", "-lz",
+        "--as-needed", "--allow-undefined", "--whole-archive", "foo.a", "--no-whole-archive",
+    });
+    try std.testing.expect(flt.allow_undefined);
+    try std.testing.expectEqual(@as(usize, 5), flt.flags.len);
+    try std.testing.expectEqualStrings("-L/tmp/lib", flt.flags[0]);
+    try std.testing.expectEqualStrings("-lz", flt.flags[1]);
+    try std.testing.expectEqualStrings("--whole-archive", flt.flags[2]);
+    try std.testing.expectEqualStrings("foo.a", flt.flags[3]);
+    try std.testing.expectEqualStrings("--no-whole-archive", flt.flags[4]);
+}

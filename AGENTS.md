@@ -1,53 +1,63 @@
 # AGENTS.md
 
-`rekernel` is a native **Zig 0.17.1** CLI that builds and runs single-binary
-(or static-library) Linux 7.3 unikernels and real-disk persistent containers
-from `Rekernelfile` / `Dockerfile` recipes on **macOS** and **Linux**, built on
-top of the [`unkernel/`](unkernel/) git submodule with zero Docker/VM daemon
-and zero Node.js dependency.
+`rekernel` is a **Nix-driven** pure-Wasm64 Linux 7.3 unikernel builder and
+real-disk persistent container runtime for **macOS** and **Linux**, powered by a
+native **Zig 0.17.1** CLI (`rekernel`), our patched [`wabt/`](wabt/) `wasm2c`
+compiler, and [`unkernel/`](unkernel/) — zero Docker/VM daemon, zero ARM
+emulation, and zero Node.js dependency.
 
 ## Core Design
 
-1. **Two-phase build pipeline:**
-   - **Layer execution & cache:** Ordered `FROM`, `ENV`, `WORKDIR`, `COPY`, and
-     `RUN` steps executed in a cached native Linux 7.3 builder binary
-     (`.rekernel/cache/builders/`) with content-addressed CPIO delta caching
-     under `.rekernel/cache/layers/`.
-   - **Seal pass:** Freezes the rootfs + Linux 7.3 into a single native
-     Mach-O/ELF binary (or `.a` + `unkernel_w2c.h` library).
+1. **Nix-first build interface (`flake.nix` + `nix/`):**
+   - `lib.<system>.mkUnikernelPkgs`: full Nixpkgs `crossSystem` package set for
+     SMP `wasm64-unknown-linux-musl` using `rekernel`'s built-in pure-Zig
+     cross-toolchain driver (`rekernel _toolchain <cc|c++|ld|ar|...>`). Builds
+     real upstream source packages (`postgresql_17`, `lua5_4`, `sqlite`, `jq`,
+     `curl`, `openssl`, `python3Minimal`, etc.) as validated relocatable Wasm64
+     objects ready to fuse into multi-app unikernels.
+   - `lib.<system>.mkUnikernel`: declarative Nix builder (`name`, `kitDir`,
+     `apps`, `assets`, `env`, `ports`, `entrypoint`, `cmd`, `memoryMiB`, `opt`)
+     that writes a JSON manifest and invokes `rekernel seal` to fuse apps +
+     Linux 7.3 SMP COW-fork kernel + `wasm2c` AOT into a standalone native
+     Mach-O/ELF binary (or static `.a` library).
 2. **Real-disk container lifecycle (`run` / `exec` / `ps` / `stop` / `start` / `rm`):**
    - Backed by persistent sparse `ext2`/`ext4` block device images (`kwblk`
      `/dev/wda`, formatted in pure Zig via `src/ext2.zig`) under
      `~/.rekernel/containers/<name>/root.img` + extra `--disk` volumes.
    - Control socket (`~/.rekernel/run/<name>.sock`) bridged over `AF_VSOCK`
-     (`--vsock-fd` → `kwbox tty serve` on port `1022`) so multiple `rekernel
-     exec` calls enter the live running container against its real disk.
-3. **Wasm SFI + OS Sandbox (+ SMP):**
-   - Compiles Linux 7.3 via `wasm2c` AOT (Wasm linear-memory SFI + typed CFI +
-     zero JIT) wrapped in macOS Seatbelt or Linux `seccomp-bpf` (`--sandbox`),
-     with optional `--snapshot` post-boot RAM baking (LZ4 `RKSNAP01`, whole-module
-     `wasm-opt` DCE, pre-registered `kwblk` disk slots + `AF_VSOCK`).
+     (`--vsock-fd`) so multiple `rekernel exec` calls enter the live running
+     container against its real disk.
+3. **Single Security Model: Wasm SFI + Process-Split SMP COW `fork()` + OS Sandbox:**
+   - Compiles Linux 7.3 + pure-Wasm64 userspace via `wasm2c` AOT (Wasm
+     linear-memory SFI + typed CFI + zero JIT) with one host OS process per
+     vCPU/guest process over `MAP_SHARED` linear memory + `MAP_PRIVATE` COW
+     userland globals, wrapped in macOS Seatbelt or Linux `seccomp-bpf`
+     (`--sandbox`).
 
 ## Layout
 
+- `flake.nix` — Nix flake (`packages.{rekernel,wasm2c}`, `overlays.wasm64`, `lib.{mkUnikernelPkgs,mkUnikernel}`, `devShells.default`)
+- `nix/pkgs.nix` — SMP `wasm64-unknown-linux-musl` Nixpkgs `crossSystem` powered by `rekernel _toolchain`
+- `nix/overlay.nix` — self-contained Nixpkgs cross-overlay (multi-process `MAP_SHARED` `postgresql_17`, `lua5_4`, `sqlite`, `jq`, `curl`, `openssl`, `python3Minimal`)
+- `nix/mkUnikernel.nix` — declarative Nix unikernel builder invoking `rekernel seal --spec`
+- `examples/hello/` & `examples/postgres/` — declarative Nix unikernel flake examples
 - `build.zig` / `build.zig.zon` — Zig 0.17.1 build & test definitions (`zig build`, `zig build test`)
-- `src/main.zig` — CLI entrypoint (`build`/`seal`, `run`, `exec`, `ps`, `stop`, `start`, `rm`, `mkdisk`, `inspect`)
-- `src/dockerfile.zig` — `Rekernelfile` / `Dockerfile` parser
-- `src/cpio.zig` — reproducible SVR4 `newc` CPIO reader (gzip, concatenated, hardlinks), `RootfsOverlay`, `LayerDelta`
+- `src/main.zig` — CLI entrypoint (`build`, `seal`, `run`, `exec`, `ps`, `stop`, `start`, `rm`, `mkdisk`, `_toolchain`)
+- `src/spec.zig` — declarative JSON manifest (`--spec`) & CLI flag parser (`EnvPair`, `PortSpec`, `AppSpec`, `AssetMapping`)
+- `src/toolchain.zig` — pure-Zig zero-Node `wasm64-unknown-linux-musl` SMP cross-compiler/linker driver
+- `src/cpio.zig` — reproducible SVR4 `newc` CPIO reader/writer & `RootfsOverlay`
 - `src/ext2.zig` — pure-Zig sparse Linux `ext2`/`ext4`-mountable disk formatter
-- `src/cache.zig` — content-addressed `.rekernel/cache/` layer store
-- `src/wasm.zig` — Wasm custom sections, LZ4 block codec, `RKSNAP01` snapshot encoder, post-boot DCE rewrite
-- `src/wasm_obj.zig` — pure-Zig relocatable Wasm64 `.o` localizer, `main` arity/renamer, ctor deferrer, `.uk.user.*` COW segment tagger
+- `src/wasm.zig` — Wasm custom sections, LZ4 block codec, `RKSNAP01` snapshot encoder
+- `src/wasm_obj.zig` — pure-Zig relocatable Wasm64 `.o` localizer, symbol inspector, `main` arity/renamer, ctor deferrer, `.uk.user.*` COW segment tagger
 - `src/multicall.zig` — native Wasm64 C multicall dispatcher + forked SMP `AF_VSOCK` `PORT` forwarder (`rk_netd`)
 - `src/unikernel.zig` — pure-Wasm64 `CONFIG_KW_UNIKERNEL` linker driver (`--kit`, `--app`, `wasm-ld --shared-memory`)
 - `src/native.zig` — pure-Zig parallel `wasm2c` + C shard compiler driver
-- `src/runner.zig` — native cached `rekernel-builder` executor (`RUN` layers + post-boot snapshot capture)
-- `src/vsock.zig` — native `AF_VSOCK` (`kwvsock`) multiplexer + `kwtty` (port `1022`) client
+- `src/vsock.zig` — native `AF_VSOCK` (`kwvsock`) multiplexer + `kwtty` client
 - `src/container.zig` — Docker-like real-disk container lifecycle & Unix control socket supervisor
-- `src/seal.zig` — orchestrates layers, pure-Wasm64 unikernel linking, real-disk container init (`switch_root`), and `--snapshot` + DCE
+- `src/seal.zig` — orchestrates asset packing, pure-Wasm64 unikernel linking, and `wasm2c` AOT sealing
 - `scripts/patch-wasm64-smp.py` — patches Linux 7.3 `arch/wasm` for pure Wasm64 SFI SMP + Process-Split COW `fork()` + `HOTPLUG_CPU`
 - `SECURITY.md` — Wasm SFI + process-split SMP COW + Seatbelt/seccomp security model
-- `runtime/` — host runtimes (`rekernel_host.zig`, `rekernel-builder-host.c`, `rekernel-snapshot-host.c`)
+- `runtime/` — host runtimes (`rekernel_host.zig`, `rekernel-snapshot-host.c`)
 - `wabt/` — git submodule (`semistrict/wabt`, `wasm2c` compiler & C Wasm runtime)
 - `unkernel/` — git submodule (`semistrict/unkernel`)
 
@@ -55,4 +65,5 @@ and zero Node.js dependency.
 
 - Zig 0.17.1 (`zig build`, `zig build test`), zero external runtime dependencies.
 - Keep `rekernel` generic; never hardcode downstream project names.
+- Push verified changes directly to `main`.
 - No `Signed-off-by` or `Co-Authored-By` trailers in commits.

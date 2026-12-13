@@ -7,9 +7,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const c = std.c;
-const dockerfile = @import("dockerfile.zig");
 const ext2 = @import("ext2.zig");
 const native = @import("native.zig");
+const spec_mod = @import("spec.zig");
 const vsock = @import("vsock.zig");
 
 const VSOCK_TCP_BASE: u32 = 100000;
@@ -460,7 +460,7 @@ pub fn superviseContainer(
     var tcp_listeners: std.ArrayList(TcpListenerInfo) = .empty;
     var guest_ports_env: std.ArrayList(u8) = .empty;
     for (state.ports) |pspec| {
-        const parsed = try dockerfile.parsePortSpec(pspec);
+        const parsed = try spec_mod.parsePortSpec(pspec);
         const lfd = try bindHostTcpListener(parsed.host_port);
         try tcp_listeners.append(a, .{
             .fd = lfd,

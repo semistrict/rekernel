@@ -44,12 +44,19 @@ const WASI_OFLAGS_CREAT: u32 = 1;
 const WASI_OFLAGS_DIRECTORY: u32 = 2;
 const WASI_OFLAGS_TRUNC: u32 = 8;
 
+const KW_ENOENT: i32 = 2;
+const KW_EINTR: i32 = 4;
 const KW_EIO: i32 = 5;
+const KW_EBADF: i32 = 9;
 const KW_EAGAIN: i32 = 11;
 const KW_ENODEV: i32 = 19;
 const KW_EINVAL: i32 = 22;
+const KW_EMFILE: i32 = 24;
 const KW_EROFS: i32 = 30;
+const KW_EPIPE: i32 = 32;
 const KW_EOPNOTSUPP: i32 = 95;
+const KW_ECONNRESET: i32 = 104;
+const KW_ENOTCONN: i32 = 107;
 
 const KWBLK_OP_READ: u32 = 0;
 const KWBLK_OP_WRITE: u32 = 1;
@@ -380,6 +387,8 @@ pub const KwW2cVm = struct {
     wake_pipe: [2]c_int = .{ -1, -1 },
 
     fibers: [MAX_FIBERS]Fiber = @splat(.{}),
+    fiber_hi: usize = 0,
+    has_dead_fibers: bool = false,
     cur_fiber: i32 = -1,
     switch_prev_result: u64 = 0,
     boot_prev: u64 = 0,
@@ -468,7 +477,7 @@ export fn w2c_env_memory(env: *W2cEnv) callconv(.c) ?*anyopaque {
 // ---- Fiber scheduler ----
 
 fn findFiber(vm: *KwW2cVm, task: u64) i32 {
-    for (0..MAX_FIBERS) |i| {
+    for (0..vm.fiber_hi) |i| {
         if (vm.fibers[i].used and !vm.fibers[i].dead and vm.fibers[i].task == task) {
             return @intCast(i);
         }
@@ -477,19 +486,30 @@ fn findFiber(vm: *KwW2cVm, task: u64) i32 {
 }
 
 fn reapDeadFibers(vm: *KwW2cVm) void {
-    for (0..MAX_FIBERS) |i| {
-        if (@as(i32, @intCast(i)) == vm.cur_fiber) continue;
-        if (vm.fibers[i].used and vm.fibers[i].dead) {
-            if (vm.fibers[i].stack) |stk| {
-                _ = c.munmap(@alignCast(stk), vm.fibers[i].stack_len);
+    if (!vm.has_dead_fibers) return;
+    var still_dead = false;
+    var new_hi: usize = 0;
+    for (0..vm.fiber_hi) |i| {
+        if (vm.fibers[i].used) {
+            if (@as(i32, @intCast(i)) == vm.cur_fiber) {
+                if (vm.fibers[i].dead) still_dead = true;
+                new_hi = i + 1;
+            } else if (vm.fibers[i].dead) {
+                if (vm.fibers[i].stack) |stk| {
+                    _ = c.munmap(@alignCast(stk), vm.fibers[i].stack_len);
+                }
+                vm.fibers[i] = .{};
+            } else {
+                new_hi = i + 1;
             }
-            vm.fibers[i] = .{};
         }
     }
+    vm.fiber_hi = new_hi;
+    vm.has_dead_fibers = still_dead;
 }
 
 fn freeAllFibers(vm: *KwW2cVm) void {
-    for (0..MAX_FIBERS) |i| {
+    for (0..vm.fiber_hi) |i| {
         if (vm.fibers[i].used) {
             if (vm.fibers[i].stack) |stk| {
                 _ = c.munmap(@alignCast(stk), vm.fibers[i].stack_len);
@@ -497,6 +517,8 @@ fn freeAllFibers(vm: *KwW2cVm) void {
             vm.fibers[i] = .{};
         }
     }
+    vm.fiber_hi = 0;
+    vm.has_dead_fibers = false;
     vm.cur_fiber = -1;
 }
 
@@ -505,6 +527,7 @@ fn allocFiber(vm: *KwW2cVm, task: u64, need_stack: bool) i32 {
     for (0..MAX_FIBERS) |i| {
         if (!vm.fibers[i].used) {
             vm.fibers[i] = .{ .used = true, .task = task };
+            if (i + 1 > vm.fiber_hi) vm.fiber_hi = i + 1;
             if (need_stack) {
                 const total = FIBER_STACK_SIZE + vm.page_size;
                 const mem = c.mmap(null, total, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
@@ -545,12 +568,18 @@ export fn w2c_unkernel_wasm_switch_to(
 
     const prev_idx: usize = @intCast(vm.cur_fiber);
     vm.fibers[prev_idx].unwind = uk_meta_get_unwind_target();
-    if (prev_dead != 0) vm.fibers[prev_idx].dead = true;
+    if (prev_dead != 0) {
+        vm.fibers[prev_idx].dead = true;
+        vm.has_dead_fibers = true;
+    }
 
     var next_idx: usize = 0;
     if (is_new != 0) {
         const existing = findFiber(vm, next);
-        if (existing >= 0) vm.fibers[@intCast(existing)].dead = true;
+        if (existing >= 0) {
+            vm.fibers[@intCast(existing)].dead = true;
+            vm.has_dead_fibers = true;
+        }
         const ni = allocFiber(vm, next, true);
         next_idx = @intCast(ni);
         vm.boot_prev = prev;
@@ -1264,6 +1293,8 @@ export fn w2c_unkernel_wasm_cpu_start(uk: *W2cUnkernel, cpu: u32, idle: u64) cal
 
     // Reset this child process's COW fiber table without unmapping parent's stacks.
     vm.fibers = @splat(.{});
+    vm.fiber_hi = 0;
+    vm.has_dead_fibers = false;
     vm.cur_fiber = -1;
 
     // Re-install signal altstack cleared by POSIX fork().
@@ -1381,6 +1412,8 @@ export fn w2c_unkernel_wasm_uk_fork(
 
     // Reset inherited fiber table without unmapping parent's stacks.
     vm.fibers = @splat(.{});
+    vm.fiber_hi = 2;
+    vm.has_dead_fibers = false;
     vm.cur_fiber = 0;
 
     // Re-install signal altstack cleared by POSIX fork().
@@ -1540,21 +1573,25 @@ export fn kw_w2c_raise_irq(vm_opt: ?*KwW2cVm, irq_bit: u32) callconv(.c) void {
     if (vm.env.mem) |mem| {
         if (vm.irq_word_addr != 0 and vm.irq_word_addr + 4 <= uk_meta_mem_size(mem)) {
             const irq_p: *u32 = @ptrCast(@alignCast(uk_meta_mem_data(mem) + @as(usize, @intCast(vm.irq_word_addr))));
-            _ = @atomicRmw(u32, irq_p, .Or, @as(u32, 1) << @intCast(irq_bit), .release);
-            if (cfg.is_smp) _ = uk_meta_atomic_notify(mem, vm.irq_word_addr, 1);
+            const prev = @atomicRmw(u32, irq_p, .Or, @as(u32, 1) << @intCast(irq_bit), .acq_rel);
+            if (cfg.is_smp) {
+                if (prev == 0) _ = uk_meta_atomic_notify(mem, vm.irq_word_addr, 1);
+                return;
+            }
         }
     }
     wakeVm(vm);
 }
 
-export fn kw_w2c_vsock_deliver(vm_opt: ?*KwW2cVm, pkt_opt: ?[*]const u8, len: u32) callconv(.c) c_int {
-    const vm = vm_opt orelse return -1;
-    const pkt = pkt_opt orelse return -1;
+fn vsockDeliverParts(vm: *KwW2cVm, hdr: []const u8, payload: []const u8) c_int {
+    const len: u32 = @intCast(hdr.len + payload.len);
     if (!vm.vsock_enabled or len < 44) return -1;
     const raw = malloc(@sizeOf(VsockPkt) + len) orelse return -1;
     const node: *VsockPkt = @ptrCast(@alignCast(raw));
     node.* = .{ .next = null, .len = len };
-    @memcpy(vsockPktData(node)[0..len], pkt[0..len]);
+    const dst = vsockPktData(node);
+    @memcpy(dst[0..hdr.len], hdr);
+    if (payload.len > 0) @memcpy(dst[hdr.len .. hdr.len + payload.len], payload);
 
     _ = pthread_mutex_lock(&vm.vsock_mu);
     if (vm.vsock_rx_count >= VSOCK_RX_MAX_PACKETS or vm.vsock_rx_bytes + len > VSOCK_RX_MAX_BYTES) {
@@ -1574,6 +1611,12 @@ export fn kw_w2c_vsock_deliver(vm_opt: ?*KwW2cVm, pkt_opt: ?[*]const u8, len: u3
 
     kw_w2c_raise_irq(vm, KW_W2C_IRQ_VSOCK);
     return 0;
+}
+
+export fn kw_w2c_vsock_deliver(vm_opt: ?*KwW2cVm, pkt_opt: ?[*]const u8, len: u32) callconv(.c) c_int {
+    const vm = vm_opt orelse return -1;
+    const pkt = pkt_opt orelse return -1;
+    return vsockDeliverParts(vm, pkt[0..len], &.{});
 }
 
 export fn kw_w2c_vsock_notify(vm_opt: ?*KwW2cVm) callconv(.c) void {
@@ -1826,14 +1869,14 @@ export fn kw_w2c_apply_sandbox() callconv(.c) c_int {
         const SockFprog = extern struct { len: u16, filter: [*]const SockFilter };
         const syscalls = if (is_arm64) [_]u32{
             63, 64, 67, 68, 82, 83, 57, 80, 73, 25, // read/write/pread64/pwrite64/fsync/fdatasync/close/fstat/ppoll/fcntl
-            242, 210, 208, 209, // accept4/shutdown/setsockopt/getsockopt (pre-bound listeners only; socket/bind/connect denied)
+            242, 206, 207, 204, 205, 210, 208, 209, // accept4/sendto/recvfrom/getsockname/getpeername/shutdown/setsockopt/getsockopt (pre-bound listeners only; socket/bind/connect denied)
             222, 215, 226, 233, 214, // mmap/munmap/mprotect/madvise/brk
             113, 101, 115, 278, 98, 135, 139, 124, // clock_gettime/nanosleep/clock_nanosleep/getrandom/futex/rt_sigprocmask/rt_sigreturn/sched_yield
             220, 132, 260, 129, 131, // clone/sigaltstack/wait4/kill/tgkill
             93, 94, // exit/exit_group
         } else [_]u32{
             0, 1, 17, 18, 74, 75, 3, 5, 7, 271, 72, // read/write/pread64/pwrite64/fsync/fdatasync/close/fstat/poll/ppoll/fcntl
-            43, 288, 48, 54, 55, // accept/accept4/shutdown/setsockopt/getsockopt (pre-bound listeners only; socket/bind/connect denied)
+            43, 288, 44, 45, 51, 52, 48, 54, 55, // accept/accept4/sendto/recvfrom/getsockname/getpeername/shutdown/setsockopt/getsockopt (pre-bound listeners only; socket/bind/connect denied)
             9, 11, 10, 28, 12, // mmap/munmap/mprotect/madvise/brk
             228, 35, 230, 318, 202, 14, 15, 24, // clock_gettime/nanosleep/clock_nanosleep/getrandom/futex/rt_sigprocmask/rt_sigreturn/sched_yield
             56, 131, 61, 62, 234, // clone/sigaltstack/wait4/kill/tgkill
@@ -1944,6 +1987,14 @@ fn registerHostOnlyFd(fd: c_int) void {
     }
 }
 
+fn unregisterHostOnlyFd(fd: c_int) void {
+    for (0..g_host_only_fd_count) |idx| {
+        if (g_host_only_fds[idx] == fd) {
+            g_host_only_fds[idx] = -1;
+        }
+    }
+}
+
 fn closeHostOnlyFdsInChild() void {
     for (0..g_host_only_fd_count) |idx| {
         if (g_host_only_fds[idx] >= 0) {
@@ -1994,14 +2045,26 @@ fn readAllFd(fd: c_int, buf: [*]u8, len: usize) bool {
 fn vsockFdOnSend(ctx: ?*anyopaque, hdr44: [*]const u8, data: ?[*]const u8, len: u32) callconv(.c) c_int {
     const b: *VsockFdBridge = @ptrCast(@alignCast(ctx.?));
     const total: u32 = 44 + len;
+    // Coalesce [len:4][hdr:44][payload:len] into one single write() syscall for <= 32 KiB packets.
+    var coalesced: [4 + 44 + 32768]u8 = undefined;
+    const use_coalesced = (len <= 32768);
+    if (use_coalesced) {
+        std.mem.writeInt(u32, coalesced[0..4], total, .little);
+        @memcpy(coalesced[4..48], hdr44[0..44]);
+        if (len > 0) @memcpy(coalesced[48 .. 48 + len], data.?[0..len]);
+    }
     var le: [4]u8 = undefined;
-    std.mem.writeInt(u32, &le, total, .little);
+    if (!use_coalesced) std.mem.writeInt(u32, &le, total, .little);
+
     if (cfg.is_smp) {
         if (b.smp_ctrl) |sc| {
             while (@cmpxchgWeak(i32, &sc.vsock_tx_lock, 0, 1, .acquire, .monotonic) != null) {
                 _ = c.sched_yield();
             }
             defer @atomicStore(i32, &sc.vsock_tx_lock, 0, .release);
+            if (use_coalesced) {
+                return if (writeAllFd(b.fd, &coalesced, 48 + len)) 0 else -KW_EIO;
+            }
             var ok = writeAllFd(b.fd, &le, 4);
             if (ok) ok = writeAllFd(b.fd, hdr44, 44);
             if (ok and len > 0) ok = writeAllFd(b.fd, data.?, len);
@@ -2009,10 +2072,13 @@ fn vsockFdOnSend(ctx: ?*anyopaque, hdr44: [*]const u8, data: ?[*]const u8, len: 
         }
     }
     _ = pthread_mutex_lock(&b.tx_mu);
+    defer _ = pthread_mutex_unlock(&b.tx_mu);
+    if (use_coalesced) {
+        return if (writeAllFd(b.fd, &coalesced, 48 + len)) 0 else -KW_EIO;
+    }
     var ok = writeAllFd(b.fd, &le, 4);
     if (ok) ok = writeAllFd(b.fd, hdr44, 44);
     if (ok and len > 0) ok = writeAllFd(b.fd, data.?, len);
-    _ = pthread_mutex_unlock(&b.tx_mu);
     return if (ok) 0 else -KW_EIO;
 }
 
@@ -2068,6 +2134,7 @@ const PortListener = struct {
     fd: c_int = -1,
     host_port: u16 = 0,
     guest_port: u16 = 0,
+    claimed: i32 = 0,
 };
 
 const ByteQueue = struct {
@@ -2148,6 +2215,9 @@ const FwdStream = struct {
 
 const PortForwardMux = struct {
     vsock_fd: c_int = -1,
+    direct_vm: ?*KwW2cVm = null,
+    ctrl_pipe: [2]c_int = .{ -1, -1 },
+    ctrl_ack: u32 = 0,
     listeners: [MAX_PORT_MAPPINGS]PortListener = @splat(.{}),
     num_listeners: usize = 0,
     next_ephemeral: u32 = 40000,
@@ -2156,6 +2226,225 @@ const PortForwardMux = struct {
     thread: c.pthread_t = undefined,
     started: bool = false,
 };
+
+// ---- Capability-only direct host sockets (wasm_hnet_*) for declared PORTs ----
+// Pre-bound listening FDs are created BEFORE Seatbelt/seccomp (--sandbox);
+// accepted client FDs are inherited directly by forked guest worker processes,
+// giving 1-hop native TCP latency with zero socket()/bind()/connect() authority
+// and strict Wasm linear-memory SFI bounds checks on every buffer.
+
+const HNET_MAX_FDS: usize = 256;
+var g_hnet_fds: [HNET_MAX_FDS]c_int = @splat(-1);
+var g_hnet_wake_pipes: [KW_MAX_CPUS][2]c_int = @splat(.{ -1, -1 });
+var g_hnet_port_mux: ?*PortForwardMux = null;
+
+fn hostErrnoToLinux(e: c_int) i32 {
+    if (e == @intFromEnum(c.E.AGAIN)) return KW_EAGAIN;
+    if (e == @intFromEnum(c.E.INTR)) return KW_EINTR;
+    if (e == @intFromEnum(c.E.PIPE)) return KW_EPIPE;
+    if (e == @intFromEnum(c.E.CONNRESET)) return KW_ECONNRESET;
+    if (e == @intFromEnum(c.E.NOTCONN)) return KW_ENOTCONN;
+    if (e == @intFromEnum(c.E.BADF)) return KW_EBADF;
+    if (e == @intFromEnum(c.E.INVAL)) return KW_EINVAL;
+    if (e == @intFromEnum(c.E.MFILE) or e == @intFromEnum(c.E.NFILE)) return KW_EMFILE;
+    if (e == @intFromEnum(c.E.NOENT)) return KW_ENOENT;
+    return KW_EIO;
+}
+
+fn hnetAllocSlot(fd: c_int) i32 {
+    for (0..HNET_MAX_FDS) |i| {
+        if (g_hnet_fds[i] < 0) {
+            g_hnet_fds[i] = fd;
+            return @intCast(i);
+        }
+    }
+    return -KW_EMFILE;
+}
+
+fn hnetGetFd(hfd: i32) ?c_int {
+    if (hfd < 0 or hfd >= @as(i32, HNET_MAX_FDS)) return null;
+    const fd = g_hnet_fds[@intCast(hfd)];
+    if (fd < 0) return null;
+    return fd;
+}
+
+export fn w2c_unkernel_wasm_hnet_claim_port(uk: *W2cUnkernel, guest_port: u32) callconv(.c) i32 {
+    _ = uk;
+    const mux = g_hnet_port_mux orelse return -KW_ENOENT;
+    for (0..mux.num_listeners) |i| {
+        if (mux.listeners[i].guest_port == guest_port and mux.listeners[i].fd >= 0) {
+            if (@cmpxchgStrong(i32, &mux.listeners[i].claimed, 0, 1, .acq_rel, .acquire) != null) {
+                return -KW_ENOENT;
+            }
+            const lfd = mux.listeners[i].fd;
+            unregisterHostOnlyFd(lfd);
+            // Synchronize with portForwardLoop so it stops polling lfd before we accept on it.
+            if (mux.started and mux.ctrl_pipe[1] >= 0) {
+                const prev_ack = @atomicLoad(u32, &mux.ctrl_ack, .acquire);
+                const b: [1]u8 = .{1};
+                _ = c.write(mux.ctrl_pipe[1], &b, 1);
+                var spins: usize = 0;
+                while (@atomicLoad(u32, &mux.ctrl_ack, .acquire) == prev_ack and spins < 100000) : (spins += 1) {
+                    std.atomic.spinLoopHint();
+                }
+            }
+            return hnetAllocSlot(lfd);
+        }
+    }
+    return -KW_ENOENT;
+}
+
+export fn w2c_unkernel_wasm_hnet_accept(uk: *W2cUnkernel, listen_hfd: i32, peer_out_ptr: u64, nonblock: u32) callconv(.c) i32 {
+    _ = nonblock;
+    const vm = uk.vm.?;
+    const lfd = hnetGetFd(listen_hfd) orelse return -KW_EBADF;
+    var sin: c.sockaddr.in = std.mem.zeroes(c.sockaddr.in);
+    var slen: c.socklen_t = @sizeOf(c.sockaddr.in);
+    const cfd = c.accept(lfd, @ptrCast(&sin), &slen);
+    if (cfd < 0) return -hostErrnoToLinux(c._errno().*);
+
+    setNonBlockCloexec(cfd);
+    const one: c_int = 1;
+    _ = c.setsockopt(cfd, c.IPPROTO.TCP, c.TCP.NODELAY, &one, @sizeOf(c_int));
+
+    const slot = hnetAllocSlot(cfd);
+    if (slot < 0) {
+        _ = c.close(cfd);
+        return slot;
+    }
+    if (peer_out_ptr != 0) {
+        var peer: [8]u8 = @splat(0);
+        std.mem.writeInt(u32, peer[0..4], sin.addr, .little);
+        std.mem.writeInt(u16, peer[4..6], sin.port, .little);
+        @memcpy(memPtr(vm, peer_out_ptr, 8)[0..8], &peer);
+    }
+    return slot;
+}
+
+export fn w2c_unkernel_wasm_hnet_recv(uk: *W2cUnkernel, hfd: i32, buf_ptr: u64, len: u64, flags: u32) callconv(.c) i64 {
+    const vm = uk.vm.?;
+    const fd = hnetGetFd(hfd) orelse return -KW_EBADF;
+    if (len == 0) return 0;
+    const n: usize = @intCast(@min(len, 16 * 1024 * 1024));
+    const dst = memPtr(vm, buf_ptr, n);
+    // Linux MSG_PEEK == 0x2; fast path (flags == 0) uses direct read().
+    const rn: isize = if ((flags & 0x2) != 0)
+        c.recvfrom(fd, dst, n, c.MSG.PEEK, null, null)
+    else
+        c.read(fd, dst, n);
+    if (rn < 0) return -@as(i64, hostErrnoToLinux(c._errno().*));
+    return @intCast(rn);
+}
+
+export fn w2c_unkernel_wasm_hnet_send(uk: *W2cUnkernel, hfd: i32, buf_ptr: u64, len: u64, flags: u32) callconv(.c) i64 {
+    _ = flags;
+    const vm = uk.vm.?;
+    const fd = hnetGetFd(hfd) orelse return -KW_EBADF;
+    if (len == 0) return 0;
+    const n: usize = @intCast(@min(len, 16 * 1024 * 1024));
+    const src = memPtr(vm, buf_ptr, n);
+    // SIGPIPE is set to SIG_IGN in hostMain, so write() returns -1/EPIPE safely.
+    const wn = c.write(fd, src, n);
+    if (wn < 0) return -@as(i64, hostErrnoToLinux(c._errno().*));
+    return @intCast(wn);
+}
+
+export fn w2c_unkernel_wasm_hnet_poll(
+    uk: *W2cUnkernel,
+    hfds_ptr: u64,
+    events_ptr: u64,
+    revents_ptr: u64,
+    nfds: u32,
+    timeout_ms: i32,
+) callconv(.c) i32 {
+    const vm = uk.vm.?;
+    if (nfds > 64) return -KW_EINVAL;
+    var pfds: [65]c.pollfd = undefined;
+    const count: usize = @intCast(nfds);
+    if (count > 0) {
+        const hfds_bytes = memPtr(vm, hfds_ptr, count * 4);
+        const ev_bytes = memPtr(vm, events_ptr, count * 4);
+        for (0..count) |i| {
+            const hfd = std.mem.readInt(i32, hfds_bytes[i * 4 ..][0..4], .little);
+            const gev = std.mem.readInt(u32, ev_bytes[i * 4 ..][0..4], .little);
+            var hev: i16 = 0;
+            if ((gev & 0x0001) != 0) hev |= c.POLL.IN;
+            if ((gev & 0x0004) != 0) hev |= c.POLL.OUT;
+            if ((gev & 0x0002) != 0) hev |= c.POLL.PRI;
+            pfds[i] = .{
+                .fd = hnetGetFd(hfd) orelse -1,
+                .events = hev,
+                .revents = 0,
+            };
+        }
+    }
+    var total_nfds: usize = count;
+    const wake_rfd: c_int = if (timeout_ms != 0 and vm.cpu_id < KW_MAX_CPUS) g_hnet_wake_pipes[vm.cpu_id][0] else -1;
+    if (wake_rfd >= 0) {
+        pfds[total_nfds] = .{ .fd = wake_rfd, .events = c.POLL.IN, .revents = 0 };
+        total_nfds += 1;
+    }
+
+    const pr = c.poll(&pfds, @intCast(total_nfds), timeout_ms);
+    if (pr < 0) {
+        const e = c._errno().*;
+        if (e == @intFromEnum(c.E.INTR)) return 0;
+        return -hostErrnoToLinux(e);
+    }
+    if (wake_rfd >= 0 and (pfds[count].revents & c.POLL.IN) != 0) {
+        var drain: [64]u8 = undefined;
+        while (c.read(wake_rfd, &drain, drain.len) > 0) {}
+    }
+
+    var ready: i32 = 0;
+    if (count > 0) {
+        const rev_bytes = memPtr(vm, revents_ptr, count * 4);
+        for (0..count) |i| {
+            const hr = pfds[i].revents;
+            var gr: u32 = 0;
+            if ((hr & c.POLL.IN) != 0) gr |= 0x0001;
+            if ((hr & c.POLL.OUT) != 0) gr |= 0x0004;
+            if ((hr & c.POLL.PRI) != 0) gr |= 0x0002;
+            if ((hr & c.POLL.ERR) != 0) gr |= 0x0008;
+            if ((hr & c.POLL.HUP) != 0) gr |= 0x0010 | 0x2000; // POLLHUP | POLLRDHUP
+            if ((hr & c.POLL.NVAL) != 0) gr |= 0x0020;
+            std.mem.writeInt(u32, rev_bytes[i * 4 ..][0..4], gr, .little);
+            if (gr != 0) ready += 1;
+        }
+    }
+    return ready;
+}
+
+export fn w2c_unkernel_wasm_hnet_wake(uk: *W2cUnkernel, cpu: u32) callconv(.c) void {
+    _ = uk;
+    if (cpu < KW_MAX_CPUS and g_hnet_wake_pipes[cpu][1] >= 0) {
+        const b: [1]u8 = .{1};
+        _ = c.write(g_hnet_wake_pipes[cpu][1], &b, 1);
+    }
+}
+
+export fn w2c_unkernel_wasm_hnet_shutdown(uk: *W2cUnkernel, hfd: i32, how: i32) callconv(.c) i32 {
+    _ = uk;
+    const fd = hnetGetFd(hfd) orelse return -KW_EBADF;
+    const h: c_int = switch (how) {
+        0 => c.SHUT.RD,
+        1 => c.SHUT.WR,
+        else => c.SHUT.RDWR,
+    };
+    if (shutdown(fd, h) != 0) return -hostErrnoToLinux(c._errno().*);
+    return 0;
+}
+
+export fn w2c_unkernel_wasm_hnet_close(uk: *W2cUnkernel, hfd: i32) callconv(.c) i32 {
+    _ = uk;
+    if (hfd < 0 or hfd >= @as(i32, HNET_MAX_FDS)) return -KW_EBADF;
+    const idx: usize = @intCast(hfd);
+    const fd = g_hnet_fds[idx];
+    if (fd < 0) return -KW_EBADF;
+    g_hnet_fds[idx] = -1;
+    _ = c.close(fd);
+    return 0;
+}
 
 fn setNonBlockCloexec(fd: c_int) void {
     const fl = c.fcntl(fd, c.F.GETFL, @as(c_int, 0));
@@ -2247,6 +2536,11 @@ fn queueVsockPkt(
     std.mem.writeInt(u32, frame_hdr[36..40], flags, .little);
     std.mem.writeInt(u32, frame_hdr[40..44], FWD_HOST_BUF_ALLOC, .little);
     std.mem.writeInt(u32, frame_hdr[44..48], fwd_cnt, .little);
+    if (mux.direct_vm) |vm| {
+        // Direct in-process host->guest delivery: skips socketpair write/read + vsockFdRxLoop!
+        _ = vsockDeliverParts(vm, frame_hdr[4..48], payload);
+        return;
+    }
     if (!mux.tx_q.append(&frame_hdr, 16 * 1024 * 1024)) return;
     if (payload.len > 0) {
         _ = mux.tx_q.append(payload, 16 * 1024 * 1024);
@@ -2295,8 +2589,28 @@ fn handleGuestVsockPkt(mux: *PortForwardMux, pkt: []const u8) void {
             const avail = pkt.len - VSOCK_HEADER_SIZE;
             const take = @min(avail, @as(usize, plen));
             if (take > 0) {
-                if (!st.v2t.append(pkt[VSOCK_HEADER_SIZE .. VSOCK_HEADER_SIZE + take], 4 * 1024 * 1024)) {
-                    closeFwdStream(mux, idx, true);
+                const slice = pkt[VSOCK_HEADER_SIZE .. VSOCK_HEADER_SIZE + take];
+                // Fast path: write straight to nonblocking tcp_fd if queue is empty (zero copy!).
+                var rem = slice;
+                if (st.v2t.len() == 0) {
+                    const wn = c.write(st.tcp_fd, rem.ptr, rem.len);
+                    if (wn > 0) {
+                        const uwn: usize = @intCast(wn);
+                        rem = rem[uwn..];
+                        st.rx_fwd_cnt +%= @intCast(uwn);
+                        if (st.rx_fwd_cnt -% st.rx_advertised >= FWD_HOST_BUF_ALLOC / 2 and !st.reset) {
+                            st.rx_advertised = st.rx_fwd_cnt;
+                            queueVsockPkt(mux, st.host_port, st.guest_vsock_port, VSOCK_OP_CREDIT_UPDATE, 0, st.rx_fwd_cnt, &.{});
+                        }
+                    } else if (wn == 0 or (wn < 0 and c._errno().* != @intFromEnum(c.E.AGAIN) and c._errno().* != @intFromEnum(c.E.INTR))) {
+                        closeFwdStream(mux, idx, true);
+                        return;
+                    }
+                }
+                if (rem.len > 0) {
+                    if (!st.v2t.append(rem, 4 * 1024 * 1024)) {
+                        closeFwdStream(mux, idx, true);
+                    }
                 }
             }
         },
@@ -2324,14 +2638,12 @@ fn portForwardLoop(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
         mux.tx_q.deinit();
     }
 
-    var rx_hdr: [4]u8 = undefined;
-    var rx_hdr_got: usize = 0;
-    var rx_pkt_len: usize = 0;
-    var rx_pkt_got: usize = 0;
-    var rx_pkt_buf: [256 * 1024]u8 = undefined;
+    var rx_stream: [256 * 1024]u8 = undefined;
+    var rx_have: usize = 0;
     var tcp_read_buf: [FWD_MAX_RW_CHUNK]u8 = undefined;
 
-    var pfds: [1 + MAX_PORT_MAPPINGS + MAX_FWD_STREAMS]c.pollfd = undefined;
+    var pfds: [2 + MAX_PORT_MAPPINGS + MAX_FWD_STREAMS]c.pollfd = undefined;
+    var listener_pfd_idx: [MAX_PORT_MAPPINGS]i32 = @splat(-1);
     var stream_pfd_idx: [MAX_FWD_STREAMS]i32 = @splat(-1);
 
     var running = true;
@@ -2361,7 +2673,17 @@ fn portForwardLoop(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
         pfds[nfds] = .{ .fd = mux.vsock_fd, .events = v_events, .revents = 0 };
         nfds += 1;
 
+        var ctrl_pfd_idx: i32 = -1;
+        if (mux.ctrl_pipe[0] >= 0) {
+            ctrl_pfd_idx = @intCast(nfds);
+            pfds[nfds] = .{ .fd = mux.ctrl_pipe[0], .events = c.POLL.IN, .revents = 0 };
+            nfds += 1;
+        }
+
         for (0..mux.num_listeners) |i| {
+            listener_pfd_idx[i] = -1;
+            if (@atomicLoad(i32, &mux.listeners[i].claimed, .acquire) != 0) continue;
+            listener_pfd_idx[i] = @intCast(nfds);
             pfds[nfds] = .{ .fd = mux.listeners[i].fd, .events = c.POLL.IN, .revents = 0 };
             nfds += 1;
         }
@@ -2409,62 +2731,62 @@ fn portForwardLoop(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
         }
         if (pr == 0) continue;
 
-        // 1. Service vsock_fd RX (packets from guest) & HUP/ERR.
+        // 1. Service vsock_fd RX (packets from guest) in batched single read() syscalls.
         const vrev = pfds[0].revents;
         if ((vrev & (c.POLL.ERR | c.POLL.NVAL)) != 0) break;
         if ((vrev & (c.POLL.IN | c.POLL.HUP)) != 0) {
-            while (true) {
-                if (rx_pkt_len == 0) {
-                    const rn = c.read(mux.vsock_fd, @as([*]u8, &rx_hdr) + rx_hdr_got, 4 - rx_hdr_got);
-                    if (rn < 0) {
-                        const e = c._errno().*;
-                        if (e == @intFromEnum(c.E.AGAIN)) break;
-                        if (e == @intFromEnum(c.E.INTR)) continue;
+            while (running) {
+                const space = rx_stream.len - rx_have;
+                if (space == 0) {
+                    running = false;
+                    break;
+                }
+                const rn = c.read(mux.vsock_fd, @as([*]u8, &rx_stream) + rx_have, space);
+                if (rn < 0) {
+                    const e = c._errno().*;
+                    if (e == @intFromEnum(c.E.AGAIN)) break;
+                    if (e == @intFromEnum(c.E.INTR)) continue;
+                    running = false;
+                    break;
+                }
+                if (rn == 0) {
+                    running = false;
+                    break;
+                }
+                rx_have += @intCast(rn);
+                var off: usize = 0;
+                while (rx_have - off >= 4) {
+                    const total: usize = std.mem.readInt(u32, rx_stream[off..][0..4], .little);
+                    if (total < VSOCK_HEADER_SIZE or total + 4 > rx_stream.len) {
                         running = false;
                         break;
                     }
-                    if (rn == 0) {
-                        running = false;
-                        break;
-                    }
-                    rx_hdr_got += @intCast(rn);
-                    if (rx_hdr_got == 4) {
-                        const total = std.mem.readInt(u32, &rx_hdr, .little);
-                        rx_hdr_got = 0;
-                        if (total < VSOCK_HEADER_SIZE or total > rx_pkt_buf.len) {
-                            running = false;
-                            break;
-                        }
-                        rx_pkt_len = total;
-                        rx_pkt_got = 0;
-                    }
-                } else {
-                    const rn = c.read(mux.vsock_fd, @as([*]u8, &rx_pkt_buf) + rx_pkt_got, rx_pkt_len - rx_pkt_got);
-                    if (rn < 0) {
-                        const e = c._errno().*;
-                        if (e == @intFromEnum(c.E.AGAIN)) break;
-                        if (e == @intFromEnum(c.E.INTR)) continue;
-                        running = false;
-                        break;
-                    }
-                    if (rn == 0) {
-                        running = false;
-                        break;
-                    }
-                    rx_pkt_got += @intCast(rn);
-                    if (rx_pkt_got == rx_pkt_len) {
-                        handleGuestVsockPkt(mux, rx_pkt_buf[0..rx_pkt_len]);
-                        rx_pkt_len = 0;
-                        rx_pkt_got = 0;
-                    }
+                    if (rx_have - off < 4 + total) break;
+                    handleGuestVsockPkt(mux, rx_stream[off + 4 .. off + 4 + total]);
+                    off += 4 + total;
+                }
+                if (off > 0) {
+                    const rem = rx_have - off;
+                    if (rem > 0) std.mem.copyForwards(u8, rx_stream[0..rem], rx_stream[off..rx_have]);
+                    rx_have = rem;
                 }
             }
         }
         if (!running) break;
 
-        // 2. Accept incoming host TCP connections on pre-bound listeners.
+        // 1b. Service hnet claim control pipe so claimed listeners are dropped immediately.
+        if (ctrl_pfd_idx >= 0 and (pfds[@intCast(ctrl_pfd_idx)].revents & c.POLL.IN) != 0) {
+            var drain: [32]u8 = undefined;
+            while (c.read(mux.ctrl_pipe[0], &drain, drain.len) > 0) {}
+            _ = @atomicRmw(u32, &mux.ctrl_ack, .Add, 1, .release);
+        }
+
+        // 2. Accept incoming host TCP connections on unclaimed pre-bound listeners.
         for (0..mux.num_listeners) |li| {
-            if ((pfds[1 + li].revents & c.POLL.IN) == 0) continue;
+            const lpi = listener_pfd_idx[li];
+            if (lpi < 0) continue;
+            if (@atomicLoad(i32, &mux.listeners[li].claimed, .acquire) != 0) continue;
+            if ((pfds[@intCast(lpi)].revents & c.POLL.IN) == 0) continue;
             while (true) {
                 const cfd = c.accept(mux.listeners[li].fd, null, null);
                 if (cfd < 0) break;
@@ -2627,6 +2949,13 @@ fn appendQuotedArg(dst: []u8, s: []const u8) void {
     dst[cur] = 0;
 }
 
+fn fdFileSize(fd: c_int) ?u64 {
+    const end = c.lseek(fd, 0, c.SEEK.END);
+    if (end < 0) return null;
+    _ = c.lseek(fd, 0, c.SEEK.SET);
+    return @intCast(end);
+}
+
 fn addFdDisk(
     fd_disks: *[KW_W2C_MAX_DISKS]FdDisk,
     blk_ops: *[KW_W2C_MAX_DISKS]KwW2cBlkOps,
@@ -2639,12 +2968,11 @@ fn addFdDisk(
         writeStderr("rekernel-host: too many disks\n");
         return false;
     }
-    var st: c.Stat = undefined;
-    if (c.fstat(fd, &st) != 0) {
-        perror("rekernel-host: fstat disk");
+    const raw_size = fdFileSize(fd) orelse {
+        perror("rekernel-host: lseek disk");
         return false;
-    }
-    const size: u64 = @as(u64, @intCast(st.size)) & ~@as(u64, 511);
+    };
+    const size: u64 = raw_size & ~@as(u64, 511);
     const idx = num_disks.*;
     num_disks.* += 1;
     fd_disks[idx] = .{ .fd = fd, .ro = ro, .close_on_exit = close_on_exit };
@@ -2733,13 +3061,12 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
                 return 1;
             }
             defer _ = c.close(fd);
-            var st: c.Stat = undefined;
-            if (c.fstat(fd, &st) != 0) {
-                perror("rekernel-host: fstat initrd");
+            const st_size: usize = @intCast(fdFileSize(fd) orelse {
+                perror("rekernel-host: lseek initrd");
                 return 1;
-            }
+            });
             if (initrd_buf) |old| free(old);
-            initrd_len = @intCast(st.size);
+            initrd_len = st_size;
             const raw = malloc(if (initrd_len > 0) initrd_len else 1) orelse return 1;
             initrd_buf = @ptrCast(raw);
             if (initrd_len > 0 and !readAllFd(fd, initrd_buf.?, initrd_len)) {
@@ -2918,11 +3245,46 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     if (vsock_fd >= 0) {
         vsock_bridge.vm = vm;
         vsock_bridge.smp_ctrl = vm.smp_ctrl;
-        if (pthread_create(&vsock_bridge.rx_thread, null, vsockFdRxLoop, &vsock_bridge) == 0) {
-            vsock_bridge.rx_started = true;
+        if (!use_builtin_ports) {
+            if (pthread_create(&vsock_bridge.rx_thread, null, vsockFdRxLoop, &vsock_bridge) == 0) {
+                vsock_bridge.rx_started = true;
+            }
         }
     }
+    // Raise RLIMIT_NOFILE before pre-creating per-CPU wake pipes & pre-bound listeners.
+    {
+        var rl: c.rlimit = undefined;
+        if (c.getrlimit(c.rlimit_resource.NOFILE, &rl) == 0) {
+            const want: c.rlim_t = 4096;
+            const target = if (rl.max != c.RLIM.INFINITY and rl.max < want) rl.max else want;
+            if (rl.cur < target) {
+                rl.cur = target;
+                _ = c.setrlimit(c.rlimit_resource.NOFILE, &rl);
+            }
+        }
+    }
+
+    // Pre-create per-CPU hnet wake pipes BEFORE entering Seatbelt/seccomp so forked
+    // vCPU host processes inherit them and can wake each other out of host poll().
+    const wake_cpu_count: usize = if (cfg.is_smp) @min(if (req_cpus > 0) req_cpus else KW_MAX_CPUS, KW_MAX_CPUS) else 1;
+    for (0..wake_cpu_count) |ci| {
+        var pfd: [2]c_int = .{ -1, -1 };
+        if (c.pipe(&pfd) == 0) {
+            setNonBlockCloexec(pfd[0]);
+            setNonBlockCloexec(pfd[1]);
+            g_hnet_wake_pipes[ci] = pfd;
+        }
+    }
+
     if (use_builtin_ports) {
+        if (c.pipe(&port_mux.ctrl_pipe) == 0) {
+            setNonBlockCloexec(port_mux.ctrl_pipe[0]);
+            setNonBlockCloexec(port_mux.ctrl_pipe[1]);
+            registerHostOnlyFd(port_mux.ctrl_pipe[0]);
+            registerHostOnlyFd(port_mux.ctrl_pipe[1]);
+        }
+        g_hnet_port_mux = &port_mux;
+        port_mux.direct_vm = vm;
         if (pthread_create(&port_mux.thread, null, portForwardLoop, &port_mux) == 0) {
             port_mux.started = true;
         }

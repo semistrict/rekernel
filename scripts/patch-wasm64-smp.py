@@ -65,6 +65,23 @@ patch(
     "\t__unkernel_import(wasm_uk_cpu_dead);\n"
     "int wasm_uk_cpu_is_dead(int cpu)\n"
     "\t__unkernel_import(wasm_uk_cpu_is_dead);\n"
+    "int wasm_hnet_claim_port(unsigned int guest_port)\n"
+    "\t__unkernel_import(wasm_hnet_claim_port);\n"
+    "int wasm_hnet_accept(int listen_hfd, void *peer_out, unsigned int nonblock)\n"
+    "\t__unkernel_import(wasm_hnet_accept);\n"
+    "long wasm_hnet_recv(int hfd, void *buf, unsigned long len, unsigned int flags)\n"
+    "\t__unkernel_import(wasm_hnet_recv);\n"
+    "long wasm_hnet_send(int hfd, const void *buf, unsigned long len, unsigned int flags)\n"
+    "\t__unkernel_import(wasm_hnet_send);\n"
+    "int wasm_hnet_poll(const int *hfds, const unsigned int *events,\n"
+    "\t\t   unsigned int *revents, unsigned int nfds, int timeout_ms)\n"
+    "\t__unkernel_import(wasm_hnet_poll);\n"
+    "void wasm_hnet_wake(unsigned int cpu)\n"
+    "\t__unkernel_import(wasm_hnet_wake);\n"
+    "int wasm_hnet_shutdown(int hfd, int how)\n"
+    "\t__unkernel_import(wasm_hnet_shutdown);\n"
+    "int wasm_hnet_close(int hfd)\n"
+    "\t__unkernel_import(wasm_hnet_close);\n"
     "#endif\n\n"
     "/* Bits set by the host in wasm_host_irqs (see irq.h). */",
 )
@@ -341,6 +358,98 @@ patch(
     "\tclockevents_config_and_register(ce, NSEC_PER_SEC, 1000, ULONG_MAX);",
 )
 
+# 8c. arch/wasm/kernel/irq.c: wake CPUs sleeping in wasm_hnet_poll on IPI + fast SMP kw_poll_now
+patch(
+    "arch/wasm/kernel/irq.c",
+    "void kw_irq_raise(int cpu, u32 bits)\n"
+    "{\n"
+    "\tu32 *word = kw_irq_word_of(cpu);\n\n"
+    "\tatomic_or(bits, (atomic_t *)word);\n"
+    "\t/* Ends an idle wait: memory.atomic.wait32 there, Atomics.waitAsync on CPU 0. */\n"
+    "\t__builtin_wasm_memory_atomic_notify((int *)word, ~0U);\n"
+    "}",
+    "#ifdef CONFIG_KW_UNIKERNEL\n"
+    "extern u32 kw_hnet_polling[NR_CPUS];\n"
+    "#endif\n\n"
+    "void kw_irq_raise(int cpu, u32 bits)\n"
+    "{\n"
+    "\tu32 *word = kw_irq_word_of(cpu);\n\n"
+    "\tatomic_or(bits, (atomic_t *)word);\n"
+    "\t/* Ends an idle wait: memory.atomic.wait32 there, Atomics.waitAsync on CPU 0. */\n"
+    "\t__builtin_wasm_memory_atomic_notify((int *)word, ~0U);\n"
+    "#ifdef CONFIG_KW_UNIKERNEL\n"
+    "\tif (unlikely((unsigned int)cpu < NR_CPUS && READ_ONCE(kw_hnet_polling[cpu])))\n"
+    "\t\twasm_hnet_wake((unsigned int)cpu);\n"
+    "#endif\n"
+    "}",
+)
+
+patch(
+    "arch/wasm/kernel/irq.c",
+    "void kw_poll_now(void)\n"
+    "{\n"
+    "\tu64 now;\n\n"
+    "\tif (irqs_disabled() || in_interrupt())\n"
+    "\t\treturn;\n"
+    "\tnow = wasm_cpu_clock_get_monotonic();\n"
+    "\tif (kw_yield_due(now))\n"
+    "\t\tnow = kw_yield_now();\n"
+    "\tif (kw_irq_due_at(now))\n"
+    "\t\tkw_resched_take_irqs();\n"
+    "}",
+    "static DEFINE_PER_CPU(unsigned int, kw_uk_poll_cnt);\n\n"
+    "void kw_poll_now(void)\n"
+    "{\n"
+    "\tu64 now;\n\n"
+    "\tif (irqs_disabled() || in_interrupt())\n"
+    "\t\treturn;\n"
+    "#ifdef CONFIG_SMP\n"
+    "\tif (unlikely(kw_irq_pending())) {\n"
+    "\t\tkw_resched_take_irqs();\n"
+    "\t\treturn;\n"
+    "\t}\n"
+    "\tif ((++(*this_cpu_ptr(&kw_uk_poll_cnt)) & 63U) != 0)\n"
+    "\t\treturn;\n"
+    "\tnow = wasm_cpu_clock_get_monotonic();\n"
+    "\tif (kw_irq_due_at(now))\n"
+    "\t\tkw_resched_take_irqs();\n"
+    "#else\n"
+    "\tnow = wasm_cpu_clock_get_monotonic();\n"
+    "\tif (kw_yield_due(now))\n"
+    "\t\tnow = kw_yield_now();\n"
+    "\tif (kw_irq_due_at(now))\n"
+    "\t\tkw_resched_take_irqs();\n"
+    "#endif\n"
+    "}",
+)
+
+# 8d. net/vmw_vsock/kwvsock.c: direct SMP any-CPU TX (avoid CPU 0 workqueue hop)
+kwvsock_p = os.path.join(L, "net/vmw_vsock/kwvsock.c")
+if os.path.exists(kwvsock_p):
+    patch(
+        "net/vmw_vsock/kwvsock.c",
+        "#ifdef CONFIG_SMP\n"
+        "\tif (smp_processor_id()) {\n"
+        "\t\tvirtio_vsock_skb_queue_tail(&kwvsock.tx_queue, skb);\n"
+        "\t\tqueue_work_on(KWVSOCK_CPU, system_percpu_wq, &kwvsock.tx_work);\n"
+        "\t\treturn len;\n"
+        "\t}\n"
+        "#endif\n"
+        "\tif (skb_queue_empty_lockless(&kwvsock.tx_queue) && kwvsock_xmit(skb))\n"
+        "\t\treturn len;\n"
+        "\tvirtio_vsock_skb_queue_tail(&kwvsock.tx_queue, skb);\n"
+        "\treturn len;",
+        "static DEFINE_SPINLOCK(kwvsock_tx_lock);\n"
+        "\tunsigned long tx_flags;\n"
+        "\tbool sent;\n\n"
+        "\tspin_lock_irqsave(&kwvsock_tx_lock, tx_flags);\n"
+        "\tsent = skb_queue_empty_lockless(&kwvsock.tx_queue) && kwvsock_xmit(skb);\n"
+        "\tif (!sent)\n"
+        "\t\tvirtio_vsock_skb_queue_tail(&kwvsock.tx_queue, skb);\n"
+        "\tspin_unlock_irqrestore(&kwvsock_tx_lock, tx_flags);\n"
+        "\treturn len;",
+    )
+
 # 9. kernel/cpu.c & kernel/fork.c helpers
 cpu_c = os.path.join(L, "kernel/cpu.c")
 if "kw_uk_cpu_up_target" not in open(cpu_c).read():
@@ -485,6 +594,8 @@ write("arch/wasm/kernel/unikernel.c", r"""// SPDX-License-Identifier: GPL-2.0-on
 #include <linux/cpuhotplug.h>
 #include <linux/delay.h>
 #include <linux/errno.h>
+#include <linux/eventpoll.h>
+#include <linux/fcntl.h>
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/futex.h>
@@ -498,6 +609,7 @@ write("arch/wasm/kernel/unikernel.c", r"""// SPDX-License-Identifier: GPL-2.0-on
 #include <linux/mman.h>
 #include <linux/mutex.h>
 #include <linux/net.h>
+#include <linux/poll.h>
 #include <linux/printk.h>
 #include <linux/rcupdate.h>
 #include <linux/route.h>
@@ -514,6 +626,7 @@ write("arch/wasm/kernel/unikernel.c", r"""// SPDX-License-Identifier: GPL-2.0-on
 #include <linux/syscalls.h>
 #include <linux/time64.h>
 #include <linux/uaccess.h>
+#include <linux/uio.h>
 #include <linux/vmalloc.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
@@ -1420,10 +1533,330 @@ static void __noreturn uk_do_process_exit(long code)
 }
 
 /* -------------------------------------------------------------------------
- * Direct Linux syscall entry (arm64 ABI numbers)
+ * Capability-only direct host sockets (wasm_hnet_*) for declared PORTs
+ * Per-process tables live in .uk.user.bss (MAP_PRIVATE COW) so fork()
+ * inherits both guest FD mappings and host client FDs in 1:1 lockstep!
  * ------------------------------------------------------------------------- */
+#define UK_HNET_MAX_FDS 256
+#define UK_HNET_MAX_EP  128
+
+u32 kw_hnet_polling[NR_CPUS];
+
+struct uk_hnet_fd {
+	int hfd_plus1;     /* 0 = unused, >0 => host capability handle (hfd_plus1 - 1) */
+	u32 local_ip;      /* network byte order */
+	u32 peer_ip;       /* network byte order */
+	u16 guest_port;    /* host byte order */
+	u16 peer_port;     /* network byte order */
+	u8 is_listener;
+	u8 nonblock;
+};
+
+struct uk_hnet_ep_entry {
+	int used;
+	int epfd;
+	int fd;
+	u32 events;
+	u64 data;
+};
+
+static struct uk_hnet_fd uk_hnet_fds[UK_HNET_MAX_FDS] __section(".uk.user.bss");
+static struct uk_hnet_ep_entry uk_hnet_ep[UK_HNET_MAX_EP] __section(".uk.user.bss");
+
+static inline struct uk_hnet_fd *uk_hnet_get(long fd)
+{
+	if ((unsigned long)fd >= UK_HNET_MAX_FDS)
+		return NULL;
+	if (uk_hnet_fds[fd].hfd_plus1 <= 0)
+		return NULL;
+	return &uk_hnet_fds[fd];
+}
+
 typedef long (*uk_sys_fn_t)(const struct pt_regs *);
 
+static long uk_call_linux(long nr, long a0, long a1, long a2,
+			  long a3, long a4, long a5)
+{
+	struct pt_regs regs;
+
+	regs.orig_x0 = (u64)a0;
+	regs.user.x[0] = (u64)a0;
+	regs.user.x[1] = (u64)a1;
+	regs.user.x[2] = (u64)a2;
+	regs.user.x[3] = (u64)a3;
+	regs.user.x[4] = (u64)a4;
+	regs.user.x[5] = (u64)a5;
+	regs.user.x[8] = (u64)nr;
+	return ((uk_sys_fn_t)sys_call_table[nr])(&regs);
+}
+
+static int uk_hnet_poll_interruptible(const int *hfds, const u32 *evs,
+				      u32 *revs, u32 nfds, int timeout_ms)
+{
+	unsigned int cpu = smp_processor_id();
+	int r;
+
+	if (timeout_ms == 0)
+		return wasm_hnet_poll(hfds, evs, revs, nfds, 0);
+
+	WRITE_ONCE(kw_hnet_polling[cpu], 1);
+	smp_mb();
+	if (kw_irq_pending() || signal_pending(current)) {
+		WRITE_ONCE(kw_hnet_polling[cpu], 0);
+		return 0;
+	}
+	r = wasm_hnet_poll(hfds, evs, revs, nfds, timeout_ms);
+	WRITE_ONCE(kw_hnet_polling[cpu], 0);
+	return r;
+}
+
+static int uk_hnet_wait_one(int hfd, u32 ev)
+{
+	int hfds[1] = { hfd };
+	u32 evs[1] = { ev };
+	u32 revs[1] = { 0 };
+	int r;
+
+	for (;;) {
+		if (signal_pending(current))
+			return -EINTR;
+		r = uk_hnet_poll_interruptible(hfds, evs, revs, 1, 250);
+		if (r < 0)
+			return r;
+		if (r > 0 && revs[0] != 0)
+			return 0;
+		kw_poll_now();
+		if (signal_pending(current))
+			return -EINTR;
+	}
+}
+
+static void uk_hnet_ep_del_fd(int fd)
+{
+	int i;
+
+	for (i = 0; i < UK_HNET_MAX_EP; i++) {
+		if (uk_hnet_ep[i].used && (uk_hnet_ep[i].fd == fd || uk_hnet_ep[i].epfd == fd))
+			uk_hnet_ep[i].used = 0;
+	}
+}
+
+static long uk_hnet_epoll_pwait(int epfd, struct epoll_event *events,
+				int maxevents, int timeout_ms,
+				long sigmask, long sigsetsize)
+{
+	int hfds[64];
+	u32 evs[64];
+	u32 revs[64];
+	u64 datas[64];
+	u32 n_hnet = 0;
+	int i;
+	u64 deadline_ns = 0;
+
+	if (maxevents <= 0 || !events)
+		return uk_call_linux(__NR_epoll_pwait, epfd, (long)events, maxevents, timeout_ms, sigmask, sigsetsize);
+
+	for (i = 0; i < UK_HNET_MAX_EP && n_hnet < 64; i++) {
+		if (uk_hnet_ep[i].used && uk_hnet_ep[i].epfd == epfd) {
+			struct uk_hnet_fd *he = uk_hnet_get(uk_hnet_ep[i].fd);
+			if (!he) {
+				uk_hnet_ep[i].used = 0;
+				continue;
+			}
+			hfds[n_hnet] = he->hfd_plus1 - 1;
+			evs[n_hnet] = uk_hnet_ep[i].events;
+			datas[n_hnet] = uk_hnet_ep[i].data;
+			revs[n_hnet] = 0;
+			n_hnet++;
+		}
+	}
+
+	if (n_hnet == 0)
+		return uk_call_linux(__NR_epoll_pwait, epfd, (long)events, maxevents, timeout_ms, sigmask, sigsetsize);
+
+	if (timeout_ms > 0)
+		deadline_ns = wasm_cpu_clock_get_monotonic() + (u64)timeout_ms * 1000000ULL;
+
+	for (;;) {
+		int r;
+		long gr;
+		int wait_ms;
+
+		/* 1. Nonblocking check of host sockets (zero kernel overhead!). */
+		r = wasm_hnet_poll(hfds, evs, revs, n_hnet, 0);
+		if (r > 0) {
+			int out = 0;
+			for (i = 0; i < (int)n_hnet && out < maxevents; i++) {
+				if (revs[i]) {
+					events[out].events = revs[i];
+					events[out].data = datas[i];
+					out++;
+				}
+			}
+			if (out > 0)
+				return out;
+		}
+
+		/* 2. Nonblocking check of guest FDs (latch pipe, postmaster pipe, Unix sock). */
+		gr = uk_call_linux(__NR_epoll_pwait, epfd, (long)events, maxevents, 0, sigmask, sigsetsize);
+		if (gr != 0)
+			return gr;
+
+		if (timeout_ms == 0)
+			return 0;
+
+		if (signal_pending(current))
+			return -EINTR;
+
+		if (timeout_ms < 0) {
+			wait_ms = -1;
+		} else {
+			u64 now = wasm_cpu_clock_get_monotonic();
+			if (now >= deadline_ns)
+				return 0;
+			wait_ms = (int)((deadline_ns - now + 999999ULL) / 1000000ULL);
+			if (wait_ms <= 0)
+				wait_ms = 1;
+		}
+
+		/* 3. Sleep in host poll() on host sockets + this CPU's wake pipe!
+		 * Re-check guest epoll AFTER arming kw_hnet_polling[cpu] so no latch
+		 * or Unix socket wakeup can ever be missed. */
+		{
+			unsigned int cpu = smp_processor_id();
+			WRITE_ONCE(kw_hnet_polling[cpu], 1);
+			smp_mb();
+			if (kw_irq_pending() || signal_pending(current)) {
+				WRITE_ONCE(kw_hnet_polling[cpu], 0);
+				kw_poll_now();
+				if (signal_pending(current))
+					return -EINTR;
+				continue;
+			}
+			gr = uk_call_linux(__NR_epoll_pwait, epfd, (long)events, maxevents, 0, sigmask, sigsetsize);
+			if (gr != 0) {
+				WRITE_ONCE(kw_hnet_polling[cpu], 0);
+				return gr;
+			}
+			r = wasm_hnet_poll(hfds, evs, revs, n_hnet, wait_ms);
+			WRITE_ONCE(kw_hnet_polling[cpu], 0);
+		}
+
+		if (r < 0)
+			return r;
+		if (r > 0) {
+			int out = 0;
+			for (i = 0; i < (int)n_hnet && out < maxevents; i++) {
+				if (revs[i]) {
+					events[out].events = revs[i];
+					events[out].data = datas[i];
+					out++;
+				}
+			}
+			if (out > 0)
+				return out;
+		}
+		kw_poll_now();
+	}
+}
+
+static long uk_hnet_ppoll(struct pollfd *fds, unsigned long nfds,
+			  const struct __kernel_timespec *tmo,
+			  long sigmask, long sigsetsize)
+{
+	int hfds[64];
+	u32 evs[64];
+	u32 revs[64];
+	int h_idx[64];
+	u32 n_hnet = 0;
+	unsigned long i;
+	int timeout_ms = -1;
+	u64 deadline_ns = 0;
+
+	if (!fds || nfds == 0 || nfds > 64)
+		return uk_call_linux(__NR_ppoll, (long)fds, (long)nfds, (long)tmo, sigmask, sigsetsize, 0);
+
+	for (i = 0; i < nfds; i++) {
+		struct uk_hnet_fd *he = uk_hnet_get(fds[i].fd);
+		if (he) {
+			hfds[n_hnet] = he->hfd_plus1 - 1;
+			evs[n_hnet] = (u32)(u16)fds[i].events;
+			revs[n_hnet] = 0;
+			h_idx[n_hnet] = (int)i;
+			n_hnet++;
+		}
+	}
+	if (n_hnet == 0)
+		return uk_call_linux(__NR_ppoll, (long)fds, (long)nfds, (long)tmo, sigmask, sigsetsize, 0);
+
+	if (tmo) {
+		s64 ms = tmo->tv_sec * 1000LL + (tmo->tv_nsec + 999999LL) / 1000000LL;
+		timeout_ms = (ms > INT_MAX) ? INT_MAX : (ms < 0 ? 0 : (int)ms);
+	}
+	if (timeout_ms > 0)
+		deadline_ns = wasm_cpu_clock_get_monotonic() + (u64)timeout_ms * 1000000ULL;
+
+	for (;;) {
+		int r;
+		int wait_ms;
+		struct __kernel_timespec zero_ts = { 0, 0 };
+
+		r = wasm_hnet_poll(hfds, evs, revs, n_hnet, 0);
+		if (r > 0) {
+			int out = 0;
+			for (i = 0; i < nfds; i++)
+				fds[i].revents = 0;
+			for (i = 0; i < n_hnet; i++) {
+				if (revs[i]) {
+					fds[h_idx[i]].revents = (short)revs[i];
+					out++;
+				}
+			}
+			if (out > 0)
+				return out;
+		}
+		if (n_hnet < nfds) {
+			long gr = uk_call_linux(__NR_ppoll, (long)fds, (long)nfds, (long)&zero_ts, sigmask, sigsetsize, 0);
+			if (gr != 0)
+				return gr;
+		}
+		if (timeout_ms == 0)
+			return 0;
+		if (signal_pending(current))
+			return -EINTR;
+		if (timeout_ms < 0) {
+			wait_ms = -1;
+		} else {
+			u64 now = wasm_cpu_clock_get_monotonic();
+			if (now >= deadline_ns)
+				return 0;
+			wait_ms = (int)((deadline_ns - now + 999999ULL) / 1000000ULL);
+			if (wait_ms <= 0)
+				wait_ms = 1;
+		}
+		r = uk_hnet_poll_interruptible(hfds, evs, revs, n_hnet, wait_ms);
+		if (r < 0)
+			return r;
+		if (r > 0) {
+			int out = 0;
+			for (i = 0; i < nfds; i++)
+				fds[i].revents = 0;
+			for (i = 0; i < n_hnet; i++) {
+				if (revs[i]) {
+					fds[h_idx[i]].revents = (short)revs[i];
+					out++;
+				}
+			}
+			if (out > 0)
+				return out;
+		}
+		kw_poll_now();
+	}
+}
+
+/* -------------------------------------------------------------------------
+ * Direct Linux syscall entry (arm64 ABI numbers)
+ * ------------------------------------------------------------------------- */
 struct uk_syscall_args {
 	long nr, a0, a1, a2, a3, a4, a5;
 };
@@ -1437,6 +1870,275 @@ static long uk_syscall_body(void *arg)
 
 restart:
 	switch (nr) {
+	case __NR_bind: {
+		const struct sockaddr_in *sin = (const struct sockaddr_in *)u->a1;
+		if ((unsigned long)u->a0 < UK_HNET_MAX_FDS && sin &&
+		    (unsigned long)u->a2 >= sizeof(*sin) && sin->sin_family == AF_INET) {
+			u16 gport = ntohs(sin->sin_port);
+			int hfd = wasm_hnet_claim_port(gport);
+			if (hfd >= 0) {
+				struct uk_hnet_fd *he = &uk_hnet_fds[u->a0];
+				long fl = uk_call_linux(__NR_fcntl, u->a0, F_GETFL, 0, 0, 0, 0);
+				he->hfd_plus1 = hfd + 1;
+				he->local_ip = sin->sin_addr.s_addr;
+				he->peer_ip = 0;
+				he->guest_port = gport;
+				he->peer_port = 0;
+				he->is_listener = 1;
+				he->nonblock = (fl >= 0 && (fl & O_NONBLOCK)) ? 1 : 0;
+				ret = 0;
+				goto out;
+			}
+		}
+		break;
+	}
+	case __NR_listen:
+		if (uk_hnet_get(u->a0)) {
+			ret = 0;
+			goto out;
+		}
+		break;
+	case __NR_accept:
+	case __NR_accept4: {
+		struct uk_hnet_fd *he = uk_hnet_get(u->a0);
+		if (he) {
+			u32 flags = (nr == __NR_accept4) ? (u32)u->a3 : 0;
+			u8 peer[8] = { 0 };
+			int new_hfd;
+			long gfd;
+
+			for (;;) {
+				new_hfd = wasm_hnet_accept(he->hfd_plus1 - 1, peer, !!(flags & SOCK_NONBLOCK));
+				if (new_hfd != -EAGAIN || he->nonblock)
+					break;
+				ret = uk_hnet_wait_one(he->hfd_plus1 - 1, POLLIN);
+				if (ret < 0)
+					goto out;
+			}
+			if (new_hfd < 0) {
+				ret = new_hfd;
+				goto out;
+			}
+			gfd = uk_call_linux(__NR_socket, AF_INET,
+					    SOCK_STREAM | (flags & (SOCK_NONBLOCK | SOCK_CLOEXEC)),
+					    0, 0, 0, 0);
+			if (gfd < 0 || gfd >= UK_HNET_MAX_FDS) {
+				if (gfd >= 0)
+					uk_call_linux(__NR_close, gfd, 0, 0, 0, 0, 0);
+				wasm_hnet_close(new_hfd);
+				ret = (gfd < 0) ? gfd : -EMFILE;
+				goto out;
+			}
+			uk_hnet_fds[gfd].hfd_plus1 = new_hfd + 1;
+			uk_hnet_fds[gfd].local_ip = he->local_ip;
+			uk_hnet_fds[gfd].guest_port = he->guest_port;
+			memcpy(&uk_hnet_fds[gfd].peer_ip, &peer[0], 4);
+			memcpy(&uk_hnet_fds[gfd].peer_port, &peer[4], 2);
+			uk_hnet_fds[gfd].is_listener = 0;
+			uk_hnet_fds[gfd].nonblock = (flags & SOCK_NONBLOCK) ? 1 : 0;
+			if (u->a1 && u->a2) {
+				struct sockaddr_in sin;
+				int *alen = (int *)u->a2;
+				int take = *alen;
+				memset(&sin, 0, sizeof(sin));
+				sin.sin_family = AF_INET;
+				sin.sin_port = uk_hnet_fds[gfd].peer_port;
+				sin.sin_addr.s_addr = uk_hnet_fds[gfd].peer_ip;
+				if (take > (int)sizeof(sin))
+					take = (int)sizeof(sin);
+				if (take > 0)
+					memcpy((void *)u->a1, &sin, (size_t)take);
+				*alen = (int)sizeof(sin);
+			}
+			ret = gfd;
+			goto out;
+		}
+		break;
+	}
+	case __NR_recvfrom:
+	case __NR_read: {
+		struct uk_hnet_fd *he = uk_hnet_get(u->a0);
+		if (he) {
+			u32 fl = (nr == __NR_recvfrom) ? (u32)u->a3 : 0;
+			for (;;) {
+				ret = wasm_hnet_recv(he->hfd_plus1 - 1, (void *)u->a1, (unsigned long)u->a2, fl);
+				if (ret != -EAGAIN || he->nonblock || (fl & MSG_DONTWAIT))
+					goto out;
+				ret = uk_hnet_wait_one(he->hfd_plus1 - 1, POLLIN);
+				if (ret < 0)
+					goto out;
+			}
+		}
+		break;
+	}
+	case __NR_sendto:
+	case __NR_write: {
+		struct uk_hnet_fd *he = uk_hnet_get(u->a0);
+		if (he) {
+			u32 fl = (nr == __NR_sendto) ? (u32)u->a3 : 0;
+			for (;;) {
+				ret = wasm_hnet_send(he->hfd_plus1 - 1, (const void *)u->a1, (unsigned long)u->a2, fl);
+				if (ret != -EAGAIN || he->nonblock || (fl & MSG_DONTWAIT))
+					goto out;
+				ret = uk_hnet_wait_one(he->hfd_plus1 - 1, POLLOUT);
+				if (ret < 0)
+					goto out;
+			}
+		}
+		break;
+	}
+	case __NR_writev: {
+		struct uk_hnet_fd *he = uk_hnet_get(u->a0);
+		if (he) {
+			const struct iovec *iov = (const struct iovec *)u->a1;
+			long cnt = u->a2, i, total = 0;
+			for (i = 0; i < cnt; i++) {
+				if (!iov[i].iov_len)
+					continue;
+				ret = wasm_hnet_send(he->hfd_plus1 - 1, iov[i].iov_base, iov[i].iov_len, 0);
+				if (ret < 0) {
+					ret = total > 0 ? total : ret;
+					goto out;
+				}
+				total += ret;
+				if ((size_t)ret < iov[i].iov_len)
+					break;
+			}
+			ret = total;
+			goto out;
+		}
+		break;
+	}
+	case __NR_readv: {
+		struct uk_hnet_fd *he = uk_hnet_get(u->a0);
+		if (he) {
+			const struct iovec *iov = (const struct iovec *)u->a1;
+			long cnt = u->a2, i, total = 0;
+			for (i = 0; i < cnt; i++) {
+				if (!iov[i].iov_len)
+					continue;
+				ret = wasm_hnet_recv(he->hfd_plus1 - 1, iov[i].iov_base, iov[i].iov_len, 0);
+				if (ret <= 0) {
+					ret = total > 0 ? total : ret;
+					goto out;
+				}
+				total += ret;
+				if ((size_t)ret < iov[i].iov_len)
+					break;
+			}
+			ret = total;
+			goto out;
+		}
+		break;
+	}
+	case __NR_getsockname:
+	case __NR_getpeername: {
+		struct uk_hnet_fd *he = uk_hnet_get(u->a0);
+		if (he && u->a1 && u->a2) {
+			struct sockaddr_in sin;
+			int *alen = (int *)u->a2;
+			int take = *alen;
+			memset(&sin, 0, sizeof(sin));
+			sin.sin_family = AF_INET;
+			if (nr == __NR_getsockname) {
+				sin.sin_port = htons(he->guest_port);
+				sin.sin_addr.s_addr = he->local_ip ? he->local_ip : htonl(INADDR_LOOPBACK);
+			} else {
+				sin.sin_port = he->peer_port;
+				sin.sin_addr.s_addr = he->peer_ip ? he->peer_ip : htonl(INADDR_LOOPBACK);
+			}
+			if (take > (int)sizeof(sin))
+				take = (int)sizeof(sin);
+			if (take > 0)
+				memcpy((void *)u->a1, &sin, (size_t)take);
+			*alen = (int)sizeof(sin);
+			ret = 0;
+			goto out;
+		}
+		break;
+	}
+	case __NR_setsockopt:
+		if (uk_hnet_get(u->a0)) {
+			ret = 0;
+			goto out;
+		}
+		break;
+	case __NR_getsockopt:
+		if (uk_hnet_get(u->a0)) {
+			if (u->a3 && u->a4) {
+				int zero = 0;
+				int *olen = (int *)u->a4;
+				int take = (*olen < (int)sizeof(int)) ? *olen : (int)sizeof(int);
+				if (take > 0)
+					memcpy((void *)u->a3, &zero, (size_t)take);
+				*olen = (int)sizeof(int);
+			}
+			ret = 0;
+			goto out;
+		}
+		break;
+	case __NR_shutdown: {
+		struct uk_hnet_fd *he = uk_hnet_get(u->a0);
+		if (he) {
+			ret = wasm_hnet_shutdown(he->hfd_plus1 - 1, (int)u->a1);
+			goto out;
+		}
+		break;
+	}
+	case __NR_fcntl: {
+		struct uk_hnet_fd *he = uk_hnet_get(u->a0);
+		if (he && u->a1 == F_SETFL)
+			he->nonblock = (u->a2 & O_NONBLOCK) ? 1 : 0;
+		break;
+	}
+	case __NR_close: {
+		struct uk_hnet_fd *he = uk_hnet_get(u->a0);
+		if (he) {
+			int hfd = he->hfd_plus1 - 1;
+			he->hfd_plus1 = 0;
+			wasm_hnet_close(hfd);
+		}
+		if ((unsigned long)u->a0 < UK_HNET_MAX_FDS)
+			uk_hnet_ep_del_fd((int)u->a0);
+		break;
+	}
+	case __NR_epoll_ctl: {
+		int epfd = (int)u->a0, op = (int)u->a1, fd = (int)u->a2;
+		const struct epoll_event *ev = (const struct epoll_event *)u->a3;
+		if (uk_hnet_get(fd)) {
+			int i, free_i = -1, found_i = -1;
+			for (i = 0; i < UK_HNET_MAX_EP; i++) {
+				if (uk_hnet_ep[i].used) {
+					if (uk_hnet_ep[i].epfd == epfd && uk_hnet_ep[i].fd == fd)
+						found_i = i;
+				} else if (free_i < 0) {
+					free_i = i;
+				}
+			}
+			if (op == EPOLL_CTL_DEL) {
+				if (found_i >= 0)
+					uk_hnet_ep[found_i].used = 0;
+			} else if (op == EPOLL_CTL_ADD || op == EPOLL_CTL_MOD) {
+				int slot = (found_i >= 0) ? found_i : free_i;
+				if (slot >= 0 && ev) {
+					uk_hnet_ep[slot].used = 1;
+					uk_hnet_ep[slot].epfd = epfd;
+					uk_hnet_ep[slot].fd = fd;
+					uk_hnet_ep[slot].events = ev->events;
+					uk_hnet_ep[slot].data = ev->data;
+				}
+			}
+		}
+		break;
+	}
+	case __NR_epoll_pwait:
+		ret = uk_hnet_epoll_pwait((int)u->a0, (struct epoll_event *)u->a1,
+					  (int)u->a2, (int)u->a3, u->a4, u->a5);
+		goto out;
+	case __NR_ppoll:
+		ret = uk_hnet_ppoll((struct pollfd *)u->a0, (unsigned long)u->a1,
+				    (const struct __kernel_timespec *)u->a2, u->a3, u->a4);
+		goto out;
 	case __NR_mmap:
 		ret = uk_sys_mmap(u->a0, u->a1, u->a2, u->a3, u->a4, u->a5);
 		goto out;
@@ -1510,6 +2212,41 @@ out:
 long kw_uk_syscall(long nr, long a0, long a1, long a2,
 		   long a3, long a4, long a5)
 {
+	/* Ultra-fast user-stack syscall fast-paths (zero kernel stack switch!). */
+	if (nr == __NR_recvfrom || nr == __NR_read) {
+		struct uk_hnet_fd *he = uk_hnet_get(a0);
+		if (he) {
+			u32 fl = (nr == __NR_recvfrom) ? (u32)a3 : 0;
+			long r = wasm_hnet_recv(he->hfd_plus1 - 1, (void *)a1, (unsigned long)a2, fl);
+			if (r != -EAGAIN || he->nonblock || (fl & MSG_DONTWAIT))
+				return r;
+		}
+	} else if (nr == __NR_sendto || nr == __NR_write) {
+		struct uk_hnet_fd *he = uk_hnet_get(a0);
+		if (he) {
+			u32 fl = (nr == __NR_sendto) ? (u32)a3 : 0;
+			long r = wasm_hnet_send(he->hfd_plus1 - 1, (const void *)a1, (unsigned long)a2, fl);
+			if (r != -EAGAIN || he->nonblock || (fl & MSG_DONTWAIT))
+				return r;
+		}
+	} else if (nr == __NR_clock_gettime && a1 != 0) {
+		if (a0 == CLOCK_MONOTONIC || a0 == CLOCK_MONOTONIC_COARSE || a0 == CLOCK_MONOTONIC_RAW) {
+			u64 ns = wasm_cpu_clock_get_monotonic();
+			struct __kernel_timespec *ts = (struct __kernel_timespec *)a1;
+			ts->tv_sec = (s64)(ns / 1000000000ULL);
+			ts->tv_nsec = (s64)(ns % 1000000000ULL);
+			return 0;
+		} else if (a0 == CLOCK_REALTIME || a0 == CLOCK_REALTIME_COARSE) {
+			u64 ns = wasm_clock_get_realtime();
+			struct __kernel_timespec *ts = (struct __kernel_timespec *)a1;
+			ts->tv_sec = (s64)(ns / 1000000000ULL);
+			ts->tv_nsec = (s64)(ns % 1000000000ULL);
+			return 0;
+		}
+	} else if (nr == __NR_getpid) {
+		return task_tgid_vnr(current);
+	}
+
 	/* Handle process fork() on the user stack BEFORE switching to kernel stack! */
 	if (nr == __NR_clone && !(a0 & CLONE_VM))
 		return uk_sys_fork((unsigned long)a0);

@@ -7,16 +7,12 @@
 
 const std = @import("std");
 const c = std.c;
-const dockerfile = @import("dockerfile.zig");
 const multicall = @import("multicall.zig");
 const native = @import("native.zig");
+const spec = @import("spec.zig");
 const wasm_obj = @import("wasm_obj.zig");
 
-pub const WasmAppInput = struct {
-    name: []const u8,
-    guest_path: []const u8,
-    path: []const u8,
-};
+pub const WasmAppInput = spec.AppSpec;
 
 pub const LinkUnikernelOptions = struct {
     kit_dir: []const u8,
@@ -24,8 +20,8 @@ pub const LinkUnikernelOptions = struct {
     apps: []const WasmAppInput,
     binary_name: []const u8,
     default_cmd: []const []const u8 = &.{},
-    env: []const dockerfile.EnvPair = &.{},
-    ports: []const dockerfile.PortSpec = &.{},
+    env: []const spec.EnvPair = &.{},
+    ports: []const spec.PortSpec = &.{},
     output_wasm: []const u8,
     opt: []const u8 = "O2",
     wasm_ld_override: ?[]const u8 = null,
@@ -83,6 +79,17 @@ fn findWasmLd(arena: std.mem.Allocator, io: std.Io, repo_root: []const u8, kit_d
         if (native.findInPath(arena, io, cand)) |found| return found;
     }
     return error.WasmLdNotFound;
+}
+
+fn isWasmOrArchiveFile(io: std.Io, path: []const u8) bool {
+    var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return false;
+    defer file.close(io);
+    var hdr: [8]u8 = undefined;
+    var r = file.reader(io, &.{});
+    const n = r.interface.readSliceShort(&hdr) catch return false;
+    if (n >= 4 and std.mem.eql(u8, hdr[0..4], "\x00asm")) return true;
+    if (n >= 8 and std.mem.eql(u8, hdr[0..8], "!<arch>\n")) return true;
+    return false;
 }
 
 fn sanitizeId(arena: std.mem.Allocator, name: []const u8) ![]u8 {
@@ -182,7 +189,7 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
     var rand_buf: [6]u8 = undefined;
     io.random(&rand_buf);
     const hex = std.fmt.bytesToHex(rand_buf, .lower);
-    const tmp = try std.fmt.allocPrint(a, "/tmp/rekernel-uk-{d}-{s}", .{ c.getpid(), hex });
+    const tmp = try std.fmt.allocPrint(a, "{s}/rekernel-uk-{d}-{s}", .{ native.tempBase(), c.getpid(), hex });
     try std.Io.Dir.cwd().createDirPath(io, tmp);
     defer std.Io.Dir.cwd().deleteTree(io, tmp) catch {};
 
@@ -219,8 +226,8 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
                     app.path,
                 });
                 break :blk o;
-            } else if (std.mem.endsWith(u8, app.path, ".o") or std.mem.endsWith(u8, app.path, ".a")) {
-                // Pre-link archive/object into a single relocatable wasm64 .o
+            } else if (std.mem.endsWith(u8, app.path, ".o") or std.mem.endsWith(u8, app.path, ".a") or isWasmOrArchiveFile(io, app.path)) {
+                // Pre-link archive/object (or extensionless Nix store wasm64 binary) into a single relocatable wasm64 .o
                 const o = try std.fmt.allocPrint(a, "{s}/app_{d}_reloc.o", .{ tmp, idx });
                 if (is_smp) {
                     try native.runChecked(a, io, &.{ wasm_ld, "-mwasm64", "-r", "--no-check-features", app.path, "-o", o });

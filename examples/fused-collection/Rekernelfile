@@ -1,8 +1,0 @@
-FROM unkernel/unikernel
-MEMORY 64
-ENV COLLECTION=fused-collection
-PROGRAM /usr/bin/calc src/calc.c src/calc_ops.c
-PROGRAM /usr/bin/textool src/textool.c
-PROGRAM /usr/bin/probe src/probe.c
-PROFILE calc add 20 22 && textool fs && probe
-ENTRYPOINT ["calc", "info"]
