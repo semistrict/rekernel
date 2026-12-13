@@ -156,6 +156,14 @@ extern "c" fn uk_meta_min_mem_pages() u64;
 extern "c" fn uk_meta_max_mem_pages() u64;
 extern "c" fn uk_meta_atomic_wait32(mem: *anyopaque, addr: u64, expected: u32, timeout_ns: i64) u32;
 extern "c" fn uk_meta_atomic_notify(mem: *anyopaque, addr: u64, count: u32) u32;
+extern "c" fn uk_meta_set_fuel(fuel: i64) void;
+extern "c" fn uk_meta_get_fuel() i64;
+extern "c" fn uk_meta_set_fuel_handler(handler: ?*const fn () callconv(.c) void) void;
+extern "c" fn uk_meta_set_det_atomic_hooks(
+    w32: ?*const fn (?*anyopaque, u64, u32, i64) callconv(.c) u32,
+    w64: ?*const fn (?*anyopaque, u64, u64, i64) callconv(.c) u32,
+    notify: ?*const fn (?*anyopaque, u64, u32) callconv(.c) u32,
+) void;
 extern "c" fn uk_meta_futex_wait32(addr: *anyopaque, expected: u32, timeout_ns: i64) u32;
 extern "c" fn uk_meta_futex_wake32(addr: *anyopaque, count: u32) u32;
 extern "c" fn uk_meta_configure_cow(mem: *anyopaque, cow_offset: u64, cow_size: u64) c_int;
@@ -359,6 +367,40 @@ fn vsockPktData(pkt: *VsockPkt) [*]u8 {
     return @as([*]u8, @ptrCast(pkt)) + @sizeOf(VsockPkt);
 }
 
+const DET_CPU_DEAD: u32 = 0;
+const DET_CPU_RUNNABLE: u32 = 1;
+const DET_CPU_SLEEPING: u32 = 2;
+const DET_CPU_ATOMIC_WAIT: u32 = 3;
+
+/// Deterministic execution control state. Shared across parent + forked SMP
+/// host processes inside `SmpCtrl` (or stored locally on `KwW2cVm` in UP mode).
+/// Invariant: at any instant, ONLY the process with `vm.cpu_id == det.turn_cpu`
+/// executes Wasm or mutates `DetState`, so baton handoffs are race-free.
+const DetState = extern struct {
+    enabled: u32 = 0,
+    verify_hash: u32 = 0,
+    seed: u64 = 1,
+    schedule: u64 = 0,
+    epoch_ns: u64 = 1_704_067_200 * 1_000_000_000,
+    vtime_ns: u64 = 0,
+    steps: u64 = 0,
+    fuel_quantum: u64 = 100_000,
+    fuel_ns_per_unit: u64 = 10,
+    keyframe_every: u64 = 0,
+    prng_state: u64 = 1,
+    sched_rng: u64 = 1,
+    turn_cpu: u32 = 0,
+    _pad0: u32 = 0,
+    active_mask: u64 = 1,
+    cpu_state: [KW_MAX_CPUS]u32 = @splat(DET_CPU_DEAD),
+    cpu_wake_ns: [KW_MAX_CPUS]u64 = @splat(std.math.maxInt(u64)),
+    cpu_wait_addr: [KW_MAX_CPUS]u64 = @splat(0),
+    cpu_wait_expected: [KW_MAX_CPUS]u64 = @splat(0),
+    cpu_wait_width: [KW_MAX_CPUS]u32 = @splat(0),
+    cpu_wait_result: [KW_MAX_CPUS]u32 = @splat(0),
+    cpu_last_quantum: [KW_MAX_CPUS]u64 = @splat(100_000),
+};
+
 /// Host-private SMP control plane allocated via MAP_SHARED completely OUTSIDE
 /// Wasm linear memory (see SECURITY.md). Wasm code cannot read or forge PIDs.
 const SmpCtrl = extern struct {
@@ -370,6 +412,7 @@ const SmpCtrl = extern struct {
     vsock_tx_lock: i32 = 0,
     egress_lock: i32 = 0,
     exec_lock: i32 = 0,
+    det: DetState = .{},
 };
 
 const W2cEnv = extern struct {
@@ -405,6 +448,8 @@ pub const KwW2cVm = struct {
     cpu_id: u32 = 0,
     is_secondary: bool = false,
     smp_ctrl: ?*SmpCtrl = null,
+    det: ?*DetState = null,
+    det_local: DetState = .{},
 
     mem_mib: usize = 128,
     mem_data: ?[*]u8 = null,
@@ -675,6 +720,308 @@ export fn w2c_unkernel_wasm_switch_to(
     return vm.switch_prev_result;
 }
 
+// ---- Deterministic execution engine (--deterministic / --deterministic-fuel) ----
+
+inline fn detEnabled(vm: *const KwW2cVm) ?*DetState {
+    const det = vm.det orelse return null;
+    if (det.enabled == 0) return null;
+    return det;
+}
+
+fn splitMix64(state: *u64) u64 {
+    state.* +%= 0x9e3779b97f4a7c15;
+    var z = state.*;
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+    return z ^ (z >> 31);
+}
+
+fn detNextQuantum(det: *DetState) u64 {
+    const base = if (det.fuel_quantum > 0) det.fuel_quantum else 100_000;
+    if (det.schedule == 0) return base;
+    const half = @max(@as(u64, 1), base / 2);
+    const span = half * 2 + 1;
+    return half + (splitMix64(&det.sched_rng) % span);
+}
+
+fn detChargePartialFuel(cpu_id: u32, det: *DetState) u64 {
+    if (cpu_id >= KW_MAX_CPUS) return 0;
+    const rem_raw = uk_meta_get_fuel();
+    const last_q = det.cpu_last_quantum[cpu_id];
+    if (rem_raw >= 0) {
+        const rem: u64 = @intCast(rem_raw);
+        if (rem < last_q) {
+            const used = last_q - rem;
+            det.vtime_ns +|= used *| det.fuel_ns_per_unit;
+            det.cpu_last_quantum[cpu_id] = rem;
+            return used;
+        }
+    }
+    return 0;
+}
+
+fn detWakeCpu0IfIrqPending(vm: *const KwW2cVm, det: *DetState) void {
+    if (det.cpu_state[0] != DET_CPU_SLEEPING) return;
+    if (vm.irq_word_addr == 0) return;
+    const mem = vm.env.mem orelse return;
+    const msz = uk_meta_mem_size(mem);
+    if (vm.irq_word_addr + 4 > msz) return;
+    const irq_p: *const u32 = @ptrCast(@alignCast(uk_meta_mem_data(mem) + @as(usize, @intCast(vm.irq_word_addr))));
+    if (@atomicLoad(u32, irq_p, .acquire) != 0) {
+        det.cpu_state[0] = DET_CPU_RUNNABLE;
+        det.cpu_wake_ns[0] = std.math.maxInt(u64);
+    }
+}
+
+fn detWaitForTurn(vm: *KwW2cVm, det: *DetState) void {
+    while (true) {
+        checkExitRequested(vm);
+        const cur = @atomicLoad(u32, &det.turn_cpu, .acquire);
+        if (cur == vm.cpu_id) return;
+        _ = uk_meta_futex_wait32(@ptrCast(&det.turn_cpu), cur, 50_000_000);
+    }
+}
+
+fn detPickNextCpu(det: *DetState, from_cpu: u32, runnable: []const u32) u32 {
+    if (runnable.len == 1) return runnable[0];
+    if (det.schedule != 0) {
+        const idx = splitMix64(&det.sched_rng) % runnable.len;
+        return runnable[idx];
+    }
+    // Deterministic round-robin: first runnable CPU strictly after from_cpu, wrapping around.
+    for (runnable) |c_id| {
+        if (c_id > from_cpu) return c_id;
+    }
+    return runnable[0];
+}
+
+fn detScheduleNext(vm: *KwW2cVm, det: *DetState, handoff_on_death: bool) void {
+    const self_cpu = vm.cpu_id;
+
+    // 1. Wake CPU 0 if an IPI / host IRQ is already pending in wasm_host_irqs.
+    detWakeCpu0IfIrqPending(vm, det);
+
+    // 2. Wake any sleeping/waiting CPU whose virtual timer deadline has expired.
+    for (0..KW_MAX_CPUS) |ci| {
+        if ((det.active_mask & (@as(u64, 1) << @as(u6, @intCast(ci)))) == 0) continue;
+        const st = det.cpu_state[ci];
+        if ((st == DET_CPU_SLEEPING or st == DET_CPU_ATOMIC_WAIT) and det.cpu_wake_ns[ci] <= det.vtime_ns) {
+            if (st == DET_CPU_ATOMIC_WAIT) det.cpu_wait_result[ci] = 2; // timed-out
+            det.cpu_state[ci] = DET_CPU_RUNNABLE;
+            det.cpu_wake_ns[ci] = std.math.maxInt(u64);
+        }
+    }
+
+    // 3. Collect all runnable active CPUs.
+    var runnable_buf: [KW_MAX_CPUS]u32 = undefined;
+    var n_runnable: usize = 0;
+    for (0..KW_MAX_CPUS) |ci| {
+        if ((det.active_mask & (@as(u64, 1) << @as(u6, @intCast(ci)))) == 0) continue;
+        if (det.cpu_state[ci] == DET_CPU_RUNNABLE) {
+            runnable_buf[n_runnable] = @intCast(ci);
+            n_runnable += 1;
+        }
+    }
+
+    // 4. If nobody is runnable, fast-forward virtual time to the earliest timer deadline!
+    if (n_runnable == 0) {
+        var min_wake: u64 = std.math.maxInt(u64);
+        for (0..KW_MAX_CPUS) |ci| {
+            if ((det.active_mask & (@as(u64, 1) << @as(u6, @intCast(ci)))) == 0) continue;
+            const st = det.cpu_state[ci];
+            if ((st == DET_CPU_SLEEPING or st == DET_CPU_ATOMIC_WAIT) and det.cpu_wake_ns[ci] < min_wake) {
+                min_wake = det.cpu_wake_ns[ci];
+            }
+        }
+        if (min_wake < std.math.maxInt(u64)) {
+            if (min_wake > det.vtime_ns) det.vtime_ns = min_wake;
+            for (0..KW_MAX_CPUS) |ci| {
+                if ((det.active_mask & (@as(u64, 1) << @as(u6, @intCast(ci)))) == 0) continue;
+                const st = det.cpu_state[ci];
+                if ((st == DET_CPU_SLEEPING or st == DET_CPU_ATOMIC_WAIT) and det.cpu_wake_ns[ci] <= det.vtime_ns) {
+                    if (st == DET_CPU_ATOMIC_WAIT) det.cpu_wait_result[ci] = 2;
+                    det.cpu_state[ci] = DET_CPU_RUNNABLE;
+                    det.cpu_wake_ns[ci] = std.math.maxInt(u64);
+                    runnable_buf[n_runnable] = @intCast(ci);
+                    n_runnable += 1;
+                }
+            }
+        }
+    }
+
+    if (n_runnable == 0) {
+        if (handoff_on_death) {
+            @atomicStore(u32, &det.turn_cpu, 0, .release);
+            _ = uk_meta_futex_wake32(@ptrCast(&det.turn_cpu), KW_MAX_CPUS);
+            return;
+        }
+        writeStderr("rekernel-det: deadlock detected (all active CPUs blocked with no timers)\n");
+        if (vm.smp_ctrl) |sc| {
+            sc.exit_code = 253;
+            @atomicStore(i32, &sc.exit_requested, 1, .release);
+        }
+        @atomicStore(u32, &det.turn_cpu, 0, .release);
+        _ = uk_meta_futex_wake32(@ptrCast(&det.turn_cpu), KW_MAX_CPUS);
+        if (vm.is_secondary) c._exit(253);
+        vm.exit_code = 253;
+        uk_meta_exit_longjmp(1, 253);
+    }
+
+    const next_cpu = detPickNextCpu(det, self_cpu, runnable_buf[0..n_runnable]);
+    if (!handoff_on_death and next_cpu == self_cpu) {
+        return;
+    }
+
+    @atomicStore(u32, &det.turn_cpu, next_cpu, .release);
+    _ = uk_meta_futex_wake32(@ptrCast(&det.turn_cpu), KW_MAX_CPUS);
+
+    if (!handoff_on_death) {
+        detWaitForTurn(vm, det);
+    }
+}
+
+fn detComputeStateHash(vm: *const KwW2cVm, det: *const DetState, exit_code: c_int) [32]u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var meta_buf: [36]u8 = undefined;
+    std.mem.writeInt(u64, meta_buf[0..8], det.vtime_ns, .little);
+    std.mem.writeInt(u64, meta_buf[8..16], det.steps, .little);
+    std.mem.writeInt(u64, meta_buf[16..24], det.prng_state, .little);
+    std.mem.writeInt(u64, meta_buf[24..32], det.sched_rng, .little);
+    std.mem.writeInt(i32, meta_buf[32..36], @intCast(exit_code), .little);
+    hasher.update(&meta_buf);
+
+    // Hash all non-zero 4 KiB pages in guest RAM [0, vm.ram_bytes).
+    // Skipping all-zero 4 KiB pages guarantees identical hashes across macOS
+    // (16 KiB host pages) and Linux (4 KiB host pages)!
+    if (vm.mem_data) |base| {
+        const ram_bytes: usize = @intCast(@min(vm.ram_bytes, vm.mem_size));
+        var off: usize = 0;
+        while (off + 4096 <= ram_bytes) : (off += 4096) {
+            const page = base[off .. off + 4096];
+            const words: [*]const u64 = @ptrCast(@alignCast(page.ptr));
+            var acc: u64 = 0;
+            for (0..512) |wi| {
+                acc |= words[wi];
+            }
+            if (acc != 0) {
+                var off_le: [8]u8 = undefined;
+                std.mem.writeInt(u64, &off_le, @intCast(off), .little);
+                hasher.update(&off_le);
+                hasher.update(page);
+            }
+        }
+    }
+    var out: [32]u8 = undefined;
+    hasher.final(&out);
+    return out;
+}
+
+fn detPrintHash(tag: []const u8, digest: [32]u8, det: *const DetState, exit_code: c_int) void {
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    var buf: [256]u8 = undefined;
+    const line = std.fmt.bufPrint(&buf, "{s}={s} steps={d} vtime_ns={d} exit={d}\n", .{
+        tag,
+        hex,
+        det.steps,
+        det.vtime_ns,
+        exit_code,
+    }) catch return;
+    writeStderr(line);
+}
+
+fn detFuelExhausted() callconv(.c) void {
+    const vm = tls_vm orelse {
+        uk_meta_set_fuel(std.math.maxInt(i64));
+        return;
+    };
+    const det = detEnabled(vm) orelse {
+        uk_meta_set_fuel(std.math.maxInt(i64));
+        return;
+    };
+    checkExitRequested(vm);
+    const cpu = vm.cpu_id;
+    const used = det.cpu_last_quantum[cpu];
+    det.vtime_ns +|= used *| det.fuel_ns_per_unit;
+    det.steps += 1;
+    const next_q = detNextQuantum(det);
+    det.cpu_last_quantum[cpu] = next_q;
+    uk_meta_set_fuel(@intCast(next_q));
+
+    if (det.keyframe_every > 0 and (det.steps % det.keyframe_every) == 0) {
+        const digest = detComputeStateHash(vm, det, 0);
+        detPrintHash("REKERNEL_DET_KEYFRAME", digest, det, 0);
+    }
+
+    detScheduleNext(vm, det, false);
+}
+
+fn detAtomicWait32(_: ?*anyopaque, addr: u64, expected: u32, timeout_ns: i64) callconv(.c) u32 {
+    const vm = tls_vm orelse return 2;
+    const det = detEnabled(vm) orelse return 2;
+    const base = vm.mem_data orelse return 2;
+    const ptr: *const u32 = @ptrCast(@alignCast(base + @as(usize, @intCast(addr))));
+    if (@atomicLoad(u32, ptr, .acquire) != expected) return 1;
+    if (timeout_ns == 0) return 2;
+
+    const cpu = vm.cpu_id;
+    _ = detChargePartialFuel(cpu, det);
+    det.cpu_state[cpu] = DET_CPU_ATOMIC_WAIT;
+    det.cpu_wait_addr[cpu] = addr;
+    det.cpu_wait_expected[cpu] = expected;
+    det.cpu_wait_width[cpu] = 4;
+    det.cpu_wake_ns[cpu] = if (timeout_ns > 0) det.vtime_ns +| @as(u64, @intCast(timeout_ns)) else std.math.maxInt(u64);
+    det.cpu_wait_result[cpu] = 0;
+
+    detScheduleNext(vm, det, false);
+    return det.cpu_wait_result[cpu];
+}
+
+fn detAtomicWait64(_: ?*anyopaque, addr: u64, expected: u64, timeout_ns: i64) callconv(.c) u32 {
+    const vm = tls_vm orelse return 2;
+    const det = detEnabled(vm) orelse return 2;
+    const base = vm.mem_data orelse return 2;
+    const ptr: *const u64 = @ptrCast(@alignCast(base + @as(usize, @intCast(addr))));
+    if (@atomicLoad(u64, ptr, .acquire) != expected) return 1;
+    if (timeout_ns == 0) return 2;
+
+    const cpu = vm.cpu_id;
+    _ = detChargePartialFuel(cpu, det);
+    det.cpu_state[cpu] = DET_CPU_ATOMIC_WAIT;
+    det.cpu_wait_addr[cpu] = addr;
+    det.cpu_wait_expected[cpu] = expected;
+    det.cpu_wait_width[cpu] = 8;
+    det.cpu_wake_ns[cpu] = if (timeout_ns > 0) det.vtime_ns +| @as(u64, @intCast(timeout_ns)) else std.math.maxInt(u64);
+    det.cpu_wait_result[cpu] = 0;
+
+    detScheduleNext(vm, det, false);
+    return det.cpu_wait_result[cpu];
+}
+
+fn detAtomicNotify(_: ?*anyopaque, addr: u64, count: u32) callconv(.c) u32 {
+    const vm = tls_vm orelse return 0;
+    const det = detEnabled(vm) orelse return 0;
+    if (count == 0) return 0;
+    var woken: u32 = 0;
+    // Also wake CPU 0 if it is sleeping in poll_oneoff on wasm_host_irqs!
+    if (vm.irq_word_addr != 0 and addr == vm.irq_word_addr and det.cpu_state[0] == DET_CPU_SLEEPING) {
+        det.cpu_state[0] = DET_CPU_RUNNABLE;
+        det.cpu_wake_ns[0] = std.math.maxInt(u64);
+        woken += 1;
+        if (woken >= count) return woken;
+    }
+    for (0..KW_MAX_CPUS) |ci| {
+        if ((det.active_mask & (@as(u64, 1) << @as(u6, @intCast(ci)))) == 0) continue;
+        if (det.cpu_state[ci] == DET_CPU_ATOMIC_WAIT and det.cpu_wait_addr[ci] == addr) {
+            det.cpu_state[ci] = DET_CPU_RUNNABLE;
+            det.cpu_wake_ns[ci] = std.math.maxInt(u64);
+            det.cpu_wait_result[ci] = 0; // ok (notified)
+            woken += 1;
+            if (woken >= count) break;
+        }
+    }
+    return woken;
+}
+
 // ---- WASI preview1 imports ----
 
 fn hostClockNs(clk: c.clockid_t) u64 {
@@ -684,6 +1031,11 @@ fn hostClockNs(clk: c.clockid_t) u64 {
 }
 
 fn guestMonoNs(vm: *const KwW2cVm) u64 {
+    if (detEnabled(vm)) |det| {
+        const used = detChargePartialFuel(vm.cpu_id, det);
+        if (used == 0) det.vtime_ns +|= 10;
+        return det.vtime_ns;
+    }
     const now = hostClockNs(c.CLOCK.MONOTONIC);
     if (vm.mono_snap_ns == 0) return now;
     const delta = if (now >= vm.mono_base_host_ns) now - vm.mono_base_host_ns else 0;
@@ -747,7 +1099,17 @@ export fn w2c_wasi__snapshot__preview1_args_get(w: *W2cWasi, argv_ptr: u32, buf_
 export fn w2c_wasi__snapshot__preview1_clock_time_get(w: *W2cWasi, id: u32, _: u64, out_ptr: u32) callconv(.c) u32 {
     const vm = w.vm.?;
     checkExitRequested(vm);
-    const ns: u64 = if (id == WASI_CLOCK_REALTIME)
+    const ns: u64 = if (detEnabled(vm)) |det| blk: {
+        const used = detChargePartialFuel(vm.cpu_id, det);
+        if (used == 0) det.vtime_ns +|= 10;
+        if (id == WASI_CLOCK_REALTIME) {
+            break :blk det.epoch_ns +| det.vtime_ns;
+        } else if (id <= 3) {
+            break :blk det.vtime_ns;
+        } else {
+            return WASI_EINVAL;
+        }
+    } else if (id == WASI_CLOCK_REALTIME)
         hostClockNs(c.CLOCK.REALTIME)
     else if (id <= 3)
         guestMonoNs(vm)
@@ -760,6 +1122,20 @@ export fn w2c_wasi__snapshot__preview1_clock_time_get(w: *W2cWasi, id: u32, _: u
 export fn w2c_wasi__snapshot__preview1_random_get(w: *W2cWasi, buf_ptr: u32, buf_len: u32) callconv(.c) u32 {
     const vm = w.vm.?;
     const dst = memPtr(vm, buf_ptr, buf_len);
+    if (detEnabled(vm)) |det| {
+        var off: usize = 0;
+        while (off < buf_len) {
+            var v = splitMix64(&det.prng_state);
+            const rem = buf_len - off;
+            const take = @min(rem, 8);
+            var bytes: [8]u8 = undefined;
+            std.mem.writeInt(u64, &bytes, v, .little);
+            _ = &v;
+            @memcpy(dst[off .. off + take], bytes[0..take]);
+            off += take;
+        }
+        return WASI_ESUCCESS;
+    }
     if (is_linux) {
         var off: usize = 0;
         while (off < buf_len) {
@@ -977,7 +1353,9 @@ export fn w2c_wasi__snapshot__preview1_poll_oneoff(
             const flags = memReadU16(vm, b + 40);
             var rel = timeout;
             if ((flags & WASI_SUBCLOCKFLAGS_ABSTIME) != 0) {
-                const now = if (clk_id == WASI_CLOCK_REALTIME)
+                const now = if (detEnabled(vm)) |det|
+                    (if (clk_id == WASI_CLOCK_REALTIME) det.epoch_ns +| det.vtime_ns else det.vtime_ns)
+                else if (clk_id == WASI_CLOCK_REALTIME)
                     hostClockNs(c.CLOCK.REALTIME)
                 else
                     guestMonoNs(vm);
@@ -1007,7 +1385,21 @@ export fn w2c_wasi__snapshot__preview1_poll_oneoff(
     }
 
     var stdin_ready = false;
-    if (!pending_irq and (has_stdin or (has_clock and wait_ns > 0) or !has_clock)) {
+    if (detEnabled(vm)) |det| {
+        if (!pending_irq) {
+            const cpu = vm.cpu_id;
+            _ = detChargePartialFuel(cpu, det);
+            if (has_clock and wait_ns > 0) {
+                det.cpu_state[cpu] = DET_CPU_SLEEPING;
+                det.cpu_wake_ns[cpu] = det.vtime_ns +| wait_ns;
+                detScheduleNext(vm, det, false);
+            } else if (!has_clock) {
+                det.cpu_state[cpu] = DET_CPU_SLEEPING;
+                det.cpu_wake_ns[cpu] = std.math.maxInt(u64);
+                detScheduleNext(vm, det, false);
+            }
+        }
+    } else if (!pending_irq and (has_stdin or (has_clock and wait_ns > 0) or !has_clock)) {
         if (cfg.is_smp) {
             if (has_stdin) {
                 var spfd = [_]c.pollfd{.{ .fd = vm.stdin_fd, .events = c.POLL.IN, .revents = 0 }};
@@ -1081,7 +1473,12 @@ export fn w2c_wasi__snapshot__preview1_poll_oneoff(
 }
 
 export fn w2c_wasi__snapshot__preview1_sched_yield(w: *W2cWasi) callconv(.c) u32 {
-    checkExitRequested(w.vm.?);
+    const vm = w.vm.?;
+    checkExitRequested(vm);
+    if (detEnabled(vm)) |det| {
+        _ = detChargePartialFuel(vm.cpu_id, det);
+        detScheduleNext(vm, det, false);
+    }
     return WASI_ESUCCESS;
 }
 
@@ -1091,6 +1488,10 @@ export fn w2c_wasi__snapshot__preview1_proc_exit(w: *W2cWasi, code: u32) callcon
         if (vm.smp_ctrl) |sc| {
             sc.exit_code = @intCast(code);
             @atomicStore(i32, &sc.exit_requested, 1, .release);
+        }
+        if (detEnabled(vm)) |det| {
+            @atomicStore(u32, &det.turn_cpu, 0, .release);
+            _ = uk_meta_futex_wake32(@ptrCast(&det.turn_cpu), KW_MAX_CPUS);
         }
         if (vm.env.mem) |mem| {
             if (vm.irq_word_addr != 0 and vm.irq_word_addr + 4 <= uk_meta_mem_size(mem)) {
@@ -1115,7 +1516,10 @@ const Winsize = extern struct {
     ws_ypixel: u16,
 };
 
-export fn w2c_unkernel_wasm_driver_console_size(_: *W2cUnkernel) callconv(.c) u32 {
+export fn w2c_unkernel_wasm_driver_console_size(uk: *W2cUnkernel) callconv(.c) u32 {
+    if (uk.vm) |vm| {
+        if (detEnabled(vm) != null) return (24 << 16) | 80;
+    }
     var ws: Winsize = undefined;
     if (ioctl(1, TIOCGWINSZ, &ws) == 0 and ws.ws_row > 0 and ws.ws_col > 0) {
         return (@as(u32, ws.ws_row) << 16) | @as(u32, ws.ws_col);
@@ -1468,8 +1872,24 @@ export fn w2c_unkernel_wasm_cpu_start(uk: *W2cUnkernel, cpu: u32, idle: u64) cal
     if (cpu == 0 or cpu >= vm.num_cpus or cpu >= KW_MAX_CPUS) return @bitCast(-KW_EINVAL);
     if (sc.cpu_pids[cpu] != 0) return @bitCast(-KW_EINVAL);
 
+    if (detEnabled(vm)) |det| {
+        _ = detChargePartialFuel(vm.cpu_id, det);
+        det.cpu_state[cpu] = DET_CPU_RUNNABLE;
+        det.cpu_wake_ns[cpu] = std.math.maxInt(u64);
+        det.cpu_wait_addr[cpu] = 0;
+        det.cpu_wait_result[cpu] = 0;
+        det.cpu_last_quantum[cpu] = detNextQuantum(det);
+        det.active_mask |= (@as(u64, 1) << @as(u6, @intCast(cpu)));
+    }
+
     const pid = c.fork();
-    if (pid < 0) return @bitCast(-KW_EAGAIN);
+    if (pid < 0) {
+        if (detEnabled(vm)) |det| {
+            det.cpu_state[cpu] = DET_CPU_DEAD;
+            det.active_mask &= ~(@as(u64, 1) << @as(u6, @intCast(cpu)));
+        }
+        return @bitCast(-KW_EAGAIN);
+    }
     if (pid > 0) {
         sc.cpu_pids[cpu] = pid;
         return 0;
@@ -1495,6 +1915,13 @@ export fn w2c_unkernel_wasm_cpu_start(uk: *W2cUnkernel, cpu: u32, idle: u64) cal
     // Re-install signal altstack cleared by POSIX fork().
     wasm_rt_init_thread();
 
+    if (detEnabled(vm)) |det| {
+        uk_meta_set_fuel_handler(&detFuelExhausted);
+        uk_meta_set_det_atomic_hooks(&detAtomicWait32, &detAtomicWait64, &detAtomicNotify);
+        uk_meta_set_fuel(@intCast(det.cpu_last_quantum[cpu]));
+        detWaitForTurn(vm, det);
+    }
+
     const child_inst = calloc(1, uk_meta_sizeof_inst()) orelse c._exit(254);
     vm.inst = child_inst;
     uk_meta_instantiate(child_inst, &vm.env, &vm.uk_env, &vm.wasi_env);
@@ -1509,6 +1936,10 @@ export fn w2c_unkernel_wasm_cpu_start(uk: *W2cUnkernel, cpu: u32, idle: u64) cal
         writeStderr(msg);
         sc.exit_code = 254;
         @atomicStore(i32, &sc.exit_requested, 1, .release);
+        if (detEnabled(vm)) |det| {
+            @atomicStore(u32, &det.turn_cpu, 0, .release);
+            _ = uk_meta_futex_wake32(@ptrCast(&det.turn_cpu), KW_MAX_CPUS);
+        }
         wakeVm(vm);
         c._exit(254);
     }
@@ -1581,8 +2012,24 @@ export fn w2c_unkernel_wasm_uk_fork(
 
     @atomicStore(i32, &sc.cpu_dead[child_cpu], 0, .release);
 
+    if (detEnabled(vm)) |det| {
+        _ = detChargePartialFuel(vm.cpu_id, det);
+        det.cpu_state[child_cpu] = DET_CPU_RUNNABLE;
+        det.cpu_wake_ns[child_cpu] = std.math.maxInt(u64);
+        det.cpu_wait_addr[child_cpu] = 0;
+        det.cpu_wait_result[child_cpu] = 0;
+        det.cpu_last_quantum[child_cpu] = detNextQuantum(det);
+        det.active_mask |= (@as(u64, 1) << @as(u6, @intCast(child_cpu)));
+    }
+
     const pid = c.fork();
-    if (pid < 0) return @bitCast(@as(i64, -KW_EAGAIN));
+    if (pid < 0) {
+        if (detEnabled(vm)) |det| {
+            det.cpu_state[child_cpu] = DET_CPU_DEAD;
+            det.active_mask &= ~(@as(u64, 1) << @as(u6, @intCast(child_cpu)));
+        }
+        return @bitCast(@as(i64, -KW_EAGAIN));
+    }
     if (pid > 0) {
         sc.cpu_pids[child_cpu] = pid;
         if (c.getenv("REKERNEL_FORK_TRACE") != null) {
@@ -1614,6 +2061,13 @@ export fn w2c_unkernel_wasm_uk_fork(
 
     // Re-install signal altstack cleared by POSIX fork().
     wasm_rt_init_thread();
+
+    if (detEnabled(vm)) |det| {
+        uk_meta_set_fuel_handler(&detFuelExhausted);
+        uk_meta_set_det_atomic_hooks(&detAtomicWait32, &detAtomicWait64, &detAtomicNotify);
+        uk_meta_set_fuel(@intCast(det.cpu_last_quantum[child_cpu]));
+        detWaitForTurn(vm, det);
+    }
 
     // Fiber 0 represents this forked child's live C stack (for child_task).
     vm.fibers[0] = .{
@@ -1656,6 +2110,15 @@ export fn w2c_unkernel_wasm_uk_cpu_dead(uk: *W2cUnkernel, cpu: u32) callconv(.c)
         if (cpu > 0 and cpu < KW_MAX_CPUS) {
             @atomicStore(i32, &sc.cpu_dead[cpu], 1, .release);
         }
+    }
+    if (detEnabled(vm)) |det| {
+        if (cpu < KW_MAX_CPUS) {
+            _ = detChargePartialFuel(cpu, det);
+            det.cpu_state[cpu] = DET_CPU_DEAD;
+            det.cpu_wake_ns[cpu] = std.math.maxInt(u64);
+            det.active_mask &= ~(@as(u64, 1) << @as(u6, @intCast(cpu)));
+        }
+        detScheduleNext(vm, det, true);
     }
     uk_meta_pgo_flush();
     c._exit(0);
@@ -2007,8 +2470,10 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
         const sc: *SmpCtrl = @ptrCast(@alignCast(sc_raw));
         sc.* = .{};
         vm.smp_ctrl = sc;
+        vm.det = &sc.det;
     } else {
         vm.num_cpus = 1;
+        vm.det = &vm.det_local;
     }
 
     var pages: u64 = @as(u64, vm.mem_mib) * 16;
@@ -2147,6 +2612,39 @@ fn primaryStartTrampoline(arg: ?*anyopaque) callconv(.c) void {
     }
 }
 
+fn kw_w2c_configure_det(
+    vm: *KwW2cVm,
+    seed: u64,
+    epoch_sec: u64,
+    schedule: u64,
+    fuel_quantum: u64,
+    fuel_ns_per_unit: u64,
+    keyframe_every: u64,
+    verify_hash: bool,
+) void {
+    const det = vm.det orelse return;
+    det.* = .{};
+    det.enabled = 1;
+    det.verify_hash = if (verify_hash) 1 else 0;
+    det.seed = seed;
+    det.schedule = schedule;
+    det.epoch_ns = epoch_sec *| 1_000_000_000;
+    det.vtime_ns = 0;
+    det.steps = 0;
+    det.fuel_quantum = if (fuel_quantum > 0) fuel_quantum else 100_000;
+    det.fuel_ns_per_unit = if (fuel_ns_per_unit > 0) fuel_ns_per_unit else 10;
+    det.keyframe_every = keyframe_every;
+    var s0: u64 = seed ^ 0x243f6a8885a308d3;
+    det.prng_state = splitMix64(&s0);
+    var s1: u64 = seed ^ (schedule *% 0x9e3779b97f4a7c15) ^ 0x13198a2e03707344;
+    det.sched_rng = splitMix64(&s1);
+    det.turn_cpu = 0;
+    det.active_mask = 1;
+    det.cpu_state[0] = DET_CPU_RUNNABLE;
+    det.cpu_wake_ns[0] = std.math.maxInt(u64);
+    det.cpu_last_quantum[0] = detNextQuantum(det);
+}
+
 export fn kw_w2c_run(vm_opt: ?*KwW2cVm) callconv(.c) c_int {
     const vm = vm_opt orelse return KW_W2C_ERR_INVALID;
     if (!vm.instantiated) return KW_W2C_ERR_INVALID;
@@ -2154,6 +2652,12 @@ export fn kw_w2c_run(vm_opt: ?*KwW2cVm) callconv(.c) c_int {
     const prev_tls = tls_vm;
     tls_vm = vm;
     vm.trap_code = 0;
+
+    if (detEnabled(vm)) |det| {
+        uk_meta_set_fuel_handler(&detFuelExhausted);
+        uk_meta_set_det_atomic_hooks(&detAtomicWait32, &detAtomicWait64, &detAtomicNotify);
+        uk_meta_set_fuel(@intCast(det.cpu_last_quantum[0]));
+    }
 
     var trap_code: c_int = 0;
     var exit_code: c_int = 0;
@@ -2167,6 +2671,13 @@ export fn kw_w2c_run(vm_opt: ?*KwW2cVm) callconv(.c) c_int {
             break :blk KW_W2C_ERR_TRAP;
         },
     };
+
+    if (detEnabled(vm)) |det| {
+        _ = detChargePartialFuel(0, det);
+        uk_meta_set_fuel_handler(null);
+        uk_meta_set_det_atomic_hooks(null, null, null);
+        uk_meta_set_fuel(std.math.maxInt(i64));
+    }
 
     reapSmpChildren(vm);
     freeAllFibers(vm);
@@ -4197,6 +4708,14 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     var num_allow_hosts: usize = 0;
     var ports_overridden = false;
     var req_cpus: u32 = 0;
+    var det_enabled = false;
+    var det_seed: u64 = 1;
+    var det_epoch: u64 = 1_704_067_200; // 2024-01-01T00:00:00Z
+    var det_schedule: u64 = 0;
+    var det_fuel_quantum: u64 = 100_000;
+    var det_fuel_ns: u64 = 10;
+    var det_keyframe_every: u64 = 0;
+    var det_verify_hash = false;
     var passthrough = false;
     var have_app_args = false;
 
@@ -4364,6 +4883,69 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
             no_net = true;
             continue;
         }
+        if (!passthrough and std.mem.eql(u8, arg, "--deterministic")) {
+            det_enabled = true;
+            continue;
+        }
+        if (!passthrough and std.mem.eql(u8, arg, "--seed") and i + 1 < uargc) {
+            i += 1;
+            det_seed = std.fmt.parseInt(u64, cSpan(argv[i].?), 0) catch {
+                writeStderr("rekernel-host: invalid --seed value\n");
+                return 1;
+            };
+            det_enabled = true;
+            continue;
+        }
+        if (!passthrough and std.mem.eql(u8, arg, "--epoch") and i + 1 < uargc) {
+            i += 1;
+            det_epoch = std.fmt.parseInt(u64, cSpan(argv[i].?), 0) catch {
+                writeStderr("rekernel-host: invalid --epoch value\n");
+                return 1;
+            };
+            det_enabled = true;
+            continue;
+        }
+        if (!passthrough and std.mem.eql(u8, arg, "--schedule") and i + 1 < uargc) {
+            i += 1;
+            det_schedule = std.fmt.parseInt(u64, cSpan(argv[i].?), 0) catch {
+                writeStderr("rekernel-host: invalid --schedule value\n");
+                return 1;
+            };
+            det_enabled = true;
+            continue;
+        }
+        if (!passthrough and std.mem.eql(u8, arg, "--fuel-quantum") and i + 1 < uargc) {
+            i += 1;
+            det_fuel_quantum = std.fmt.parseInt(u64, cSpan(argv[i].?), 0) catch {
+                writeStderr("rekernel-host: invalid --fuel-quantum value\n");
+                return 1;
+            };
+            det_enabled = true;
+            continue;
+        }
+        if (!passthrough and std.mem.eql(u8, arg, "--fuel-ns") and i + 1 < uargc) {
+            i += 1;
+            det_fuel_ns = std.fmt.parseInt(u64, cSpan(argv[i].?), 0) catch {
+                writeStderr("rekernel-host: invalid --fuel-ns value\n");
+                return 1;
+            };
+            det_enabled = true;
+            continue;
+        }
+        if (!passthrough and std.mem.eql(u8, arg, "--keyframe-every") and i + 1 < uargc) {
+            i += 1;
+            det_keyframe_every = std.fmt.parseInt(u64, cSpan(argv[i].?), 0) catch {
+                writeStderr("rekernel-host: invalid --keyframe-every value\n");
+                return 1;
+            };
+            det_enabled = true;
+            continue;
+        }
+        if (!passthrough and std.mem.eql(u8, arg, "--verify-hash")) {
+            det_verify_hash = true;
+            det_enabled = true;
+            continue;
+        }
         if (!passthrough and std.mem.eql(u8, arg, "--enable-wasm-exec")) {
             enable_wasm_exec = true;
             continue;
@@ -4401,6 +4983,15 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         }
         have_app_args = true;
         appendQuotedArg(&app_cmdline, arg);
+    }
+
+    if (det_enabled) {
+        // Isolate deterministic execution from host network, DNS, ports, and TTY stdin.
+        no_net = true;
+        no_ports = true;
+        num_ports = 0;
+        enable_wasm_exec = false;
+        if (req_cpus == 0) req_cpus = if (cfg.is_smp) 4 else 1;
     }
 
     // Set up built-in TCP port forwarding when --vsock-fd is not supplied by an external supervisor.
@@ -4486,7 +5077,7 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         .initrd_len = initrd_len,
         .disks = if (num_disks > 0) &blk_ops else null,
         .num_disks = num_disks,
-        .stdin_fd = if (snapshot_out_fd >= 0) -1 else 0,
+        .stdin_fd = if (snapshot_out_fd >= 0 or det_enabled) -1 else 0,
         .dax_devs = if (num_dax > 0) &dax_specs else null,
         .num_dax = num_dax,
     };
@@ -4515,6 +5106,18 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     _ = c.sigaction(c.SIG.TERM, &term_sa, null);
     _ = c.sigaction(c.SIG.INT, &term_sa, null);
     if (req_cpus > 0) kw_w2c_set_cpus(vm, req_cpus);
+    if (det_enabled) {
+        kw_w2c_configure_det(
+            vm,
+            det_seed,
+            det_epoch,
+            det_schedule,
+            det_fuel_quantum,
+            det_fuel_ns,
+            det_keyframe_every,
+            det_verify_hash,
+        );
+    }
     if (snapshot_out_fd >= 0) vm.snapshot_out_fd = snapshot_out_fd;
 
     if (vsock_fd >= 0) {
@@ -4609,6 +5212,13 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         exit_code = 255;
     } else {
         exit_code = rc;
+    }
+
+    if (det_enabled and det_verify_hash) {
+        if (vm.det) |det| {
+            const digest = detComputeStateHash(vm, det, exit_code);
+            detPrintHash("REKERNEL_DET_HASH", digest, det, exit_code);
+        }
     }
 
     if (vsock_bridge.rx_started) {

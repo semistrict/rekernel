@@ -78,6 +78,7 @@ in
   strip ? false,
   snapshot ? false,
   snapshotDaxMiB ? 0,
+  deterministicFuel ? false,
   pgoProfile ? null,
   pgoWorkload ? null,
   pgoNativeBuildInputs ? [ ],
@@ -143,6 +144,7 @@ let
     ++ lib.optional strip "--strip"
     ++ lib.optional snapshot "--snapshot"
     ++ lib.optionals (snapshotDaxMiB > 0) [ "--snapshot-dax-mib" (toString snapshotDaxMiB) ]
+    ++ lib.optional deterministicFuel "--deterministic-fuel"
     ++ lib.optional emitLib "--lib"
     ++ extraSealFlags;
 

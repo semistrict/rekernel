@@ -28,6 +28,7 @@ pub const NativeBuildOptions = struct {
     strip: bool = false,
     pgo_generate: ?[]const u8 = null,
     pgo_use: ?[]const u8 = null,
+    deterministic_fuel: bool = false,
     wasm2c_override: ?[]const u8 = null,
     cc_override: ?[]const u8 = null,
 };
@@ -348,16 +349,20 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
     const uk_c = try std.fmt.allocPrint(a, "{s}/uk.c", .{tmp});
     const uk_h = try std.fmt.allocPrint(a, "{s}/uk.h", .{tmp});
     const num_outputs_arg = try std.fmt.allocPrint(a, "--num-outputs={d}", .{shards});
-    try runChecked(a, io, &.{
+    var wasm2c_argv: std.ArrayList([]const u8) = .empty;
+    try wasm2c_argv.appendSlice(a, &.{
         wasm2c_bin,
         opts.wasm_path,
         "--enable-threads",
         "--no-debug-names",
         "--module-name=uk",
         num_outputs_arg,
-        "-o",
-        uk_c,
     });
+    if (opts.deterministic_fuel) {
+        try wasm2c_argv.append(a, "--deterministic-fuel");
+    }
+    try wasm2c_argv.appendSlice(a, &.{ "-o", uk_c });
+    try runChecked(a, io, wasm2c_argv.items);
     const uk_h_bytes = try std.Io.Dir.cwd().readFileAlloc(io, uk_h, a, .unlimited);
     const is_smp = std.mem.indexOf(u8, uk_h_bytes, "wasm_rt_shared_memory_t") != null;
     const has_start = std.mem.indexOf(u8, uk_h_bytes, "void w2c_uk_0x5Fstart(w2c_uk*);") != null;
@@ -670,6 +675,22 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\  return wasm_rt_atomic_notify((wasm_rt_shared_memory_t *)mem, addr, count);
         \\#else
         \\  (void)mem; (void)addr; (void)count; return 0;
+        \\#endif
+        \\}
+        \\void uk_meta_set_fuel(int64_t fuel) { wasm_rt_set_fuel(fuel); }
+        \\int64_t uk_meta_get_fuel(void) { return wasm_rt_get_fuel(); }
+        \\void uk_meta_set_fuel_handler(void (*handler)(void)) { wasm_rt_set_fuel_exhausted_handler(handler); }
+        \\void uk_meta_set_det_atomic_hooks(
+        \\    uint32_t (*w32)(void *, uint64_t, uint32_t, int64_t),
+        \\    uint32_t (*w64)(void *, uint64_t, uint64_t, int64_t),
+        \\    uint32_t (*notify)(void *, uint64_t, uint32_t)) {
+        \\#ifdef WASM_SMP
+        \\  wasm_rt_set_det_atomic_hooks(
+        \\      (wasm_rt_det_atomic_wait32_fn)w32,
+        \\      (wasm_rt_det_atomic_wait64_fn)w64,
+        \\      (wasm_rt_det_atomic_notify_fn)notify);
+        \\#else
+        \\  (void)w32; (void)w64; (void)notify;
         \\#endif
         \\}
         \\uint32_t uk_meta_futex_wait32(void *addr, uint32_t expected, int64_t timeout_ns) {

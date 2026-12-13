@@ -58,6 +58,7 @@ const USAGE =
     \\  --pgo-gen DIR           Instrument sealed binary to emit LLVM PGO profiles into DIR
     \\  --pgo-use PATH          Optimize sealed binary with merged LLVM PGO profile (.profdata)
     \\  --pgo-cmd CMD           1-step auto PGO: instrument, run CMD ($REKERNEL_PGO_BIN), merge, reseal
+    \\  --deterministic-fuel    Insert wasm2c fuel checks for exact deterministic replay
     \\  --opt O0|O1|O2|O3       C compiler optimization level (default: O3)
     \\  --shards N              Number of wasm2c C shards
     \\  --wasm2c PATH           Path to wasm2c binary [REKERNEL_WASM2C]
@@ -567,6 +568,7 @@ pub fn main(init: std.process.Init) !void {
     var pgo_generate: ?[]const u8 = null;
     var pgo_use: ?[]const u8 = null;
     var pgo_cmd: ?[]const u8 = null;
+    var deterministic_fuel = false;
     var opt: []const u8 = "O3";
     var shards: ?u32 = null;
     var wasm2c: ?[]const u8 = env_map.get("REKERNEL_WASM2C");
@@ -667,6 +669,8 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, a, "--pgo-cmd") and i + 1 < rest.len) {
             i += 1;
             pgo_cmd = rest[i];
+        } else if (std.mem.eql(u8, a, "--deterministic-fuel") or std.mem.eql(u8, a, "--deterministic")) {
+            deterministic_fuel = true;
         } else if (std.mem.eql(u8, a, "--opt") and i + 1 < rest.len) {
             i += 1;
             opt = rest[i];
@@ -725,6 +729,7 @@ pub fn main(init: std.process.Init) !void {
         .pgo_generate = pgo_generate,
         .pgo_use = pgo_use,
         .pgo_cmd = pgo_cmd,
+        .deterministic_fuel = deterministic_fuel,
         .opt = opt,
         .shards = shards,
         .wasm2c = wasm2c,

@@ -41,6 +41,7 @@ pub const UnikernelSpec = struct {
     cmdline: []const u8 = "console=hvc0 quiet",
     snapshot: bool = false,
     snapshot_dax_mib: u32 = 0,
+    deterministic_fuel: bool = false,
 };
 
 fn trimAscii(s: []const u8) []const u8 {
@@ -128,6 +129,7 @@ const JsonSpec = struct {
     cmdline: ?[]const u8 = null,
     snapshot: ?bool = null,
     snapshotDaxMiB: ?u32 = null,
+    deterministicFuel: ?bool = null,
 };
 
 pub fn parseSpecJson(arena: std.mem.Allocator, content: []const u8) !UnikernelSpec {
@@ -149,6 +151,7 @@ pub fn parseSpecJson(arena: std.mem.Allocator, content: []const u8) !UnikernelSp
     if (parsed.cmdline) |cl| spec.cmdline = cl;
     if (parsed.snapshot) |sn| spec.snapshot = sn;
     if (parsed.snapshotDaxMiB) |sd| spec.snapshot_dax_mib = sd;
+    if (parsed.deterministicFuel) |df| spec.deterministic_fuel = df;
 
     for (parsed.apps) |app| {
         const bn = std.fs.path.basename(app.path);
@@ -208,12 +211,14 @@ test "parseSpecJson parses Nix mkUnikernel manifest" {
         \\  ],
         \\  "ports": ["5432", "18080:8080/tcp"],
         \\  "entrypoint": ["/usr/bin/postgres"],
-        \\  "cmd": ["-D", "/var/lib/postgresql/data"]
+        \\  "cmd": ["-D", "/var/lib/postgresql/data"],
+        \\  "deterministicFuel": true
         \\}
     );
 
     try std.testing.expectEqualStrings("postgres", spec.name.?);
     try std.testing.expectEqual(@as(u32, 256), spec.memory_mib);
+    try std.testing.expect(spec.deterministic_fuel);
     try std.testing.expectEqual(@as(usize, 2), spec.apps.items.len);
     try std.testing.expectEqualStrings("/usr/bin/postgres", spec.apps.items[0].guest_path);
     try std.testing.expectEqualStrings("jq", spec.apps.items[1].name);

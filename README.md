@@ -197,6 +197,32 @@ rekernel.lib.${system}.mkUnikernel {
 }
 ```
 
+## Deterministic Execution & Cross-ISA Replay (`--deterministic-fuel`)
+
+Seal any unikernel with `--deterministic-fuel` (or `deterministicFuel = true` in
+`mkUnikernel`) to emit an exact Wasm64 instruction-fuel counter at every
+function entry and loop header in `wasm2c`. At runtime, `--deterministic`
+replaces host clocks, entropy, timers, `memory.atomic.wait`/`notify`, and
+multi-process `fork()` scheduling with a virtual clock, SplitMix64 PRNG, instant
+sleep fast-forwarding, and a single-CPU execution baton:
+
+```sh
+# Seal with exact wasm2c fuel instrumentation
+rekernel seal --kit "$KIT" --app myapp=myapp.o --deterministic-fuel -o build/myapp
+
+# Bit-exact replay with whole-machine SHA-256 verification (128 MiB guest RAM + clock + PRNG + exit)
+./build/myapp --deterministic --seed 42 --epoch 1704067200 --verify-hash
+
+# Explore alternative deterministic multi-process / SMP interleavings
+./build/myapp --deterministic --seed 42 --schedule 1 --keyframe-every 5 --verify-hash
+```
+
+Because execution fuel, virtual time, PRNG, and 4 KiB memory hashing are
+100% independent of host CPU silicon, host page size, and OS timers, sealing the
+same `.wasm` binary on **macOS Apple Silicon (`arm64`)** and **Linux (`amd64`)**
+produces the **exact same 256-bit `REKERNEL_DET_HASH`**, virtual timestamp,
+random bytes, and `fork()` interleaving trace.
+
 ## Custom Guest Kernel Patches (`mkKernelKit` / `patch-kernel`)
 
 Downstream projects can apply custom guest Linux 7.3 patches and Kconfig
