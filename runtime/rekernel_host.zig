@@ -15,6 +15,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const c = std.c;
 const cfg = @import("uk_cfg");
+const wire = @import("host_wire.zig");
 
 const is_macos = builtin.os.tag == .macos;
 const is_linux = builtin.os.tag == .linux;
@@ -1131,112 +1132,12 @@ fn snapWriteAll(fd: c_int, data: []const u8) bool {
     return true;
 }
 
-const SnapHeader = struct {
-    num_spans: u32,
-    mem_bytes: u64,
-    mono_ns: u64,
-};
-
-fn parseRksnap01Header(blob: []const u8) ?SnapHeader {
-    if (blob.len < 32) return null;
-    if (!std.mem.eql(u8, blob[0..8], "RKSNAP01")) return null;
-    const ver = std.mem.readInt(u32, blob[8..12], .little);
-    if (ver != 1) return null;
-    return .{
-        .num_spans = std.mem.readInt(u32, blob[12..16], .little),
-        .mem_bytes = std.mem.readInt(u64, blob[16..24], .little),
-        .mono_ns = std.mem.readInt(u64, blob[24..32], .little),
-    };
-}
-
-fn lz4DecompressSafe(src: []const u8, dst: []u8) bool {
-    var ip: usize = 0;
-    var op: usize = 0;
-    while (ip < src.len) {
-        const tok = src[ip];
-        ip += 1;
-        var lit_len: usize = tok >> 4;
-        if (lit_len == 15) {
-            while (true) {
-                if (ip >= src.len) return false;
-                const b = src[ip];
-                ip += 1;
-                lit_len += b;
-                if (b != 255) break;
-            }
-        }
-        if (lit_len > src.len - ip or lit_len > dst.len - op) return false;
-        if (lit_len > 0) {
-            @memcpy(dst[op .. op + lit_len], src[ip .. ip + lit_len]);
-            ip += lit_len;
-            op += lit_len;
-        }
-        if (ip >= src.len) break;
-        if (src.len - ip < 2) return false;
-        const off: usize = @as(usize, src[ip]) | (@as(usize, src[ip + 1]) << 8);
-        ip += 2;
-        if (off == 0 or off > op) return false;
-        var ml: usize = (tok & 0x0f) + 4;
-        if ((tok & 0x0f) == 15) {
-            while (true) {
-                if (ip >= src.len) return false;
-                const b = src[ip];
-                ip += 1;
-                ml += b;
-                if (b != 255) break;
-            }
-        }
-        if (ml > dst.len - op) return false;
-        if (off == 1) {
-            const fill = dst[op - 1];
-            if (fill == 0) {
-                // Destination starts as fresh zeroed MAP_ANON pages: skip zero RLE without faulting!
-                op += ml;
-            } else {
-                @memset(dst[op .. op + ml], fill);
-                op += ml;
-            }
-        } else if (off >= ml) {
-            @memcpy(dst[op .. op + ml], dst[op - off .. op - off + ml]);
-            op += ml;
-        } else {
-            var k: usize = 0;
-            while (k < ml) : (k += 1) {
-                dst[op + k] = dst[op + k - off];
-            }
-            op += ml;
-        }
-    }
-    return op == dst.len;
-}
+const SnapHeader = wire.SnapHeader;
 
 fn restoreRksnap01(vm: *KwW2cVm, blob: []const u8) bool {
-    const hdr = parseRksnap01Header(blob) orelse return false;
     const base = vm.mem_data orelse return false;
     const ram_limit: u64 = @min(@as(u64, vm.mem_mib) * 1024 * 1024, vm.mem_size);
-    if (hdr.mem_bytes > ram_limit) return false;
-
-    const tbl_bytes: usize = @as(usize, hdr.num_spans) * 16;
-    if (32 + tbl_bytes > blob.len) return false;
-
-    var data_pos: usize = 32 + tbl_bytes;
-    for (0..hdr.num_spans) |si| {
-        const tp = 32 + si * 16;
-        const off = std.mem.readInt(u64, blob[tp..][0..8], .little);
-        const raw_len = std.mem.readInt(u32, blob[tp + 8 ..][0..4], .little);
-        const comp_len = std.mem.readInt(u32, blob[tp + 12 ..][0..4], .little);
-        if (off > hdr.mem_bytes or raw_len > hdr.mem_bytes - off) return false;
-        const dst = base[@intCast(off) .. @intCast(off + raw_len)];
-        if (comp_len == 0) {
-            if (data_pos + raw_len > blob.len) return false;
-            @memcpy(dst, blob[data_pos .. data_pos + raw_len]);
-            data_pos += raw_len;
-        } else {
-            if (data_pos + comp_len > blob.len) return false;
-            if (!lz4DecompressSafe(blob[data_pos .. data_pos + comp_len], dst)) return false;
-            data_pos += comp_len;
-        }
-    }
+    const hdr = wire.applyRksnap01ToBuf(blob, base[0..@intCast(ram_limit)]) orelse return false;
 
     vm.mono_snap_ns = hdr.mono_ns;
     vm.mono_base_host_ns = hostClockNs(c.CLOCK.MONOTONIC);
@@ -1256,7 +1157,7 @@ export fn w2c_unkernel_wasm_snapshot_point(
 
     if (err_code != 0) {
         writeStderr("rekernel-host: snapshot park failed (blocker=");
-        if (blocker_ptr != 0 and blocker_ptr + 64 <= vm.mem_size) {
+        if (blocker_ptr != 0 and vm.mem_size >= 64 and blocker_ptr <= vm.mem_size - 64) {
             const p = memPtr(vm, blocker_ptr, 64);
             var n: usize = 0;
             while (n < 64 and p[n] != 0) : (n += 1) {}
@@ -1346,14 +1247,16 @@ export fn w2c_unkernel_wasm_driver_block_info(uk: *W2cUnkernel, dev: u32, info_p
     const vm = uk.vm.?;
     if (dev >= vm.num_disks) return @bitCast(-KW_ENODEV);
     const info = &vm.disks[dev].info;
-    memWriteU64(vm, info_ptr + 0, info.size);
-    memWriteU32(vm, info_ptr + 8, info.flags);
-    memWriteU32(vm, info_ptr + 12, if (info.block_size != 0) info.block_size else 512);
+    const dst = memPtr(vm, info_ptr, 16);
+    std.mem.writeInt(u64, dst[0..8], info.size, .little);
+    std.mem.writeInt(u32, dst[8..12], info.flags, .little);
+    std.mem.writeInt(u32, dst[12..16], if (info.block_size != 0) info.block_size else 512, .little);
     return 0;
 }
 
 export fn w2c_unkernel_wasm_driver_block_submit(uk: *W2cUnkernel, req_ptr: u64) callconv(.c) u32 {
     const vm = uk.vm.?;
+    _ = memPtr(vm, req_ptr, 32);
     const dev = memReadU32(vm, req_ptr + 0);
     const op = memReadU32(vm, req_ptr + 4);
     const sector = memReadU64(vm, req_ptr + 8);
@@ -1417,6 +1320,7 @@ export fn w2c_unkernel_wasm_driver_block_submit(uk: *W2cUnkernel, req_ptr: u64) 
         memWriteU32(vm, req_ptr + 28, rc);
         return rc;
     }
+    _ = memPtr(vm, req_ptr, 32 + @as(usize, nr_segs) * 16);
 
     var cur_off = off;
     var done: u64 = 0;
@@ -2039,7 +1943,7 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
     if (cfg.is_snapshot) {
         const snap_len = uk_meta_embedded_snapshot_len();
         const snap_blob = uk_meta_embedded_snapshot()[0..snap_len];
-        if (parseRksnap01Header(snap_blob)) |sh| {
+        if (wire.parseRksnap01Header(snap_blob)) |sh| {
             const snap_mib: usize = @intCast((sh.mem_bytes + (1024 * 1024 - 1)) / (1024 * 1024));
             if (vm.mem_mib < snap_mib) vm.mem_mib = snap_mib;
         }
@@ -2553,6 +2457,7 @@ fn vsockFdRxLoop(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
             pkt_cap = total;
         }
         if (!readAllFd(b.fd, pkt.?, total)) break;
+        if (!wire.validateVsockFrame(pkt.?[0..total])) continue;
         if (kw_w2c_vsock_deliver(b.vm, pkt, total) != 0) break;
     }
     return null;
@@ -2576,13 +2481,10 @@ const VSOCK_SHUTDOWN_RCV: u32 = 1;
 const VSOCK_SHUTDOWN_SEND: u32 = 2;
 const FWD_HOST_BUF_ALLOC: u32 = 256 * 1024;
 const FWD_MAX_RW_CHUNK: usize = 24 * 1024; // must keep (44 + chunk) <= KWVSOCK_RX_MAX (~32448)
-const MAX_PORT_MAPPINGS: usize = 16;
+const MAX_PORT_MAPPINGS: usize = wire.MAX_PORT_MAPPINGS;
 const MAX_FWD_STREAMS: usize = 128;
 
-const PortMapping = struct {
-    host_port: u16 = 0,
-    guest_port: u16 = 0,
-};
+const PortMapping = wire.PortMapping;
 
 const PortListener = struct {
     fd: c_int = -1,
@@ -3150,70 +3052,18 @@ export fn w2c_unkernel_wasm_hnet_close(uk: *W2cUnkernel, hfd: i32) callconv(.c) 
 const MAX_EGRESS_ALLOW_SPECS: usize = 64;
 const MAX_EGRESS_RULES: usize = 256;
 
-const EgressReq = extern struct {
-    af: u8,
-    sock_type: u8,
-    nonblock: u8,
-    pad0: u8 = 0,
-    port_be: u16,
-    pad1: u16 = 0,
-    addr: [16]u8,
-};
-
-const EgressResp = extern struct {
-    status: i32,
-    pad: u32 = 0,
-};
-
-const EgressRule = struct {
-    af: u8 = 0,
-    prefix_len: u8 = 0,
-    port_be: u16 = 0, // 0 = any port
-    addr: [16]u8 = @splat(0),
-};
+const EgressReq = wire.EgressReq;
+const EgressResp = wire.EgressResp;
+const EgressRule = wire.EgressRule;
+const HostDnsInfo = wire.HostDnsInfo;
 
 var g_egress_fd: c_int = -1;
 var g_egress_broker_pid: c.pid_t = 0;
-
-fn parseIpv4Bytes(s: []const u8) ?[4]u8 {
-    var out: [4]u8 = undefined;
-    var it = std.mem.splitScalar(u8, s, '.');
-    var idx: usize = 0;
-    while (it.next()) |part| {
-        if (idx >= 4 or part.len == 0 or part.len > 3) return null;
-        const v = std.fmt.parseInt(u8, part, 10) catch return null;
-        out[idx] = v;
-        idx += 1;
-    }
-    if (idx != 4) return null;
-    return out;
-}
 
 fn addEgressRule(rules: *[MAX_EGRESS_RULES]EgressRule, count: *usize, r: EgressRule) void {
     if (count.* >= MAX_EGRESS_RULES) return;
     rules[count.*] = r;
     count.* += 1;
-}
-
-fn egressPrefixMatch(rule_addr: [16]u8, req_addr: [16]u8, prefix_len: u8) bool {
-    const full_bytes: usize = prefix_len / 8;
-    const rem_bits: u3 = @intCast(prefix_len % 8);
-    if (full_bytes > 0 and !std.mem.eql(u8, rule_addr[0..full_bytes], req_addr[0..full_bytes])) return false;
-    if (rem_bits > 0 and full_bytes < 16) {
-        const mask: u8 = @as(u8, 0xff) << @intCast(@as(u4, 8) - rem_bits);
-        if ((rule_addr[full_bytes] & mask) != (req_addr[full_bytes] & mask)) return false;
-    }
-    return true;
-}
-
-fn egressAllowed(rules: []const EgressRule, req: *const EgressReq) bool {
-    if (rules.len == 0) return true; // default-allow all outbound
-    for (rules) |r| {
-        if (r.af != req.af) continue;
-        if (r.port_be != 0 and r.port_be != req.port_be) continue;
-        if (egressPrefixMatch(r.addr, req.addr, r.prefix_len)) return true;
-    }
-    return false;
 }
 
 fn compileAllowHostSpec(
@@ -3250,7 +3100,7 @@ fn compileAllowHostSpec(
         host_part = host_part[0..slash];
     }
 
-    if (parseIpv4Bytes(host_part)) |ip4| {
+    if (wire.parseIpv4Bytes(host_part)) |ip4| {
         var addr: [16]u8 = @splat(0);
         @memcpy(addr[0..4], &ip4);
         const plen: u8 = @min(prefix_opt orelse 32, 32);
@@ -3279,69 +3129,17 @@ fn compileAllowHostSpec(
     }
 }
 
-const HostDnsInfo = struct {
-    guest_ips: [3][4]u8 = @splat(.{ 0, 0, 0, 0 }),
-    num_guest_ips: usize = 0,
-    has_loopback_map: bool = false,
-    loopback_target: [4]u8 = .{ 127, 0, 0, 53 },
-    cmdline_buf: [128]u8 = @splat(0),
-    cmdline_len: usize = 0,
-};
-
 fn detectHostDnsServers() HostDnsInfo {
-    var info: HostDnsInfo = .{};
     const fd = c.open("/etc/resolv.conf", .{ .ACCMODE = .RDONLY }, @as(c.mode_t, 0));
     if (fd >= 0) {
         defer _ = c.close(fd);
         var buf: [4096]u8 = undefined;
         const rn = c.read(fd, &buf, buf.len);
         if (rn > 0) {
-            const text = buf[0..@intCast(rn)];
-            var lines = std.mem.splitScalar(u8, text, '\n');
-            while (lines.next()) |raw_line| {
-                if (info.num_guest_ips >= 3) break;
-                const line = std.mem.trim(u8, raw_line, " \t\r");
-                if (!std.mem.startsWith(u8, line, "nameserver")) continue;
-                const after = std.mem.trim(u8, line["nameserver".len..], " \t\r");
-                if (after.len == 0) continue;
-                const tok_end = std.mem.indexOfAny(u8, after, " \t\r#") orelse after.len;
-                const ip_str = after[0..tok_end];
-                if (parseIpv4Bytes(ip_str)) |ip4| {
-                    if (ip4[0] == 127) {
-                        if (!info.has_loopback_map) {
-                            info.has_loopback_map = true;
-                            info.loopback_target = ip4;
-                            info.guest_ips[info.num_guest_ips] = .{ 169, 254, 169, 53 };
-                            info.num_guest_ips += 1;
-                        }
-                    } else if (ip4[0] != 0) {
-                        info.guest_ips[info.num_guest_ips] = ip4;
-                        info.num_guest_ips += 1;
-                    }
-                }
-            }
+            return wire.parseResolvConfText(buf[0..@intCast(rn)]);
         }
     }
-    if (info.num_guest_ips == 0) {
-        info.guest_ips[0] = .{ 1, 1, 1, 1 };
-        info.guest_ips[1] = .{ 8, 8, 8, 8 };
-        info.num_guest_ips = 2;
-    }
-    var pos: usize = 0;
-    const prefix = "kw.dns=";
-    @memcpy(info.cmdline_buf[0..prefix.len], prefix);
-    pos = prefix.len;
-    for (0..info.num_guest_ips) |i| {
-        if (i > 0 and pos < info.cmdline_buf.len) {
-            info.cmdline_buf[pos] = ',';
-            pos += 1;
-        }
-        const ip = info.guest_ips[i];
-        const s = std.fmt.bufPrint(info.cmdline_buf[pos..], "{d}.{d}.{d}.{d}", .{ ip[0], ip[1], ip[2], ip[3] }) catch "";
-        pos += s.len;
-    }
-    info.cmdline_len = pos;
-    return info;
+    return wire.parseResolvConfText("");
 }
 
 fn egressBrokerLoop(sock_fd: c_int, allow_specs: []const [*:0]const u8, dns_info: HostDnsInfo) noreturn {
@@ -3362,7 +3160,8 @@ fn egressBrokerLoop(sock_fd: c_int, allow_specs: []const [*:0]const u8, dns_info
         }
     }
 
-    const active_rules = if (allow_specs.len > 0) rules[0..num_rules] else rules[0..0];
+    const has_allowlist = allow_specs.len > 0;
+    const active_rules = if (has_allowlist) rules[0..num_rules] else rules[0..0];
 
     while (true) {
         var req: EgressReq = undefined;
@@ -3372,7 +3171,7 @@ fn egressBrokerLoop(sock_fd: c_int, allow_specs: []const [*:0]const u8, dns_info
         var resp: EgressResp = .{ .status = -KW_EACCES };
         var conn_fd: c_int = -1;
 
-        if (allow_specs.len > 0 and !egressAllowed(active_rules, &req)) {
+        if (!wire.egressAllowed(has_allowlist, active_rules, &req)) {
             resp.status = -KW_EACCES;
         } else {
             // Translate synthetic 169.254.169.53:53 to host loopback stub resolver (e.g. 127.0.0.53).
@@ -3514,42 +3313,9 @@ fn setNonBlockCloexec(fd: c_int) void {
     _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
 }
 
-fn parsePortSpec(spec: []const u8) ?PortMapping {
-    var trimmed = std.mem.trim(u8, spec, " \t\r\n");
-    if (std.mem.endsWith(u8, trimmed, "/tcp")) {
-        trimmed = trimmed[0 .. trimmed.len - 4];
-    }
-    if (trimmed.len == 0) return null;
-    if (std.mem.indexOfScalar(u8, trimmed, ':')) |colon| {
-        const h = std.fmt.parseInt(u16, trimmed[0..colon], 10) catch return null;
-        const g = std.fmt.parseInt(u16, trimmed[colon + 1 ..], 10) catch return null;
-        if (h == 0 or g == 0) return null;
-        return .{ .host_port = h, .guest_port = g };
-    }
-    const p = std.fmt.parseInt(u16, trimmed, 10) catch return null;
-    if (p == 0) return null;
-    return .{ .host_port = p, .guest_port = p };
-}
-
-fn addOrUpdatePort(ports: *[MAX_PORT_MAPPINGS]PortMapping, count: *usize, m: PortMapping) void {
-    for (0..count.*) |k| {
-        if (ports[k].guest_port == m.guest_port) {
-            ports[k].host_port = m.host_port;
-            return;
-        }
-    }
-    if (count.* < MAX_PORT_MAPPINGS) {
-        ports[count.*] = m;
-        count.* += 1;
-    }
-}
-
-fn parseEmbeddedPorts(s: []const u8, ports: *[MAX_PORT_MAPPINGS]PortMapping, count: *usize) void {
-    var it = std.mem.splitScalar(u8, s, ',');
-    while (it.next()) |tok| {
-        if (parsePortSpec(tok)) |m| addOrUpdatePort(ports, count, m);
-    }
-}
+const parsePortSpec = wire.parsePortSpec;
+const addOrUpdatePort = wire.addOrUpdatePort;
+const parseEmbeddedPorts = wire.parseEmbeddedPorts;
 
 fn bindTcpListener(host_port: u16) c_int {
     const fd = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
@@ -4447,12 +4213,12 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     if (kw_w2c_apply_sandbox() != 0) {
         perror("rekernel-host: sandbox failed");
         stopEgressBroker();
-        stopEgressBroker();
-    kw_w2c_destroy(vm);
+        kw_w2c_destroy(vm);
         return 255;
     }
 
     const rc = kw_w2c_run(vm);
+    uk_meta_pgo_flush();
     var exit_code: c_int = 0;
     if (rc == KW_W2C_ERR_TRAP) {
         var buf: [96]u8 = undefined;

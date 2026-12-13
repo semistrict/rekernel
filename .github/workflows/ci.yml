@@ -60,11 +60,14 @@ jobs:
       - name: Build rekernel CLI (ReleaseSafe)
         run: zig build -Doptimize=ReleaseSafe
 
-      - name: Run unit tests
+      - name: Run unit tests and fuzz corpus replay
         run: zig build test
 
       - name: Run unit tests with ThreadSanitizer
         run: zig build test-tsan
+
+      - name: Run coverage-guided Zig parser/codec/wire fuzzers
+        run: zig build fuzz --fuzz=15K
 
       - name: Cross-compile host runtime (aarch64-macos, x86_64-linux-gnu, aarch64-linux-gnu)
         run: |
@@ -86,5 +89,11 @@ jobs:
           cmake --build wabt/build --target wasm2c -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
           ./wabt/build/wasm2c --version
 
+      - name: Run end-to-end toolchain & full-Wasm execution fuzzer
+        run: |
+          python3 scripts/fuzz-toolchain.py --phase wasm2c --iters 6
+          python3 scripts/fuzz-toolchain.py --phase seal --iters 6
+          python3 scripts/fuzz-toolchain.py --phase wasm-exec --iters 6
+
       - name: Check Python scripts
-        run: python3 -m py_compile scripts/apply-kernel-patches.py
+        run: python3 -m py_compile scripts/apply-kernel-patches.py scripts/fuzz-toolchain.py

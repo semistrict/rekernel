@@ -319,11 +319,41 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
     });
     const uk_h_bytes = try std.Io.Dir.cwd().readFileAlloc(io, uk_h, a, .unlimited);
     const is_smp = std.mem.indexOf(u8, uk_h_bytes, "wasm_rt_shared_memory_t") != null;
-    const has_start = std.mem.indexOf(u8, uk_h_bytes, "w2c_uk_0x5Fstart(") != null;
-    const has_resume = std.mem.indexOf(u8, uk_h_bytes, "w2c_uk_kw_resume(") != null;
-    const has_sec_entry = std.mem.indexOf(u8, uk_h_bytes, "w2c_uk_kw_secondary_entry(") != null;
-    const has_sec_resume = std.mem.indexOf(u8, uk_h_bytes, "w2c_uk_kw_secondary_resume(") != null;
-    const has_init_flag = std.mem.indexOf(u8, uk_h_bytes, "w2c_uk_0x5F_wasm_init_memory_flag(") != null;
+    const has_start = std.mem.indexOf(u8, uk_h_bytes, "void w2c_uk_0x5Fstart(w2c_uk*);") != null;
+    const has_resume = std.mem.indexOf(u8, uk_h_bytes, "void w2c_uk_kw_resume(w2c_uk*);") != null;
+    const has_sec_entry = std.mem.indexOf(u8, uk_h_bytes, "void w2c_uk_kw_secondary_entry(w2c_uk*, u64);") != null;
+    const has_sec_resume = std.mem.indexOf(u8, uk_h_bytes, "void w2c_uk_kw_secondary_resume(w2c_uk*, u64);") != null;
+    const has_init_flag = std.mem.indexOf(u8, uk_h_bytes, "w2c_uk_0x5F_wasm_init_memory_flag(w2c_uk* instance);") != null;
+    const has_ret_from_fork = std.mem.indexOf(u8, uk_h_bytes, "void w2c_uk_ret_from_fork(w2c_uk*, u64, u64);") != null;
+    const has_host_irqs = std.mem.indexOf(u8, uk_h_bytes, "w2c_uk_wasm_host_irqs(w2c_uk* instance);") != null;
+    const has_env_mem = std.mem.indexOf(u8, uk_h_bytes, "wasm2c_uk_min_env_memory") != null;
+
+    // Parse exact wasm2c_uk_instantiate(...) import parameter list from uk.h so
+    // any valid Wasm64 module (importing any subset of env / unkernel / wasi_snapshot_preview1)
+    // compiles cleanly, while unknown import modules fail fast with a clean error.
+    var inst_args: std.ArrayList(u8) = .empty;
+    try inst_args.appendSlice(a, "(w2c_uk *)inst");
+    if (std.mem.indexOf(u8, uk_h_bytes, "void wasm2c_uk_instantiate(")) |sig_pos| {
+        const rest = uk_h_bytes[sig_pos + "void wasm2c_uk_instantiate(".len ..];
+        const close_paren = std.mem.indexOfScalar(u8, rest, ')') orelse return error.InvalidWasm2cHeader;
+        var pit = std.mem.splitScalar(u8, rest[0..close_paren], ',');
+        var p_idx: usize = 0;
+        while (pit.next()) |raw_param| : (p_idx += 1) {
+            if (p_idx == 0) continue; // w2c_uk*
+            const p = std.mem.trim(u8, raw_param, " \t\r\n");
+            if (p.len == 0) continue;
+            if (std.mem.indexOf(u8, p, "w2c_env") != null) {
+                try inst_args.appendSlice(a, ", (struct w2c_env *)env");
+            } else if (std.mem.indexOf(u8, p, "w2c_unkernel") != null) {
+                try inst_args.appendSlice(a, ", (struct w2c_unkernel *)uk");
+            } else if (std.mem.indexOf(u8, p, "w2c_wasi__snapshot__preview1") != null) {
+                try inst_args.appendSlice(a, ", (struct w2c_wasi__snapshot__preview1 *)wasi");
+            } else {
+                return error.UnsupportedWasmImportModule;
+            }
+        }
+    }
+    const inst_call_args = try inst_args.toOwnedSlice(a);
 
     // 2. Generate embedded asset C + assembly (.incbin).
     var extra_sources: std.ArrayList([]const u8) = .empty;
@@ -485,8 +515,20 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\  return ((wasm_rt_memory_t *)mem)->size;
         \\#endif
         \\}
-        \\uint64_t uk_meta_min_mem_pages(void) { return wasm2c_uk_min_env_memory; }
-        \\uint64_t uk_meta_max_mem_pages(void) { return wasm2c_uk_max_env_memory; }
+        \\uint64_t uk_meta_min_mem_pages(void) {
+        \\#ifdef REKERNEL_HAS_ENV_MEM
+        \\  return wasm2c_uk_min_env_memory;
+        \\#else
+        \\  return 16;
+        \\#endif
+        \\}
+        \\uint64_t uk_meta_max_mem_pages(void) {
+        \\#ifdef REKERNEL_HAS_ENV_MEM
+        \\  return wasm2c_uk_max_env_memory;
+        \\#else
+        \\  return 65536;
+        \\#endif
+        \\}
         \\uint32_t uk_meta_atomic_wait32(void *mem, uint64_t addr, uint32_t expected, int64_t timeout_ns) {
         \\#ifdef WASM_SMP
         \\  return wasm_rt_atomic_wait32((wasm_rt_shared_memory_t *)mem, addr, expected, timeout_ns);
@@ -516,7 +558,8 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\#endif
         \\}
         \\void uk_meta_instantiate(void *inst, void *env, void *uk, void *wasi) {
-        \\  wasm2c_uk_instantiate((w2c_uk *)inst, (struct w2c_env *)env, (struct w2c_unkernel *)uk, (struct w2c_wasi__snapshot__preview1 *)wasi);
+        \\  (void)env; (void)uk; (void)wasi;
+        \\  wasm2c_uk_instantiate(REKERNEL_INST_ARGS);
         \\}
         \\void uk_meta_free_inst(void *inst) { wasm2c_uk_free((w2c_uk *)inst); }
         \\void uk_meta_start(void *inst) {
@@ -547,8 +590,20 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\  (void)inst; (void)idle;
         \\#endif
         \\}
-        \\void uk_meta_ret_from_fork(void *inst, uint64_t prev, uint64_t next) { w2c_uk_ret_from_fork((w2c_uk *)inst, prev, next); }
-        \\uint64_t uk_meta_irq_word_addr(void *inst) { return (uint64_t)*w2c_uk_wasm_host_irqs((w2c_uk *)inst); }
+        \\void uk_meta_ret_from_fork(void *inst, uint64_t prev, uint64_t next) {
+        \\#ifdef REKERNEL_HAS_RET_FROM_FORK
+        \\  w2c_uk_ret_from_fork((w2c_uk *)inst, prev, next);
+        \\#else
+        \\  (void)inst; (void)prev; (void)next;
+        \\#endif
+        \\}
+        \\uint64_t uk_meta_irq_word_addr(void *inst) {
+        \\#ifdef REKERNEL_HAS_HOST_IRQS
+        \\  return (uint64_t)*w2c_uk_wasm_host_irqs((w2c_uk *)inst);
+        \\#else
+        \\  (void)inst; return 0;
+        \\#endif
+        \\}
         \\uint64_t uk_meta_init_flag_addr(void *inst) {
         \\#ifdef REKERNEL_HAS_INIT_FLAG
         \\  return (uint64_t)*w2c_uk_0x5F_wasm_init_memory_flag((w2c_uk *)inst);
@@ -778,7 +833,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
     ;
     if (is_zig_host) {
         const existing = try std.Io.Dir.cwd().readFileAlloc(io, meta_c, a, .unlimited);
-        const combined = try std.fmt.allocPrint(a, "{s}{s}", .{ existing, zig_host_bridge });
+        const combined = try std.fmt.allocPrint(a, "{s}\n#define REKERNEL_INST_ARGS {s}\n{s}", .{ existing, inst_call_args, zig_host_bridge });
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = meta_c, .data = combined });
     }
 
@@ -832,6 +887,9 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
     if (has_sec_entry) try base_flags.append(a, "-DREKERNEL_HAS_SEC_ENTRY=1");
     if (has_sec_resume) try base_flags.append(a, "-DREKERNEL_HAS_SEC_RESUME=1");
     if (has_init_flag) try base_flags.append(a, "-DREKERNEL_HAS_INIT_FLAG=1");
+    if (has_ret_from_fork) try base_flags.append(a, "-DREKERNEL_HAS_RET_FROM_FORK=1");
+    if (has_host_irqs) try base_flags.append(a, "-DREKERNEL_HAS_HOST_IRQS=1");
+    if (has_env_mem) try base_flags.append(a, "-DREKERNEL_HAS_ENV_MEM=1");
     if (opts.lib) {
         try base_flags.append(a, "-DKW_W2C_LIB=1");
         try base_flags.append(a, "-DWASM_RT_SKIP_SIGNAL_RECOVERY=1");

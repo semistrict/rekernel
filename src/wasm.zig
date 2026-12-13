@@ -107,13 +107,14 @@ pub fn inspectWasm(buf: []const u8) !WasmStats {
         p += 1;
         const sz = try readUleb(buf, &p);
         const body_start = p;
+        if (sz > buf.len - body_start) return error.TruncatedWasm;
         const body_end = body_start + sz;
-        if (body_end > buf.len) return error.TruncatedWasm;
+        const sec = buf[0..body_end];
         var sp = body_start;
         if (id == 2) {
-            imports = try readUleb(buf, &sp);
+            imports = try readUleb(sec, &sp);
         } else if (id == 3) {
-            functions = try readUleb(buf, &sp);
+            functions = try readUleb(sec, &sp);
         } else if (id == 10) {
             code_bytes = sz;
         }
@@ -151,8 +152,9 @@ pub fn rewriteWasmForSnapshotOpts(gpa: std.mem.Allocator, src: []const u8, strip
         p += 1;
         const sz = try readUleb(src, &p);
         const body_start = p;
+        if (sz > src.len - body_start) return error.TruncatedWasm;
         const body_end = body_start + sz;
-        if (body_end > src.len) return error.TruncatedWasm;
+        const sec = src[0..body_end];
         p = body_end;
 
         // Always strip start (8); optionally strip data (11) and datacount (12)
@@ -163,10 +165,11 @@ pub fn rewriteWasmForSnapshotOpts(gpa: std.mem.Allocator, src: []const u8, strip
         // Strip custom "name" debug section.
         if (id == 0) {
             var np = body_start;
-            const nlen = readUleb(src, &np) catch 0;
-            if (np + nlen <= body_end and std.mem.eql(u8, src[np .. np + nlen], "name")) {
-                continue;
-            }
+            if (readUleb(sec, &np)) |nlen| {
+                if (nlen <= body_end - np and std.mem.eql(u8, src[np .. np + nlen], "name")) {
+                    continue;
+                }
+            } else |_| {}
             try out.appendSlice(gpa, src[sec_start..body_end]);
             continue;
         }
@@ -174,19 +177,20 @@ pub fn rewriteWasmForSnapshotOpts(gpa: std.mem.Allocator, src: []const u8, strip
         // Filter export section (7) to keep only post-boot resume roots.
         if (id == 7) {
             var ep = body_start;
-            const count = try readUleb(src, &ep);
+            const count = try readUleb(sec, &ep);
+            if (count > body_end - ep) return error.TruncatedWasm;
             var kept_body: std.ArrayList(u8) = .empty;
             defer kept_body.deinit(gpa);
             var kept_count: usize = 0;
 
             for (0..count) |_| {
                 const item_start = ep;
-                const nlen = try readUleb(src, &ep);
-                if (ep + nlen >= body_end) return error.TruncatedWasm;
+                const nlen = try readUleb(sec, &ep);
+                if (nlen >= body_end - ep) return error.TruncatedWasm;
                 const name = src[ep .. ep + nlen];
                 ep += nlen;
                 ep += 1; // export kind
-                _ = try readUleb(src, &ep); // index
+                _ = try readUleb(sec, &ep); // index
                 if (isKeptSnapshotExport(name)) {
                     try kept_body.appendSlice(gpa, src[item_start..ep]);
                     kept_count += 1;
@@ -225,8 +229,8 @@ pub fn stripDataSections(gpa: std.mem.Allocator, src: []const u8) ![]u8 {
         const id = src[p];
         p += 1;
         const sz = try readUleb(src, &p);
+        if (sz > src.len - p) return error.TruncatedWasm;
         const body_end = p + sz;
-        if (body_end > src.len) return error.TruncatedWasm;
         p = body_end;
         if (id == 11 or id == 12) continue;
         try out.appendSlice(gpa, src[sec_start..body_end]);
@@ -238,10 +242,11 @@ pub fn parseRawSnapshot(gpa: std.mem.Allocator, raw: []const u8) !RawSnapshot {
     if (raw.len < 32 or !std.mem.eql(u8, raw[0..8], RAW_SNAPSHOT_MAGIC)) {
         return error.InvalidRawSnapshot;
     }
-    const mem_len: usize = @intCast(std.mem.readInt(u64, raw[8..16], .little));
+    const mem_len_u64 = std.mem.readInt(u64, raw[8..16], .little);
     const mono_ns = std.mem.readInt(u64, raw[16..24], .little);
     const free_bytes = std.mem.readInt(u64, raw[24..32], .little);
-    if (32 + mem_len > raw.len) return error.TruncatedRawSnapshot;
+    if (mem_len_u64 > raw.len - 32) return error.TruncatedRawSnapshot;
+    const mem_len: usize = @intCast(mem_len_u64);
     return .{
         .memory = try gpa.dupe(u8, raw[32 .. 32 + mem_len]),
         .monotonic_ns = mono_ns,
@@ -378,32 +383,40 @@ pub fn lz4DecompressBlock(src: []const u8, dst: []u8) !usize {
         ip += 1;
         var lit_len: usize = tok >> 4;
         if (lit_len == 15) {
-            while (ip < src.len) {
+            while (true) {
+                if (ip >= src.len) return error.CorruptLz4;
                 const extra = src[ip];
                 ip += 1;
-                lit_len += extra;
+                const add = @addWithOverflow(lit_len, @as(usize, extra));
+                if (add[1] != 0) return error.CorruptLz4;
+                lit_len = add[0];
+                if (lit_len > src.len - ip or lit_len > dst.len - op) return error.CorruptLz4;
                 if (extra != 255) break;
             }
         }
-        if (ip + lit_len > src.len or op + lit_len > dst.len) return error.CorruptLz4;
+        if (lit_len > src.len - ip or lit_len > dst.len - op) return error.CorruptLz4;
         @memcpy(dst[op .. op + lit_len], src[ip .. ip + lit_len]);
         ip += lit_len;
         op += lit_len;
         if (ip >= src.len) break;
-        if (ip + 2 > src.len) return error.CorruptLz4;
+        if (src.len - ip < 2) return error.CorruptLz4;
         const off: usize = @as(usize, src[ip]) | (@as(usize, src[ip + 1]) << 8);
         ip += 2;
         if (off == 0 or off > op) return error.CorruptLz4;
         var ml: usize = (tok & 0x0f) + 4;
         if ((tok & 0x0f) == 15) {
-            while (ip < src.len) {
+            while (true) {
+                if (ip >= src.len) return error.CorruptLz4;
                 const extra = src[ip];
                 ip += 1;
-                ml += extra;
+                const add = @addWithOverflow(ml, @as(usize, extra));
+                if (add[1] != 0) return error.CorruptLz4;
+                ml = add[0];
+                if (ml > dst.len - op) return error.CorruptLz4;
                 if (extra != 255) break;
             }
         }
-        if (op + ml > dst.len) return error.CorruptLz4;
+        if (ml > dst.len - op) return error.CorruptLz4;
         for (0..ml) |_| {
             dst[op] = dst[op - off];
             op += 1;

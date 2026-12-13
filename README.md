@@ -294,6 +294,20 @@ Structured benchmark results (PostgreSQL 17.12 `pgbench` on XFS-DAX, SQLite
 3.54.0, and 16-process FS-DAX page-cache deduplication across macOS `arm64` and
 Linux `amd64`) are tracked in [benchmarks/](benchmarks/README.md).
 
+## Fuzzing & Verification
+
+`rekernel` fuzzes the entire pipeline from untrusted manifests/CPIO/Wasm64
+modules through `wasm-opt`, `wasm-ld`, `wasm2c`, C compilation/ThinLTO/PGO, and
+**executing the final sealed native binary** under Seatbelt / `seccomp-bpf`.
+See [test/FUZZING.md](test/FUZZING.md):
+
+```sh
+zig build test                                            # unit tests + fuzz corpus replay
+zig build fuzz --fuzz=50K                                 # coverage-guided Zig parser/codec/wire fuzzers
+python3 scripts/fuzz-toolchain.py --phase wasm-exec       # direct full-Wasm64 -> seal (O0/O3/LTO/PGO) -> execute
+python3 scripts/fuzz-toolchain.py --phase all --kit "$KIT" # full E2E including C synthesis & Linux 7.3 adversarial harness
+```
+
 ## Security Model
 
 See [SECURITY.md](SECURITY.md): **Wasm64 AOT SFI (`wasm2c`) + Typed CFI + Zero

@@ -44,7 +44,13 @@ pub fn isGzip(buf: []const u8) bool {
     return buf.len >= 2 and buf[0] == 0x1f and buf[1] == 0x8b;
 }
 
+pub const DEFAULT_MAX_CPIO_BYTES: usize = 256 * 1024 * 1024;
+
 pub fn gunzipAlloc(gpa: std.mem.Allocator, raw: []const u8) ![]u8 {
+    return gunzipAllocWithLimit(gpa, raw, DEFAULT_MAX_CPIO_BYTES);
+}
+
+pub fn gunzipAllocWithLimit(gpa: std.mem.Allocator, raw: []const u8, max_bytes: usize) ![]u8 {
     var in_reader = std.Io.Reader.fixed(raw);
     var window: [std.compress.flate.max_window_len]u8 = undefined;
     var decomp = std.compress.flate.Decompress.init(&in_reader, .gzip, &window);
@@ -54,31 +60,44 @@ pub fn gunzipAlloc(gpa: std.mem.Allocator, raw: []const u8) ![]u8 {
     while (true) {
         const n = try decomp.reader.readSliceShort(&chunk);
         if (n == 0) break;
+        if (n > max_bytes - out.items.len) return error.DecompressedTooLarge;
         try out.appendSlice(gpa, chunk[0..n]);
     }
     return try out.toOwnedSlice(gpa);
 }
 
 pub fn normalizeCpioPath(gpa: std.mem.Allocator, p: []const u8) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-    var prev_slash = false;
-    for (p) |ch| {
-        if (ch == '/') {
-            if (!prev_slash) try out.append(gpa, '/');
-            prev_slash = true;
-        } else {
-            try out.append(gpa, ch);
-            prev_slash = false;
+    // Strip embedded NULs, collapse repeated slashes, resolve `.` and `..`
+    // without ever escaping the guest rootfs root.
+    var parts: std.ArrayList([]const u8) = .empty;
+    defer parts.deinit(gpa);
+
+    var it = std.mem.splitScalar(u8, p, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            if (parts.items.len > 0) _ = parts.pop();
+            continue;
         }
+        if (std.mem.indexOfScalar(u8, seg, 0) != null) continue;
+        try parts.append(gpa, seg);
     }
-    var s: []const u8 = out.items;
-    while (std.mem.startsWith(u8, s, "./")) s = s[2..];
-    while (s.len > 0 and s[0] == '/') s = s[1..];
-    while (s.len > 0 and s[s.len - 1] == '/') s = s[0 .. s.len - 1];
-    const dup = try gpa.dupe(u8, s);
-    out.deinit(gpa);
-    return dup;
+
+    var total: usize = 0;
+    for (parts.items, 0..) |seg, i| {
+        total += seg.len + @as(usize, if (i > 0) 1 else 0);
+    }
+    const out = try gpa.alloc(u8, total);
+    var pos: usize = 0;
+    for (parts.items, 0..) |seg, i| {
+        if (i > 0) {
+            out[pos] = '/';
+            pos += 1;
+        }
+        @memcpy(out[pos .. pos + seg.len], seg);
+        pos += seg.len;
+    }
+    return out;
 }
 
 fn entriesEqual(a: CpioEntry, b: CpioEntry) bool {
@@ -100,6 +119,8 @@ fn flushHardlinks(
     gpa: std.mem.Allocator,
     entries: []CpioEntry,
     groups: *std.AutoHashMapUnmanaged(HardlinkKey, std.ArrayList(usize)),
+    total_bytes: *usize,
+    max_bytes: usize,
 ) !void {
     var it = groups.valueIterator();
     while (it.next()) |idxs| {
@@ -114,7 +135,9 @@ fn flushHardlinks(
             if (donor) |d| {
                 for (idxs.items) |idx| {
                     if (entries[idx].data.len == 0) {
+                        if (d.len > max_bytes - total_bytes.*) return error.DecompressedTooLarge;
                         entries[idx].data = try gpa.dupe(u8, d);
+                        total_bytes.* += d.len;
                     }
                 }
             }
@@ -125,20 +148,32 @@ fn flushHardlinks(
 }
 
 pub fn readCpio(gpa: std.mem.Allocator, raw: []const u8) ![]CpioEntry {
-    const owned_buf: ?[]u8 = if (isGzip(raw)) try gunzipAlloc(gpa, raw) else null;
+    return readCpioWithLimit(gpa, raw, DEFAULT_MAX_CPIO_BYTES);
+}
+
+pub fn readCpioWithLimit(gpa: std.mem.Allocator, raw: []const u8, max_bytes: usize) ![]CpioEntry {
+    const owned_buf: ?[]u8 = if (isGzip(raw)) try gunzipAllocWithLimit(gpa, raw, max_bytes) else null;
     defer if (owned_buf) |b| gpa.free(b);
     const buf = owned_buf orelse raw;
 
     var entries: std.ArrayList(CpioEntry) = .empty;
+    errdefer {
+        for (entries.items) |e| {
+            gpa.free(e.path);
+            gpa.free(e.data);
+        }
+        entries.deinit(gpa);
+    }
     var hardlinks: std.AutoHashMapUnmanaged(HardlinkKey, std.ArrayList(usize)) = .empty;
     defer {
         var it = hardlinks.valueIterator();
         while (it.next()) |l| l.deinit(gpa);
         hardlinks.deinit(gpa);
     }
+    var total_bytes: usize = 0;
 
     var off: usize = 0;
-    while (off + 110 <= buf.len) {
+    while (off <= buf.len and buf.len - off >= 110) {
         const magic = buf[off .. off + 6];
         if (!std.mem.eql(u8, magic, "070701") and !std.mem.eql(u8, magic, "070702")) {
             if (buf[off] == 0) {
@@ -160,16 +195,16 @@ pub fn readCpio(gpa: std.mem.Allocator, raw: []const u8) ![]CpioEntry {
         const namesize = try readHex8(buf, off + 94);
 
         const name_start = off + 110;
+        if (namesize > buf.len - name_start) return error.TruncatedCpio;
         const name_end = name_start + namesize;
-        if (name_end > buf.len) return error.TruncatedCpio;
         const name_slice = buf[name_start .. if (namesize > 0 and buf[name_end - 1] == 0) name_end - 1 else name_end];
         const data_start = align4(name_end);
+        if (data_start > buf.len or filesize > buf.len - data_start) return error.TruncatedCpio;
         const data_end = data_start + filesize;
-        if (data_end > buf.len) return error.TruncatedCpio;
         off = align4(data_end);
 
         if (std.mem.eql(u8, name_slice, "TRAILER!!!")) {
-            try flushHardlinks(gpa, entries.items, &hardlinks);
+            try flushHardlinks(gpa, entries.items, &hardlinks, &total_bytes, max_bytes);
             continue;
         }
         const norm = try normalizeCpioPath(gpa, name_slice);
@@ -177,7 +212,12 @@ pub fn readCpio(gpa: std.mem.Allocator, raw: []const u8) ![]CpioEntry {
             gpa.free(norm);
             continue;
         }
+        if (filesize > max_bytes - total_bytes) {
+            gpa.free(norm);
+            return error.DecompressedTooLarge;
+        }
         const data_copy = try gpa.dupe(u8, buf[data_start..data_end]);
+        total_bytes += data_copy.len;
         const entry_idx = entries.items.len;
         try entries.append(gpa, .{
             .path = norm,
@@ -196,7 +236,7 @@ pub fn readCpio(gpa: std.mem.Allocator, raw: []const u8) ![]CpioEntry {
         }
     }
 
-    try flushHardlinks(gpa, entries.items, &hardlinks);
+    try flushHardlinks(gpa, entries.items, &hardlinks, &total_bytes, max_bytes);
     return try entries.toOwnedSlice(gpa);
 }
 

@@ -97,9 +97,21 @@ fn appendUleb(gpa: std.mem.Allocator, out: *std.ArrayList(u8), val: u64) !void {
     }
 }
 
+fn readUlebU32(buf: []const u8, pos: *usize) !u32 {
+    const v = try readUleb(buf, pos);
+    if (v > std.math.maxInt(u32)) return error.Leb128Overflow;
+    return @intCast(v);
+}
+
+fn readUlebUsize(buf: []const u8, pos: *usize) !usize {
+    const v = try readUleb(buf, pos);
+    if (v > std.math.maxInt(usize)) return error.Leb128Overflow;
+    return @intCast(v);
+}
+
 fn readStr(buf: []const u8, pos: *usize) ![]const u8 {
-    const len: usize = @intCast(try readUleb(buf, pos));
-    if (pos.* + len > buf.len) return error.TruncatedWasmString;
+    const len = try readUlebUsize(buf, pos);
+    if (len > buf.len - pos.*) return error.TruncatedWasmString;
     const s = buf[pos.* .. pos.* + len];
     pos.* += len;
     return s;
@@ -128,19 +140,24 @@ const ImportInfo = struct {
 };
 
 fn parseTypeSection(gpa: std.mem.Allocator, buf: []const u8, start: usize, end: usize) ![]u32 {
+    const sec = buf[0..end];
     var p = start;
-    const count: usize = @intCast(try readUleb(buf, &p));
+    const count = try readUlebUsize(sec, &p);
+    if (count > end - p) return error.TruncatedWasm;
     var param_counts = try gpa.alloc(u32, count);
+    @memset(param_counts, 2);
     for (0..count) |i| {
         if (p >= end) return error.TruncatedWasm;
-        const tag = buf[p];
+        const tag = sec[p];
         p += 1;
         if (tag == 0x60) { // func type
-            const nparams: usize = @intCast(try readUleb(buf, &p));
+            const nparams = try readUlebU32(sec, &p);
+            if (nparams > end - p) return error.TruncatedWasm;
             p += nparams;
-            const nresults: usize = @intCast(try readUleb(buf, &p));
+            const nresults = try readUlebUsize(sec, &p);
+            if (nresults > end - p) return error.TruncatedWasm;
             p += nresults;
-            param_counts[i] = @intCast(nparams);
+            param_counts[i] = nparams;
         } else {
             param_counts[i] = 2;
             break;
@@ -150,39 +167,44 @@ fn parseTypeSection(gpa: std.mem.Allocator, buf: []const u8, start: usize, end: 
 }
 
 fn parseImportSection(gpa: std.mem.Allocator, buf: []const u8, start: usize, end: usize) !ImportInfo {
+    const sec = buf[0..end];
     var info: ImportInfo = .{};
     var p = start;
-    const count: usize = @intCast(try readUleb(buf, &p));
+    const count = try readUlebUsize(sec, &p);
+    if (count > end - p) return error.TruncatedWasm;
     for (0..count) |_| {
         if (p >= end) break;
-        _ = try readStr(buf, &p); // module
-        const field = try readStr(buf, &p); // field
+        _ = try readStr(sec, &p); // module
+        const field = try readStr(sec, &p); // field
         if (p >= end) return error.TruncatedWasm;
-        const kind = buf[p];
+        const kind = sec[p];
         p += 1;
         switch (kind) {
             0x00 => { // func
-                const tidx: u32 = @intCast(try readUleb(buf, &p));
+                const tidx = try readUlebU32(sec, &p);
                 try info.func_type_indices.append(gpa, tidx);
                 try info.func_names.append(gpa, field);
                 info.func_count += 1;
             },
             0x01 => { // table
                 try info.table_names.append(gpa, field);
+                if (p >= end) return error.TruncatedWasm;
                 p += 1;
-                try skipLimits(buf, &p);
+                try skipLimits(sec, &p);
             },
             0x02 => { // memory
-                try skipLimits(buf, &p);
+                try skipLimits(sec, &p);
             },
             0x03 => { // global
                 try info.global_names.append(gpa, field);
+                if (end - p < 2) return error.TruncatedWasm;
                 p += 2;
             },
             0x04 => { // tag/event
                 try info.event_names.append(gpa, field);
+                if (p >= end) return error.TruncatedWasm;
                 p += 1;
-                try skipLeb(buf, &p);
+                try skipLeb(sec, &p);
             },
             else => return error.UnknownWasmImportKind,
         }
@@ -191,12 +213,14 @@ fn parseImportSection(gpa: std.mem.Allocator, buf: []const u8, start: usize, end
 }
 
 fn parseFunctionSection(gpa: std.mem.Allocator, buf: []const u8, start: usize, end: usize) ![]u32 {
+    const sec = buf[0..end];
     var p = start;
-    const count: usize = @intCast(try readUleb(buf, &p));
+    const count = try readUlebUsize(sec, &p);
+    if (count > end - p) return error.TruncatedWasm;
     var out = try gpa.alloc(u32, count);
     for (0..count) |i| {
         if (p >= end) return error.TruncatedWasm;
-        out[i] = @intCast(try readUleb(buf, &p));
+        out[i] = try readUlebU32(sec, &p);
     }
     return out;
 }
@@ -260,10 +284,11 @@ pub fn localizeWasmObject(arena: std.mem.Allocator, input: []const u8, opts: Loc
         const sec_start = p;
         const id = input[p];
         p += 1;
-        const size: usize = @intCast(try readUleb(input, &p));
+        const size = try readUlebUsize(input, &p);
         const body_start = p;
-        const body_end = p + size;
-        if (body_end > input.len) return error.TruncatedWasmSection;
+        if (size > input.len - body_start) return error.TruncatedWasmSection;
+        const body_end = body_start + size;
+        const sec_slice = input[0..body_end];
 
         if (id == SECTION_TYPE) {
             type_params = try parseTypeSection(arena, input, body_start, body_end);
@@ -273,10 +298,10 @@ pub fn localizeWasmObject(arena: std.mem.Allocator, input: []const u8, opts: Loc
             func_types = try parseFunctionSection(arena, input, body_start, body_end);
         } else if (id == 0) {
             var sp = body_start;
-            const sec_name = try readStr(input, &sp);
+            const sec_name = try readStr(sec_slice, &sp);
             if (std.mem.eql(u8, sec_name, "linking")) {
                 saw_linking = true;
-                const ver = try readUleb(input, &sp);
+                const ver = try readUleb(sec_slice, &sp);
                 if (ver != 2) return error.UnsupportedLinkingVersion;
                 const sub_start0 = sp;
 
@@ -287,21 +312,23 @@ pub fn localizeWasmObject(arena: std.mem.Allocator, input: []const u8, opts: Loc
                 var q = sub_start0;
                 while (q < body_end) {
                     const sub_start = q;
-                    const sub_id = input[q];
+                    const sub_id = sec_slice[q];
                     q += 1;
-                    const sub_size: usize = @intCast(try readUleb(input, &q));
+                    const sub_size = try readUlebUsize(sec_slice, &q);
                     const sub_body = q;
-                    const sub_end = q + sub_size;
-                    if (sub_end > body_end) return error.TruncatedLinkingSubsection;
+                    if (sub_size > body_end - sub_body) return error.TruncatedLinkingSubsection;
+                    const sub_end = sub_body + sub_size;
+                    const sub_slice = input[0..sub_end];
                     try subsecs.append(arena, .{ .start = sub_start, .id = sub_id, .body = sub_body, .end = sub_end });
 
                     if (sub_id == LINKING_INIT_FUNCS) {
                         var r = sub_body;
-                        const cnt: usize = @intCast(try readUleb(input, &r));
+                        const cnt = try readUlebUsize(sub_slice, &r);
+                        if (cnt > sub_end - r) return error.TruncatedLinkingSubsection;
                         init_func_count = cnt;
                         for (0..cnt) |k| {
-                            const prio: u32 = @intCast(try readUleb(input, &r));
-                            const sym_idx: u32 = @intCast(try readUleb(input, &r));
+                            const prio = try readUlebU32(sub_slice, &r);
+                            const sym_idx = try readUlebU32(sub_slice, &r);
                             try init_entries.append(arena, .{ .prio = prio, .sym_idx = sym_idx, .order = k });
                         }
                     }
@@ -333,14 +360,16 @@ pub fn localizeWasmObject(arena: std.mem.Allocator, input: []const u8, opts: Loc
                     if (sub.id == LINKING_INIT_FUNCS) continue; // Deferred to post-boot runner.
 
                     if (sub.id == LINKING_SEGMENT_INFO) {
+                        const sub_slice = input[0..sub.end];
                         var r = sub.body;
-                        const seg_cnt: usize = @intCast(try readUleb(input, &r));
+                        const seg_cnt = try readUlebUsize(sub_slice, &r);
+                        if (seg_cnt > sub.end - r) return error.TruncatedLinkingSubsection;
                         var seg_body: std.ArrayList(u8) = .empty;
                         try appendUleb(arena, &seg_body, seg_cnt);
                         for (0..seg_cnt) |_| {
-                            const seg_name = try readStr(input, &r);
-                            const align_p2 = try readUleb(input, &r);
-                            const seg_flags = try readUleb(input, &r);
+                            const seg_name = try readStr(sub_slice, &r);
+                            const align_p2 = try readUleb(sub_slice, &r);
+                            const seg_flags = try readUleb(sub_slice, &r);
                             const is_tls = (seg_flags & WASM_SEG_FLAG_TLS) != 0;
                             const out_name: []const u8 = blk: {
                                 if (opts.tag_user_cow_segments) {
@@ -370,17 +399,21 @@ pub fn localizeWasmObject(arena: std.mem.Allocator, input: []const u8, opts: Loc
                     }
 
                     if (sub.id == LINKING_SYMBOL_TABLE) {
+                        const sub_slice = input[0..sub.end];
                         var r = sub.body;
-                        const count: usize = @intCast(try readUleb(input, &r));
+                        const count = try readUlebUsize(sub_slice, &r);
+                        if (count > sub.end - r) return error.TruncatedLinkingSubsection;
                         var sym_body: std.ArrayList(u8) = .empty;
                         try appendUleb(arena, &sym_body, count);
+                        var used_rename_targets = std.StringHashMapUnmanaged(void).empty;
 
                         for (0..count) |i| {
+                            if (r >= sub.end) return error.TruncatedLinkingSubsection;
                             const sym_start = r;
-                            const kind = input[r];
+                            const kind = sub_slice[r];
                             r += 1;
                             const flags_pos = r;
-                            const flags: u32 = @intCast(try readUleb(input, &r));
+                            const flags = try readUlebU32(sub_slice, &r);
                             const flags_end = r;
                             const is_undef = (flags & WASM_SYM_UNDEFINED) != 0;
                             const is_explicit = (flags & WASM_SYM_EXPLICIT_NAME) != 0;
@@ -389,45 +422,21 @@ pub fn localizeWasmObject(arena: std.mem.Allocator, input: []const u8, opts: Loc
                             var sym_item_idx: u64 = 0;
 
                             if (kind == SYMTAB_FUNCTION or kind == SYMTAB_GLOBAL or kind == SYMTAB_EVENT or kind == SYMTAB_TABLE) {
-                                sym_item_idx = try readUleb(input, &r);
+                                sym_item_idx = try readUleb(sub_slice, &r);
                                 if (!is_undef or is_explicit) {
-                                    name_opt = try readStr(input, &r);
+                                    name_opt = try readStr(sub_slice, &r);
                                 }
                             } else if (kind == SYMTAB_DATA) {
-                                name_opt = try readStr(input, &r);
+                                name_opt = try readStr(sub_slice, &r);
                                 if (!is_undef) {
-                                    _ = try readUleb(input, &r); // segment
-                                    _ = try readUleb(input, &r); // offset
-                                    _ = try readUleb(input, &r); // size
+                                    _ = try readUleb(sub_slice, &r); // segment
+                                    _ = try readUleb(sub_slice, &r); // offset
+                                    _ = try readUleb(sub_slice, &r); // size
                                 }
                             } else if (kind == SYMTAB_SECTION) {
-                                _ = try readUleb(input, &r); // section idx
+                                _ = try readUleb(sub_slice, &r); // section idx
                             } else {
                                 return error.UnknownWasmSymbolKind;
-                            }
-
-                            // Detect arity if this defined function is `main` (or Clang's __main_argc_argv / __main_void).
-                            if (!is_undef and kind == SYMTAB_FUNCTION) {
-                                if (name_opt) |nm| {
-                                    if (std.mem.eql(u8, nm, "main") or
-                                        std.mem.eql(u8, nm, "__main_argc_argv") or
-                                        std.mem.eql(u8, nm, "__main_void"))
-                                    {
-                                        if (sym_item_idx >= imports.func_count) {
-                                            const def_i: usize = @intCast(sym_item_idx - imports.func_count);
-                                            if (def_i < func_types.len) {
-                                                const tidx = func_types[def_i];
-                                                if (tidx < type_params.len) {
-                                                    main_arity = switch (type_params[tidx]) {
-                                                        0 => .zero,
-                                                        3 => .three,
-                                                        else => .two,
-                                                    };
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
                             }
 
                             if (!is_undef and kind == SYMTAB_FUNCTION) {
@@ -440,11 +449,29 @@ pub fn localizeWasmObject(arena: std.mem.Allocator, input: []const u8, opts: Loc
                                 }
                                 if (name_opt) |nm| {
                                     if (findRename(opts.renames, nm)) |renamed| {
-                                        try sym_body.append(arena, kind);
-                                        try appendUleb(arena, &sym_body, 0);
-                                        try appendUleb(arena, &sym_body, sym_item_idx);
-                                        try appendStr(arena, &sym_body, renamed);
-                                        continue;
+                                        if (!used_rename_targets.contains(renamed)) {
+                                            try used_rename_targets.put(arena, renamed, {});
+                                            // Match main_arity to the exact function actually renamed
+                                            // (Clang emits both `main` and `__main_void` for `int main(void)`).
+                                            if (sym_item_idx >= imports.func_count) {
+                                                const def_i: usize = @intCast(sym_item_idx - imports.func_count);
+                                                if (def_i < func_types.len) {
+                                                    const tidx = func_types[def_i];
+                                                    if (tidx < type_params.len) {
+                                                        main_arity = switch (type_params[tidx]) {
+                                                            0 => .zero,
+                                                            3 => .three,
+                                                            else => .two,
+                                                        };
+                                                    }
+                                                }
+                                            }
+                                            try sym_body.append(arena, kind);
+                                            try appendUleb(arena, &sym_body, 0);
+                                            try appendUleb(arena, &sym_body, sym_item_idx);
+                                            try appendStr(arena, &sym_body, renamed);
+                                            continue;
+                                        }
                                     }
                                 }
                             }
@@ -513,44 +540,48 @@ pub fn inspectRelocatableObject(arena: std.mem.Allocator, input: []const u8) !Re
     while (p < input.len) {
         const id = input[p];
         p += 1;
-        const size: usize = @intCast(try readUleb(input, &p));
+        const size = try readUlebUsize(input, &p);
         const body_start = p;
-        const body_end = p + size;
-        if (body_end > input.len) return error.TruncatedWasmSection;
+        if (size > input.len - body_start) return error.TruncatedWasmSection;
+        const body_end = body_start + size;
+        const sec_slice = input[0..body_end];
 
         if (id == SECTION_IMPORT) {
             imports = try parseImportSection(arena, input, body_start, body_end);
         } else if (id == 0) {
             var sp = body_start;
-            const sec_name = try readStr(input, &sp);
+            const sec_name = try readStr(sec_slice, &sp);
             if (std.mem.eql(u8, sec_name, "linking")) {
-                const ver = try readUleb(input, &sp);
+                const ver = try readUleb(sec_slice, &sp);
                 if (ver != 2) return error.UnsupportedLinkingVersion;
                 var q = sp;
                 while (q < body_end) {
-                    const sub_id = input[q];
+                    const sub_id = sec_slice[q];
                     q += 1;
-                    const sub_size: usize = @intCast(try readUleb(input, &q));
+                    const sub_size = try readUlebUsize(sec_slice, &q);
                     const sub_body = q;
-                    const sub_end = q + sub_size;
-                    if (sub_end > body_end) return error.TruncatedLinkingSubsection;
+                    if (sub_size > body_end - sub_body) return error.TruncatedLinkingSubsection;
+                    const sub_end = sub_body + sub_size;
+                    const sub_slice = input[0..sub_end];
 
                     if (sub_id == LINKING_SYMBOL_TABLE) {
                         var r = sub_body;
-                        const count: usize = @intCast(try readUleb(input, &r));
+                        const count = try readUlebUsize(sub_slice, &r);
+                        if (count > sub_end - r) return error.TruncatedLinkingSubsection;
                         for (0..count) |_| {
-                            const kind = input[r];
+                            if (r >= sub_end) return error.TruncatedLinkingSubsection;
+                            const kind = sub_slice[r];
                             r += 1;
-                            const flags: u32 = @intCast(try readUleb(input, &r));
+                            const flags = try readUlebU32(sub_slice, &r);
                             const is_undef = (flags & WASM_SYM_UNDEFINED) != 0;
                             const is_weak = (flags & WASM_SYM_BINDING_WEAK) != 0;
                             const is_explicit = (flags & WASM_SYM_EXPLICIT_NAME) != 0;
 
                             var name_opt: ?[]const u8 = null;
                             if (kind == SYMTAB_FUNCTION or kind == SYMTAB_GLOBAL or kind == SYMTAB_EVENT or kind == SYMTAB_TABLE) {
-                                const idx: usize = @intCast(try readUleb(input, &r));
+                                const idx = try readUlebUsize(sub_slice, &r);
                                 if (!is_undef or is_explicit) {
-                                    name_opt = try readStr(input, &r);
+                                    name_opt = try readStr(sub_slice, &r);
                                 } else {
                                     name_opt = switch (kind) {
                                         SYMTAB_FUNCTION => if (idx < imports.func_names.items.len) imports.func_names.items[idx] else null,
@@ -561,14 +592,14 @@ pub fn inspectRelocatableObject(arena: std.mem.Allocator, input: []const u8) !Re
                                     };
                                 }
                             } else if (kind == SYMTAB_DATA) {
-                                name_opt = try readStr(input, &r);
+                                name_opt = try readStr(sub_slice, &r);
                                 if (!is_undef) {
-                                    _ = try readUleb(input, &r);
-                                    _ = try readUleb(input, &r);
-                                    _ = try readUleb(input, &r);
+                                    _ = try readUleb(sub_slice, &r);
+                                    _ = try readUleb(sub_slice, &r);
+                                    _ = try readUleb(sub_slice, &r);
                                 }
                             } else if (kind == SYMTAB_SECTION) {
-                                _ = try readUleb(input, &r);
+                                _ = try readUleb(sub_slice, &r);
                             } else {
                                 return error.UnknownWasmSymbolKind;
                             }
@@ -665,4 +696,54 @@ test "localizeWasmObject renames main and localizes symbols" {
     try std.testing.expectEqual(MainArity.zero, res.main_arity);
     try std.testing.expectEqual(@as(usize, 1), res.localized_count);
     try std.testing.expect(std.mem.indexOf(u8, res.bytes, "kw_prog_app_main") != null);
+}
+
+test "localizeWasmObject deduplicates main + __main_void renames" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // Simulate Clang compiling `int main(void)`: emits BOTH `__main_void` (0 args)
+    // and `main` (2 args) in the same relocatable .o symbol table.
+    var obj: std.ArrayList(u8) = .empty;
+    try obj.appendSlice(a, "\x00asm\x01\x00\x00\x00");
+    // Type section: type 0 = () -> i32, type 1 = (i32, i64) -> i32
+    try obj.appendSlice(a, &.{ 1, 11, 2, 0x60, 0, 1, 0x7f, 0x60, 2, 0x7f, 0x7e, 1, 0x7f });
+    // Function section: func 0 = type 0 (__main_void), func 1 = type 1 (main)
+    try obj.appendSlice(a, &.{ 3, 3, 2, 0, 1 });
+
+    var symtab: std.ArrayList(u8) = .empty;
+    try appendUleb(a, &symtab, 2);
+    try symtab.append(a, SYMTAB_FUNCTION);
+    try appendUleb(a, &symtab, 0);
+    try appendUleb(a, &symtab, 0);
+    try appendStr(a, &symtab, "__main_void");
+    try symtab.append(a, SYMTAB_FUNCTION);
+    try appendUleb(a, &symtab, 0);
+    try appendUleb(a, &symtab, 1);
+    try appendStr(a, &symtab, "main");
+
+    var link_body: std.ArrayList(u8) = .empty;
+    try appendStr(a, &link_body, "linking");
+    try appendUleb(a, &link_body, 2);
+    try link_body.append(a, LINKING_SYMBOL_TABLE);
+    try appendUleb(a, &link_body, symtab.items.len);
+    try link_body.appendSlice(a, symtab.items);
+
+    try obj.append(a, 0);
+    try appendUleb(a, &obj, link_body.items.len);
+    try obj.appendSlice(a, link_body.items);
+
+    const res = try localizeWasmObject(a, obj.items, .{
+        .keep = &.{},
+        .renames = &.{
+            .{ .from = "main", .to = "kw_prog_synth_main" },
+            .{ .from = "__main_void", .to = "kw_prog_synth_main" },
+        },
+    });
+    // Only ONE symbol should be renamed to kw_prog_synth_main; the other is localized!
+    try std.testing.expectEqual(MainArity.zero, res.main_arity);
+    try std.testing.expectEqual(@as(usize, 1), res.localized_count);
+    const first = std.mem.indexOf(u8, res.bytes, "kw_prog_synth_main").?;
+    try std.testing.expect(std.mem.indexOfPos(u8, res.bytes, first + 1, "kw_prog_synth_main") == null);
 }

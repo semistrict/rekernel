@@ -27,6 +27,12 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the rekernel CLI");
     run_step.dependOn(&run_cmd.step);
 
+    const host_wire_mod = b.createModule(.{
+        .root_source_file = b.path("runtime/host_wire.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const unit_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
@@ -37,8 +43,56 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_unit_tests = b.addRunArtifact(unit_tests);
-    const test_step = b.step("test", "Run rekernel unit tests");
+
+    const fuzz_mod = b.createModule(.{
+        .root_source_file = b.path("src/fuzz_tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .sanitize_thread = tsan,
+        .imports = &.{
+            .{ .name = "host_wire", .module = host_wire_mod },
+        },
+    });
+
+    const fuzz_tests = b.addTest(.{
+        .root_module = fuzz_mod,
+    });
+    const run_fuzz_tests = b.addRunArtifact(fuzz_tests);
+
+    const test_step = b.step("test", "Run rekernel unit tests and fuzz corpus replay");
     test_step.dependOn(&run_unit_tests.step);
+    test_step.dependOn(&run_fuzz_tests.step);
+
+    // Individual coverage-guided fuzz targets so `zig build fuzz --fuzz=50K`
+    // fuzzes EVERY parser/codec in parallel (Zig runs one std.testing.fuzz per
+    // test binary invocation).
+    const fuzz_filter = b.option([]const u8, "fuzz-filter", "Run only matching fuzz target(s)");
+    const fuzz_target_names = [_][]const u8{
+        "fuzz spec manifest",
+        "fuzz cpio reader",
+        "fuzz wasm binary",
+        "fuzz relocatable wasm64",
+        "fuzz LZ4 differential",
+        "fuzz host wire",
+    };
+    const fuzz_step = b.step("fuzz", "Run all coverage-guided Zig fuzz targets (pass --fuzz or --fuzz=50K)");
+    var prev_fuzz: ?*std.Build.Step = null;
+    for (fuzz_target_names) |fname| {
+        if (fuzz_filter) |flt| {
+            if (std.mem.indexOf(u8, fname, flt) == null) continue;
+        }
+        const ft = b.addTest(.{
+            .root_module = fuzz_mod,
+            .filters = &.{fname},
+            .use_llvm = true,
+        });
+        const run_ft = b.addRunArtifact(ft);
+        // Chain sequentially so Zig 0.17.1's fuzzer cache directory isn't raced by parallel runners.
+        if (prev_fuzz) |p| run_ft.step.dependOn(p);
+        prev_fuzz = &run_ft.step;
+        fuzz_step.dependOn(&run_ft.step);
+    }
 
     const tsan_tests = b.addTest(.{
         .root_module = b.createModule(.{

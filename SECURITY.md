@@ -210,3 +210,8 @@ Every change to `runtime/` or `src/` must preserve these invariants:
    entrypoints.
 5. **No JIT or `W+X`:** Never introduce `PROT_EXEC | PROT_WRITE` mappings or
    runtime code generation.
+6. **Fail-closed egress & end-to-end fuzzing:** An active `--allow-host` policy
+   must always fail closed if zero rules resolve, and changes to parsers,
+   compilers, or host imports must pass both coverage-guided Zig fuzzing
+   (`zig build fuzz --fuzz=50K`) and end-to-end sealed-binary execution fuzzing
+   (`scripts/fuzz-toolchain.py`, see [test/FUZZING.md](test/FUZZING.md)).

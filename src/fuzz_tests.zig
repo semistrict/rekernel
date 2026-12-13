@@ -1,0 +1,400 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 rekernel contributors
+//
+// Coverage-guided fuzz targets for every untrusted-input parser, binary
+// rewriter, archive codec, snapshot encoder/decoder, and host wire/policy
+// evaluator in the rekernel toolchain.
+//
+// Run corpus replay deterministically:
+//   zig build test
+// Run coverage-guided fuzzing (bounded or continuous):
+//   zig build fuzz --fuzz=50K
+//   zig build fuzz --fuzz
+
+const std = @import("std");
+const spec = @import("spec.zig");
+const cpio = @import("cpio.zig");
+const wasm = @import("wasm.zig");
+const wasm_obj = @import("wasm_obj.zig");
+const vsock = @import("vsock.zig");
+const host_wire = @import("host_wire");
+
+fn seedSlice(comptime data: []const u8) []const u8 {
+    return comptime blk: {
+        var out: [4 + data.len]u8 = undefined;
+        std.mem.writeInt(u32, out[0..4], @intCast(data.len), .little);
+        @memcpy(out[4..], data);
+        const final = out;
+        break :blk &final;
+    };
+}
+
+// ---- 1. Declarative manifest & CLI spec parsers ----
+
+fn fuzzSpecOne(_: void, smith: *std.testing.Smith) !void {
+    @disableInstrumentation();
+    var buf: [4096]u8 = undefined;
+    const input = buf[0..smith.slice(&buf)];
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    if (spec.parseSpecJson(a, input)) |parsed| {
+        try std.testing.expect(parsed.memory_mib >= 16);
+        for (parsed.ports.items) |ps| {
+            try std.testing.expect(ps.host_port > 0 and ps.guest_port > 0);
+        }
+    } else |_| {}
+
+    if (spec.parsePortSpec(input)) |ps| {
+        try std.testing.expect(ps.host_port > 0 and ps.guest_port > 0);
+    } else |_| {}
+
+    if (spec.parseEnvArg(input)) |ev| {
+        try std.testing.expect(ev.key.len > 0);
+    } else |_| {}
+
+    if (spec.parseAssetArg(input)) |as| {
+        try std.testing.expect(as.src.len > 0 and as.dest.len > 0);
+    } else |_| {}
+}
+
+test "fuzz spec manifest and CLI parsers" {
+    try std.testing.fuzz({}, fuzzSpecOne, .{
+        .corpus = &.{
+            seedSlice("{\"name\":\"app\",\"memoryMiB\":128,\"ports\":[\"8080:80/tcp\"],\"apps\":[{\"path\":\"/bin/a.o\"}]}"),
+            seedSlice("{\"memoryMiB\":4}"),
+            seedSlice("5432"),
+            seedSlice("18080:8080/tcp"),
+            seedSlice("KEY=VAL=UE"),
+            seedSlice("/host/path:/guest/path"),
+            seedSlice(""),
+        },
+    });
+}
+
+// ---- 2. SVR4 newc CPIO, gzip decompression, path normalization & overlay ----
+
+const valid_cpio_seed =
+    "07070100000001000081a40000000000000000000000010000000000000005000000000000000000000000000000000000000600000000" ++
+    "a.txt\x00\x00\x00hello\x00\x00\x00" ++
+    "07070100000002000000000000000000000000000000010000000000000000000000000000000000000000000000000000000b00000000" ++
+    "TRAILER!!!\x00\x00\x00\x00";
+
+fn fuzzCpioOne(_: void, smith: *std.testing.Smith) !void {
+    @disableInstrumentation();
+    var buf: [4096]u8 = undefined;
+    const input = buf[0..smith.slice(&buf)];
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // Path normalization must never panic, leave leading/trailing slashes,
+    // allow `..` traversal, or contain embedded NUL bytes.
+    const norm = try cpio.normalizeCpioPath(a, input);
+    if (norm.len > 0) {
+        try std.testing.expect(norm[0] != '/');
+        try std.testing.expect(norm[norm.len - 1] != '/');
+        try std.testing.expect(std.mem.indexOfScalar(u8, norm, 0) == null);
+        var segs = std.mem.splitScalar(u8, norm, '/');
+        while (segs.next()) |seg| {
+            try std.testing.expect(!std.mem.eql(u8, seg, ".."));
+            try std.testing.expect(!std.mem.eql(u8, seg, "."));
+        }
+    }
+
+    // Untrusted CPIO / gzip archive reader + round-trip invariant (1 MiB fuzz cap).
+    if (cpio.readCpioWithLimit(a, input, 1024 * 1024)) |entries| {
+        if (entries.len <= 256) {
+            const reencoded = try cpio.writeCpio(a, entries);
+            const reparsed = try cpio.readCpioWithLimit(a, reencoded, 1024 * 1024);
+            try std.testing.expectEqual(entries.len, reparsed.len);
+        }
+    } else |_| {}
+
+    var ov = cpio.RootfsOverlay.init(a);
+    if (cpio.readCpioWithLimit(a, input, 1024 * 1024)) |entries| {
+        for (entries) |e| try ov.map.put(a, e.path, e);
+        if (ov.count() <= 128) {
+            const out_cpio = try ov.toCpio(a);
+            try std.testing.expect(out_cpio.len >= 110);
+        }
+    } else |_| {}
+}
+
+test "fuzz cpio reader, gzip, path normalization, and overlay round-trip" {
+    try std.testing.fuzz({}, fuzzCpioOne, .{
+        .corpus = &.{
+            seedSlice(valid_cpio_seed),
+            seedSlice("/etc//../foo/./bar/"),
+            seedSlice("\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00"),
+            seedSlice("070701ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+            seedSlice(""),
+        },
+    });
+}
+
+// ---- 3. Wasm binary parser, snapshot rewriter, data stripper, raw snapshot ----
+
+const minimal_wasm_seed = "\x00asm\x01\x00\x00\x00" ++
+    "\x01\x04\x01\x60\x00\x00" ++ // Type: () -> ()
+    "\x03\x02\x01\x00" ++ // Function: 1 func of type 0
+    "\x07\x0d\x01\x09kw_resume\x00\x00" ++ // Export: kw_resume
+    "\x08\x01\x00" ++ // Start: func 0
+    "\x0a\x04\x01\x02\x00\x0b"; // Code: empty body
+
+fn fuzzWasmOne(_: void, smith: *std.testing.Smith) !void {
+    @disableInstrumentation();
+    var buf: [4096]u8 = undefined;
+    const input = buf[0..smith.slice(&buf)];
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    _ = wasm.inspectWasm(input) catch {};
+
+    if (wasm.rewriteWasmForSnapshotOpts(a, input, false)) |rewritten| {
+        try std.testing.expect(rewritten.len >= 8);
+        try std.testing.expectEqualStrings("\x00asm", rewritten[0..4]);
+        _ = wasm.inspectWasm(rewritten) catch {};
+    } else |_| {}
+
+    if (wasm.rewriteWasmForSnapshotOpts(a, input, true)) |rewritten| {
+        try std.testing.expect(rewritten.len >= 8);
+        try std.testing.expectEqualStrings("\x00asm", rewritten[0..4]);
+        _ = wasm.inspectWasm(rewritten) catch {};
+    } else |_| {}
+
+    if (wasm.stripDataSections(a, input)) |stripped| {
+        try std.testing.expect(stripped.len >= 8);
+        _ = wasm.inspectWasm(stripped) catch {};
+    } else |_| {}
+
+    if (wasm.parseRawSnapshot(a, input)) |snap| {
+        try std.testing.expect(snap.memory.len <= input.len);
+    } else |_| {}
+}
+
+test "fuzz wasm binary inspector, snapshot rewriter, and raw snapshot parser" {
+    try std.testing.fuzz({}, fuzzWasmOne, .{
+        .corpus = &.{
+            seedSlice(minimal_wasm_seed),
+            seedSlice("\x00asm\x01\x00\x00\x00\x07\x05\xff\xff\xff\xff\x0f"),
+            seedSlice("\x00asm\x01\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\x7f"),
+            seedSlice("RKRAW001\xff\xff\xff\xff\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"),
+            seedSlice(""),
+        },
+    });
+}
+
+// ---- 4. Relocatable Wasm64 object localizer & symbol inspector ----
+
+const minimal_reloc_obj_seed =
+    "\x00asm\x01\x00\x00\x00" ++
+    "\x01\x05\x01\x60\x00\x01\x7f" ++ // Type: () -> i32
+    "\x03\x03\x02\x00\x00" ++ // Function: 2 funcs
+    "\x00\x1c" ++ // Custom section (len=28)
+    "\x07linking" ++ // name="linking"
+    "\x02" ++ // version=2
+    "\x08\x11" ++ // LINKING_SYMBOL_TABLE (len=17)
+    "\x02" ++ // count=2
+    "\x00\x00\x00\x04main" ++ // func 0 "main"
+    "\x00\x00\x01\x06helper"; // func 1 "helper"
+
+fn fuzzWasmObjOne(_: void, smith: *std.testing.Smith) !void {
+    @disableInstrumentation();
+    var buf: [4096]u8 = undefined;
+    const input = buf[0..smith.slice(&buf)];
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    _ = wasm_obj.inspectRelocatableObject(a, input) catch {};
+
+    const renames = [_]wasm_obj.RenamePair{.{ .from = "main", .to = "kw_prog_fuzz_main" }};
+    inline for (.{ false, true }) |tag_cow| {
+        if (wasm_obj.localizeWasmObject(a, input, .{
+            .keep = &.{"kw_unikernel_entry"},
+            .renames = &renames,
+            .tag_user_cow_segments = tag_cow,
+        })) |res| {
+            try std.testing.expect(res.bytes.len >= 8);
+            try std.testing.expectEqualStrings("\x00asm", res.bytes[0..4]);
+            // Output must remain structurally parseable.
+            _ = try wasm.inspectWasm(res.bytes);
+            _ = try wasm_obj.inspectRelocatableObject(a, res.bytes);
+        } else |_| {}
+    }
+}
+
+test "fuzz relocatable wasm64 object localizer and inspector" {
+    try std.testing.fuzz({}, fuzzWasmObjOne, .{
+        .corpus = &.{
+            seedSlice(minimal_reloc_obj_seed),
+            seedSlice("\x00asm\x01\x00\x00\x00\x01\x06\xff\xff\xff\xff\x0f\x60"),
+            seedSlice("\x00asm\x01\x00\x00\x00\x00\x0d\x07linking\x02\x08\x02\x05\x00"),
+            seedSlice(""),
+        },
+    });
+}
+
+// ---- 5. LZ4 differential codec + RKSNAP01 encode/restore round-trip ----
+
+fn fuzzLz4AndSnapOne(_: void, smith: *std.testing.Smith) !void {
+    @disableInstrumentation();
+    var buf: [8192]u8 = undefined;
+    const input = buf[0..smith.slice(&buf)];
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // A) Untrusted compressed input into BOTH LZ4 decoders must never panic or OOB.
+    var dst_a: [4096]u8 = @splat(0);
+    var dst_b: [4096]u8 = @splat(0);
+    _ = wasm.lz4DecompressBlock(input, &dst_a) catch {};
+    _ = host_wire.lz4DecompressSafe(input, &dst_b);
+
+    // B) Untrusted RKSNAP01 blob into host runtime restore must never panic or OOB.
+    var snap_mem: [8192]u8 = @splat(0);
+    _ = host_wire.applyRksnap01ToBuf(input, &snap_mem);
+
+    // C) Differential round-trip: compress arbitrary input -> both decoders reproduce exact bytes!
+    if (try wasm.lz4CompressBlock(a, input)) |comp| {
+        const out_a = try a.alloc(u8, input.len);
+        const n_a = try wasm.lz4DecompressBlock(comp, out_a);
+        try std.testing.expectEqual(input.len, n_a);
+        try std.testing.expectEqualSlices(u8, input, out_a);
+
+        const out_b = try a.alloc(u8, input.len);
+        @memset(out_b, 0);
+        try std.testing.expect(host_wire.lz4DecompressSafe(comp, out_b));
+        try std.testing.expectEqualSlices(u8, input, out_b);
+    }
+
+    // D) End-to-end RKSNAP01 encode (pack-time) -> applyRksnap01ToBuf (boot-time) round-trip!
+    if (input.len > 0) {
+        const padded_len = ((input.len + 4095) / 4096) * 4096;
+        const page_mem = try a.alloc(u8, padded_len);
+        @memset(page_mem, 0);
+        @memcpy(page_mem[0..input.len], input);
+
+        const encoded = try wasm.encodeSnapshotBlob(a, page_mem, 123456789);
+        const restored = try a.alloc(u8, padded_len);
+        @memset(restored, 0);
+        const hdr = host_wire.applyRksnap01ToBuf(encoded.blob, restored);
+        try std.testing.expect(hdr != null);
+        try std.testing.expectEqual(@as(u64, 123456789), hdr.?.mono_ns);
+        try std.testing.expectEqualSlices(u8, page_mem, restored);
+    }
+}
+
+test "fuzz LZ4 differential codec and RKSNAP01 snapshot encode/restore" {
+    try std.testing.fuzz({}, fuzzLz4AndSnapOne, .{
+        .corpus = &.{
+            seedSlice("RKSNAP01\x01\x00\x00\x00\x01\x00\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"),
+            seedSlice("\xf0\xff\xff\xff\xff\xff\x01\x00\x0f\xff\xff"),
+            seedSlice("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            seedSlice("\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"),
+            seedSlice(""),
+        },
+    });
+}
+
+// ---- 6. Host runtime wire parsers: vsock header, egress policy, resolv.conf, ports ----
+
+fn fuzzHostWireOne(_: void, smith: *std.testing.Smith) !void {
+    @disableInstrumentation();
+    var buf: [2048]u8 = undefined;
+    const input = buf[0..smith.slice(&buf)];
+
+    // A) Vsock 44-byte header decode/encode lossless round-trip + frame validation.
+    if (input.len >= vsock.VSOCK_HEADER_SIZE) {
+        const hdr = vsock.decodeHeader(input[0..vsock.VSOCK_HEADER_SIZE]);
+        var reenc: [vsock.VSOCK_HEADER_SIZE]u8 = undefined;
+        vsock.encodeHeader(hdr, &reenc);
+        try std.testing.expectEqualSlices(u8, input[0..vsock.VSOCK_HEADER_SIZE], &reenc);
+        if (host_wire.validateVsockFrame(input)) {
+            try std.testing.expectEqual(@as(usize, hdr.len), input.len - vsock.VSOCK_HEADER_SIZE);
+            try std.testing.expectEqual(@as(u16, 1), hdr.type);
+            try std.testing.expect(hdr.op >= 1 and hdr.op <= 7);
+        }
+    } else {
+        try std.testing.expect(!host_wire.validateVsockFrame(input));
+    }
+
+    // B) Host DNS /etc/resolv.conf parser invariants.
+    const dns = host_wire.parseResolvConfText(input);
+    try std.testing.expect(dns.num_guest_ips >= 1 and dns.num_guest_ips <= 3);
+    try std.testing.expect(dns.cmdline_len <= dns.cmdline_buf.len);
+    try std.testing.expect(std.mem.startsWith(u8, dns.cmdline_buf[0..dns.cmdline_len], "kw.dns="));
+
+    // C) Port mapping parsers.
+    if (host_wire.parsePortSpec(input)) |pm| {
+        try std.testing.expect(pm.host_port > 0 and pm.guest_port > 0);
+    }
+    var ports: [host_wire.MAX_PORT_MAPPINGS]host_wire.PortMapping = @splat(.{});
+    var pcount: usize = 0;
+    host_wire.parseEmbeddedPorts(input, &ports, &pcount);
+    try std.testing.expect(pcount <= host_wire.MAX_PORT_MAPPINGS);
+
+    // D) IPv4 parser.
+    _ = host_wire.parseIpv4Bytes(input);
+
+    // E) Egress broker policy invariants (CRITICAL SECURITY BOUNDARY!).
+    if (input.len >= 41) {
+        var req: host_wire.EgressReq = .{
+            .af = if ((input[0] & 1) == 0) 2 else 10,
+            .sock_type = if ((input[1] & 1) == 0) 1 else 2,
+            .nonblock = input[2] & 1,
+            .port_be = std.mem.readInt(u16, input[3..5], .little),
+            .addr = input[5..21].*,
+        };
+        const rule: host_wire.EgressRule = .{
+            .af = if ((input[21] & 1) == 0) 2 else 10,
+            .prefix_len = input[22], // intentionally arbitrary 0..255 to stress clamping!
+            .port_be = std.mem.readInt(u16, input[23..25], .little),
+            .addr = input[25..41].*,
+        };
+        const empty_rules: []const host_wire.EgressRule = &.{};
+        const single_rule = [_]host_wire.EgressRule{rule};
+
+        // Invariant 1: Allowlist active with 0 resolved rules MUST ALWAYS FAIL CLOSED.
+        try std.testing.expect(!host_wire.egressAllowed(true, empty_rules, &req));
+        // Invariant 2: Default-allow (has_allowlist=false) MUST ALWAYS allow.
+        try std.testing.expect(host_wire.egressAllowed(false, empty_rules, &req));
+        // Invariant 3: Address family mismatch MUST NEVER match.
+        if (rule.af != req.af) {
+            try std.testing.expect(!host_wire.egressAllowed(true, &single_rule, &req));
+        }
+        // Invariant 4: Explicit rule port mismatch MUST NEVER match.
+        if (rule.port_be != 0 and rule.port_be != req.port_be) {
+            try std.testing.expect(!host_wire.egressAllowed(true, &single_rule, &req));
+        }
+        // Invariant 5: Exact /32 (or /128) match on same AF and port MUST match.
+        const exact_rule: host_wire.EgressRule = .{
+            .af = req.af,
+            .prefix_len = if (req.af == 2) 32 else 128,
+            .port_be = req.port_be,
+            .addr = req.addr,
+        };
+        try std.testing.expect(host_wire.egressAllowed(true, &.{exact_rule}, &req));
+        _ = host_wire.egressPrefixMatch(rule.addr, req.addr, rule.prefix_len);
+    }
+}
+
+test "fuzz host wire parsers, vsock header, resolv.conf, and egress policy" {
+    try std.testing.fuzz({}, fuzzHostWireOne, .{
+        .corpus = &.{
+            seedSlice("nameserver 127.0.0.53\nnameserver 10.0.2.1 # local\n"),
+            seedSlice("8080:80/tcp,5432,12345:5432"),
+            seedSlice("192.168.1.1"),
+            seedSlice("\x02\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\xfe\x03\x00\x00\x00\x00\x00\x00\x01\x00\x01\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\x00"),
+            seedSlice(""),
+        },
+    });
+}
