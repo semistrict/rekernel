@@ -417,8 +417,16 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\
         \\#include <setjmp.h>
         \\#include <stdlib.h>
+        \\#include <string.h>
+        \\#include <errno.h>
+        \\#include <fcntl.h>
+        \\#include <poll.h>
         \\#include <unistd.h>
         \\#include <sys/mman.h>
+        \\#include <sys/socket.h>
+        \\#include <netinet/in.h>
+        \\#include <netinet/tcp.h>
+        \\#include <netdb.h>
         \\#if defined(__APPLE__) || defined(__GLIBC__)
         \\#include <execinfo.h>
         \\#endif
@@ -571,6 +579,164 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\const char *uk_meta_embedded_cmdline(void) { return uk_embedded_cmdline; }
         \\const char *uk_meta_embedded_ports(void) { return uk_embedded_ports; }
         \\size_t uk_meta_embedded_mem_mib(void) { return uk_embedded_mem_mib; }
+        \\static int uk_meta_errno_to_linux(int e) {
+        \\  switch (e) {
+        \\    case 0: return 0;
+        \\    case EACCES: case EPERM: return 13;
+        \\    case EINVAL: return 22;
+        \\    case EAGAIN: return 11;
+        \\    case EINPROGRESS: return 115;
+        \\    case ECONNREFUSED: return 111;
+        \\    case EHOSTUNREACH: return 113;
+        \\    case ENETUNREACH: return 101;
+        \\    case ETIMEDOUT: return 110;
+        \\    case ECONNRESET: return 104;
+        \\    case EPIPE: return 32;
+        \\    case EAFNOSUPPORT: return 97;
+        \\    case EPROTONOSUPPORT: return 93;
+        \\    case EMFILE: case ENFILE: return 24;
+        \\    default: return 5;
+        \\  }
+        \\}
+        \\int uk_meta_send_fd(int sock, const void *buf, size_t len, int fd) {
+        \\  struct iovec iov = { (void *)buf, len };
+        \\  struct msghdr msg;
+        \\  memset(&msg, 0, sizeof(msg));
+        \\  msg.msg_iov = &iov;
+        \\  msg.msg_iovlen = 1;
+        \\  char cbuf[CMSG_SPACE(sizeof(int))];
+        \\  if (fd >= 0) {
+        \\    memset(cbuf, 0, sizeof(cbuf));
+        \\    msg.msg_control = cbuf;
+        \\    msg.msg_controllen = sizeof(cbuf);
+        \\    struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+        \\    cm->cmsg_level = SOL_SOCKET;
+        \\    cm->cmsg_type = SCM_RIGHTS;
+        \\    cm->cmsg_len = CMSG_LEN(sizeof(int));
+        \\    memcpy(CMSG_DATA(cm), &fd, sizeof(int));
+        \\  }
+        \\  ssize_t n;
+        \\  do { n = sendmsg(sock, &msg, 0); } while (n < 0 && errno == EINTR);
+        \\  return (n == (ssize_t)len) ? 0 : -1;
+        \\}
+        \\int uk_meta_recv_fd(int sock, void *buf, size_t len, int *fd_out) {
+        \\  if (fd_out) *fd_out = -1;
+        \\  struct iovec iov = { buf, len };
+        \\  char cbuf[CMSG_SPACE(sizeof(int))];
+        \\  struct msghdr msg;
+        \\  memset(&msg, 0, sizeof(msg));
+        \\  msg.msg_iov = &iov;
+        \\  msg.msg_iovlen = 1;
+        \\  msg.msg_control = cbuf;
+        \\  msg.msg_controllen = sizeof(cbuf);
+        \\  ssize_t n;
+        \\  do { n = recvmsg(sock, &msg, 0); } while (n < 0 && errno == EINTR);
+        \\  if (n != (ssize_t)len) return -1;
+        \\  for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
+        \\    if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS &&
+        \\        cm->cmsg_len >= CMSG_LEN(sizeof(int))) {
+        \\      int rfd = -1;
+        \\      memcpy(&rfd, CMSG_DATA(cm), sizeof(int));
+        \\      if (rfd >= 0) {
+        \\        fcntl(rfd, F_SETFD, FD_CLOEXEC);
+        \\        if (fd_out) *fd_out = rfd; else close(rfd);
+        \\      }
+        \\      break;
+        \\    }
+        \\  }
+        \\  return 0;
+        \\}
+        \\int uk_meta_get_so_error(int fd) {
+        \\  int err = 0;
+        \\  socklen_t slen = sizeof(err);
+        \\  if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &slen) != 0)
+        \\    return uk_meta_errno_to_linux(errno);
+        \\  return uk_meta_errno_to_linux(err);
+        \\}
+        \\int uk_meta_broker_connect(int linux_af, int sock_type, const uint8_t *addr16, uint16_t port_be, int nonblock, int *out_fd) {
+        \\  if (out_fd) *out_fd = -1;
+        \\  int host_af = (linux_af == 2) ? AF_INET : ((linux_af == 10) ? AF_INET6 : -1);
+        \\  int host_type = (sock_type == 1) ? SOCK_STREAM : ((sock_type == 2) ? SOCK_DGRAM : -1);
+        \\  if (host_af < 0 || host_type < 0) return -97;
+        \\  int fd = socket(host_af, host_type, 0);
+        \\  if (fd < 0) return -uk_meta_errno_to_linux(errno);
+        \\  int fl = fcntl(fd, F_GETFL, 0);
+        \\  if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+        \\  fcntl(fd, F_SETFD, FD_CLOEXEC);
+        \\  if (host_type == SOCK_STREAM) {
+        \\    int one = 1;
+        \\    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        \\  }
+        \\  struct sockaddr_storage ss;
+        \\  socklen_t slen = 0;
+        \\  memset(&ss, 0, sizeof(ss));
+        \\  if (host_af == AF_INET) {
+        \\    struct sockaddr_in *sin = (struct sockaddr_in *)&ss;
+        \\    sin->sin_family = AF_INET;
+        \\    sin->sin_port = port_be;
+        \\    memcpy(&sin->sin_addr, addr16, 4);
+        \\    slen = sizeof(*sin);
+        \\  } else {
+        \\    struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&ss;
+        \\    sin6->sin6_family = AF_INET6;
+        \\    sin6->sin6_port = port_be;
+        \\    memcpy(&sin6->sin6_addr, addr16, 16);
+        \\    slen = sizeof(*sin6);
+        \\  }
+        \\  int rc = connect(fd, (struct sockaddr *)&ss, slen);
+        \\  if (rc == 0) {
+        \\    if (out_fd) *out_fd = fd;
+        \\    return 0;
+        \\  }
+        \\  int e = errno;
+        \\  if (e == EINPROGRESS) {
+        \\    if (nonblock) {
+        \\      if (out_fd) *out_fd = fd;
+        \\      return 1;
+        \\    }
+        \\    struct pollfd pfd = { fd, POLLOUT, 0 };
+        \\    int pr;
+        \\    do { pr = poll(&pfd, 1, 15000); } while (pr < 0 && errno == EINTR);
+        \\    if (pr <= 0) {
+        \\      close(fd);
+        \\      return -110;
+        \\    }
+        \\    int so_err = 0;
+        \\    socklen_t elen = sizeof(so_err);
+        \\    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &elen) != 0 || so_err != 0) {
+        \\      close(fd);
+        \\      return -uk_meta_errno_to_linux(so_err ? so_err : errno);
+        \\    }
+        \\    if (out_fd) *out_fd = fd;
+        \\    return 0;
+        \\  }
+        \\  close(fd);
+        \\  return -uk_meta_errno_to_linux(e);
+        \\}
+        \\int uk_meta_resolve_host(const char *host, uint8_t *out_af, uint8_t *out_addrs16, int max_addrs) {
+        \\  struct addrinfo hints, *res = NULL;
+        \\  memset(&hints, 0, sizeof(hints));
+        \\  hints.ai_family = AF_UNSPEC;
+        \\  hints.ai_socktype = SOCK_STREAM;
+        \\  if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) return 0;
+        \\  int count = 0;
+        \\  for (struct addrinfo *p = res; p && count < max_addrs; p = p->ai_next) {
+        \\    if (p->ai_family == AF_INET) {
+        \\      struct sockaddr_in *sin = (struct sockaddr_in *)p->ai_addr;
+        \\      out_af[count] = 2;
+        \\      memset(out_addrs16 + count * 16, 0, 16);
+        \\      memcpy(out_addrs16 + count * 16, &sin->sin_addr, 4);
+        \\      count++;
+        \\    } else if (p->ai_family == AF_INET6) {
+        \\      struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)p->ai_addr;
+        \\      out_af[count] = 10;
+        \\      memcpy(out_addrs16 + count * 16, &sin6->sin6_addr, 16);
+        \\      count++;
+        \\    }
+        \\  }
+        \\  freeaddrinfo(res);
+        \\  return count;
+        \\}
         \\#ifdef REKERNEL_PGO_GEN
         \\#include <stdio.h>
         \\#include <stdlib.h>

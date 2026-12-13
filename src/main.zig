@@ -25,7 +25,7 @@ const USAGE =
     \\  rekernel build [flake-ref] [nix-build-args...]
     \\  rekernel seal -o <out> [--spec manifest.json] [--kit DIR] [--app NAME=PATH]... [options]
     \\  rekernel patch-kernel <linux-src> [--extra-patch PATH]... [--extra-config K=V|FILE]...
-    \\  rekernel run [-d] --name <name> [--cpus N] [-p [HOST:]GUEST] [--root-size MiB] [--root-mode dax|blk] [--disk PATH[:ro]] [--dax PATH[:ro]] <binary>
+    \\  rekernel run [-d] --name <name> [--cpus N] [-p [HOST:]GUEST] [--no-net] [--allow-host HOST[:PORT]] [--root-size MiB] [--root-mode dax|blk] [--disk PATH[:ro]] [--dax PATH[:ro]] <binary>
     \\  rekernel exec [-e K=V] [-w DIR] <name> <cmd> [args...]
     \\  rekernel ps
     \\  rekernel stop <name>
@@ -239,12 +239,19 @@ pub fn main(init: std.process.Init) !void {
         var extra_disks: std.ArrayList([]const u8) = .empty;
         var dax_disks: std.ArrayList([]const u8) = .empty;
         var run_ports: std.ArrayList([]const u8) = .empty;
+        var no_net = false;
+        var allow_hosts: std.ArrayList([]const u8) = .empty;
 
         var i: usize = 0;
         while (i < rest.len) : (i += 1) {
             const a = rest[i];
             if (std.mem.eql(u8, a, "-d") or std.mem.eql(u8, a, "--detach")) {
                 detach = true;
+            } else if (std.mem.eql(u8, a, "--no-net")) {
+                no_net = true;
+            } else if (std.mem.eql(u8, a, "--allow-host") and i + 1 < rest.len) {
+                i += 1;
+                try allow_hosts.append(arena, rest[i]);
             } else if (std.mem.eql(u8, a, "--cpus") and i + 1 < rest.len) {
                 i += 1;
                 cpus = try std.fmt.parseInt(u32, rest[i], 10);
@@ -293,6 +300,8 @@ pub fn main(init: std.process.Init) !void {
             .extra_disks = extra_disks.items,
             .dax_disks = dax_disks.items,
             .ports = run_ports.items,
+            .no_net = no_net,
+            .allow_hosts = allow_hosts.items,
             .cpus = cpus,
             .detach = detach,
             .memory_mib = memory_mib,

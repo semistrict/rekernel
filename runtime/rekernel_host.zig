@@ -49,6 +49,7 @@ const KW_EINTR: i32 = 4;
 const KW_EIO: i32 = 5;
 const KW_EBADF: i32 = 9;
 const KW_EAGAIN: i32 = 11;
+const KW_EACCES: i32 = 13;
 const KW_ENODEV: i32 = 19;
 const KW_EINVAL: i32 = 22;
 const KW_EMFILE: i32 = 24;
@@ -180,6 +181,11 @@ extern "c" fn uk_meta_embedded_ports() [*:0]const u8;
 extern "c" fn uk_meta_embedded_mem_mib() usize;
 extern "c" fn uk_meta_pgo_init() void;
 extern "c" fn uk_meta_pgo_flush() void;
+extern "c" fn uk_meta_send_fd(sock: c_int, buf: *const anyopaque, len: usize, fd: c_int) c_int;
+extern "c" fn uk_meta_recv_fd(sock: c_int, buf: *anyopaque, len: usize, fd_out: *c_int) c_int;
+extern "c" fn uk_meta_get_so_error(fd: c_int) c_int;
+extern "c" fn uk_meta_broker_connect(linux_af: c_int, sock_type: c_int, addr16: [*]const u8, port_be: u16, nonblock: c_int, out_fd: *c_int) c_int;
+extern "c" fn uk_meta_resolve_host(host: [*:0]const u8, out_af: [*]u8, out_addrs16: [*]u8, max_addrs: c_int) c_int;
 
 // ---- Public unkernel_w2c.h ABI structs ----
 
@@ -356,6 +362,7 @@ const SmpCtrl = extern struct {
     exit_requested: i32 = 0,
     exit_code: i32 = 0,
     vsock_tx_lock: i32 = 0,
+    egress_lock: i32 = 0,
 };
 
 const W2cEnv = extern struct {
@@ -2081,7 +2088,8 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
         vm.num_cpus = def_cpus;
         const sc_raw = c.mmap(null, @sizeOf(SmpCtrl), .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0);
         if (sc_raw == c.MAP_FAILED) {
-            kw_w2c_destroy(vm);
+            stopEgressBroker();
+    kw_w2c_destroy(vm);
             return null;
         }
         const sc: *SmpCtrl = @ptrCast(@alignCast(sc_raw));
@@ -2097,7 +2105,8 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
     if (pages < min_p) pages = min_p;
     const alloc_max = if (cfg.is_smp and max_p >= pages) max_p else pages;
     vm.env.mem = uk_meta_alloc_mem(pages, alloc_max) orelse {
-        kw_w2c_destroy(vm);
+        stopEgressBroker();
+    kw_w2c_destroy(vm);
         return null;
     };
     vm.mem_data = uk_meta_mem_data(vm.env.mem.?);
@@ -2112,30 +2121,35 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
                 const spec = co.dax_devs.?[di];
                 if (spec.fd < 0) {
                     writeStderr("rekernel-host: invalid dax fd\n");
-                    kw_w2c_destroy(vm);
+                    stopEgressBroker();
+    kw_w2c_destroy(vm);
                     return null;
                 }
                 const raw_size = fdFileSize(spec.fd) orelse {
                     perror("rekernel-host: lseek dax");
-                    kw_w2c_destroy(vm);
+                    stopEgressBroker();
+    kw_w2c_destroy(vm);
                     return null;
                 };
                 const disk_size: u64 = raw_size & ~(dax_ps - 1);
                 if (disk_size == 0) {
                     writeStderr("rekernel-host: dax image smaller than host page size\n");
-                    kw_w2c_destroy(vm);
+                    stopEgressBroker();
+    kw_w2c_destroy(vm);
                     return null;
                 }
                 const window_len: u64 = (disk_size + KWDAX_SUBSECTION_SIZE - 1) & ~(KWDAX_SUBSECTION_SIZE - 1);
                 const section_span: u64 = (window_len + KWDAX_SECTION_SIZE - 1) & ~(KWDAX_SECTION_SIZE - 1);
                 if (next_base > KWDAX_VA_LIMIT or section_span > KWDAX_VA_LIMIT - next_base) {
                     writeStderr("rekernel-host: dax windows exceed 16 GiB linear VA limit\n");
-                    kw_w2c_destroy(vm);
+                    stopEgressBroker();
+    kw_w2c_destroy(vm);
                     return null;
                 }
                 if (uk_meta_map_dax(vm.env.mem.?, next_base, disk_size, window_len, spec.fd, spec.ro) != 0) {
                     perror("rekernel-host: mmap dax window");
-                    kw_w2c_destroy(vm);
+                    stopEgressBroker();
+    kw_w2c_destroy(vm);
                     return null;
                 }
                 vm.dax_devs[di] = .{
@@ -2171,13 +2185,15 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
         const snap_blob = uk_meta_embedded_snapshot()[0..snap_len];
         if (!restoreRksnap01(vm, snap_blob)) {
             writeStderr("rekernel-host: failed to restore RKSNAP01 snapshot\n");
-            kw_w2c_destroy(vm);
+            stopEgressBroker();
+    kw_w2c_destroy(vm);
             return null;
         }
     }
 
     vm.inst = calloc(1, uk_meta_sizeof_inst()) orelse {
-        kw_w2c_destroy(vm);
+        stopEgressBroker();
+    kw_w2c_destroy(vm);
         return null;
     };
     uk_meta_instantiate(vm.inst.?, &vm.env, &vm.uk_env, &vm.wasi_env);
@@ -2300,7 +2316,7 @@ export fn kw_w2c_apply_sandbox() callconv(.c) c_int {
         const syscalls = if (is_arm64) [_]u32{
             63, 64, 67, 68, 62, 82, 83, 47, 57, 80, 73, 25, // read/write/pread64/pwrite64/lseek/fsync/fdatasync/fallocate/close/fstat/ppoll/fcntl
             20, 21, 22, // epoll_create1/epoll_ctl/epoll_pwait
-            202, 242, 206, 207, 204, 205, 210, 208, 209, // accept/accept4/sendto/recvfrom/getsockname/getpeername/shutdown/setsockopt/getsockopt (pre-bound listeners only; socket/bind/connect denied)
+            202, 242, 206, 207, 211, 212, 204, 205, 210, 208, 209, // accept/accept4/sendto/recvfrom/sendmsg/recvmsg/getsockname/getpeername/shutdown/setsockopt/getsockopt (pre-opened FDs only; socket/bind/connect denied)
             222, 215, 226, 227, 232, 233, 214, // mmap/munmap/mprotect/msync/mincore/madvise/brk
             113, 101, 115, 278, 98, 134, 135, 139, 124, // clock_gettime/nanosleep/clock_nanosleep/getrandom/futex/rt_sigaction/rt_sigprocmask/rt_sigreturn/sched_yield
             220, 132, 260, 129, 131, 172, 178, 99, 293, // clone/sigaltstack/wait4/kill/tgkill/getpid/gettid/set_robust_list/rseq
@@ -2308,7 +2324,7 @@ export fn kw_w2c_apply_sandbox() callconv(.c) c_int {
         } else [_]u32{
             0, 1, 17, 18, 8, 74, 75, 285, 3, 5, 7, 271, 72, // read/write/pread64/pwrite64/lseek/fsync/fdatasync/fallocate/close/fstat/poll/ppoll/fcntl
             291, 233, 232, 281, // epoll_create1/epoll_ctl/epoll_wait/epoll_pwait
-            43, 288, 44, 45, 51, 52, 48, 54, 55, // accept/accept4/sendto/recvfrom/getsockname/getpeername/shutdown/setsockopt/getsockopt (pre-bound listeners only; socket/bind/connect denied)
+            43, 288, 44, 45, 46, 47, 51, 52, 48, 54, 55, // accept/accept4/sendto/recvfrom/sendmsg/recvmsg/getsockname/getpeername/shutdown/setsockopt/getsockopt (pre-opened FDs only; socket/bind/connect denied)
             9, 11, 10, 26, 27, 28, 12, // mmap/munmap/mprotect/msync/mincore/madvise/brk
             228, 35, 230, 318, 202, 13, 14, 15, 24, 158, // clock_gettime/nanosleep/clock_nanosleep/getrandom/futex/rt_sigaction/rt_sigprocmask/rt_sigreturn/sched_yield/arch_prctl
             56, 131, 61, 62, 234, 39, 186, 273, 334, // clone/sigaltstack/wait4/kill/tgkill/getpid/gettid/set_robust_list/rseq
@@ -3125,6 +3141,370 @@ export fn w2c_unkernel_wasm_hnet_close(uk: *W2cUnkernel, hfd: i32) callconv(.c) 
     return 0;
 }
 
+// ---- Pre-sandbox SCM_RIGHTS Outbound Egress Broker (default-allow + --no-net / --allow-host) ----
+// Spawned BEFORE entering Seatbelt/seccomp-bpf so the sandboxed Wasm host process
+// itself NEVER holds socket()/bind()/connect() authority (SECURITY.md). Connected
+// TCP/UDP FDs are passed back via SCM_RIGHTS over a pre-opened AF_UNIX socketpair,
+// giving 1-hop native speed on all subsequent send/recv/kqueue/epoll operations.
+
+const MAX_EGRESS_ALLOW_SPECS: usize = 64;
+const MAX_EGRESS_RULES: usize = 256;
+
+const EgressReq = extern struct {
+    af: u8,
+    sock_type: u8,
+    nonblock: u8,
+    pad0: u8 = 0,
+    port_be: u16,
+    pad1: u16 = 0,
+    addr: [16]u8,
+};
+
+const EgressResp = extern struct {
+    status: i32,
+    pad: u32 = 0,
+};
+
+const EgressRule = struct {
+    af: u8 = 0,
+    prefix_len: u8 = 0,
+    port_be: u16 = 0, // 0 = any port
+    addr: [16]u8 = @splat(0),
+};
+
+var g_egress_fd: c_int = -1;
+var g_egress_broker_pid: c.pid_t = 0;
+
+fn parseIpv4Bytes(s: []const u8) ?[4]u8 {
+    var out: [4]u8 = undefined;
+    var it = std.mem.splitScalar(u8, s, '.');
+    var idx: usize = 0;
+    while (it.next()) |part| {
+        if (idx >= 4 or part.len == 0 or part.len > 3) return null;
+        const v = std.fmt.parseInt(u8, part, 10) catch return null;
+        out[idx] = v;
+        idx += 1;
+    }
+    if (idx != 4) return null;
+    return out;
+}
+
+fn addEgressRule(rules: *[MAX_EGRESS_RULES]EgressRule, count: *usize, r: EgressRule) void {
+    if (count.* >= MAX_EGRESS_RULES) return;
+    rules[count.*] = r;
+    count.* += 1;
+}
+
+fn egressPrefixMatch(rule_addr: [16]u8, req_addr: [16]u8, prefix_len: u8) bool {
+    const full_bytes: usize = prefix_len / 8;
+    const rem_bits: u3 = @intCast(prefix_len % 8);
+    if (full_bytes > 0 and !std.mem.eql(u8, rule_addr[0..full_bytes], req_addr[0..full_bytes])) return false;
+    if (rem_bits > 0 and full_bytes < 16) {
+        const mask: u8 = @as(u8, 0xff) << @intCast(@as(u4, 8) - rem_bits);
+        if ((rule_addr[full_bytes] & mask) != (req_addr[full_bytes] & mask)) return false;
+    }
+    return true;
+}
+
+fn egressAllowed(rules: []const EgressRule, req: *const EgressReq) bool {
+    if (rules.len == 0) return true; // default-allow all outbound
+    for (rules) |r| {
+        if (r.af != req.af) continue;
+        if (r.port_be != 0 and r.port_be != req.port_be) continue;
+        if (egressPrefixMatch(r.addr, req.addr, r.prefix_len)) return true;
+    }
+    return false;
+}
+
+fn compileAllowHostSpec(
+    spec: []const u8,
+    rules: *[MAX_EGRESS_RULES]EgressRule,
+    num_rules: *usize,
+    saw_hostname: *bool,
+) void {
+    var host_part = std.mem.trim(u8, spec, " \t\r\n");
+    if (host_part.len == 0) return;
+
+    var port_be: u16 = 0;
+    if (host_part[0] == '[') {
+        if (std.mem.indexOfScalar(u8, host_part, ']')) |rb| {
+            const after = host_part[rb + 1 ..];
+            if (after.len > 1 and after[0] == ':') {
+                const p = std.fmt.parseInt(u16, after[1..], 10) catch 0;
+                port_be = std.mem.nativeToBig(u16, p);
+            }
+            host_part = host_part[1..rb];
+        }
+    } else if (std.mem.lastIndexOfScalar(u8, host_part, ':')) |colon| {
+        // Only split :PORT if there is a single colon (IPv4 or hostname, not bare IPv6).
+        if (std.mem.indexOfScalar(u8, host_part, ':') == colon) {
+            const p = std.fmt.parseInt(u16, host_part[colon + 1 ..], 10) catch 0;
+            port_be = std.mem.nativeToBig(u16, p);
+            host_part = host_part[0..colon];
+        }
+    }
+
+    var prefix_opt: ?u8 = null;
+    if (std.mem.indexOfScalar(u8, host_part, '/')) |slash| {
+        prefix_opt = std.fmt.parseInt(u8, host_part[slash + 1 ..], 10) catch null;
+        host_part = host_part[0..slash];
+    }
+
+    if (parseIpv4Bytes(host_part)) |ip4| {
+        var addr: [16]u8 = @splat(0);
+        @memcpy(addr[0..4], &ip4);
+        const plen: u8 = @min(prefix_opt orelse 32, 32);
+        addEgressRule(rules, num_rules, .{ .af = 2, .prefix_len = plen, .port_be = port_be, .addr = addr });
+        return;
+    }
+
+    // Hostname (or bare IPv6): resolve via host getaddrinfo() inside pre-sandbox broker.
+    saw_hostname.* = true;
+    var hbuf: [256]u8 = undefined;
+    if (host_part.len >= hbuf.len) return;
+    @memcpy(hbuf[0..host_part.len], host_part);
+    hbuf[host_part.len] = 0;
+
+    var out_af: [16]u8 = undefined;
+    var out_addrs: [16 * 16]u8 = undefined;
+    const n = uk_meta_resolve_host(@ptrCast(&hbuf), &out_af, &out_addrs, 16);
+    if (n <= 0) return;
+    const count: usize = @intCast(n);
+    for (0..count) |i| {
+        var addr: [16]u8 = undefined;
+        @memcpy(&addr, out_addrs[i * 16 .. (i + 1) * 16]);
+        const max_p: u8 = if (out_af[i] == 2) 32 else 128;
+        const plen: u8 = @min(prefix_opt orelse max_p, max_p);
+        addEgressRule(rules, num_rules, .{ .af = out_af[i], .prefix_len = plen, .port_be = port_be, .addr = addr });
+    }
+}
+
+const HostDnsInfo = struct {
+    guest_ips: [3][4]u8 = @splat(.{ 0, 0, 0, 0 }),
+    num_guest_ips: usize = 0,
+    has_loopback_map: bool = false,
+    loopback_target: [4]u8 = .{ 127, 0, 0, 53 },
+    cmdline_buf: [128]u8 = @splat(0),
+    cmdline_len: usize = 0,
+};
+
+fn detectHostDnsServers() HostDnsInfo {
+    var info: HostDnsInfo = .{};
+    const fd = c.open("/etc/resolv.conf", .{ .ACCMODE = .RDONLY }, @as(c.mode_t, 0));
+    if (fd >= 0) {
+        defer _ = c.close(fd);
+        var buf: [4096]u8 = undefined;
+        const rn = c.read(fd, &buf, buf.len);
+        if (rn > 0) {
+            const text = buf[0..@intCast(rn)];
+            var lines = std.mem.splitScalar(u8, text, '\n');
+            while (lines.next()) |raw_line| {
+                if (info.num_guest_ips >= 3) break;
+                const line = std.mem.trim(u8, raw_line, " \t\r");
+                if (!std.mem.startsWith(u8, line, "nameserver")) continue;
+                const after = std.mem.trim(u8, line["nameserver".len..], " \t\r");
+                if (after.len == 0) continue;
+                const tok_end = std.mem.indexOfAny(u8, after, " \t\r#") orelse after.len;
+                const ip_str = after[0..tok_end];
+                if (parseIpv4Bytes(ip_str)) |ip4| {
+                    if (ip4[0] == 127) {
+                        if (!info.has_loopback_map) {
+                            info.has_loopback_map = true;
+                            info.loopback_target = ip4;
+                            info.guest_ips[info.num_guest_ips] = .{ 169, 254, 169, 53 };
+                            info.num_guest_ips += 1;
+                        }
+                    } else if (ip4[0] != 0) {
+                        info.guest_ips[info.num_guest_ips] = ip4;
+                        info.num_guest_ips += 1;
+                    }
+                }
+            }
+        }
+    }
+    if (info.num_guest_ips == 0) {
+        info.guest_ips[0] = .{ 1, 1, 1, 1 };
+        info.guest_ips[1] = .{ 8, 8, 8, 8 };
+        info.num_guest_ips = 2;
+    }
+    var pos: usize = 0;
+    const prefix = "kw.dns=";
+    @memcpy(info.cmdline_buf[0..prefix.len], prefix);
+    pos = prefix.len;
+    for (0..info.num_guest_ips) |i| {
+        if (i > 0 and pos < info.cmdline_buf.len) {
+            info.cmdline_buf[pos] = ',';
+            pos += 1;
+        }
+        const ip = info.guest_ips[i];
+        const s = std.fmt.bufPrint(info.cmdline_buf[pos..], "{d}.{d}.{d}.{d}", .{ ip[0], ip[1], ip[2], ip[3] }) catch "";
+        pos += s.len;
+    }
+    info.cmdline_len = pos;
+    return info;
+}
+
+fn egressBrokerLoop(sock_fd: c_int, allow_specs: []const [*:0]const u8, dns_info: HostDnsInfo) noreturn {
+    var rules: [MAX_EGRESS_RULES]EgressRule = @splat(.{});
+    var num_rules: usize = 0;
+    var saw_hostname = false;
+
+    for (allow_specs) |sp_z| {
+        compileAllowHostSpec(cSpan(sp_z), &rules, &num_rules, &saw_hostname);
+    }
+    if (saw_hostname and allow_specs.len > 0) {
+        // Automatically permit DNS (:53) to active host resolvers when --allow-host uses hostnames.
+        const dns_port_be = std.mem.nativeToBig(u16, 53);
+        for (0..dns_info.num_guest_ips) |di| {
+            var da: [16]u8 = @splat(0);
+            @memcpy(da[0..4], &dns_info.guest_ips[di]);
+            addEgressRule(&rules, &num_rules, .{ .af = 2, .prefix_len = 32, .port_be = dns_port_be, .addr = da });
+        }
+    }
+
+    const active_rules = if (allow_specs.len > 0) rules[0..num_rules] else rules[0..0];
+
+    while (true) {
+        var req: EgressReq = undefined;
+        const req_bytes: [*]u8 = @ptrCast(&req);
+        if (!readAllFd(sock_fd, req_bytes, @sizeOf(EgressReq))) break;
+
+        var resp: EgressResp = .{ .status = -KW_EACCES };
+        var conn_fd: c_int = -1;
+
+        if (allow_specs.len > 0 and !egressAllowed(active_rules, &req)) {
+            resp.status = -KW_EACCES;
+        } else {
+            // Translate synthetic 169.254.169.53:53 to host loopback stub resolver (e.g. 127.0.0.53).
+            if (dns_info.has_loopback_map and req.af == 2 and
+                req.port_be == std.mem.nativeToBig(u16, 53) and
+                req.addr[0] == 169 and req.addr[1] == 254 and req.addr[2] == 169 and req.addr[3] == 53)
+            {
+                @memcpy(req.addr[0..4], &dns_info.loopback_target);
+            }
+            const rc = uk_meta_broker_connect(
+                @intCast(req.af),
+                @intCast(req.sock_type),
+                &req.addr,
+                req.port_be,
+                @intCast(req.nonblock),
+                &conn_fd,
+            );
+            resp.status = rc;
+        }
+
+        _ = uk_meta_send_fd(sock_fd, &resp, @sizeOf(EgressResp), conn_fd);
+        if (conn_fd >= 0) _ = c.close(conn_fd);
+    }
+
+    _ = c.close(sock_fd);
+    c._exit(0);
+}
+
+fn spawnEgressBroker(allow_specs: []const [*:0]const u8, dns_info: HostDnsInfo) bool {
+    var pair: [2]c_int = .{ -1, -1 };
+    if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair) != 0) return false;
+    _ = c.fcntl(pair[0], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+    _ = c.fcntl(pair[1], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+
+    const pid = c.fork();
+    if (pid < 0) {
+        _ = c.close(pair[0]);
+        _ = c.close(pair[1]);
+        return false;
+    }
+    if (pid == 0) {
+        if (is_linux) {
+            const PR_SET_PDEATHSIG: c_int = 1;
+            _ = prctl(PR_SET_PDEATHSIG, @as(c_long, @intFromEnum(c.SIG.KILL)), @as(c_long, 0), @as(c_long, 0), @as(c_long, 0));
+        }
+        _ = c.close(pair[1]);
+        closeHostOnlyFdsInChild();
+        egressBrokerLoop(pair[0], allow_specs, dns_info);
+    }
+    _ = c.close(pair[0]);
+    g_egress_fd = pair[1];
+    g_egress_broker_pid = pid;
+    return true;
+}
+
+fn stopEgressBroker() void {
+    if (g_egress_fd >= 0) {
+        _ = c.close(g_egress_fd);
+        g_egress_fd = -1;
+    }
+    if (g_egress_broker_pid > 0) {
+        _ = waitpid(g_egress_broker_pid, null, 0);
+        g_egress_broker_pid = 0;
+    }
+}
+
+export fn w2c_unkernel_wasm_hnet_connect(
+    uk: *W2cUnkernel,
+    af: u32,
+    sock_type: u32,
+    addr_ptr: u64,
+    port_be: u32,
+    nonblock: u32,
+) callconv(.c) i32 {
+    const vm = uk.vm.?;
+    if (vm.snapshot_out_fd >= 0) {
+        writeStderr("rekernel-host: outbound network blocked during Wizer snapshot capture (non-deterministic boundary)\n");
+        return -KW_EACCES;
+    }
+    if (g_egress_fd < 0) return -KW_EACCES;
+    if (af != 2 and af != 10) return -KW_EINVAL;
+    if (sock_type != 1 and sock_type != 2) return -KW_EINVAL;
+
+    var req: EgressReq = .{
+        .af = @intCast(af),
+        .sock_type = @intCast(sock_type),
+        .nonblock = if (nonblock != 0) 1 else 0,
+        .port_be = @intCast(port_be & 0xffff),
+        .addr = @splat(0),
+    };
+    const addr_len: usize = if (af == 2) 4 else 16;
+    @memcpy(req.addr[0..addr_len], memPtr(vm, addr_ptr, addr_len)[0..addr_len]);
+
+    if (cfg.is_smp) {
+        if (vm.smp_ctrl) |sc| {
+            while (@cmpxchgWeak(i32, &sc.egress_lock, 0, 1, .acquire, .monotonic) != null) {
+                std.atomic.spinLoopHint();
+            }
+        }
+    }
+    defer if (cfg.is_smp) {
+        if (vm.smp_ctrl) |sc| {
+            @atomicStore(i32, &sc.egress_lock, 0, .release);
+        }
+    };
+
+    if (!writeAllFd(g_egress_fd, @ptrCast(&req), @sizeOf(EgressReq))) return -KW_EIO;
+    var resp: EgressResp = .{ .status = -KW_EIO };
+    var new_fd: c_int = -1;
+    if (uk_meta_recv_fd(g_egress_fd, &resp, @sizeOf(EgressResp), &new_fd) != 0) {
+        if (new_fd >= 0) _ = c.close(new_fd);
+        return -KW_EIO;
+    }
+    if (resp.status < 0 or new_fd < 0) {
+        if (new_fd >= 0) _ = c.close(new_fd);
+        return if (resp.status < 0) resp.status else -KW_EIO;
+    }
+    const slot = hnetAllocSlot(new_fd);
+    if (slot < 0) {
+        _ = c.close(new_fd);
+        return slot;
+    }
+    if (resp.status == 1) return slot | 0x40000000; // EINPROGRESS
+    return slot;
+}
+
+export fn w2c_unkernel_wasm_hnet_so_error(uk: *W2cUnkernel, hfd: i32) callconv(.c) i32 {
+    _ = uk;
+    const fd = hnetGetFd(hfd) orelse return KW_EBADF;
+    return uk_meta_get_so_error(fd);
+}
+
 fn setNonBlockCloexec(fd: c_int) void {
     const fl = c.fcntl(fd, c.F.GETFL, @as(c_int, 0));
     if (fl >= 0) {
@@ -3703,6 +4083,9 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     var vsock_fd: c_int = -1;
     var snapshot_out_fd: c_int = -1;
     var no_ports = false;
+    var no_net = false;
+    var allow_hosts: [MAX_EGRESS_ALLOW_SPECS][*:0]const u8 = undefined;
+    var num_allow_hosts: usize = 0;
     var ports_overridden = false;
     var req_cpus: u32 = 0;
     var passthrough = false;
@@ -3868,6 +4251,20 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
             ports_overridden = true;
             continue;
         }
+        if (!passthrough and std.mem.eql(u8, arg, "--no-net")) {
+            no_net = true;
+            continue;
+        }
+        if (!passthrough and std.mem.eql(u8, arg, "--allow-host") and i + 1 < uargc) {
+            i += 1;
+            if (num_allow_hosts >= MAX_EGRESS_ALLOW_SPECS) {
+                writeStderr("rekernel-host: too many --allow-host rules\n");
+                return 1;
+            }
+            allow_hosts[num_allow_hosts] = argv[i].?;
+            num_allow_hosts += 1;
+            continue;
+        }
         if (!passthrough and std.mem.eql(u8, arg, "--env") and i + 1 < uargc) {
             i += 1;
             var env_buf: [4096]u8 = undefined;
@@ -3938,6 +4335,14 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         appendCmdline(&cmdline, "kw.env.REKERNEL_PORTS=");
     }
 
+    var host_dns: HostDnsInfo = .{};
+    if (!no_net and snapshot_out_fd < 0) {
+        host_dns = detectHostDnsServers();
+        if (host_dns.cmdline_len > 0 and std.mem.indexOf(u8, cmdline[0..bufLen(&cmdline)], "kw.dns=") == null) {
+            appendCmdline(&cmdline, host_dns.cmdline_buf[0..host_dns.cmdline_len]);
+        }
+    }
+
     if (have_app_args) {
         if (std.mem.indexOf(u8, cmdline[0..bufLen(&cmdline)], " -- ") == null) {
             appendCmdline(&cmdline, "--");
@@ -3954,7 +4359,7 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         .initrd_len = initrd_len,
         .disks = if (num_disks > 0) &blk_ops else null,
         .num_disks = num_disks,
-        .stdin_fd = 0,
+        .stdin_fd = if (snapshot_out_fd >= 0) -1 else 0,
         .dax_devs = if (num_dax > 0) &dax_specs else null,
         .num_dax = num_dax,
     };
@@ -4027,11 +4432,23 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         }
     }
 
+    // Spawn pre-sandbox outbound egress broker (default-allow unless --no-net or --snapshot-out).
+    if (!no_net and snapshot_out_fd < 0) {
+        if (!spawnEgressBroker(allow_hosts[0..num_allow_hosts], host_dns)) {
+            perror("rekernel-host: spawn egress broker");
+            stopEgressBroker();
+    kw_w2c_destroy(vm);
+            return 255;
+        }
+    }
+
     uk_meta_pgo_init();
 
     if (kw_w2c_apply_sandbox() != 0) {
         perror("rekernel-host: sandbox failed");
-        kw_w2c_destroy(vm);
+        stopEgressBroker();
+        stopEgressBroker();
+    kw_w2c_destroy(vm);
         return 255;
     }
 
@@ -4062,6 +4479,7 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         _ = c.close(internal_vsock_pair[0]);
         _ = c.close(internal_vsock_pair[1]);
     }
+    stopEgressBroker();
     kw_w2c_destroy(vm);
     for (0..num_disks) |k| {
         if (fd_disks[k].close_on_exit) _ = c.close(fd_disks[k].fd);

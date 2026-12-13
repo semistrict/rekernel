@@ -150,13 +150,28 @@ failure to apply the sandbox aborts startup):
   disks (`:ro`) are opened `O_RDONLY` on the host, so even a compromised guest
   kernel cannot write to a read-only image (`-EROFS` in guest and `EBADF` in the
   host OS).
-- **Control / Exec (`kwvsock`):** `rekernel exec` talks to `kwbox tty serve`
-  over a pre-connected Unix domain socket (`~/.rekernel/run/<name>.sock`) bridged
-  through `--vsock-fd`. The guest has no ambient host network access.
+- **Control / Exec (`kwvsock`):** `rekernel exec` talks to the container over a
+  pre-connected Unix domain socket (`~/.rekernel/run/<name>.sock`) bridged
+  through `--vsock-fd`.
+- **Outbound Networking (Pre-Sandbox `SCM_RIGHTS` Egress Broker):**
+  - Unless `--no-net` is passed (or during Wizer `--snapshot` capture, where
+    egress is unconditionally disabled), the host spawns a minimal pre-sandbox
+    egress broker process connected over a private `AF_UNIX` `socketpair`
+    before entering Seatbelt / `seccomp-bpf`.
+  - The sandboxed Wasm host process itself still holds **zero** `socket()`,
+    `bind()`, or `connect()` syscall authority: outbound TCP/UDP/DNS requests
+    go over the pre-opened `socketpair` to the broker, which enforces policy
+    (default: allow outbound; `--no-net`: deny all; `--allow-host HOST[:PORT]`
+    repeatable IP/CIDR/hostname allowlist) and passes connected FDs back via
+    `SCM_RIGHTS` (`sendmsg`/`recvmsg` on pre-opened FDs only).
+  - Subsequent `send`/`recv`/`kqueue`/`epoll` operations execute directly on
+    those capability FDs at 1-hop native speed.
 - **Snapshots (`--snapshot`):** Post-boot snapshots (`RKSNAP01`) are captured at
-  build time before untrusted runtime inputs are processed, and restored into
-  bounds-checked Wasm linear memory before OS sandbox activation and before any
-  secondary CPU / forked process starts.
+  build time with outbound networking and interactive stdin strictly disabled
+  (blocking any non-deterministic external I/O boundary while allowing
+  deterministic clock reads), and restored into bounds-checked Wasm linear
+  memory before OS sandbox activation and before any secondary CPU / forked
+  process starts.
 
 ---
 

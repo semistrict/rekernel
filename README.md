@@ -133,6 +133,32 @@ rekernel start pg
 rekernel rm -f pg
 ```
 
+## Outbound Networking (`--no-net` / `--allow-host`)
+
+Outbound TCP, UDP, and DNS (`/etc/resolv.conf` auto-seeded if absent) are
+**allowed by default** through a pre-sandbox `SCM_RIGHTS` egress broker —
+keeping the sandboxed Wasm process itself free of raw `socket()`/`bind()`/
+`connect()` syscalls under macOS Seatbelt and Linux `seccomp-bpf` while
+delivering 1-hop native socket speed on subsequent `send`/`recv`/`kqueue`/`epoll`
+calls (including across `fork()`ed SMP worker processes):
+
+```sh
+# Default: outbound TCP/UDP/DNS allowed
+./result/bin/my-unikernel --cpus 4
+
+# Restrict outbound traffic to an explicit allowlist (IP, CIDR, or hostname, optional :PORT)
+./result/bin/my-unikernel --cpus 4 --allow-host api.example.com:443 --allow-host 10.0.0.0/8
+
+# Deny all outbound networking completely
+./result/bin/my-unikernel --cpus 4 --no-net
+rekernel run -d --name isolated --no-net ./result/bin/my-unikernel
+```
+
+During Wizer-style `--snapshot` capture, outbound networking and interactive
+stdin are unconditionally disabled so partial evaluation never crosses into
+non-deterministic external I/O (deterministic `clock_gettime` reads continue
+normally and resume smoothly via `RKSNAP01`).
+
 ## Host-File FS-DAX (`--dax` + XFS/ext4 `-o dax=always`)
 
 Attach host disk images directly into Wasm64 linear memory at `>= 4 GiB` via

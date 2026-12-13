@@ -39,6 +39,8 @@ pub const ContainerState = struct {
     extra_disks: []const []const u8,
     dax_disks: []const []const u8 = &.{},
     ports: []const []const u8 = &.{},
+    no_net: bool = false,
+    allow_hosts: []const []const u8 = &.{},
     socket_path: []const u8,
     cpus: u32 = 0,
     memory_mib: u32,
@@ -54,6 +56,8 @@ pub const RunContainerOptions = struct {
     extra_disks: []const []const u8 = &.{},
     dax_disks: []const []const u8 = &.{},
     ports: []const []const u8 = &.{},
+    no_net: bool = false,
+    allow_hosts: []const []const u8 = &.{},
     cpus: u32 = 0,
     detach: bool = false,
     memory_mib: u32 = 128,
@@ -554,6 +558,12 @@ pub fn superviseContainer(
     for (state.dax_disks) |d| {
         try argv.appendSlice(a, &.{ "--dax", d });
     }
+    if (state.no_net) {
+        try argv.append(a, "--no-net");
+    }
+    for (state.allow_hosts) |ah| {
+        try argv.appendSlice(a, &.{ "--allow-host", ah });
+    }
     const vsock_fd_str = try std.fmt.allocPrint(a, "{d}", .{guest_vsock_fd});
     try argv.appendSlice(a, &.{ "--vsock-fd", vsock_fd_str });
     if (guest_ports_env.items.len > 0) {
@@ -723,6 +733,8 @@ pub fn runContainer(
         .extra_disks = resolved_disks.items,
         .dax_disks = resolved_dax.items,
         .ports = opts.ports,
+        .no_net = opts.no_net,
+        .allow_hosts = opts.allow_hosts,
         .socket_path = sock_path,
         .cpus = opts.cpus,
         .memory_mib = opts.memory_mib,
