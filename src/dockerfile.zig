@@ -14,6 +14,29 @@ pub const EnvPair = struct {
     value: []const u8,
 };
 
+pub const PortSpec = struct {
+    host_port: u16,
+    guest_port: u16,
+};
+
+pub fn parsePortSpec(raw: []const u8) !PortSpec {
+    var s = trimAscii(raw);
+    if (std.mem.indexOfScalar(u8, s, '/')) |slash| {
+        const proto = s[slash + 1 ..];
+        if (!std.ascii.eqlIgnoreCase(proto, "tcp")) return error.UnsupportedPortProtocol;
+        s = s[0..slash];
+    }
+    if (std.mem.indexOfScalar(u8, s, ':')) |colon| {
+        const hp = std.fmt.parseInt(u16, s[0..colon], 10) catch return error.InvalidPort;
+        const gp = std.fmt.parseInt(u16, s[colon + 1 ..], 10) catch return error.InvalidPort;
+        if (hp == 0 or gp == 0) return error.InvalidPort;
+        return .{ .host_port = hp, .guest_port = gp };
+    }
+    const p = std.fmt.parseInt(u16, s, 10) catch return error.InvalidPort;
+    if (p == 0) return error.InvalidPort;
+    return .{ .host_port = p, .guest_port = p };
+}
+
 pub const BuildStep = union(enum) {
     env: []const EnvPair,
     workdir: []const u8,
@@ -25,6 +48,7 @@ pub const RekernelSpec = struct {
     from: []const u8 = "unkernel/fs-hardened",
     memory_mib: u32 = 128,
     env: std.ArrayList(EnvPair) = .empty,
+    ports: std.ArrayList(PortSpec) = .empty,
     workdir: ?[]const u8 = null,
     copies: std.ArrayList(CopyStep) = .empty,
     runs: std.ArrayList([]const u8) = .empty,
@@ -227,6 +251,21 @@ pub fn parseRekernelfile(arena: std.mem.Allocator, content: []const u8) !Rekerne
         } else if (std.mem.eql(u8, op, "RUN")) {
             try spec.runs.append(arena, rest);
             try spec.steps.append(arena, .{ .run = rest });
+        } else if (std.mem.eql(u8, op, "PORT") or std.mem.eql(u8, op, "EXPOSE")) {
+            const toks = try splitTokens(arena, rest);
+            if (toks.len == 0) return error.InvalidPort;
+            for (toks) |tok| {
+                const ps = try parsePortSpec(tok);
+                var updated = false;
+                for (spec.ports.items) |*existing| {
+                    if (existing.guest_port == ps.guest_port) {
+                        existing.host_port = ps.host_port;
+                        updated = true;
+                        break;
+                    }
+                }
+                if (!updated) try spec.ports.append(arena, ps);
+            }
         } else if (std.mem.eql(u8, op, "PROFILE")) {
             spec.profile = rest;
         } else if (std.mem.eql(u8, op, "ENTRYPOINT")) {
@@ -261,6 +300,9 @@ test "parseRekernelfile parses ordered ENV, WORKDIR, COPY, RUN, ENTRYPOINT, CMD"
         \\COPY scripts/ /usr/local/bin/
         \\RUN apk add --no-cache \
         \\    sqlite
+        \\PORT 5432
+        \\PORT 18080:8080/tcp
+        \\EXPOSE 6379
         \\WORKDIR sub
         \\PROFILE sqlite3 :memory: "select 1"
         \\ENTRYPOINT ["/usr/bin/sqlite3"]
@@ -273,6 +315,12 @@ test "parseRekernelfile parses ordered ENV, WORKDIR, COPY, RUN, ENTRYPOINT, CMD"
     try std.testing.expectEqualStrings("bar", spec.env.items[0].value);
     try std.testing.expectEqualStrings("hello world", spec.env.items[1].value);
     try std.testing.expectEqualStrings("value with spaces", spec.env.items[2].value);
+    try std.testing.expectEqual(@as(usize, 3), spec.ports.items.len);
+    try std.testing.expectEqual(@as(u16, 5432), spec.ports.items[0].host_port);
+    try std.testing.expectEqual(@as(u16, 5432), spec.ports.items[0].guest_port);
+    try std.testing.expectEqual(@as(u16, 18080), spec.ports.items[1].host_port);
+    try std.testing.expectEqual(@as(u16, 8080), spec.ports.items[1].guest_port);
+    try std.testing.expectEqual(@as(u16, 6379), spec.ports.items[2].host_port);
     try std.testing.expectEqualStrings("/opt/app/sub", spec.workdir.?);
     try std.testing.expectEqual(@as(usize, 1), spec.runs.items.len);
     try std.testing.expectEqualStrings("apk add --no-cache sqlite", spec.runs.items[0]);

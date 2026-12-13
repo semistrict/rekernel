@@ -16,6 +16,7 @@ pub const NativeBuildOptions = struct {
     host_src: []const u8,
     initrd_bytes: ?[]const u8 = null,
     cmdline: []const u8 = "console=hvc0 quiet",
+    ports: []const u8 = "",
     memory_mib: u32 = 128,
     /// When set, embeds RKSNAP01 post-boot snapshot instead of initrd/cmdline.
     snapshot_blob: ?[]const u8 = null,
@@ -333,36 +334,42 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
             try extra_sources.append(a, initrd_asm);
 
             const esc_cmd = try cEscapeString(a, opts.cmdline);
+            const esc_ports = try cEscapeString(a, opts.ports);
             const meta_src = try std.fmt.allocPrint(a,
                 \\#include <stddef.h>
                 \\const size_t uk_embedded_initrd_len = {d}ULL;
                 \\const char uk_embedded_cmdline[] = {s};
+                \\const char uk_embedded_ports[] = {s};
                 \\const size_t uk_embedded_mem_mib = {d}ULL;
                 \\
-            , .{ initrd.len, esc_cmd, opts.memory_mib });
+            , .{ initrd.len, esc_cmd, esc_ports, opts.memory_mib });
             try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = meta_c, .data = meta_src });
         } else {
             const esc_cmd = try cEscapeString(a, opts.cmdline);
+            const esc_ports = try cEscapeString(a, opts.ports);
             const meta_src = try std.fmt.allocPrint(a,
                 \\#include <stddef.h>
                 \\const unsigned char uk_embedded_initrd[1] = {{0}};
                 \\const size_t uk_embedded_initrd_len = 0ULL;
                 \\const char uk_embedded_cmdline[] = {s};
+                \\const char uk_embedded_ports[] = {s};
                 \\const size_t uk_embedded_mem_mib = {d}ULL;
                 \\
-            , .{ esc_cmd, opts.memory_mib });
+            , .{ esc_cmd, esc_ports, opts.memory_mib });
             try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = meta_c, .data = meta_src });
         }
     } else {
         const esc_cmd = try cEscapeString(a, opts.cmdline);
+        const esc_ports = try cEscapeString(a, opts.ports);
         const meta_src = try std.fmt.allocPrint(a,
             \\#include <stddef.h>
             \\const unsigned char uk_embedded_initrd[1] = {{0}};
             \\const size_t uk_embedded_initrd_len = 0ULL;
             \\const char uk_embedded_cmdline[] = {s};
+            \\const char uk_embedded_ports[] = {s};
             \\const size_t uk_embedded_mem_mib = {d}ULL;
             \\
-        , .{ esc_cmd, opts.memory_mib });
+        , .{ esc_cmd, esc_ports, opts.memory_mib });
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = meta_c, .data = meta_src });
     }
 
@@ -478,6 +485,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\const uint8_t *uk_meta_embedded_initrd(void) { return uk_embedded_initrd; }
         \\size_t uk_meta_embedded_initrd_len(void) { return uk_embedded_initrd_len; }
         \\const char *uk_meta_embedded_cmdline(void) { return uk_embedded_cmdline; }
+        \\const char *uk_meta_embedded_ports(void) { return uk_embedded_ports; }
         \\size_t uk_meta_embedded_mem_mib(void) { return uk_embedded_mem_mib; }
         \\
     ;

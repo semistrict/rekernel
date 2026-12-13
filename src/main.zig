@@ -20,7 +20,7 @@ pub const seal = @import("seal.zig");
 const USAGE =
     \\Usage:
     \\  rekernel build [context-dir] -o <out> --kernel <vmlinux> --initrd <base.cpio> [options]
-    \\  rekernel run [-d] --name <name> [--cpus N] [--root-size MiB] [--disk PATH[:ro]] [--sandbox] <binary>
+    \\  rekernel run [-d] --name <name> [--cpus N] [-p [HOST:]GUEST] [--root-size MiB] [--disk PATH[:ro]] [--sandbox] <binary>
     \\  rekernel exec [-e K=V] [-w DIR] <name> <cmd> [args...]
     \\  rekernel ps
     \\  rekernel stop <name>
@@ -101,6 +101,7 @@ pub fn main(init: std.process.Init) !void {
             memoryMiB: u32,
             workdir: ?[]const u8,
             env: []const dockerfile.EnvPair,
+            ports: []const dockerfile.PortSpec,
             copies: []const dockerfile.CopyStep,
             runs: []const []const u8,
             entrypoint: []const []const u8,
@@ -111,6 +112,7 @@ pub fn main(init: std.process.Init) !void {
             .memoryMiB = spec.memory_mib,
             .workdir = spec.workdir,
             .env = spec.env.items,
+            .ports = spec.ports.items,
             .copies = spec.copies.items,
             .runs = spec.runs.items,
             .entrypoint = spec.entrypoint,
@@ -174,6 +176,7 @@ pub fn main(init: std.process.Init) !void {
         var sandbox = false;
         var home_override: ?[]const u8 = null;
         var extra_disks: std.ArrayList([]const u8) = .empty;
+        var run_ports: std.ArrayList([]const u8) = .empty;
 
         var i: usize = 0;
         while (i < rest.len) : (i += 1) {
@@ -185,6 +188,10 @@ pub fn main(init: std.process.Init) !void {
             } else if (std.mem.eql(u8, a, "--cpus") and i + 1 < rest.len) {
                 i += 1;
                 cpus = try std.fmt.parseInt(u32, rest[i], 10);
+            } else if ((std.mem.eql(u8, a, "-p") or std.mem.eql(u8, a, "--port")) and i + 1 < rest.len) {
+                i += 1;
+                _ = try dockerfile.parsePortSpec(rest[i]);
+                try run_ports.append(arena, rest[i]);
             } else if (std.mem.eql(u8, a, "--name") and i + 1 < rest.len) {
                 i += 1;
                 name = rest[i];
@@ -217,6 +224,7 @@ pub fn main(init: std.process.Init) !void {
             .binary = binary,
             .root_size_mib = root_size_mib,
             .extra_disks = extra_disks.items,
+            .ports = run_ports.items,
             .sandbox = sandbox,
             .cpus = cpus,
             .detach = detach,

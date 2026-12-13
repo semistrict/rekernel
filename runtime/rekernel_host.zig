@@ -154,6 +154,7 @@ extern "c" fn uk_meta_set_unwind_target(t: ?*anyopaque) void;
 extern "c" fn uk_meta_embedded_initrd() [*]const u8;
 extern "c" fn uk_meta_embedded_initrd_len() usize;
 extern "c" fn uk_meta_embedded_cmdline() [*:0]const u8;
+extern "c" fn uk_meta_embedded_ports() [*:0]const u8;
 extern "c" fn uk_meta_embedded_mem_mib() usize;
 
 // ---- Public unkernel_w2c.h ABI structs ----
@@ -322,6 +323,7 @@ const SmpCtrl = extern struct {
     shutdown: i32 = 0,
     exit_requested: i32 = 0,
     exit_code: i32 = 0,
+    vsock_tx_lock: i32 = 0,
 };
 
 const W2cEnv = extern struct {
@@ -1254,6 +1256,7 @@ export fn w2c_unkernel_wasm_cpu_start(uk: *W2cUnkernel, cpu: u32, idle: u64) cal
         const PR_SET_PDEATHSIG: c_int = 1;
         _ = prctl(PR_SET_PDEATHSIG, @as(c_long, @intFromEnum(c.SIG.KILL)), @as(c_long, 0), @as(c_long, 0), @as(c_long, 0));
     }
+    closeHostOnlyFdsInChild();
     vm.is_secondary = true;
     vm.cpu_id = cpu;
     tls_vm = vm;
@@ -1667,13 +1670,15 @@ export fn kw_w2c_apply_sandbox() callconv(.c) c_int {
         const SockFilter = extern struct { code: u16, jt: u8, jf: u8, k: u32 };
         const SockFprog = extern struct { len: u16, filter: [*]const SockFilter };
         const syscalls = if (is_arm64) [_]u32{
-            63, 64, 67, 68, 82, 83, 57, 80, 73, // read/write/pread64/pwrite64/fsync/fdatasync/close/fstat/ppoll
+            63, 64, 67, 68, 82, 83, 57, 80, 73, 25, // read/write/pread64/pwrite64/fsync/fdatasync/close/fstat/ppoll/fcntl
+            242, 210, 208, 209, // accept4/shutdown/setsockopt/getsockopt (pre-bound listeners only; socket/bind/connect denied)
             222, 215, 226, 233, 214, // mmap/munmap/mprotect/madvise/brk
             113, 101, 115, 278, 98, 135, 139, 124, // clock_gettime/nanosleep/clock_nanosleep/getrandom/futex/rt_sigprocmask/rt_sigreturn/sched_yield
             220, 132, 260, 129, 131, // clone/sigaltstack/wait4/kill/tgkill
             93, 94, // exit/exit_group
         } else [_]u32{
-            0, 1, 17, 18, 74, 75, 3, 5, 7, 271, // read/write/pread64/pwrite64/fsync/fdatasync/close/fstat/poll/ppoll
+            0, 1, 17, 18, 74, 75, 3, 5, 7, 271, 72, // read/write/pread64/pwrite64/fsync/fdatasync/close/fstat/poll/ppoll/fcntl
+            43, 288, 48, 54, 55, // accept/accept4/shutdown/setsockopt/getsockopt (pre-bound listeners only; socket/bind/connect denied)
             9, 11, 10, 28, 12, // mmap/munmap/mprotect/madvise/brk
             228, 35, 230, 318, 202, 14, 15, 24, // clock_gettime/nanosleep/clock_nanosleep/getrandom/futex/rt_sigprocmask/rt_sigreturn/sched_yield
             56, 131, 61, 62, 234, // clone/sigaltstack/wait4/kill/tgkill
@@ -1756,9 +1761,48 @@ fn fdDiskFlush(ctx: ?*anyopaque) callconv(.c) c_int {
     return if (fsync(d.fd) == 0) 0 else -KW_EIO;
 }
 
+// Host-only FDs (TCP listeners & PortForwardMux host end) closed immediately in
+// forked SMP secondary vCPU processes so children never hold listener sockets.
+var g_host_only_fds: [32]c_int = @splat(-1);
+var g_host_only_fd_count: usize = 0;
+var g_signal_vm: ?*KwW2cVm = null;
+
+fn hostTermSignalHandler(sig: c.SIG) callconv(.c) void {
+    if (g_signal_vm) |vm| {
+        if (!vm.is_secondary) {
+            if (vm.smp_ctrl) |sc| {
+                @atomicStore(i32, &sc.shutdown, 1, .release);
+                for (1..KW_MAX_CPUS) |k| {
+                    const pid = sc.cpu_pids[k];
+                    if (pid > 0) _ = c.kill(pid, c.SIG.KILL);
+                }
+            }
+        }
+    }
+    c._exit(128 + @as(c_int, @intCast(@intFromEnum(sig))));
+}
+
+fn registerHostOnlyFd(fd: c_int) void {
+    if (fd >= 0 and g_host_only_fd_count < g_host_only_fds.len) {
+        g_host_only_fds[g_host_only_fd_count] = fd;
+        g_host_only_fd_count += 1;
+    }
+}
+
+fn closeHostOnlyFdsInChild() void {
+    for (0..g_host_only_fd_count) |idx| {
+        if (g_host_only_fds[idx] >= 0) {
+            _ = c.close(g_host_only_fds[idx]);
+            g_host_only_fds[idx] = -1;
+        }
+    }
+    g_host_only_fd_count = 0;
+}
+
 const VsockFdBridge = struct {
     fd: c_int = -1,
     vm: ?*KwW2cVm = null,
+    smp_ctrl: ?*SmpCtrl = null,
     tx_mu: c.pthread_mutex_t = undefined,
     rx_thread: c.pthread_t = undefined,
     rx_started: bool = false,
@@ -1797,6 +1841,18 @@ fn vsockFdOnSend(ctx: ?*anyopaque, hdr44: [*]const u8, data: ?[*]const u8, len: 
     const total: u32 = 44 + len;
     var le: [4]u8 = undefined;
     std.mem.writeInt(u32, &le, total, .little);
+    if (cfg.is_smp) {
+        if (b.smp_ctrl) |sc| {
+            while (@cmpxchgWeak(i32, &sc.vsock_tx_lock, 0, 1, .acquire, .monotonic) != null) {
+                _ = c.sched_yield();
+            }
+            defer @atomicStore(i32, &sc.vsock_tx_lock, 0, .release);
+            var ok = writeAllFd(b.fd, &le, 4);
+            if (ok) ok = writeAllFd(b.fd, hdr44, 44);
+            if (ok and len > 0) ok = writeAllFd(b.fd, data.?, len);
+            return if (ok) 0 else -KW_EIO;
+        }
+    }
     _ = pthread_mutex_lock(&b.tx_mu);
     var ok = writeAllFd(b.fd, &le, 4);
     if (ok) ok = writeAllFd(b.fd, hdr44, 44);
@@ -1815,7 +1871,7 @@ fn vsockFdRxLoop(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
         var le: [4]u8 = undefined;
         if (!readAllFd(b.fd, &le, 4)) break;
         const total = std.mem.readInt(u32, &le, .little);
-        if (total < 44 or total > 256 * 1024) break;
+        if (total < 44 or total > 512 * 1024) break;
         if (total > pkt_cap) {
             const nb = realloc(pkt, total) orelse break;
             pkt = @ptrCast(nb);
@@ -1823,6 +1879,545 @@ fn vsockFdRxLoop(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
         }
         if (!readAllFd(b.fd, pkt.?, total)) break;
         if (kw_w2c_vsock_deliver(b.vm, pkt, total) != 0) break;
+    }
+    return null;
+}
+
+// ---- Built-in host TCP -> kwvsock port forwarder (PORT / -p HOST:GUEST) ----
+
+const VSOCK_HOST_CID: u64 = 2;
+const VSOCK_GUEST_CID: u64 = 3;
+const VSOCK_HEADER_SIZE: usize = 44;
+const VSOCK_TCP_BASE: u32 = 100000;
+const VSOCK_TYPE_STREAM: u16 = 1;
+const VSOCK_OP_REQUEST: u16 = 1;
+const VSOCK_OP_RESPONSE: u16 = 2;
+const VSOCK_OP_RST: u16 = 3;
+const VSOCK_OP_SHUTDOWN: u16 = 4;
+const VSOCK_OP_RW: u16 = 5;
+const VSOCK_OP_CREDIT_UPDATE: u16 = 6;
+const VSOCK_OP_CREDIT_REQUEST: u16 = 7;
+const VSOCK_SHUTDOWN_RCV: u32 = 1;
+const VSOCK_SHUTDOWN_SEND: u32 = 2;
+const FWD_HOST_BUF_ALLOC: u32 = 256 * 1024;
+const FWD_MAX_RW_CHUNK: usize = 24 * 1024; // must keep (44 + chunk) <= KWVSOCK_RX_MAX (~32448)
+const MAX_PORT_MAPPINGS: usize = 16;
+const MAX_FWD_STREAMS: usize = 128;
+
+const PortMapping = struct {
+    host_port: u16 = 0,
+    guest_port: u16 = 0,
+};
+
+const PortListener = struct {
+    fd: c_int = -1,
+    host_port: u16 = 0,
+    guest_port: u16 = 0,
+};
+
+const ByteQueue = struct {
+    ptr: ?[*]u8 = null,
+    cap: usize = 0,
+    head: usize = 0,
+    tail: usize = 0,
+
+    fn len(self: *const ByteQueue) usize {
+        return self.tail - self.head;
+    }
+
+    fn readable(self: *const ByteQueue) []const u8 {
+        if (self.ptr == null or self.tail <= self.head) return &.{};
+        return self.ptr.?[self.head..self.tail];
+    }
+
+    fn consume(self: *ByteQueue, n: usize) void {
+        self.head += n;
+        if (self.head >= self.tail) {
+            self.head = 0;
+            self.tail = 0;
+        } else if (self.head >= 65536 and self.head >= self.cap / 2) {
+            const rem = self.tail - self.head;
+            if (self.ptr) |p| std.mem.copyForwards(u8, p[0..rem], p[self.head..self.tail]);
+            self.head = 0;
+            self.tail = rem;
+        }
+    }
+
+    fn append(self: *ByteQueue, data: []const u8, max_cap: usize) bool {
+        if (data.len == 0) return true;
+        if (self.head > 0 and self.tail + data.len > self.cap) {
+            const rem = self.tail - self.head;
+            if (self.ptr) |p| std.mem.copyForwards(u8, p[0..rem], p[self.head..self.tail]);
+            self.head = 0;
+            self.tail = rem;
+        }
+        const needed = self.tail + data.len;
+        if (needed > self.cap) {
+            if (needed > max_cap) return false;
+            var new_cap: usize = if (self.cap == 0) 65536 else self.cap * 2;
+            while (new_cap < needed) new_cap *= 2;
+            if (new_cap > max_cap) new_cap = max_cap;
+            const raw = realloc(self.ptr, new_cap) orelse return false;
+            self.ptr = @ptrCast(raw);
+            self.cap = new_cap;
+        }
+        @memcpy(self.ptr.?[self.tail .. self.tail + data.len], data);
+        self.tail += data.len;
+        return true;
+    }
+
+    fn deinit(self: *ByteQueue) void {
+        if (self.ptr) |p| free(p);
+        self.* = .{};
+    }
+};
+
+const FwdStream = struct {
+    used: bool = false,
+    tcp_fd: c_int = -1,
+    host_port: u32 = 0,
+    guest_vsock_port: u32 = 0,
+    connected: bool = false,
+    reset: bool = false,
+    peer_eof: bool = false,
+    tcp_eof: bool = false,
+    tcp_shut: bool = false,
+    credit_req_sent: bool = false,
+    tx_cnt: u32 = 0,
+    peer_buf_alloc: u32 = 65536,
+    peer_fwd_cnt: u32 = 0,
+    rx_fwd_cnt: u32 = 0,
+    rx_advertised: u32 = 0,
+    v2t: ByteQueue = .{},
+};
+
+const PortForwardMux = struct {
+    vsock_fd: c_int = -1,
+    listeners: [MAX_PORT_MAPPINGS]PortListener = @splat(.{}),
+    num_listeners: usize = 0,
+    next_ephemeral: u32 = 40000,
+    streams: [MAX_FWD_STREAMS]FwdStream = @splat(.{}),
+    tx_q: ByteQueue = .{},
+    thread: c.pthread_t = undefined,
+    started: bool = false,
+};
+
+fn setNonBlockCloexec(fd: c_int) void {
+    const fl = c.fcntl(fd, c.F.GETFL, @as(c_int, 0));
+    if (fl >= 0) {
+        const nb: c_int = @bitCast(c.O{ .NONBLOCK = true });
+        _ = c.fcntl(fd, c.F.SETFL, fl | nb);
+    }
+    _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+}
+
+fn parsePortSpec(spec: []const u8) ?PortMapping {
+    var trimmed = std.mem.trim(u8, spec, " \t\r\n");
+    if (std.mem.endsWith(u8, trimmed, "/tcp")) {
+        trimmed = trimmed[0 .. trimmed.len - 4];
+    }
+    if (trimmed.len == 0) return null;
+    if (std.mem.indexOfScalar(u8, trimmed, ':')) |colon| {
+        const h = std.fmt.parseInt(u16, trimmed[0..colon], 10) catch return null;
+        const g = std.fmt.parseInt(u16, trimmed[colon + 1 ..], 10) catch return null;
+        if (h == 0 or g == 0) return null;
+        return .{ .host_port = h, .guest_port = g };
+    }
+    const p = std.fmt.parseInt(u16, trimmed, 10) catch return null;
+    if (p == 0) return null;
+    return .{ .host_port = p, .guest_port = p };
+}
+
+fn addOrUpdatePort(ports: *[MAX_PORT_MAPPINGS]PortMapping, count: *usize, m: PortMapping) void {
+    for (0..count.*) |k| {
+        if (ports[k].guest_port == m.guest_port) {
+            ports[k].host_port = m.host_port;
+            return;
+        }
+    }
+    if (count.* < MAX_PORT_MAPPINGS) {
+        ports[count.*] = m;
+        count.* += 1;
+    }
+}
+
+fn parseEmbeddedPorts(s: []const u8, ports: *[MAX_PORT_MAPPINGS]PortMapping, count: *usize) void {
+    var it = std.mem.splitScalar(u8, s, ',');
+    while (it.next()) |tok| {
+        if (parsePortSpec(tok)) |m| addOrUpdatePort(ports, count, m);
+    }
+}
+
+fn bindTcpListener(host_port: u16) c_int {
+    const fd = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+    if (fd < 0) return -1;
+    const one: c_int = 1;
+    _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.REUSEADDR, &one, @sizeOf(c_int));
+
+    var sa: c.sockaddr.in = std.mem.zeroes(c.sockaddr.in);
+    sa.family = c.AF.INET;
+    sa.port = std.mem.nativeToBig(u16, host_port);
+    sa.addr = std.mem.nativeToBig(u32, 0x7f000001); // 127.0.0.1
+    if (c.bind(fd, @ptrCast(&sa), @sizeOf(c.sockaddr.in)) != 0) {
+        _ = c.close(fd);
+        return -1;
+    }
+    if (c.listen(fd, 128) != 0) {
+        _ = c.close(fd);
+        return -1;
+    }
+    setNonBlockCloexec(fd);
+    return fd;
+}
+
+fn queueVsockPkt(
+    mux: *PortForwardMux,
+    src_port: u32,
+    dst_port: u32,
+    op: u16,
+    flags: u32,
+    fwd_cnt: u32,
+    payload: []const u8,
+) void {
+    var frame_hdr: [4 + VSOCK_HEADER_SIZE]u8 = undefined;
+    const total: u32 = @intCast(VSOCK_HEADER_SIZE + payload.len);
+    std.mem.writeInt(u32, frame_hdr[0..4], total, .little);
+    std.mem.writeInt(u64, frame_hdr[4..12], VSOCK_HOST_CID, .little);
+    std.mem.writeInt(u64, frame_hdr[12..20], VSOCK_GUEST_CID, .little);
+    std.mem.writeInt(u32, frame_hdr[20..24], src_port, .little);
+    std.mem.writeInt(u32, frame_hdr[24..28], dst_port, .little);
+    std.mem.writeInt(u32, frame_hdr[28..32], @intCast(payload.len), .little);
+    std.mem.writeInt(u16, frame_hdr[32..34], VSOCK_TYPE_STREAM, .little);
+    std.mem.writeInt(u16, frame_hdr[34..36], op, .little);
+    std.mem.writeInt(u32, frame_hdr[36..40], flags, .little);
+    std.mem.writeInt(u32, frame_hdr[40..44], FWD_HOST_BUF_ALLOC, .little);
+    std.mem.writeInt(u32, frame_hdr[44..48], fwd_cnt, .little);
+    if (!mux.tx_q.append(&frame_hdr, 16 * 1024 * 1024)) return;
+    if (payload.len > 0) {
+        _ = mux.tx_q.append(payload, 16 * 1024 * 1024);
+    }
+}
+
+fn closeFwdStream(mux: *PortForwardMux, idx: usize, send_rst: bool) void {
+    const st = &mux.streams[idx];
+    if (!st.used) return;
+    if (send_rst and !st.reset) {
+        queueVsockPkt(mux, st.host_port, st.guest_vsock_port, VSOCK_OP_SHUTDOWN, VSOCK_SHUTDOWN_RCV | VSOCK_SHUTDOWN_SEND, st.rx_fwd_cnt, &.{});
+    }
+    if (st.tcp_fd >= 0) _ = c.close(st.tcp_fd);
+    st.v2t.deinit();
+    st.* = .{};
+}
+
+fn findStreamByHostPort(mux: *PortForwardMux, host_port: u32) ?usize {
+    for (0..MAX_FWD_STREAMS) |i| {
+        if (mux.streams[i].used and mux.streams[i].host_port == host_port) return i;
+    }
+    return null;
+}
+
+fn handleGuestVsockPkt(mux: *PortForwardMux, pkt: []const u8) void {
+    if (pkt.len < VSOCK_HEADER_SIZE) return;
+    const dst_port = std.mem.readInt(u32, pkt[20..24], .little);
+    const plen = std.mem.readInt(u32, pkt[24..28], .little);
+    const op = std.mem.readInt(u16, pkt[30..32], .little);
+    const flags = std.mem.readInt(u32, pkt[32..36], .little);
+    const buf_alloc = std.mem.readInt(u32, pkt[36..40], .little);
+    const fwd_cnt = std.mem.readInt(u32, pkt[40..44], .little);
+
+    const idx = findStreamByHostPort(mux, dst_port) orelse return;
+    const st = &mux.streams[idx];
+    st.peer_buf_alloc = buf_alloc;
+    st.peer_fwd_cnt = fwd_cnt;
+    const in_flight = st.tx_cnt -% st.peer_fwd_cnt;
+    if (st.peer_buf_alloc > in_flight) st.credit_req_sent = false;
+
+    switch (op) {
+        VSOCK_OP_RESPONSE => {
+            st.connected = true;
+        },
+        VSOCK_OP_RW => {
+            const avail = pkt.len - VSOCK_HEADER_SIZE;
+            const take = @min(avail, @as(usize, plen));
+            if (take > 0) {
+                if (!st.v2t.append(pkt[VSOCK_HEADER_SIZE .. VSOCK_HEADER_SIZE + take], 4 * 1024 * 1024)) {
+                    closeFwdStream(mux, idx, true);
+                }
+            }
+        },
+        VSOCK_OP_CREDIT_REQUEST => {
+            st.rx_advertised = st.rx_fwd_cnt;
+            queueVsockPkt(mux, st.host_port, st.guest_vsock_port, VSOCK_OP_CREDIT_UPDATE, 0, st.rx_fwd_cnt, &.{});
+        },
+        VSOCK_OP_CREDIT_UPDATE => {},
+        VSOCK_OP_SHUTDOWN => {
+            if ((flags & VSOCK_SHUTDOWN_SEND) != 0) st.peer_eof = true;
+            if ((flags & VSOCK_SHUTDOWN_RCV) != 0) st.tcp_eof = true;
+        },
+        VSOCK_OP_RST => {
+            st.reset = true;
+            st.peer_eof = true;
+        },
+        else => {},
+    }
+}
+
+fn portForwardLoop(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
+    const mux: *PortForwardMux = @ptrCast(@alignCast(arg.?));
+    defer {
+        for (0..MAX_FWD_STREAMS) |i| closeFwdStream(mux, i, false);
+        mux.tx_q.deinit();
+    }
+
+    var rx_hdr: [4]u8 = undefined;
+    var rx_hdr_got: usize = 0;
+    var rx_pkt_len: usize = 0;
+    var rx_pkt_got: usize = 0;
+    var rx_pkt_buf: [256 * 1024]u8 = undefined;
+    var tcp_read_buf: [FWD_MAX_RW_CHUNK]u8 = undefined;
+
+    var pfds: [1 + MAX_PORT_MAPPINGS + MAX_FWD_STREAMS]c.pollfd = undefined;
+    var stream_pfd_idx: [MAX_FWD_STREAMS]i32 = @splat(-1);
+
+    var running = true;
+    while (running) {
+        // Flush any queued packets to vsock_fd opportunistically before polling.
+        while (mux.tx_q.len() > 0) {
+            const slice = mux.tx_q.readable();
+            const wn = c.write(mux.vsock_fd, slice.ptr, slice.len);
+            if (wn < 0) {
+                const e = c._errno().*;
+                if (e == @intFromEnum(c.E.AGAIN)) break;
+                if (e == @intFromEnum(c.E.INTR)) continue;
+                running = false;
+                break;
+            }
+            if (wn == 0) {
+                running = false;
+                break;
+            }
+            mux.tx_q.consume(@intCast(wn));
+        }
+        if (!running) break;
+
+        var nfds: usize = 0;
+        var v_events: i16 = c.POLL.IN;
+        if (mux.tx_q.len() > 0) v_events |= c.POLL.OUT;
+        pfds[nfds] = .{ .fd = mux.vsock_fd, .events = v_events, .revents = 0 };
+        nfds += 1;
+
+        for (0..mux.num_listeners) |i| {
+            pfds[nfds] = .{ .fd = mux.listeners[i].fd, .events = c.POLL.IN, .revents = 0 };
+            nfds += 1;
+        }
+
+        for (0..MAX_FWD_STREAMS) |i| {
+            stream_pfd_idx[i] = -1;
+            const st = &mux.streams[i];
+            if (!st.used) continue;
+
+            if (st.reset and st.v2t.len() == 0) {
+                closeFwdStream(mux, i, false);
+                continue;
+            }
+            if (st.peer_eof and st.v2t.len() == 0 and !st.tcp_shut) {
+                _ = shutdown(st.tcp_fd, c.SHUT.WR);
+                st.tcp_shut = true;
+            }
+            if (st.tcp_shut and st.tcp_eof) {
+                closeFwdStream(mux, i, false);
+                continue;
+            }
+
+            var ev: i16 = 0;
+            const in_flight = st.tx_cnt -% st.peer_fwd_cnt;
+            const credit: u32 = if (st.peer_buf_alloc > in_flight) st.peer_buf_alloc - in_flight else 0;
+            if (st.connected and !st.tcp_eof and !st.reset and credit > 0 and mux.tx_q.len() < 4 * 1024 * 1024) {
+                ev |= c.POLL.IN;
+            } else if (st.connected and !st.tcp_eof and !st.reset and credit == 0 and !st.credit_req_sent) {
+                queueVsockPkt(mux, st.host_port, st.guest_vsock_port, VSOCK_OP_CREDIT_REQUEST, 0, st.rx_fwd_cnt, &.{});
+                st.credit_req_sent = true;
+                pfds[0].events |= c.POLL.OUT;
+            }
+            if (st.v2t.len() > 0) ev |= c.POLL.OUT;
+            if (ev != 0) {
+                stream_pfd_idx[i] = @intCast(nfds);
+                pfds[nfds] = .{ .fd = st.tcp_fd, .events = ev, .revents = 0 };
+                nfds += 1;
+            }
+        }
+
+        const pr = c.poll(&pfds, @intCast(nfds), 100);
+        if (pr < 0) {
+            if (c._errno().* == @intFromEnum(c.E.INTR)) continue;
+            break;
+        }
+        if (pr == 0) continue;
+
+        // 1. Service vsock_fd RX (packets from guest) & HUP/ERR.
+        const vrev = pfds[0].revents;
+        if ((vrev & (c.POLL.ERR | c.POLL.NVAL)) != 0) break;
+        if ((vrev & (c.POLL.IN | c.POLL.HUP)) != 0) {
+            while (true) {
+                if (rx_pkt_len == 0) {
+                    const rn = c.read(mux.vsock_fd, @as([*]u8, &rx_hdr) + rx_hdr_got, 4 - rx_hdr_got);
+                    if (rn < 0) {
+                        const e = c._errno().*;
+                        if (e == @intFromEnum(c.E.AGAIN)) break;
+                        if (e == @intFromEnum(c.E.INTR)) continue;
+                        running = false;
+                        break;
+                    }
+                    if (rn == 0) {
+                        running = false;
+                        break;
+                    }
+                    rx_hdr_got += @intCast(rn);
+                    if (rx_hdr_got == 4) {
+                        const total = std.mem.readInt(u32, &rx_hdr, .little);
+                        rx_hdr_got = 0;
+                        if (total < VSOCK_HEADER_SIZE or total > rx_pkt_buf.len) {
+                            running = false;
+                            break;
+                        }
+                        rx_pkt_len = total;
+                        rx_pkt_got = 0;
+                    }
+                } else {
+                    const rn = c.read(mux.vsock_fd, @as([*]u8, &rx_pkt_buf) + rx_pkt_got, rx_pkt_len - rx_pkt_got);
+                    if (rn < 0) {
+                        const e = c._errno().*;
+                        if (e == @intFromEnum(c.E.AGAIN)) break;
+                        if (e == @intFromEnum(c.E.INTR)) continue;
+                        running = false;
+                        break;
+                    }
+                    if (rn == 0) {
+                        running = false;
+                        break;
+                    }
+                    rx_pkt_got += @intCast(rn);
+                    if (rx_pkt_got == rx_pkt_len) {
+                        handleGuestVsockPkt(mux, rx_pkt_buf[0..rx_pkt_len]);
+                        rx_pkt_len = 0;
+                        rx_pkt_got = 0;
+                    }
+                }
+            }
+        }
+        if (!running) break;
+
+        // 2. Accept incoming host TCP connections on pre-bound listeners.
+        for (0..mux.num_listeners) |li| {
+            if ((pfds[1 + li].revents & c.POLL.IN) == 0) continue;
+            while (true) {
+                const cfd = c.accept(mux.listeners[li].fd, null, null);
+                if (cfd < 0) break;
+                setNonBlockCloexec(cfd);
+                const one: c_int = 1;
+                _ = c.setsockopt(cfd, c.IPPROTO.TCP, c.TCP.NODELAY, &one, @sizeOf(c_int));
+
+                var slot: ?usize = null;
+                for (0..MAX_FWD_STREAMS) |si| {
+                    if (!mux.streams[si].used) {
+                        slot = si;
+                        break;
+                    }
+                }
+                const si = slot orelse {
+                    _ = c.close(cfd);
+                    continue;
+                };
+
+                var hp = mux.next_ephemeral;
+                for (0..25000) |_| {
+                    mux.next_ephemeral = if (mux.next_ephemeral >= 65000) 40000 else mux.next_ephemeral + 1;
+                    if (findStreamByHostPort(mux, hp) == null) break;
+                    hp = mux.next_ephemeral;
+                }
+                const gvport = VSOCK_TCP_BASE + @as(u32, mux.listeners[li].guest_port);
+                mux.streams[si] = .{
+                    .used = true,
+                    .tcp_fd = cfd,
+                    .host_port = hp,
+                    .guest_vsock_port = gvport,
+                };
+                queueVsockPkt(mux, hp, gvport, VSOCK_OP_REQUEST, 0, 0, &.{});
+            }
+        }
+
+        // 3. Service active host TCP sockets (write guest->host, read host->guest).
+        for (0..MAX_FWD_STREAMS) |i| {
+            const st = &mux.streams[i];
+            if (!st.used) continue;
+
+            const pi = stream_pfd_idx[i];
+            const rev: i16 = if (pi >= 0) pfds[@intCast(pi)].revents else 0;
+            if ((rev & (c.POLL.ERR | c.POLL.NVAL)) != 0) {
+                closeFwdStream(mux, i, true);
+                continue;
+            }
+
+            // Flush guest->host bytes to TCP client.
+            if (st.v2t.len() > 0) {
+                var written_total: usize = 0;
+                var failed = false;
+                while (st.v2t.len() > 0) {
+                    const chunk = st.v2t.readable();
+                    const wn = c.write(st.tcp_fd, chunk.ptr, chunk.len);
+                    if (wn < 0) {
+                        const e = c._errno().*;
+                        if (e == @intFromEnum(c.E.AGAIN)) break;
+                        if (e == @intFromEnum(c.E.INTR)) continue;
+                        failed = true;
+                        break;
+                    }
+                    if (wn == 0) {
+                        failed = true;
+                        break;
+                    }
+                    const uwn: usize = @intCast(wn);
+                    st.v2t.consume(uwn);
+                    written_total += uwn;
+                }
+                if (failed) {
+                    closeFwdStream(mux, i, true);
+                    continue;
+                }
+                if (written_total > 0) {
+                    st.rx_fwd_cnt +%= @intCast(written_total);
+                    if (st.rx_fwd_cnt -% st.rx_advertised >= FWD_HOST_BUF_ALLOC / 2 and !st.reset) {
+                        st.rx_advertised = st.rx_fwd_cnt;
+                        queueVsockPkt(mux, st.host_port, st.guest_vsock_port, VSOCK_OP_CREDIT_UPDATE, 0, st.rx_fwd_cnt, &.{});
+                    }
+                }
+            }
+
+            // Read host->guest bytes from TCP client when credit allows.
+            if ((rev & (c.POLL.IN | c.POLL.HUP)) != 0 and st.connected and !st.tcp_eof and !st.reset) {
+                const in_flight = st.tx_cnt -% st.peer_fwd_cnt;
+                const credit: u32 = if (st.peer_buf_alloc > in_flight) st.peer_buf_alloc - in_flight else 0;
+                if (credit > 0) {
+                    const want = @min(FWD_MAX_RW_CHUNK, @as(usize, credit));
+                    const rn = c.read(st.tcp_fd, &tcp_read_buf, want);
+                    if (rn > 0) {
+                        const urn: usize = @intCast(rn);
+                        st.rx_advertised = st.rx_fwd_cnt;
+                        queueVsockPkt(mux, st.host_port, st.guest_vsock_port, VSOCK_OP_RW, 0, st.rx_fwd_cnt, tcp_read_buf[0..urn]);
+                        st.tx_cnt +%= @intCast(urn);
+                    } else if (rn == 0) {
+                        st.tcp_eof = true;
+                        queueVsockPkt(mux, st.host_port, st.guest_vsock_port, VSOCK_OP_SHUTDOWN, VSOCK_SHUTDOWN_SEND, st.rx_fwd_cnt, &.{});
+                    } else {
+                        const e = c._errno().*;
+                        if (e != @intFromEnum(c.E.AGAIN) and e != @intFromEnum(c.E.INTR)) {
+                            closeFwdStream(mux, i, true);
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
     }
     return null;
 }
@@ -1912,12 +2507,24 @@ fn addFdDisk(
 }
 
 fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
+    // Ignore SIGPIPE so abrupt client disconnects on forwarded TCP ports never kill the host.
+    var pipe_sa: c.Sigaction = std.mem.zeroes(c.Sigaction);
+    pipe_sa.handler = .{ .handler = c.SIG.IGN };
+    _ = c.sigemptyset(&pipe_sa.mask);
+    _ = c.sigaction(c.SIG.PIPE, &pipe_sa, null);
+
     const emb_mem = uk_meta_embedded_mem_mib();
     var mem_mib: usize = if (emb_mem != 0) emb_mem else 128;
 
     var cmdline: [16384]u8 = @splat(0);
+    var app_cmdline: [8192]u8 = @splat(0);
     const emb_cmd = cSpan(uk_meta_embedded_cmdline());
     appendCmdline(&cmdline, if (emb_cmd.len > 0) emb_cmd else "console=hvc0 quiet");
+
+    var ports: [MAX_PORT_MAPPINGS]PortMapping = @splat(.{});
+    var num_ports: usize = 0;
+    const emb_ports = cSpan(uk_meta_embedded_ports());
+    if (emb_ports.len > 0) parseEmbeddedPorts(emb_ports, &ports, &num_ports);
 
     var fd_disks: [KW_W2C_MAX_DISKS]FdDisk = @splat(.{});
     var blk_ops: [KW_W2C_MAX_DISKS]KwW2cBlkOps = @splat(.{});
@@ -1929,6 +2536,8 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
 
     var vsock_fd: c_int = -1;
     var enable_sandbox = false;
+    var no_ports = false;
+    var ports_overridden = false;
     var req_cpus: u32 = 0;
     var passthrough = false;
     var have_app_args = false;
@@ -1956,6 +2565,7 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         if (!passthrough and std.mem.eql(u8, arg, "--cmdline") and i + 1 < uargc) {
             i += 1;
             cmdline = @splat(0);
+            app_cmdline = @splat(0);
             appendCmdline(&cmdline, cSpan(argv[i].?));
             have_app_args = false;
             continue;
@@ -2020,6 +2630,24 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
             vsock_fd = @intCast(strtol(argv[i].?, null, 10));
             continue;
         }
+        if (!passthrough and (std.mem.eql(u8, arg, "-p") or std.mem.eql(u8, arg, "--port")) and i + 1 < uargc) {
+            i += 1;
+            const pspec = cSpan(argv[i].?);
+            if (parsePortSpec(pspec)) |m| {
+                addOrUpdatePort(&ports, &num_ports, m);
+                ports_overridden = true;
+            } else {
+                writeStderr("rekernel-host: invalid --port specification (expected [HOST:]GUEST)\n");
+                return 1;
+            }
+            continue;
+        }
+        if (!passthrough and std.mem.eql(u8, arg, "--no-ports")) {
+            no_ports = true;
+            num_ports = 0;
+            ports_overridden = true;
+            continue;
+        }
         if (!passthrough and std.mem.eql(u8, arg, "--sandbox")) {
             enable_sandbox = true;
             continue;
@@ -2031,13 +2659,74 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
             appendQuotedArg(&cmdline, kv);
             continue;
         }
-        if (!have_app_args) {
-            if (std.mem.indexOf(u8, cmdline[0..bufLen(&cmdline)], " -- ") == null) {
-                appendCmdline(&cmdline, "--");
-            }
-            have_app_args = true;
+        have_app_args = true;
+        appendQuotedArg(&app_cmdline, arg);
+    }
+
+    // Set up built-in TCP port forwarding when --vsock-fd is not supplied by an external supervisor.
+    var port_mux: PortForwardMux = .{};
+    var internal_vsock_pair: [2]c_int = .{ -1, -1 };
+    const use_builtin_ports = (vsock_fd < 0 and !no_ports and num_ports > 0);
+    if (use_builtin_ports) {
+        if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &internal_vsock_pair) != 0) {
+            perror("rekernel-host: socketpair for port forwarding");
+            return 1;
         }
-        appendQuotedArg(&cmdline, arg);
+        const sock_buf_sz: c_int = 512 * 1024;
+        _ = c.setsockopt(internal_vsock_pair[0], c.SOL.SOCKET, c.SO.SNDBUF, &sock_buf_sz, @sizeOf(c_int));
+        _ = c.setsockopt(internal_vsock_pair[0], c.SOL.SOCKET, c.SO.RCVBUF, &sock_buf_sz, @sizeOf(c_int));
+        _ = c.setsockopt(internal_vsock_pair[1], c.SOL.SOCKET, c.SO.SNDBUF, &sock_buf_sz, @sizeOf(c_int));
+        _ = c.setsockopt(internal_vsock_pair[1], c.SOL.SOCKET, c.SO.RCVBUF, &sock_buf_sz, @sizeOf(c_int));
+        setNonBlockCloexec(internal_vsock_pair[0]);
+        _ = c.fcntl(internal_vsock_pair[1], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+
+        port_mux.vsock_fd = internal_vsock_pair[0];
+        registerHostOnlyFd(internal_vsock_pair[0]);
+        vsock_fd = internal_vsock_pair[1];
+
+        // Pre-bind all TCP listeners BEFORE kw_w2c_apply_sandbox() so zero network
+        // permissions are needed after entering Seatbelt / seccomp-bpf!
+        var ports_env_buf: [512]u8 = undefined;
+        var pos: usize = 0;
+        const prefix = "kw.env.REKERNEL_PORTS=";
+        @memcpy(ports_env_buf[0..prefix.len], prefix);
+        pos = prefix.len;
+
+        for (0..num_ports) |pi| {
+            const lfd = bindTcpListener(ports[pi].host_port);
+            if (lfd < 0) {
+                var ebuf: [128]u8 = undefined;
+                const emsg = std.fmt.bufPrint(&ebuf, "rekernel-host: failed to bind 127.0.0.1:{d}\n", .{ports[pi].host_port}) catch "rekernel-host: bind failed\n";
+                writeStderr(emsg);
+                for (0..port_mux.num_listeners) |k| _ = c.close(port_mux.listeners[k].fd);
+                _ = c.close(internal_vsock_pair[0]);
+                _ = c.close(internal_vsock_pair[1]);
+                return 1;
+            }
+            registerHostOnlyFd(lfd);
+            port_mux.listeners[port_mux.num_listeners] = .{
+                .fd = lfd,
+                .host_port = ports[pi].host_port,
+                .guest_port = ports[pi].guest_port,
+            };
+            port_mux.num_listeners += 1;
+            if (pi > 0 and pos < ports_env_buf.len) {
+                ports_env_buf[pos] = ',';
+                pos += 1;
+            }
+            const gstr = std.fmt.bufPrint(ports_env_buf[pos..], "{d}", .{ports[pi].guest_port}) catch "";
+            pos += gstr.len;
+        }
+        appendCmdline(&cmdline, ports_env_buf[0..pos]);
+    } else if (no_ports and ports_overridden) {
+        appendCmdline(&cmdline, "kw.env.REKERNEL_PORTS=");
+    }
+
+    if (have_app_args) {
+        if (std.mem.indexOf(u8, cmdline[0..bufLen(&cmdline)], " -- ") == null) {
+            appendCmdline(&cmdline, "--");
+        }
+        appendCmdline(&cmdline, app_cmdline[0..bufLen(&app_cmdline)]);
     }
 
     var vsock_bridge: VsockFdBridge = .{};
@@ -2063,12 +2752,24 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         writeStderr("rekernel-host: failed to create VM\n");
         return 255;
     };
+    g_signal_vm = vm;
+    var term_sa: c.Sigaction = std.mem.zeroes(c.Sigaction);
+    term_sa.handler = .{ .handler = hostTermSignalHandler };
+    _ = c.sigemptyset(&term_sa.mask);
+    _ = c.sigaction(c.SIG.TERM, &term_sa, null);
+    _ = c.sigaction(c.SIG.INT, &term_sa, null);
     if (req_cpus > 0) kw_w2c_set_cpus(vm, req_cpus);
 
     if (vsock_fd >= 0) {
         vsock_bridge.vm = vm;
+        vsock_bridge.smp_ctrl = vm.smp_ctrl;
         if (pthread_create(&vsock_bridge.rx_thread, null, vsockFdRxLoop, &vsock_bridge) == 0) {
             vsock_bridge.rx_started = true;
+        }
+    }
+    if (use_builtin_ports) {
+        if (pthread_create(&port_mux.thread, null, portForwardLoop, &port_mux) == 0) {
+            port_mux.started = true;
         }
     }
 
@@ -2094,9 +2795,18 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     }
 
     if (vsock_bridge.rx_started) {
-        _ = shutdown(vsock_fd, 0);
+        _ = shutdown(vsock_fd, c.SHUT.RDWR);
         _ = pthread_join(vsock_bridge.rx_thread, null);
         _ = pthread_mutex_destroy(&vsock_bridge.tx_mu);
+    }
+    if (port_mux.started) {
+        _ = shutdown(port_mux.vsock_fd, c.SHUT.RDWR);
+        _ = pthread_join(port_mux.thread, null);
+    }
+    if (use_builtin_ports) {
+        for (0..port_mux.num_listeners) |k| _ = c.close(port_mux.listeners[k].fd);
+        _ = c.close(internal_vsock_pair[0]);
+        _ = c.close(internal_vsock_pair[1]);
     }
     kw_w2c_destroy(vm);
     for (0..num_disks) |k| {

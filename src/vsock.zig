@@ -22,7 +22,7 @@ pub const VSOCK_OP_CREDIT_REQUEST: u16 = 7;
 pub const VSOCK_SHUTDOWN_RCV: u32 = 1;
 pub const VSOCK_SHUTDOWN_SEND: u32 = 2;
 pub const HOST_BUF_ALLOC: u32 = 256 * 1024;
-pub const MAX_RW_CHUNK: usize = 32 * 1024;
+pub const MAX_RW_CHUNK: usize = 24 * 1024; // must keep (44 + chunk) <= KWVSOCK_RX_MAX (~32448)
 
 // kwtty protocol constants (unkernel/guest/src/kwtty.c, port 1022)
 pub const TTY_PORT: u32 = 1022;
@@ -226,6 +226,25 @@ pub const VsockConn = struct {
         }
     }
 
+    pub fn shutdownSend(self: *VsockConn) void {
+        self.mux.mu.lock(self.mux.io) catch return;
+        defer self.mux.mu.unlock(self.mux.io);
+        if (!self.reset and !self.mux.closed) {
+            self.mux.sendPacketLocked(.{
+                .src_cid = VSOCK_HOST_CID,
+                .dst_cid = VSOCK_GUEST_CID,
+                .src_port = self.host_port,
+                .dst_port = self.guest_port,
+                .len = 0,
+                .type = VSOCK_TYPE_STREAM,
+                .op = VSOCK_OP_SHUTDOWN,
+                .flags = VSOCK_SHUTDOWN_SEND,
+                .buf_alloc = HOST_BUF_ALLOC,
+                .fwd_cnt = self.rx_fwd_cnt,
+            }, &.{}) catch {};
+        }
+    }
+
     pub fn close(self: *VsockConn) void {
         self.mux.mu.lock(self.mux.io) catch return;
         if (!self.reset and !self.mux.closed) {
@@ -335,7 +354,6 @@ pub const VsockMux = struct {
                     },
                     VSOCK_OP_SHUTDOWN => {
                         if ((h.flags & VSOCK_SHUTDOWN_SEND) != 0) conn.peer_eof = true;
-                        if ((h.flags & VSOCK_SHUTDOWN_RCV) != 0) conn.peer_eof = true;
                     },
                     VSOCK_OP_RST => {
                         conn.reset = true;

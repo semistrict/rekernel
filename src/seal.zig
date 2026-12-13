@@ -323,6 +323,72 @@ pub fn buildRootfsLayers(
     };
 }
 
+fn buildCachedNetd(arena: std.mem.Allocator, io: std.Io, repo_root: []const u8, cache_dir: []const u8) !?[]u8 {
+    const src_path = try std.fmt.allocPrint(arena, "{s}/runtime/rekernel_netd.zig", .{repo_root});
+    if (!native.fileExists(io, src_path)) return null;
+    const src_bytes = try std.Io.Dir.cwd().readFileAlloc(io, src_path, arena, .unlimited);
+    const hash = cache_mod.sha256Hex(src_bytes);
+    const netd_dir = try std.fmt.allocPrint(arena, "{s}/netd", .{cache_dir});
+    std.Io.Dir.cwd().createDirPath(io, netd_dir) catch {};
+    const cached_bin = try std.fmt.allocPrint(arena, "{s}/rekernel-netd-{s}", .{ netd_dir, hash[0..16] });
+    if (native.fileExists(io, cached_bin)) {
+        return try std.Io.Dir.cwd().readFileAlloc(io, cached_bin, arena, .unlimited);
+    }
+    const zig_bin = try native.findZig(arena, io);
+    const tmp_out = try std.fmt.allocPrint(arena, "{s}.tmp-{d}", .{ cached_bin, c.getpid() });
+    const emit_arg = try std.fmt.allocPrint(arena, "-femit-bin={s}", .{tmp_out});
+    try native.runChecked(arena, io, &.{
+        zig_bin,
+        "build-exe",
+        src_path,
+        "-target",
+        "aarch64-linux-musl",
+        "-OReleaseSmall",
+        "-fstrip",
+        emit_arg,
+    });
+    std.Io.Dir.cwd().rename(tmp_out, std.Io.Dir.cwd(), cached_bin, io) catch {
+        // Fallback if rename fails across races.
+        const data = try std.Io.Dir.cwd().readFileAlloc(io, tmp_out, arena, .unlimited);
+        std.Io.Dir.cwd().deleteFile(io, tmp_out) catch {};
+        return data;
+    };
+    return try std.Io.Dir.cwd().readFileAlloc(io, cached_bin, arena, .unlimited);
+}
+
+fn formatPortsSpec(arena: std.mem.Allocator, ports: []const dockerfile.PortSpec) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (ports, 0..) |p, i| {
+        if (i > 0) try out.append(arena, ',');
+        const item = try std.fmt.allocPrint(arena, "{d}:{d}", .{ p.host_port, p.guest_port });
+        try out.appendSlice(arena, item);
+    }
+    return try out.toOwnedSlice(arena);
+}
+
+fn formatGuestPorts(arena: std.mem.Allocator, ports: []const dockerfile.PortSpec) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (ports, 0..) |p, i| {
+        if (i > 0) try out.append(arena, ',');
+        const item = try std.fmt.allocPrint(arena, "{d}", .{p.guest_port});
+        try out.appendSlice(arena, item);
+    }
+    return try out.toOwnedSlice(arena);
+}
+
+fn appendNetdBootstrap(arena: std.mem.Allocator, out: *std.ArrayList(u8), spec: *const dockerfile.RekernelSpec) !void {
+    const guest_ports = try formatGuestPorts(arena, spec.ports.items);
+    try out.appendSlice(arena, "__rk_ports=\"${REKERNEL_PORTS-");
+    try out.appendSlice(arena, guest_ports);
+    try out.appendSlice(arena,
+        \\}"
+        \\if [ -n "$__rk_ports" ] && [ -x /sbin/rekernel-netd ]; then
+        \\  /sbin/rekernel-netd $(echo "$__rk_ports" | tr ',' ' ') >/dev/null 2>&1 &
+        \\fi
+        \\
+    );
+}
+
 fn generateContainerMainScript(arena: std.mem.Allocator, spec: *const dockerfile.RekernelSpec) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(arena,
@@ -351,12 +417,30 @@ fn generateContainerMainScript(arena: std.mem.Allocator, spec: *const dockerfile
             try out.appendSlice(arena, " 2>/dev/null || true\n");
         }
     }
+    try appendNetdBootstrap(arena, &out, spec);
     try out.appendSlice(arena,
         \\if [ -x /kw/layer/usr/bin/kwbox ]; then
         \\  /kw/layer/usr/bin/kwbox tty serve &
         \\elif [ -x /usr/bin/kwbox ]; then
         \\  /usr/bin/kwbox tty serve &
         \\fi
+        \\
+    );
+    if (spec.entrypoint.len > 0 or spec.cmd.len > 0) {
+        var first = true;
+        for (spec.entrypoint) |arg| {
+            if (!first) try out.append(arena, ' ');
+            first = false;
+            try appendShQuoted(arena, &out, arg);
+        }
+        for (spec.cmd) |arg| {
+            if (!first) try out.append(arena, ' ');
+            first = false;
+            try appendShQuoted(arena, &out, arg);
+        }
+        try out.appendSlice(arena, " &\n");
+    }
+    try out.appendSlice(arena,
         \\while true; do
         \\  sleep 3600
         \\done
@@ -437,6 +521,10 @@ fn generateMulticallInit(arena: std.mem.Allocator, spec: *const dockerfile.Reker
         \\if [ "$1" = "/sbin/rekernel-daemon" ]; then
         \\  exec /sbin/rekernel-daemon
         \\fi
+        \\
+    );
+    try appendNetdBootstrap(arena, &out, spec);
+    try out.appendSlice(arena,
         \\if [ "$#" -gt 0 ]; then
         \\  "$@"
         \\  rc=$?
@@ -591,6 +679,9 @@ pub fn sealRekernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Seal
 
     const release_txt = try std.fmt.allocPrint(a, "REKERNEL_FROM={s}\nREKERNEL_MODE=sandbox\n", .{spec.from});
     try built_layers.overlay.addFile("etc/rekernel-release", release_txt, 0o644);
+    if (try buildCachedNetd(a, io, opts.repo_root, cache_dir)) |netd_bytes| {
+        try built_layers.overlay.addFile("sbin/rekernel-netd", netd_bytes, 0o755);
+    }
     try built_layers.overlay.addFile("sbin/rekernel-container-main", try generateContainerMainScript(a, &spec), 0o755);
     try built_layers.overlay.addFile("sbin/rekernel-daemon", try generateDaemonScript(a), 0o755);
     try built_layers.overlay.addFile(
@@ -600,6 +691,7 @@ pub fn sealRekernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Seal
     );
 
     const initrd_bytes = try built_layers.overlay.toCpio(a);
+    const ports_str = try formatPortsSpec(a, spec.ports.items);
     const cmdline = "console=hvc0 quiet rdinit=/sbin/rekernel-init";
     const output_abs = try std.fs.path.resolve(a, &.{opts.output});
 
@@ -702,6 +794,7 @@ pub fn sealRekernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Seal
         .host_src = host_src,
         .initrd_bytes = initrd_bytes,
         .cmdline = cmdline,
+        .ports = ports_str,
         .memory_mib = spec.memory_mib,
         .opt = opts.opt,
         .shards = opts.shards,

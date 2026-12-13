@@ -7,9 +7,12 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const c = std.c;
+const dockerfile = @import("dockerfile.zig");
 const ext2 = @import("ext2.zig");
 const native = @import("native.zig");
 const vsock = @import("vsock.zig");
+
+const VSOCK_TCP_BASE: u32 = 100000;
 
 extern "c" fn execv(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
 
@@ -32,6 +35,7 @@ pub const ContainerState = struct {
     root_disk: []const u8,
     root_size_mib: u32,
     extra_disks: []const []const u8,
+    ports: []const []const u8 = &.{},
     socket_path: []const u8,
     sandbox: bool,
     cpus: u32 = 0,
@@ -45,6 +49,7 @@ pub const RunContainerOptions = struct {
     binary: []const u8,
     root_size_mib: u32 = 256,
     extra_disks: []const []const u8 = &.{},
+    ports: []const []const u8 = &.{},
     sandbox: bool = false,
     cpus: u32 = 0,
     detach: bool = false,
@@ -308,6 +313,115 @@ fn acceptLoop(ctx: *AcceptLoopCtx) void {
     }
 }
 
+const TcpFwdClientCtx = struct {
+    gpa: std.mem.Allocator,
+    mux: *vsock.VsockMux,
+    tcp_fd: c.fd_t,
+    guest_port: u16,
+};
+
+fn tcpToVsockPump(tcp_fd: c.fd_t, conn: *vsock.VsockConn) void {
+    var buf: [32 * 1024]u8 = undefined;
+    while (true) {
+        const n = c.read(tcp_fd, &buf, buf.len);
+        if (n < 0) {
+            if (std.posix.errno(n) == .INTR) continue;
+            break;
+        }
+        if (n == 0) {
+            conn.shutdownSend();
+            break;
+        }
+        conn.writeAll(buf[0..@intCast(n)]) catch break;
+    }
+}
+
+fn handleTcpFwdClient(ctx: *TcpFwdClientCtx) void {
+    defer {
+        _ = c.close(ctx.tcp_fd);
+        ctx.gpa.destroy(ctx);
+    }
+    const one: c_int = 1;
+    _ = c.setsockopt(ctx.tcp_fd, c.IPPROTO.TCP, c.TCP.NODELAY, &one, @sizeOf(c_int));
+    const conn = ctx.mux.connect(VSOCK_TCP_BASE + @as(u32, ctx.guest_port), 5000) catch return;
+    defer conn.close();
+
+    const tx_th = std.Thread.spawn(.{}, tcpToVsockPump, .{ ctx.tcp_fd, conn }) catch null;
+    var buf: [32 * 1024]u8 = undefined;
+    while (true) {
+        const n = conn.read(&buf) catch break;
+        if (n == 0) {
+            _ = c.shutdown(ctx.tcp_fd, c.SHUT.WR);
+            break;
+        }
+        vsock.writeAllFd(ctx.tcp_fd, buf[0..n]) catch break;
+    }
+    _ = c.shutdown(ctx.tcp_fd, c.SHUT.RDWR);
+    if (tx_th) |th| th.join();
+}
+
+const TcpListenerInfo = struct {
+    fd: c.fd_t,
+    host_port: u16,
+    guest_port: u16,
+};
+
+const TcpFwdLoopCtx = struct {
+    gpa: std.mem.Allocator,
+    listeners: []const TcpListenerInfo,
+    mux: *vsock.VsockMux,
+    stop_flag: *std.atomic.Value(bool),
+};
+
+fn bindHostTcpListener(host_port: u16) !c.fd_t {
+    const fd = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+    if (fd < 0) return error.SocketFailed;
+    errdefer _ = c.close(fd);
+    const one: c_int = 1;
+    _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.REUSEADDR, &one, @sizeOf(c_int));
+    var sa: c.sockaddr.in = std.mem.zeroes(c.sockaddr.in);
+    sa.family = c.AF.INET;
+    sa.port = std.mem.nativeToBig(u16, host_port);
+    sa.addr = std.mem.nativeToBig(u32, 0x7f000001);
+    if (c.bind(fd, @ptrCast(&sa), @sizeOf(c.sockaddr.in)) != 0) return error.BindFailed;
+    if (c.listen(fd, 128) != 0) return error.ListenFailed;
+    _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+    return fd;
+}
+
+fn tcpForwardAcceptLoop(ctx: *TcpFwdLoopCtx) void {
+    var pfds: [32]c.pollfd = undefined;
+    const count = @min(ctx.listeners.len, pfds.len);
+    while (!ctx.stop_flag.load(.acquire)) {
+        for (0..count) |i| {
+            pfds[i] = .{ .fd = ctx.listeners[i].fd, .events = c.POLL.IN, .revents = 0 };
+        }
+        const pr = c.poll(&pfds, @intCast(count), 100);
+        if (pr <= 0) continue;
+        for (0..count) |i| {
+            if ((pfds[i].revents & c.POLL.IN) == 0) continue;
+            const cfd = c.accept(ctx.listeners[i].fd, null, null);
+            if (cfd < 0) continue;
+            const cctx = ctx.gpa.create(TcpFwdClientCtx) catch {
+                _ = c.close(cfd);
+                continue;
+            };
+            cctx.* = .{
+                .gpa = ctx.gpa,
+                .mux = ctx.mux,
+                .tcp_fd = cfd,
+                .guest_port = ctx.listeners[i].guest_port,
+            };
+            if (std.Thread.spawn(.{}, handleTcpFwdClient, .{cctx})) |th| {
+                th.detach();
+            } else |_| {
+                _ = c.close(cfd);
+                ctx.gpa.destroy(cctx);
+            }
+        }
+    }
+}
+
 /// Core container supervisor loop: boots the sealed binary with persistent real
 /// ext4 root disk (/dev/wda) + extra volumes + --vsock-fd, serves control socket,
 /// waits for clean exit, and updates state.json to "stopped".
@@ -343,6 +457,21 @@ pub fn superviseContainer(
     const listen_fd = try bindUnixListener(state.socket_path);
     _ = c.fcntl(listen_fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
 
+    var tcp_listeners: std.ArrayList(TcpListenerInfo) = .empty;
+    var guest_ports_env: std.ArrayList(u8) = .empty;
+    for (state.ports) |pspec| {
+        const parsed = try dockerfile.parsePortSpec(pspec);
+        const lfd = try bindHostTcpListener(parsed.host_port);
+        try tcp_listeners.append(a, .{
+            .fd = lfd,
+            .host_port = parsed.host_port,
+            .guest_port = parsed.guest_port,
+        });
+        if (guest_ports_env.items.len > 0) try guest_ports_env.append(a, ',');
+        const gstr = try std.fmt.allocPrint(a, "{d}", .{parsed.guest_port});
+        try guest_ports_env.appendSlice(a, gstr);
+    }
+
     const console_log = try std.fmt.allocPrint(a, "{s}/containers/{s}/console.log", .{ home, state.name });
 
     // Build argv for sealed binary.
@@ -359,6 +488,10 @@ pub fn superviseContainer(
     }
     const vsock_fd_str = try std.fmt.allocPrint(a, "{d}", .{guest_vsock_fd});
     try argv.appendSlice(a, &.{ "--vsock-fd", vsock_fd_str });
+    if (guest_ports_env.items.len > 0) {
+        const penv = try std.fmt.allocPrint(a, "REKERNEL_PORTS={s}", .{guest_ports_env.items});
+        try argv.appendSlice(a, &.{ "--env", penv });
+    }
     // Tell /sbin/rekernel-init to switch_root onto real ext4 /dev/wda and start kwbox tty serve.
     try argv.appendSlice(a, &.{ "--env", "REKERNEL_ROOT_DISK=1", "--env", "REKERNEL_DAEMON=1" });
     try argv.appendSlice(a, &.{ "--", "/sbin/rekernel-daemon" });
@@ -415,6 +548,17 @@ pub fn superviseContainer(
     };
     const accept_th = try std.Thread.spawn(.{}, acceptLoop, .{&accept_ctx});
 
+    var tcp_fwd_ctx: TcpFwdLoopCtx = .{
+        .gpa = gpa,
+        .listeners = tcp_listeners.items,
+        .mux = mux,
+        .stop_flag = &stop_flag,
+    };
+    const tcp_fwd_th: ?std.Thread = if (tcp_listeners.items.len > 0)
+        try std.Thread.spawn(.{}, tcpForwardAcceptLoop, .{&tcp_fwd_ctx})
+    else
+        null;
+
     // Wait for guest binary to exit.
     var wstatus: c_int = 0;
     while (c.waitpid(child_pid, &wstatus, 0) < 0) {
@@ -423,7 +567,9 @@ pub fn superviseContainer(
 
     stop_flag.store(true, .release);
     _ = c.close(listen_fd);
+    for (tcp_listeners.items) |tl| _ = c.close(tl.fd);
     accept_th.join();
+    if (tcp_fwd_th) |th| th.join();
     mux.shutdownAndDestroy();
 
     // Remove socket file and mark state stopped (preserving root.img!).
@@ -481,6 +627,7 @@ pub fn runContainer(
         .root_disk = root_disk,
         .root_size_mib = opts.root_size_mib,
         .extra_disks = resolved_disks.items,
+        .ports = opts.ports,
         .socket_path = sock_path,
         .sandbox = opts.sandbox,
         .cpus = opts.cpus,
@@ -574,6 +721,7 @@ pub fn startContainer(
         .binary = state.binary,
         .root_size_mib = state.root_size_mib,
         .extra_disks = state.extra_disks,
+        .ports = state.ports,
         .sandbox = state.sandbox,
         .cpus = state.cpus,
         .detach = true,
