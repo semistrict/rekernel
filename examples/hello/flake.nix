@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Minimal declarative pure-Wasm64 SMP Linux 7.3 unikernel.
 #
 # Build with:

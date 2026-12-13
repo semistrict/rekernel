@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
 // Pure-Zig wasm64-unknown-linux-musl SMP cross-toolchain driver invoked by
 // Nixpkgs `crossSystem` (`nix/pkgs.nix`) and standalone builds.

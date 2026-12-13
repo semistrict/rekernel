@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 rekernel contributors
 """Apply unkernel SMP/FS-DAX kernel patches + downstream --extra-patch / --extra-config.
 
 All base guest Linux 7.3 patches live directly in the `unkernel` submodule

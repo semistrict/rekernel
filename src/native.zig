@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
 // Pure-Zig wasm2c AOT compiler driver: transpiles wasm64 Linux kernels to
 // sharded C, compiles shards in parallel across CPU cores, and links native

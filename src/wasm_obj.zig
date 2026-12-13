@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
 // Pure-Zig relocatable WebAssembly (.o) object localizer & analyzer for
 // CONFIG_KW_UNIKERNEL native wasm64 userspace linking:

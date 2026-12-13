@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Example: declarative multi-process SMP PostgreSQL 17 pure-Wasm64 unikernel.
 #
 # Build with:

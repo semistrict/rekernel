@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
 // Native Zig CLI for rekernel: Nix-driven Wasm64 SMP unikernel sealing (`seal` / `build`),
 // wasm64-unknown-linux-musl cross-toolchain driver (`_toolchain`), persistent real-disk

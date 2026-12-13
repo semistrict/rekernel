@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
 //
 // Coverage-guided fuzz targets for every untrusted-input parser, binary

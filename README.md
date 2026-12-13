@@ -313,3 +313,14 @@ python3 scripts/fuzz-toolchain.py --phase all --kit "$KIT" # full E2E including 
 See [SECURITY.md](SECURITY.md): **Wasm64 AOT SFI (`wasm2c`) + Typed CFI + Zero
 JIT + Process-Split SMP COW `fork()` + Host OS Sandbox (macOS Seatbelt / Linux
 `seccomp-bpf`)**.
+
+## License
+
+`rekernel` is licensed under the **GNU General Public License v2.0 or later**
+(`GPL-2.0-or-later`); see [LICENSE](LICENSE).
+
+Submodules retain their own upstream licenses:
+
+- [`unkernel/`](unkernel/) — `GPL-2.0-or-later` (with Linux kernel patches
+  under `GPL-2.0-only` and its JS SDK/web components under `MIT`).
+- [`wabt/`](wabt/) — `Apache-2.0`.

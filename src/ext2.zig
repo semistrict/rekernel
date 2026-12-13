@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
 // Pure-Zig sparse Linux ext2/ext4-mountable filesystem formatter.
 // Creates real block device images on macOS and Linux in < 2ms with zero

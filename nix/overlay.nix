@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 rekernel contributors
 #
 # Self-contained Nixpkgs cross-overlay for SMP wasm64-unknown-linux-musl

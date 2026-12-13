@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
 // Native wasm64 userspace unikernel linker (CONFIG_KW_UNIKERNEL=y, zero ARM):
 // Compiles/localizes one or more wasm64 user apps (.c/.zig/.o/.a), links them

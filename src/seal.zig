@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
 // Pure-Wasm64 unikernel sealer: links one or more wasm64 apps (e.g. built by
 // Nix `pkgsCross.wasm64-unknown-linux-musl`) + musl + built-in wasm64 AF_VSOCK

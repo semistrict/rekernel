@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
 // Native Zig virtio-vsock (kwvsock) host multiplexer over --vsock-fd and
 // kwtty (AF_VSOCK port 1022) exec/pipes client protocol.

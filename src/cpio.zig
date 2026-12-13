@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
 // Reproducible SVR4 newc CPIO archive reader (gzip + concatenated + hardlinks),
 // overlay merger, delta diff, and deterministic writer.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
 // Wasm binary section helpers, LZ4 block codec, RKSNAP01 snapshot format,
 // and post-boot snapshot Wasm rewrite + Binaryen wasm-opt DCE.

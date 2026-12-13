@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 rekernel contributors
 {
   description = "rekernel — Nix-driven pure-Wasm64 SMP Linux 7.3 unikernel builder & real-disk container runtime";
@@ -60,7 +60,8 @@
               src = ./.;
               filter = path: type:
                 let rel = pkgs.lib.removePrefix (toString ./. + "/") (toString path); in
-                rel == "build.zig"
+                rel == "LICENSE"
+                || rel == "build.zig"
                 || rel == "build.zig.zon"
                 || pkgs.lib.hasPrefix "src" rel
                 || pkgs.lib.hasPrefix "runtime" rel
@@ -75,13 +76,19 @@
               zig build -Doptimize=ReleaseSafe --prefix "$out"
             '';
             installPhase = ''
-              mkdir -p "$out/share/rekernel/runtime" "$out/share/rekernel/scripts" "$out/share/rekernel/wabt/wasm2c" "$out/share/rekernel/wabt/third_party" "$out/share/rekernel/unkernel/kernel/patches"
+              mkdir -p "$out/share/rekernel/runtime" "$out/share/rekernel/scripts" "$out/share/rekernel/wabt/wasm2c" "$out/share/rekernel/wabt/third_party" "$out/share/rekernel/unkernel/kernel/patches" "$out/share/licenses/rekernel"
+              cp LICENSE "$out/share/licenses/rekernel/LICENSE"
               cp -r runtime/* "$out/share/rekernel/runtime/"
               cp -r scripts/* "$out/share/rekernel/scripts/"
               cp -r "${wabt}/wasm2c/"* "$out/share/rekernel/wabt/wasm2c/"
               cp -r "${pkgs.simde}/include" "$out/share/rekernel/wabt/third_party/simde"
               cp -r "${unkernel}/kernel/patches/linux" "$out/share/rekernel/unkernel/kernel/patches/linux"
             '';
+            meta = {
+              description = "Nix-driven pure-Wasm64 SMP Linux 7.3 unikernel builder & real-disk container runtime";
+              license = pkgs.lib.licenses.gpl2Plus;
+              mainProgram = "rekernel";
+            };
           };
         in
         {

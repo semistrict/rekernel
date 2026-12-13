@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Pure wasm64 SFI SMP + Process-Split COW fork() + MAP_SHARED + pipe + signal + TCP test.
 #include <arpa/inet.h>
 #include <errno.h>
