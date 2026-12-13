@@ -163,6 +163,7 @@ extern "c" fn uk_meta_embedded_initrd_len() usize;
 extern "c" fn uk_meta_embedded_cmdline() [*:0]const u8;
 extern "c" fn uk_meta_embedded_ports() [*:0]const u8;
 extern "c" fn uk_meta_embedded_mem_mib() usize;
+extern "c" fn uk_meta_pgo_flush() void;
 
 // ---- Public unkernel_w2c.h ABI structs ----
 
@@ -359,6 +360,8 @@ pub const KwW2cVm = struct {
     smp_ctrl: ?*SmpCtrl = null,
 
     mem_mib: usize = 128,
+    mem_data: ?[*]u8 = null,
+    mem_size: u64 = 0,
     page_size: usize = 4096,
     irq_word_addr: u64 = 0,
 
@@ -428,10 +431,10 @@ fn cSpan(p: [*:0]const u8) []const u8 {
 // ---- Linear memory helpers (strict overflow-safe Wasm SFI bounds checks) ----
 
 inline fn memPtr(vm: *KwW2cVm, addr: u64, len: usize) [*]u8 {
-    const mem = vm.env.mem orelse wasm_rt_trap(WASM_RT_TRAP_OOB);
-    const sz = uk_meta_mem_size(mem);
+    const base = vm.mem_data orelse wasm_rt_trap(WASM_RT_TRAP_OOB);
+    const sz = vm.mem_size;
     if (len > sz or addr > sz - len) wasm_rt_trap(WASM_RT_TRAP_OOB);
-    return uk_meta_mem_data(mem) + @as(usize, @intCast(addr));
+    return base + @as(usize, @intCast(addr));
 }
 
 inline fn memWriteU16(vm: *KwW2cVm, addr: u64, v: u16) void {
@@ -1287,6 +1290,7 @@ export fn w2c_unkernel_wasm_cpu_start(uk: *W2cUnkernel, cpu: u32, idle: u64) cal
         _ = prctl(PR_SET_PDEATHSIG, @as(c_long, @intFromEnum(c.SIG.KILL)), @as(c_long, 0), @as(c_long, 0), @as(c_long, 0));
     }
     closeHostOnlyFdsInChild();
+    hnetResetKqueueAfterFork();
     vm.is_secondary = true;
     vm.cpu_id = cpu;
     tls_vm = vm;
@@ -1406,6 +1410,7 @@ export fn w2c_unkernel_wasm_uk_fork(
         _ = prctl(PR_SET_PDEATHSIG, @as(c_long, @intFromEnum(c.SIG.KILL)), @as(c_long, 0), @as(c_long, 0), @as(c_long, 0));
     }
     closeHostOnlyFdsInChild();
+    hnetResetKqueueAfterFork();
     vm.is_secondary = true;
     vm.cpu_id = child_cpu;
     tls_vm = vm;
@@ -1461,6 +1466,7 @@ export fn w2c_unkernel_wasm_uk_cpu_dead(uk: *W2cUnkernel, cpu: u32) callconv(.c)
             @atomicStore(i32, &sc.cpu_dead[cpu], 1, .release);
         }
     }
+    uk_meta_pgo_flush();
     c._exit(0);
 }
 
@@ -1749,6 +1755,8 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
         kw_w2c_destroy(vm);
         return null;
     };
+    vm.mem_data = uk_meta_mem_data(vm.env.mem.?);
+    vm.mem_size = uk_meta_mem_size(vm.env.mem.?);
 
     vm.inst = calloc(1, uk_meta_sizeof_inst()) orelse {
         kw_w2c_destroy(vm);
@@ -1977,6 +1985,7 @@ fn hostTermSignalHandler(sig: c.SIG) callconv(.c) void {
             }
         }
     }
+    uk_meta_pgo_flush();
     c._exit(128 + @as(c_int, @intCast(@intFromEnum(sig))));
 }
 
@@ -2238,6 +2247,21 @@ var g_hnet_fds: [HNET_MAX_FDS]c_int = @splat(-1);
 var g_hnet_wake_pipes: [KW_MAX_CPUS][2]c_int = @splat(.{ -1, -1 });
 var g_hnet_port_mux: ?*PortForwardMux = null;
 
+// Per-process persistent kqueue cache on macOS (auto-closed across fork()).
+var g_hnet_kq: c_int = -1;
+var g_hnet_kq_hfd: i32 = -1;
+var g_hnet_kq_fd: c_int = -1;
+var g_hnet_kq_ev: u32 = 0;
+var g_hnet_kq_wake_fd: c_int = -1;
+
+fn hnetResetKqueueAfterFork() void {
+    g_hnet_kq = -1;
+    g_hnet_kq_hfd = -1;
+    g_hnet_kq_fd = -1;
+    g_hnet_kq_ev = 0;
+    g_hnet_kq_wake_fd = -1;
+}
+
 fn hostErrnoToLinux(e: c_int) i32 {
     if (e == @intFromEnum(c.E.AGAIN)) return KW_EAGAIN;
     if (e == @intFromEnum(c.E.INTR)) return KW_EINTR;
@@ -2261,7 +2285,7 @@ fn hnetAllocSlot(fd: c_int) i32 {
     return -KW_EMFILE;
 }
 
-fn hnetGetFd(hfd: i32) ?c_int {
+inline fn hnetGetFd(hfd: i32) ?c_int {
     if (hfd < 0 or hfd >= @as(i32, HNET_MAX_FDS)) return null;
     const fd = g_hnet_fds[@intCast(hfd)];
     if (fd < 0) return null;
@@ -2327,11 +2351,9 @@ export fn w2c_unkernel_wasm_hnet_recv(uk: *W2cUnkernel, hfd: i32, buf_ptr: u64, 
     if (len == 0) return 0;
     const n: usize = @intCast(@min(len, 16 * 1024 * 1024));
     const dst = memPtr(vm, buf_ptr, n);
-    // Linux MSG_PEEK == 0x2; fast path (flags == 0) uses direct read().
-    const rn: isize = if ((flags & 0x2) != 0)
-        c.recvfrom(fd, dst, n, c.MSG.PEEK, null, null)
-    else
-        c.read(fd, dst, n);
+    // Linux MSG_PEEK == 0x2; use direct recvfrom() socket syscall (skips BSD VFS dofileread!).
+    const rflags: u32 = if ((flags & 0x2) != 0) c.MSG.PEEK else 0;
+    const rn: isize = c.recvfrom(fd, dst, n, rflags, null, null);
     if (rn < 0) return -@as(i64, hostErrnoToLinux(c._errno().*));
     return @intCast(rn);
 }
@@ -2343,8 +2365,8 @@ export fn w2c_unkernel_wasm_hnet_send(uk: *W2cUnkernel, hfd: i32, buf_ptr: u64, 
     if (len == 0) return 0;
     const n: usize = @intCast(@min(len, 16 * 1024 * 1024));
     const src = memPtr(vm, buf_ptr, n);
-    // SIGPIPE is set to SIG_IGN in hostMain, so write() returns -1/EPIPE safely.
-    const wn = c.write(fd, src, n);
+    // SIGPIPE is set to SIG_IGN in hostMain, so sendto() returns -1/EPIPE safely.
+    const wn = c.sendto(fd, src, n, 0, null, 0);
     if (wn < 0) return -@as(i64, hostErrnoToLinux(c._errno().*));
     return @intCast(wn);
 }
@@ -2359,8 +2381,142 @@ export fn w2c_unkernel_wasm_hnet_poll(
 ) callconv(.c) i32 {
     const vm = uk.vm.?;
     if (nfds > 64) return -KW_EINVAL;
-    var pfds: [65]c.pollfd = undefined;
     const count: usize = @intCast(nfds);
+    const wake_rfd: c_int = if (timeout_ms != 0 and vm.cpu_id < KW_MAX_CPUS) g_hnet_wake_pipes[vm.cpu_id][0] else -1;
+
+    // Fast persistent kqueue/kevent path on macOS for single-FD waits (matches native macOS Postgres!).
+    if (comptime builtin.os.tag == .macos) {
+        if (count == 1) {
+            const hfd = std.mem.readInt(i32, memPtr(vm, hfds_ptr, 4)[0..4], .little);
+            const gev = std.mem.readInt(u32, memPtr(vm, events_ptr, 4)[0..4], .little);
+            const mask = gev & 0x0005; // POLLIN | POLLOUT
+            if (hnetGetFd(hfd)) |fd| {
+                if (mask != 0 and (gev & 0x0002) == 0) {
+                    if (g_hnet_kq < 0) {
+                        const kq = c.kqueue();
+                        if (kq >= 0) {
+                            _ = c.fcntl(kq, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+                            g_hnet_kq = kq;
+                        }
+                    }
+                    if (g_hnet_kq >= 0) {
+                        var changes: [3]c.Kevent = undefined;
+                        var nchanges: usize = 0;
+                        var out_evs: [4]c.Kevent = undefined;
+
+                        if (wake_rfd >= 0 and g_hnet_kq_wake_fd != wake_rfd) {
+                            if (g_hnet_kq_wake_fd >= 0) {
+                                var del_w: [1]c.Kevent = .{std.mem.zeroes(c.Kevent)};
+                                del_w[0].ident = @intCast(g_hnet_kq_wake_fd);
+                                del_w[0].filter = c.EVFILT.READ;
+                                del_w[0].flags = c.EV.DELETE;
+                                _ = c.kevent(g_hnet_kq, &del_w, 1, &out_evs, 0, null);
+                            }
+                            changes[nchanges] = std.mem.zeroes(c.Kevent);
+                            changes[nchanges].ident = @intCast(wake_rfd);
+                            changes[nchanges].filter = c.EVFILT.READ;
+                            changes[nchanges].flags = c.EV.ADD;
+                            nchanges += 1;
+                            g_hnet_kq_wake_fd = wake_rfd;
+                        }
+
+                        if (g_hnet_kq_hfd != hfd or g_hnet_kq_fd != fd or g_hnet_kq_ev != mask) {
+                            if (g_hnet_kq_fd >= 0) {
+                                var dels: [2]c.Kevent = undefined;
+                                var ndels: usize = 0;
+                                if ((g_hnet_kq_ev & 0x0001) != 0) {
+                                    dels[ndels] = std.mem.zeroes(c.Kevent);
+                                    dels[ndels].ident = @intCast(g_hnet_kq_fd);
+                                    dels[ndels].filter = c.EVFILT.READ;
+                                    dels[ndels].flags = c.EV.DELETE;
+                                    ndels += 1;
+                                }
+                                if ((g_hnet_kq_ev & 0x0004) != 0) {
+                                    dels[ndels] = std.mem.zeroes(c.Kevent);
+                                    dels[ndels].ident = @intCast(g_hnet_kq_fd);
+                                    dels[ndels].filter = c.EVFILT.WRITE;
+                                    dels[ndels].flags = c.EV.DELETE;
+                                    ndels += 1;
+                                }
+                                if (ndels > 0) {
+                                    _ = c.kevent(g_hnet_kq, &dels, @intCast(ndels), &out_evs, 0, null);
+                                }
+                            }
+                            if ((mask & 0x0001) != 0) {
+                                changes[nchanges] = std.mem.zeroes(c.Kevent);
+                                changes[nchanges].ident = @intCast(fd);
+                                changes[nchanges].filter = c.EVFILT.READ;
+                                changes[nchanges].flags = c.EV.ADD;
+                                nchanges += 1;
+                            }
+                            if ((mask & 0x0004) != 0) {
+                                changes[nchanges] = std.mem.zeroes(c.Kevent);
+                                changes[nchanges].ident = @intCast(fd);
+                                changes[nchanges].filter = c.EVFILT.WRITE;
+                                changes[nchanges].flags = c.EV.ADD;
+                                nchanges += 1;
+                            }
+                            g_hnet_kq_hfd = hfd;
+                            g_hnet_kq_fd = fd;
+                            g_hnet_kq_ev = mask;
+                        }
+
+                        var ts: c.timespec = undefined;
+                        const ts_ptr: ?*const c.timespec = if (timeout_ms < 0)
+                            null
+                        else if (timeout_ms == 0) blk: {
+                            ts = .{ .sec = 0, .nsec = 0 };
+                            break :blk &ts;
+                        } else blk: {
+                            ts = .{
+                                .sec = @divTrunc(@as(isize, timeout_ms), 1000),
+                                .nsec = @rem(@as(isize, timeout_ms), 1000) * 1_000_000,
+                            };
+                            break :blk &ts;
+                        };
+
+                        const kr = c.kevent(
+                            g_hnet_kq,
+                            &changes,
+                            @intCast(nchanges),
+                            &out_evs,
+                            out_evs.len,
+                            ts_ptr,
+                        );
+                        if (kr < 0) {
+                            const e = c._errno().*;
+                            if (e == @intFromEnum(c.E.INTR)) return 0;
+                            return -hostErrnoToLinux(e);
+                        }
+                        var gr: u32 = 0;
+                        const n_out: usize = @intCast(kr);
+                        for (0..n_out) |i| {
+                            const ev = out_evs[i];
+                            if (g_hnet_kq_wake_fd >= 0 and ev.ident == @as(usize, @intCast(g_hnet_kq_wake_fd))) {
+                                var drain: [64]u8 = undefined;
+                                while (c.read(g_hnet_kq_wake_fd, &drain, drain.len) > 0) {}
+                                continue;
+                            }
+                            if (ev.ident == @as(usize, @intCast(fd))) {
+                                if (ev.filter == c.EVFILT.READ) {
+                                    gr |= 0x0001;
+                                    if ((ev.flags & c.EV.EOF) != 0) gr |= 0x0010 | 0x2000;
+                                } else if (ev.filter == c.EVFILT.WRITE) {
+                                    gr |= 0x0004;
+                                    if ((ev.flags & c.EV.EOF) != 0) gr |= 0x0010;
+                                }
+                                if ((ev.flags & c.EV.ERROR) != 0) gr |= 0x0008;
+                            }
+                        }
+                        std.mem.writeInt(u32, memPtr(vm, revents_ptr, 4)[0..4], gr, .little);
+                        return if (gr != 0) 1 else 0;
+                    }
+                }
+            }
+        }
+    }
+
+    var pfds: [65]c.pollfd = undefined;
     if (count > 0) {
         const hfds_bytes = memPtr(vm, hfds_ptr, count * 4);
         const ev_bytes = memPtr(vm, events_ptr, count * 4);
@@ -2379,7 +2535,6 @@ export fn w2c_unkernel_wasm_hnet_poll(
         }
     }
     var total_nfds: usize = count;
-    const wake_rfd: c_int = if (timeout_ms != 0 and vm.cpu_id < KW_MAX_CPUS) g_hnet_wake_pipes[vm.cpu_id][0] else -1;
     if (wake_rfd >= 0) {
         pfds[total_nfds] = .{ .fd = wake_rfd, .events = c.POLL.IN, .revents = 0 };
         total_nfds += 1;
@@ -2441,6 +2596,11 @@ export fn w2c_unkernel_wasm_hnet_close(uk: *W2cUnkernel, hfd: i32) callconv(.c) 
     const idx: usize = @intCast(hfd);
     const fd = g_hnet_fds[idx];
     if (fd < 0) return -KW_EBADF;
+    if (hfd == g_hnet_kq_hfd or fd == g_hnet_kq_fd) {
+        g_hnet_kq_hfd = -1;
+        g_hnet_kq_fd = -1;
+        g_hnet_kq_ev = 0;
+    }
     g_hnet_fds[idx] = -1;
     _ = c.close(fd);
     return 0;

@@ -517,6 +517,24 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\const char *uk_meta_embedded_cmdline(void) { return uk_embedded_cmdline; }
         \\const char *uk_meta_embedded_ports(void) { return uk_embedded_ports; }
         \\size_t uk_meta_embedded_mem_mib(void) { return uk_embedded_mem_mib; }
+        \\#ifdef REKERNEL_PGO_GEN
+        \\#include <stdio.h>
+        \\#include <stdlib.h>
+        \\#include <unistd.h>
+        \\extern void __llvm_profile_set_filename(const char *);
+        \\extern int __llvm_profile_write_file(void);
+        \\void uk_meta_pgo_flush(void) {
+        \\  const char *dir = getenv("REKERNEL_PGO_DIR");
+        \\  if (dir && dir[0]) {
+        \\    char buf[512];
+        \\    snprintf(buf, sizeof(buf), "%s/rk-%d.profraw", dir, (int)getpid());
+        \\    __llvm_profile_set_filename(buf);
+        \\  }
+        \\  (void)__llvm_profile_write_file();
+        \\}
+        \\#else
+        \\void uk_meta_pgo_flush(void) {}
+        \\#endif
         \\
     ;
     if (is_zig_host and opts.snapshot_blob == null) {
@@ -582,6 +600,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         try base_flags.append(a, "-DWASM_RT_MEM64_GUARD_PAGES=1");
         try base_flags.append(a, "-DWASM_RT_MEM64_VIRTUAL_GUARD=1");
         try base_flags.append(a, "-DWASM_RT_SINGLE_GLOBAL_MEM_BASE=1");
+        try base_flags.append(a, "-DWASM_RT_SINGLE_THREAD_UNWIND=1");
         try base_flags.append(a, "-DWASM_RT_FIXED_MEMORY_SIZE=1");
     }
     try base_flags.append(a, try std.fmt.allocPrint(a, "-I{s}", .{runtime_dir}));
@@ -601,6 +620,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         try std.Io.Dir.cwd().createDirPath(io, pg);
         const f = try std.fmt.allocPrint(a, "-fprofile-generate={s}", .{pg});
         try c_only_flags.append(a, f);
+        try c_only_flags.append(a, "-DREKERNEL_PGO_GEN=1");
         try link_flags.append(a, f);
     } else if (opts.pgo_use) |pu| {
         const f = try std.fmt.allocPrint(a, "-fprofile-use={s}", .{pu});
