@@ -118,7 +118,7 @@ pkgs.stdenv.mkDerivation {
     # Make source tree writable so rekernel + extra patches apply cleanly.
     chmod -R u+w .
 
-    python3 "${rekernel}/share/rekernel/scripts/patch-wasm64-smp.py" "$PWD" \
+    python3 "${rekernel}/share/rekernel/scripts/apply-kernel-patches.py" "$PWD" \
       ${lib.escapeShellArgs patchFlags}
 
     ${postPatch}

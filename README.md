@@ -108,14 +108,22 @@ zig build test
 ./build/hello-unikernel --cpus 4
 ```
 
-## Real-Disk Persistent Containers (`run` / `exec` / `stop` / `start`)
+## Real-Disk & FS-DAX Persistent Containers (`run` / `exec` / `stop` / `start`)
+
+By default, `rekernel run` and `rekernel mkdisk` back container storage with
+**host-file FS-DAX** (`/dev/kwdax0`, mounted with `-o dax=always`, preferring
+`xfs` when `mkfs.xfs` is installed and falling back to a pure-Zig sparse
+4 KiB-block `ext4`-mountable image with zero external tools on macOS) so guests
+bypass the Linux page cache and share physical host pages across concurrent
+processes with zero per-process RAM duplication. Pass `--root-mode blk` to use
+traditional `kwblk` (`/dev/wda`) block storage instead.
 
 ```sh
-# Create a sparse ext2/ext4 volume (pure Zig, no mkfs.ext4 required)
+# Create a sparse FS-DAX volume (auto: XFS if mkfs.xfs is present, else pure-Zig ext4)
 rekernel mkdisk vol.img --size 256 --label pgdata
 
-# Start a detached container backed by persistent ext4 disks & exposed ports
-rekernel run -d --name pg --cpus 16 -p 5432:5432 --disk vol.img ./result/bin/postgres-unikernel
+# Start a detached container backed by persistent FS-DAX storage & exposed ports
+rekernel run -d --name pg --cpus 16 -p 5432:5432 --dax vol.img ./result/bin/postgres-unikernel
 
 # Inspect, exec, stop (flushes disk), restart, and remove
 rekernel ps
@@ -125,17 +133,40 @@ rekernel start pg
 rekernel rm -f pg
 ```
 
-## Host-File FS-DAX (`--dax` + XFS `-o dax=always`)
+## Host-File FS-DAX (`--dax` + XFS/ext4 `-o dax=always`)
 
 Attach host disk images directly into Wasm64 linear memory at `>= 4 GiB` via
-`MAP_SHARED` (`kwdax0`, `kwdax1`, ...) so guest XFS mounts (`mount -o dax=always
-/dev/kwdax0 /mnt`) bypass the guest page cache completely and share physical host
-file pages across concurrent `rekernel` processes with zero per-process RAM
-duplication:
+`MAP_SHARED` (`kwdax0`, `kwdax1`, ...) so guest XFS or ext4 mounts (`mount -o
+dax=always /dev/kwdax0 /mnt`) bypass the guest page cache completely and share
+physical host file pages across concurrent `rekernel` processes with zero
+per-process RAM duplication:
 
 ```sh
 ./result/bin/my-unikernel --cpus 4 --mem 256 --dax data.xfs        # read-write
 ./result/bin/my-unikernel --cpus 4 --mem 256 --dax shared.xfs:ro   # shared read-only
+```
+
+## Wizer-Style Post-Boot Snapshots (`--snapshot` / `--snapshot-dax-mib`)
+
+Seal a compressed sparse-LZ4 `RKSNAP01` post-boot memory snapshot right inside
+the native binary so every invocation skips Linux `start_kernel()`, initcalls,
+rootfs/initrd setup, and (optionally) upfront `kwdax` `struct page` allocation
+— resuming directly into the pure-Wasm64 universal entry point
+(`kw_unikernel_entry`) with fresh runtime `argv`, `--env`, `--port`, and `--dax`
+images:
+
+```sh
+# CLI: bake a post-boot SMP snapshot (with optional pre-warmed 512 MiB DAX slot)
+rekernel seal --kit "$KIT" --app myapp=myapp.o --snapshot --snapshot-dax-mib 512 -o build/myapp
+
+# Nix: enable declaratively in mkUnikernel
+rekernel.lib.${system}.mkUnikernel {
+  name = "myapp";
+  inherit kitDir;
+  apps = [ { name = "myapp"; pkg = pkgsWasm64.myapp; } ];
+  snapshot = true;
+  snapshotDaxMiB = 512;
+}
 ```
 
 ## Custom Guest Kernel Patches (`mkKernelKit` / `patch-kernel`)

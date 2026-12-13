@@ -34,6 +34,8 @@ pub const ContainerState = struct {
     binary: []const u8,
     root_disk: []const u8,
     root_size_mib: u32,
+    root_mode: []const u8 = "dax",
+    root_fs: []const u8 = "xfs",
     extra_disks: []const []const u8,
     dax_disks: []const []const u8 = &.{},
     ports: []const []const u8 = &.{},
@@ -48,6 +50,7 @@ pub const RunContainerOptions = struct {
     name: []const u8,
     binary: []const u8,
     root_size_mib: u32 = 256,
+    root_mode: []const u8 = "dax",
     extra_disks: []const []const u8 = &.{},
     dax_disks: []const []const u8 = &.{},
     ports: []const []const u8 = &.{},
@@ -56,6 +59,58 @@ pub const RunContainerOptions = struct {
     memory_mib: u32 = 128,
     home_override: ?[]const u8 = null,
 };
+
+pub fn findMkfsXfs(gpa: std.mem.Allocator, io: std.Io) ?[]u8 {
+    if (native.findInPath(gpa, io, "mkfs.xfs")) |p| return p;
+    const fallbacks = [_][]const u8{
+        "/sbin/mkfs.xfs",
+        "/usr/sbin/mkfs.xfs",
+        "/opt/homebrew/sbin/mkfs.xfs",
+        "/usr/local/sbin/mkfs.xfs",
+    };
+    for (fallbacks) |cand| {
+        if (native.fileExists(io, cand)) return gpa.dupe(u8, cand) catch null;
+    }
+    return null;
+}
+
+/// Format a DAX-ready sparse filesystem image (prefers XFS `-b size=4096 -m reflink=0`
+/// when `mkfs.xfs` is available; otherwise formats a 4 KiB-block ext4-mountable image
+/// in pure Zig so FS-DAX `-o dax=always` works out of the box with zero external tools).
+/// Returns the filesystem type string ("xfs" or "ext4").
+pub fn mkfsDaxImage(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    size_mib: u32,
+    label: []const u8,
+    preferred_fs: ?[]const u8,
+) ![]const u8 {
+    const want_xfs = if (preferred_fs) |fs| std.mem.eql(u8, fs, "xfs") else true;
+    if (want_xfs) {
+        if (findMkfsXfs(gpa, io)) |mkfs_xfs| {
+            defer gpa.free(mkfs_xfs);
+            const eff_mib = @max(size_mib, 64);
+            const d_opt = try std.fmt.allocPrint(gpa, "file,name={s},size={d}m,agcount=2", .{ path, eff_mib });
+            defer gpa.free(d_opt);
+            const lbl = if (label.len > 12) label[0..12] else label;
+            const res = try std.process.run(gpa, io, .{
+                .argv = &.{ mkfs_xfs, "-q", "-f", "-b", "size=4096", "-m", "reflink=0", "-L", lbl, "-d", d_opt },
+            });
+            defer gpa.free(res.stdout);
+            defer gpa.free(res.stderr);
+            switch (res.term) {
+                .exited => |code| if (code == 0) return "xfs",
+                else => {},
+            }
+            if (preferred_fs != null) return error.MkfsXfsFailed;
+        } else if (preferred_fs != null) {
+            return error.MkfsXfsNotFound;
+        }
+    }
+    try ext2.mkfsExt2(gpa, io, path, size_mib, label);
+    return "ext4";
+}
 
 pub const ExecContainerOptions = struct {
     name: []const u8,
@@ -439,9 +494,16 @@ pub fn superviseContainer(
     const run_dir = try std.fmt.allocPrint(a, "{s}/run", .{home});
     try std.Io.Dir.cwd().createDirPath(io, run_dir);
 
-    // Ensure persistent real ext4 root disk exists.
+    // Ensure persistent root disk exists (FS-DAX XFS/ext4 by default to avoid guest page cache).
+    const use_dax_root = !std.mem.eql(u8, state.root_mode, "blk");
+    var root_fs = state.root_fs;
     if (!native.fileExists(io, state.root_disk)) {
-        try ext2.mkfsExt2(gpa, io, state.root_disk, state.root_size_mib, "rekernel-root");
+        if (use_dax_root) {
+            root_fs = try mkfsDaxImage(gpa, io, state.root_disk, state.root_size_mib, "rekernel-rt", null);
+        } else {
+            try ext2.mkfsExt2(gpa, io, state.root_disk, state.root_size_mib, "rekernel-root");
+            root_fs = "ext4";
+        }
     }
 
     // Create socketpair for --vsock-fd (host end = sv[0], guest end = sv[1]).
@@ -481,7 +543,11 @@ pub fn superviseContainer(
         const cpus_str = try std.fmt.allocPrint(a, "{d}", .{state.cpus});
         try argv.appendSlice(a, &.{ "--cpus", cpus_str });
     }
-    try argv.appendSlice(a, &.{ "--disk", state.root_disk });
+    if (use_dax_root) {
+        try argv.appendSlice(a, &.{ "--dax", state.root_disk });
+    } else {
+        try argv.appendSlice(a, &.{ "--disk", state.root_disk });
+    }
     for (state.extra_disks) |d| {
         try argv.appendSlice(a, &.{ "--disk", d });
     }
@@ -494,8 +560,13 @@ pub fn superviseContainer(
         const penv = try std.fmt.allocPrint(a, "REKERNEL_PORTS={s}", .{guest_ports_env.items});
         try argv.appendSlice(a, &.{ "--env", penv });
     }
-    // Tell /sbin/rekernel-init to switch_root onto real ext4 /dev/wda and start kwbox tty serve.
-    try argv.appendSlice(a, &.{ "--env", "REKERNEL_ROOT_DISK=1", "--env", "REKERNEL_DAEMON=1" });
+    if (use_dax_root) {
+        const fs_env = try std.fmt.allocPrint(a, "REKERNEL_ROOT_FS={s}", .{root_fs});
+        try argv.appendSlice(a, &.{ "--env", "REKERNEL_ROOT_DAX=1", "--env", fs_env, "--env", "REKERNEL_DAEMON=1" });
+    } else {
+        // Legacy kwblk (/dev/wda) root disk mode.
+        try argv.appendSlice(a, &.{ "--env", "REKERNEL_ROOT_DISK=1", "--env", "REKERNEL_DAEMON=1" });
+    }
     try argv.appendSlice(a, &.{ "--", "/sbin/rekernel-daemon" });
 
     // Spawn guest binary via POSIX fork+exec so guest_vsock_fd is cleanly inherited!
@@ -604,7 +675,11 @@ pub fn runContainer(
     const run_dir = try std.fmt.allocPrint(a, "{s}/run", .{home});
     try std.Io.Dir.cwd().createDirPath(io, run_dir);
 
-    const root_disk = try std.fmt.allocPrint(a, "{s}/root.img", .{cdir});
+    const use_dax_root = !std.mem.eql(u8, opts.root_mode, "blk");
+    const root_disk = try std.fmt.allocPrint(a, "{s}/{s}", .{
+        cdir,
+        if (use_dax_root) "root.dax.img" else "root.img",
+    });
     const sock_path = try std.fmt.allocPrint(a, "{s}/{s}.sock", .{ run_dir, opts.name });
 
     // Resolve extra disk and DAX paths (preserving optional :ro suffix).
@@ -627,9 +702,15 @@ pub fn runContainer(
         }
     }
 
-    // Create sparse real ext2/ext4 root disk if not already present.
+    // Create sparse persistent root image (FS-DAX XFS/ext4 by default to avoid guest page cache).
+    var root_fs: []const u8 = "ext4";
     if (!native.fileExists(io, root_disk)) {
-        try ext2.mkfsExt2(gpa, io, root_disk, opts.root_size_mib, "rekernel-root");
+        if (use_dax_root) {
+            root_fs = try mkfsDaxImage(gpa, io, root_disk, opts.root_size_mib, "rekernel-rt", null);
+        } else {
+            try ext2.mkfsExt2(gpa, io, root_disk, opts.root_size_mib, "rekernel-root");
+            root_fs = "ext4";
+        }
     }
 
     const state: ContainerState = .{
@@ -637,6 +718,8 @@ pub fn runContainer(
         .binary = bin_abs,
         .root_disk = root_disk,
         .root_size_mib = opts.root_size_mib,
+        .root_mode = opts.root_mode,
+        .root_fs = root_fs,
         .extra_disks = resolved_disks.items,
         .dax_disks = resolved_dax.items,
         .ports = opts.ports,
@@ -695,10 +778,12 @@ pub fn runContainer(
     }
     if (!ready) return error.ContainerStartTimeout;
 
-    const msg = try std.fmt.allocPrint(a, "rekernel: started container {s} (disk {s}, {d} MiB sparse ext4, socket {s})\n", .{
+    const msg = try std.fmt.allocPrint(a, "rekernel: started container {s} (disk {s}, {d} MiB sparse {s} {s}, socket {s})\n", .{
         opts.name,
         root_disk,
         opts.root_size_mib,
+        root_fs,
+        if (use_dax_root) "FS-DAX" else "kwblk",
         sock_path,
     });
     try std.Io.File.stdout().writeStreamingAll(io, msg);
@@ -731,6 +816,7 @@ pub fn startContainer(
         .name = state.name,
         .binary = state.binary,
         .root_size_mib = state.root_size_mib,
+        .root_mode = state.root_mode,
         .extra_disks = state.extra_disks,
         .dax_disks = state.dax_disks,
         .ports = state.ports,
@@ -896,4 +982,19 @@ pub fn listContainers(
     } else |_| {}
 
     try std.Io.File.stdout().writeStreamingAll(io, out.items);
+}
+
+test "container defaults to FS-DAX root mode and mkfsDaxImage ext4 succeeds" {
+    const opts: RunContainerOptions = .{ .name = "demo", .binary = "/bin/true" };
+    try std.testing.expectEqualStrings("dax", opts.root_mode);
+
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const tmp_path = "/tmp/rekernel-test-dax-root.img";
+    defer std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+
+    const fs = try mkfsDaxImage(gpa, io, tmp_path, 8, "dax-test", "ext4");
+    try std.testing.expectEqualStrings("ext4", fs);
+    const st = try std.Io.Dir.cwd().statFile(io, tmp_path, .{});
+    try std.testing.expectEqual(@as(u64, 8 * 1024 * 1024), st.size);
 }

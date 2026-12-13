@@ -60,7 +60,9 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\#include <stdio.h>
         \\#include <stdlib.h>
         \\#include <string.h>
+        \\#include <sys/mount.h>
         \\#include <sys/socket.h>
+        \\#include <sys/stat.h>
         \\#include <sys/syscall.h>
         \\#include <unistd.h>
         \\#include "kw_unikernel.h"
@@ -473,6 +475,18 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\    return (*a == '=' && *b == '=');
         \\}
         \\
+        \\static void rk_maybe_mount_dax(void) {
+        \\    const char *mnt = getenv("REKERNEL_DAX_MOUNT");
+        \\    if (!mnt || !mnt[0]) return;
+        \\    mkdir(mnt, 0755);
+        \\    const char *fs = getenv("REKERNEL_ROOT_FS");
+        \\    if (fs && fs[0]) {
+        \\        if (mount("/dev/kwdax0", mnt, fs, MS_NOATIME, "dax=always") == 0) return;
+        \\    }
+        \\    if (mount("/dev/kwdax0", mnt, "xfs", MS_NOATIME, "dax=always") == 0) return;
+        \\    (void)mount("/dev/kwdax0", mnt, "ext4", MS_NOATIME, "dax=always");
+        \\}
+        \\
         \\__attribute__((visibility("default")))
         \\int kw_unikernel_entry(int argc, char **argv, char **envp) {
         \\    size_t block[MAX_ENV + 1 + 16];
@@ -511,6 +525,7 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\    __uk_argv = argv;
         \\    __uk_envp = environ;
         \\    __uk_run_user_ctors();
+        \\    rk_maybe_mount_dax();
         \\    rk_maybe_start_netd();
         \\    int rc = kw_unikernel_main(argc, argv, environ);
         \\    exit(rc);

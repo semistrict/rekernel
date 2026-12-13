@@ -64,7 +64,7 @@ emulation, and zero Node.js dependency.
 - `src/vsock.zig` — native `AF_VSOCK` (`kwvsock`) multiplexer + `kwtty` client
 - `src/container.zig` — Docker-like real-disk container lifecycle & Unix control socket supervisor
 - `src/seal.zig` — orchestrates asset packing, pure-Wasm64 unikernel linking, and `wasm2c` AOT sealing
-- `scripts/patch-wasm64-smp.py` — patches Linux 7.3 `arch/wasm` for pure Wasm64 SFI SMP + Process-Split COW `fork()` + `HOTPLUG_CPU`
+- `scripts/apply-kernel-patches.py` — applies guest kernel patches from `unkernel/kernel/patches/linux/` + downstream `--extra-patch` / `--extra-config`
 - `SECURITY.md` — Wasm SFI + process-split SMP COW + Seatbelt/seccomp security model
 - `runtime/` — host runtimes (`rekernel_host.zig`, `rekernel-snapshot-host.c`)
 - `wabt/` — git submodule (`semistrict/wabt`, `wasm2c` compiler & C Wasm runtime)

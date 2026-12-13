@@ -156,7 +156,9 @@ extern "c" fn uk_meta_map_dax(mem: *anyopaque, phys_base: u64, map_len: u64, win
 extern "c" fn uk_meta_instantiate(inst: *anyopaque, env: *anyopaque, uk: *anyopaque, wasi: *anyopaque) void;
 extern "c" fn uk_meta_free_inst(inst: *anyopaque) void;
 extern "c" fn uk_meta_start(inst: *anyopaque) void;
+extern "c" fn uk_meta_resume(inst: *anyopaque) void;
 extern "c" fn uk_meta_secondary_entry(inst: *anyopaque, idle: u64) void;
+extern "c" fn uk_meta_secondary_resume(inst: *anyopaque, idle: u64) void;
 extern "c" fn uk_meta_ret_from_fork(inst: *anyopaque, prev: u64, next: u64) void;
 extern "c" fn uk_meta_irq_word_addr(inst: *anyopaque) u64;
 extern "c" fn uk_meta_init_flag_addr(inst: *anyopaque) u64;
@@ -171,6 +173,8 @@ extern "c" fn uk_meta_get_unwind_target() ?*anyopaque;
 extern "c" fn uk_meta_set_unwind_target(t: ?*anyopaque) void;
 extern "c" fn uk_meta_embedded_initrd() [*]const u8;
 extern "c" fn uk_meta_embedded_initrd_len() usize;
+extern "c" fn uk_meta_embedded_snapshot() [*]const u8;
+extern "c" fn uk_meta_embedded_snapshot_len() usize;
 extern "c" fn uk_meta_embedded_cmdline() [*:0]const u8;
 extern "c" fn uk_meta_embedded_ports() [*:0]const u8;
 extern "c" fn uk_meta_embedded_mem_mib() usize;
@@ -393,6 +397,10 @@ pub const KwW2cVm = struct {
     mem_size: u64 = 0,
     page_size: usize = 4096,
     irq_word_addr: u64 = 0,
+    mono_base_host_ns: u64 = 0,
+    mono_snap_ns: u64 = 0,
+    snapshot_out_fd: c_int = -1,
+    in_snapshot_resume: bool = false,
 
     cmdline: [16384]u8 = @splat(0),
     initrd: ?[*]const u8 = null,
@@ -660,6 +668,13 @@ fn hostClockNs(clk: c.clockid_t) u64 {
     return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
 }
 
+fn guestMonoNs(vm: *const KwW2cVm) u64 {
+    const now = hostClockNs(c.CLOCK.MONOTONIC);
+    if (vm.mono_snap_ns == 0) return now;
+    const delta = if (now >= vm.mono_base_host_ns) now - vm.mono_base_host_ns else 0;
+    return vm.mono_snap_ns + delta;
+}
+
 fn checkExitRequested(vm: *KwW2cVm) void {
     if (@atomicLoad(i32, &vm.stop_requested, .acquire) != 0) {
         uk_meta_exit_longjmp(2, 0);
@@ -720,7 +735,7 @@ export fn w2c_wasi__snapshot__preview1_clock_time_get(w: *W2cWasi, id: u32, _: u
     const ns: u64 = if (id == WASI_CLOCK_REALTIME)
         hostClockNs(c.CLOCK.REALTIME)
     else if (id <= 3)
-        hostClockNs(c.CLOCK.MONOTONIC)
+        guestMonoNs(vm)
     else
         return WASI_EINVAL;
     memWriteU64(vm, out_ptr, ns);
@@ -947,7 +962,10 @@ export fn w2c_wasi__snapshot__preview1_poll_oneoff(
             const flags = memReadU16(vm, b + 40);
             var rel = timeout;
             if ((flags & WASI_SUBCLOCKFLAGS_ABSTIME) != 0) {
-                const now = hostClockNs(if (clk_id == WASI_CLOCK_REALTIME) c.CLOCK.REALTIME else c.CLOCK.MONOTONIC);
+                const now = if (clk_id == WASI_CLOCK_REALTIME)
+                    hostClockNs(c.CLOCK.REALTIME)
+                else
+                    guestMonoNs(vm);
                 rel = if (timeout <= now) 0 else timeout - now;
             }
             if (!has_clock or rel < wait_ns) {
@@ -1092,8 +1110,227 @@ export fn w2c_unkernel_wasm_driver_console_size(_: *W2cUnkernel) callconv(.c) u3
 
 export fn w2c_unkernel_wasm_dump_stacktrace(_: *W2cUnkernel, _: u64, _: u64) callconv(.c) void {}
 
-export fn w2c_unkernel_wasm_snapshot_point(_: *W2cUnkernel, _: u32, _: u64, _: u64, _: u64) callconv(.c) u32 {
-    return 0;
+fn snapWriteAll(fd: c_int, data: []const u8) bool {
+    var off: usize = 0;
+    while (off < data.len) {
+        const n = c.write(fd, data.ptr + off, data.len - off);
+        if (n < 0) {
+            if (c._errno().* == @intFromEnum(c.E.INTR)) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        off += @intCast(n);
+    }
+    return true;
+}
+
+const SnapHeader = struct {
+    num_spans: u32,
+    mem_bytes: u64,
+    mono_ns: u64,
+};
+
+fn parseRksnap01Header(blob: []const u8) ?SnapHeader {
+    if (blob.len < 32) return null;
+    if (!std.mem.eql(u8, blob[0..8], "RKSNAP01")) return null;
+    const ver = std.mem.readInt(u32, blob[8..12], .little);
+    if (ver != 1) return null;
+    return .{
+        .num_spans = std.mem.readInt(u32, blob[12..16], .little),
+        .mem_bytes = std.mem.readInt(u64, blob[16..24], .little),
+        .mono_ns = std.mem.readInt(u64, blob[24..32], .little),
+    };
+}
+
+fn lz4DecompressSafe(src: []const u8, dst: []u8) bool {
+    var ip: usize = 0;
+    var op: usize = 0;
+    while (ip < src.len) {
+        const tok = src[ip];
+        ip += 1;
+        var lit_len: usize = tok >> 4;
+        if (lit_len == 15) {
+            while (true) {
+                if (ip >= src.len) return false;
+                const b = src[ip];
+                ip += 1;
+                lit_len += b;
+                if (b != 255) break;
+            }
+        }
+        if (lit_len > src.len - ip or lit_len > dst.len - op) return false;
+        if (lit_len > 0) {
+            @memcpy(dst[op .. op + lit_len], src[ip .. ip + lit_len]);
+            ip += lit_len;
+            op += lit_len;
+        }
+        if (ip >= src.len) break;
+        if (src.len - ip < 2) return false;
+        const off: usize = @as(usize, src[ip]) | (@as(usize, src[ip + 1]) << 8);
+        ip += 2;
+        if (off == 0 or off > op) return false;
+        var ml: usize = (tok & 0x0f) + 4;
+        if ((tok & 0x0f) == 15) {
+            while (true) {
+                if (ip >= src.len) return false;
+                const b = src[ip];
+                ip += 1;
+                ml += b;
+                if (b != 255) break;
+            }
+        }
+        if (ml > dst.len - op) return false;
+        if (off == 1) {
+            const fill = dst[op - 1];
+            if (fill == 0) {
+                // Destination starts as fresh zeroed MAP_ANON pages: skip zero RLE without faulting!
+                op += ml;
+            } else {
+                @memset(dst[op .. op + ml], fill);
+                op += ml;
+            }
+        } else if (off >= ml) {
+            @memcpy(dst[op .. op + ml], dst[op - off .. op - off + ml]);
+            op += ml;
+        } else {
+            var k: usize = 0;
+            while (k < ml) : (k += 1) {
+                dst[op + k] = dst[op + k - off];
+            }
+            op += ml;
+        }
+    }
+    return op == dst.len;
+}
+
+fn restoreRksnap01(vm: *KwW2cVm, blob: []const u8) bool {
+    const hdr = parseRksnap01Header(blob) orelse return false;
+    const base = vm.mem_data orelse return false;
+    const ram_limit: u64 = @min(@as(u64, vm.mem_mib) * 1024 * 1024, vm.mem_size);
+    if (hdr.mem_bytes > ram_limit) return false;
+
+    const tbl_bytes: usize = @as(usize, hdr.num_spans) * 16;
+    if (32 + tbl_bytes > blob.len) return false;
+
+    var data_pos: usize = 32 + tbl_bytes;
+    for (0..hdr.num_spans) |si| {
+        const tp = 32 + si * 16;
+        const off = std.mem.readInt(u64, blob[tp..][0..8], .little);
+        const raw_len = std.mem.readInt(u32, blob[tp + 8 ..][0..4], .little);
+        const comp_len = std.mem.readInt(u32, blob[tp + 12 ..][0..4], .little);
+        if (off > hdr.mem_bytes or raw_len > hdr.mem_bytes - off) return false;
+        const dst = base[@intCast(off) .. @intCast(off + raw_len)];
+        if (comp_len == 0) {
+            if (data_pos + raw_len > blob.len) return false;
+            @memcpy(dst, blob[data_pos .. data_pos + raw_len]);
+            data_pos += raw_len;
+        } else {
+            if (data_pos + comp_len > blob.len) return false;
+            if (!lz4DecompressSafe(blob[data_pos .. data_pos + comp_len], dst)) return false;
+            data_pos += comp_len;
+        }
+    }
+
+    vm.mono_snap_ns = hdr.mono_ns;
+    vm.mono_base_host_ns = hostClockNs(c.CLOCK.MONOTONIC);
+    vm.in_snapshot_resume = true;
+    return true;
+}
+
+export fn w2c_unkernel_wasm_snapshot_point(
+    uk: *W2cUnkernel,
+    err_code: u32,
+    blocker_ptr: u64,
+    free_map_ptr: u64,
+    free_bits: u64,
+) callconv(.c) u32 {
+    const vm = uk.vm.?;
+    if (vm.snapshot_out_fd < 0) return 0;
+
+    if (err_code != 0) {
+        writeStderr("rekernel-host: snapshot park failed (blocker=");
+        if (blocker_ptr != 0 and blocker_ptr + 64 <= vm.mem_size) {
+            const p = memPtr(vm, blocker_ptr, 64);
+            var n: usize = 0;
+            while (n < 64 and p[n] != 0) : (n += 1) {}
+            writeStderr(p[0..n]);
+        } else {
+            writeStderr("?");
+        }
+        writeStderr(")\n");
+        vm.exit_code = 1;
+        uk_meta_exit_longjmp(1, 1);
+    }
+
+    const base = vm.mem_data orelse {
+        vm.exit_code = 1;
+        uk_meta_exit_longjmp(1, 1);
+    };
+    // Strictly capture guest RAM [0, mem_mib*1MiB), never >= 4 GiB DAX windows.
+    const ram_bytes: u64 = @min(@as(u64, vm.mem_mib) * 1024 * 1024, vm.mem_size);
+    const total_pages: u64 = ram_bytes / 4096;
+
+    var free_pages: u64 = 0;
+    const has_free_map = (free_map_ptr != 0 and free_bits > 0 and
+        free_map_ptr + ((free_bits + 63) / 64) * 8 <= vm.mem_size);
+    if (has_free_map) {
+        const cap_bits = @min(free_bits, total_pages);
+        var pfn: u64 = 0;
+        while (pfn < cap_bits) : (pfn += 1) {
+            const word = memReadU64(vm, free_map_ptr + (pfn >> 6) * 8);
+            if ((word & (@as(u64, 1) << @intCast(pfn & 63))) != 0) free_pages += 1;
+        }
+    }
+
+    var hdr: [32]u8 = undefined;
+    @memcpy(hdr[0..8], "RKRAW001");
+    std.mem.writeInt(u64, hdr[8..16], ram_bytes, .little);
+    std.mem.writeInt(u64, hdr[16..24], guestMonoNs(vm), .little);
+    std.mem.writeInt(u64, hdr[24..32], free_pages * 4096, .little);
+    if (!snapWriteAll(vm.snapshot_out_fd, &hdr)) {
+        vm.exit_code = 1;
+        uk_meta_exit_longjmp(1, 1);
+    }
+
+    const zero_page: [4096]u8 = @splat(0);
+    var pfn: u64 = 0;
+    while (pfn < total_pages) {
+        var is_free = false;
+        if (has_free_map and pfn < free_bits) {
+            const word = memReadU64(vm, free_map_ptr + (pfn >> 6) * 8);
+            if ((word & (@as(u64, 1) << @intCast(pfn & 63))) != 0) is_free = true;
+        }
+        if (is_free) {
+            if (!snapWriteAll(vm.snapshot_out_fd, &zero_page)) {
+                vm.exit_code = 1;
+                uk_meta_exit_longjmp(1, 1);
+            }
+            pfn += 1;
+        } else {
+            // Coalesce contiguous live pages (up to 64 KiB) to minimize write() syscalls.
+            const start_pfn = pfn;
+            pfn += 1;
+            while (pfn < total_pages and pfn - start_pfn < 16) {
+                if (has_free_map and pfn < free_bits) {
+                    const word = memReadU64(vm, free_map_ptr + (pfn >> 6) * 8);
+                    if ((word & (@as(u64, 1) << @intCast(pfn & 63))) != 0) break;
+                }
+                pfn += 1;
+            }
+            const off: usize = @intCast(start_pfn * 4096);
+            const len: usize = @intCast((pfn - start_pfn) * 4096);
+            if (!snapWriteAll(vm.snapshot_out_fd, base[off .. off + len])) {
+                vm.exit_code = 1;
+                uk_meta_exit_longjmp(1, 1);
+            }
+        }
+    }
+
+    _ = fsync(vm.snapshot_out_fd);
+    _ = c.close(vm.snapshot_out_fd);
+    vm.snapshot_out_fd = -1;
+    vm.exit_code = 0;
+    uk_meta_exit_longjmp(1, 0);
 }
 
 // ---- kwblk: host-backed block devices (/dev/wda .. /dev/wdp) ----
@@ -1287,7 +1524,11 @@ const SecondaryRunArg = struct {
 
 fn secondaryEntryTrampoline(arg: ?*anyopaque) callconv(.c) void {
     const a: *SecondaryRunArg = @ptrCast(@alignCast(arg.?));
-    uk_meta_secondary_entry(a.vm.inst.?, a.idle);
+    if (cfg.is_snapshot and a.vm.in_snapshot_resume) {
+        uk_meta_secondary_resume(a.vm.inst.?, a.idle);
+    } else {
+        uk_meta_secondary_entry(a.vm.inst.?, a.idle);
+    }
 }
 
 export fn w2c_unkernel_wasm_init_flag(uk: *W2cUnkernel) callconv(.c) u64 {
@@ -1788,6 +2029,15 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
     else
         128;
 
+    if (cfg.is_snapshot) {
+        const snap_len = uk_meta_embedded_snapshot_len();
+        const snap_blob = uk_meta_embedded_snapshot()[0..snap_len];
+        if (parseRksnap01Header(snap_blob)) |sh| {
+            const snap_mib: usize = @intCast((sh.mem_bytes + (1024 * 1024 - 1)) / (1024 * 1024));
+            if (vm.mem_mib < snap_mib) vm.mem_mib = snap_mib;
+        }
+    }
+
     const cmd_z: [*:0]const u8 = if (cfg_opt != null and cfg_opt.?.cmdline != null and cfg_opt.?.cmdline.?[0] != 0)
         cfg_opt.?.cmdline.?
     else blk: {
@@ -1916,6 +2166,16 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
         }
     }
 
+    if (cfg.is_snapshot) {
+        const snap_len = uk_meta_embedded_snapshot_len();
+        const snap_blob = uk_meta_embedded_snapshot()[0..snap_len];
+        if (!restoreRksnap01(vm, snap_blob)) {
+            writeStderr("rekernel-host: failed to restore RKSNAP01 snapshot\n");
+            kw_w2c_destroy(vm);
+            return null;
+        }
+    }
+
     vm.inst = calloc(1, uk_meta_sizeof_inst()) orelse {
         kw_w2c_destroy(vm);
         return null;
@@ -1928,7 +2188,11 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
 
 fn primaryStartTrampoline(arg: ?*anyopaque) callconv(.c) void {
     const vm: *KwW2cVm = @ptrCast(@alignCast(arg.?));
-    uk_meta_start(vm.inst.?);
+    if (cfg.is_snapshot) {
+        uk_meta_resume(vm.inst.?);
+    } else {
+        uk_meta_start(vm.inst.?);
+    }
 }
 
 export fn kw_w2c_run(vm_opt: ?*KwW2cVm) callconv(.c) c_int {
@@ -2037,7 +2301,7 @@ export fn kw_w2c_apply_sandbox() callconv(.c) c_int {
             63, 64, 67, 68, 62, 82, 83, 47, 57, 80, 73, 25, // read/write/pread64/pwrite64/lseek/fsync/fdatasync/fallocate/close/fstat/ppoll/fcntl
             20, 21, 22, // epoll_create1/epoll_ctl/epoll_pwait
             202, 242, 206, 207, 204, 205, 210, 208, 209, // accept/accept4/sendto/recvfrom/getsockname/getpeername/shutdown/setsockopt/getsockopt (pre-bound listeners only; socket/bind/connect denied)
-            222, 215, 226, 227, 233, 214, // mmap/munmap/mprotect/msync/madvise/brk
+            222, 215, 226, 227, 232, 233, 214, // mmap/munmap/mprotect/msync/mincore/madvise/brk
             113, 101, 115, 278, 98, 134, 135, 139, 124, // clock_gettime/nanosleep/clock_nanosleep/getrandom/futex/rt_sigaction/rt_sigprocmask/rt_sigreturn/sched_yield
             220, 132, 260, 129, 131, 172, 178, 99, 293, // clone/sigaltstack/wait4/kill/tgkill/getpid/gettid/set_robust_list/rseq
             93, 94, // exit/exit_group
@@ -2045,7 +2309,7 @@ export fn kw_w2c_apply_sandbox() callconv(.c) c_int {
             0, 1, 17, 18, 8, 74, 75, 285, 3, 5, 7, 271, 72, // read/write/pread64/pwrite64/lseek/fsync/fdatasync/fallocate/close/fstat/poll/ppoll/fcntl
             291, 233, 232, 281, // epoll_create1/epoll_ctl/epoll_wait/epoll_pwait
             43, 288, 44, 45, 51, 52, 48, 54, 55, // accept/accept4/sendto/recvfrom/getsockname/getpeername/shutdown/setsockopt/getsockopt (pre-bound listeners only; socket/bind/connect denied)
-            9, 11, 10, 26, 28, 12, // mmap/munmap/mprotect/msync/madvise/brk
+            9, 11, 10, 26, 27, 28, 12, // mmap/munmap/mprotect/msync/mincore/madvise/brk
             228, 35, 230, 318, 202, 13, 14, 15, 24, 158, // clock_gettime/nanosleep/clock_nanosleep/getrandom/futex/rt_sigaction/rt_sigprocmask/rt_sigreturn/sched_yield/arch_prctl
             56, 131, 61, 62, 234, 39, 186, 273, 334, // clone/sigaltstack/wait4/kill/tgkill/getpid/gettid/set_robust_list/rseq
             60, 231, // exit/exit_group
@@ -3437,6 +3701,7 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     defer if (initrd_buf) |b| free(b);
 
     var vsock_fd: c_int = -1;
+    var snapshot_out_fd: c_int = -1;
     var no_ports = false;
     var ports_overridden = false;
     var req_cpus: u32 = 0;
@@ -3575,6 +3840,16 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
             vsock_fd = @intCast(strtol(argv[i].?, null, 10));
             continue;
         }
+        if (!passthrough and std.mem.eql(u8, arg, "--snapshot-out") and i + 1 < uargc) {
+            i += 1;
+            const sfd = c.open(argv[i].?, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(c.mode_t, 0o644));
+            if (sfd < 0) {
+                perror("rekernel-host: open --snapshot-out");
+                return 1;
+            }
+            snapshot_out_fd = sfd;
+            continue;
+        }
         if (!passthrough and (std.mem.eql(u8, arg, "-p") or std.mem.eql(u8, arg, "--port")) and i + 1 < uargc) {
             i += 1;
             const pspec = cSpan(argv[i].?);
@@ -3702,6 +3977,7 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     _ = c.sigaction(c.SIG.TERM, &term_sa, null);
     _ = c.sigaction(c.SIG.INT, &term_sa, null);
     if (req_cpus > 0) kw_w2c_set_cpus(vm, req_cpus);
+    if (snapshot_out_fd >= 0) vm.snapshot_out_fd = snapshot_out_fd;
 
     if (vsock_fd >= 0) {
         vsock_bridge.vm = vm;

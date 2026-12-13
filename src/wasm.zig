@@ -129,13 +129,16 @@ pub fn inspectWasm(buf: []const u8) !WasmStats {
 
 fn isKeptSnapshotExport(name: []const u8) bool {
     return std.mem.eql(u8, name, "kw_resume") or
+        std.mem.eql(u8, name, "kw_secondary_resume") or
+        std.mem.eql(u8, name, "kw_secondary_entry") or
         std.mem.eql(u8, name, "ret_from_fork") or
         std.mem.eql(u8, name, "wasm_host_irqs") or
+        std.mem.eql(u8, name, "__wasm_init_memory_flag") or
         std.mem.eql(u8, name, "linux_banner") or
         std.mem.eql(u8, name, "_end");
 }
 
-pub fn rewriteWasmForSnapshot(gpa: std.mem.Allocator, src: []const u8) ![]u8 {
+pub fn rewriteWasmForSnapshotOpts(gpa: std.mem.Allocator, src: []const u8, strip_data: bool) ![]u8 {
     try assertWasmMagic(src);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
@@ -152,8 +155,10 @@ pub fn rewriteWasmForSnapshot(gpa: std.mem.Allocator, src: []const u8) ![]u8 {
         if (body_end > src.len) return error.TruncatedWasm;
         p = body_end;
 
-        // Strip start (8), data (11), datacount (12).
-        if (id == 8 or id == 11 or id == 12) continue;
+        // Always strip start (8); optionally strip data (11) and datacount (12)
+        // (strip_data=true is safe after wasm-opt --dce removes __wasm_init_memory).
+        if (id == 8) continue;
+        if (strip_data and (id == 11 or id == 12)) continue;
 
         // Strip custom "name" debug section.
         if (id == 0) {
@@ -202,6 +207,30 @@ pub fn rewriteWasmForSnapshot(gpa: std.mem.Allocator, src: []const u8) ![]u8 {
         try out.appendSlice(gpa, src[sec_start..body_end]);
     }
 
+    return try out.toOwnedSlice(gpa);
+}
+
+pub fn rewriteWasmForSnapshot(gpa: std.mem.Allocator, src: []const u8) ![]u8 {
+    return rewriteWasmForSnapshotOpts(gpa, src, true);
+}
+
+pub fn stripDataSections(gpa: std.mem.Allocator, src: []const u8) ![]u8 {
+    try assertWasmMagic(src);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, src[0..8]);
+    var p: usize = 8;
+    while (p < src.len) {
+        const sec_start = p;
+        const id = src[p];
+        p += 1;
+        const sz = try readUleb(src, &p);
+        const body_end = p + sz;
+        if (body_end > src.len) return error.TruncatedWasm;
+        p = body_end;
+        if (id == 11 or id == 12) continue;
+        try out.appendSlice(gpa, src[sec_start..body_end]);
+    }
     return try out.toOwnedSlice(gpa);
 }
 
@@ -507,4 +536,40 @@ test "LZ4 round-trip and RKSNAP01 snapshot blob encoding" {
         @memcpy(out, enc.blob[48 .. 48 + raw_len]);
     }
     try std.testing.expectEqualSlices(u8, mem[8192 .. 8192 + raw_len], out);
+}
+
+test "rewriteWasmForSnapshotOpts preserves SMP resume roots and strips start/data" {
+    const gpa = std.testing.allocator;
+    // Minimal synthetic Wasm module: header + export section (kw_resume, _start, kw_secondary_resume) + start section (8) + data section (11)
+    var mod: std.ArrayList(u8) = .empty;
+    defer mod.deinit(gpa);
+    try mod.appendSlice(gpa, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+    // Export section (id=7): 3 exports
+    var exp: std.ArrayList(u8) = .empty;
+    defer exp.deinit(gpa);
+    try exp.append(gpa, 3);
+    for ([_][]const u8{ "kw_resume", "_start", "kw_secondary_resume" }) |nm| {
+        try exp.append(gpa, @intCast(nm.len));
+        try exp.appendSlice(gpa, nm);
+        try exp.appendSlice(gpa, &.{ 0x00, 0x00 });
+    }
+    try mod.append(gpa, 7);
+    try mod.append(gpa, @intCast(exp.items.len));
+    try mod.appendSlice(gpa, exp.items);
+    // Start section (id=8): func 0
+    try mod.appendSlice(gpa, &.{ 8, 1, 0 });
+    // Data section (id=11): 0 segments
+    try mod.appendSlice(gpa, &.{ 11, 1, 0 });
+
+    const keep_data = try rewriteWasmForSnapshotOpts(gpa, mod.items, false);
+    defer gpa.free(keep_data);
+    try std.testing.expect(std.mem.indexOf(u8, keep_data, "kw_resume") != null);
+    try std.testing.expect(std.mem.indexOf(u8, keep_data, "kw_secondary_resume") != null);
+    try std.testing.expect(std.mem.indexOf(u8, keep_data, "_start") == null);
+    // Data section preserved when strip_data=false, stripped by stripDataSections
+    try std.testing.expect(keep_data.len > 8);
+
+    const no_data = try stripDataSections(gpa, keep_data);
+    defer gpa.free(no_data);
+    try std.testing.expect(no_data.len < keep_data.len);
 }

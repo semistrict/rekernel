@@ -32,13 +32,15 @@ jobs:
 
       - name: Cross-compile host runtime (aarch64-macos, x86_64-linux-gnu, aarch64-linux-gnu)
         run: |
-          printf 'pub const is_smp = true;\npub const is_lib = false;\n' > /tmp/uk_cfg_ci.zig
-          for tgt in aarch64-macos x86_64-linux-gnu aarch64-linux-gnu; do
-            echo "=== Cross-compiling runtime/rekernel_host.zig for $tgt ==="
-            zig build-obj -fllvm -fno-stack-check -fstack-protector \
-              -target "$tgt" -OReleaseFast --dep uk_cfg \
-              -Mroot=runtime/rekernel_host.zig -OReleaseFast -Muk_cfg=/tmp/uk_cfg_ci.zig \
-              -lc -femit-bin="/tmp/rekernel_host_${tgt}.o"
+          for snap in false true; do
+            printf 'pub const is_smp = true;\npub const is_lib = false;\npub const is_snapshot = %s;\n' "$snap" > /tmp/uk_cfg_ci.zig
+            for tgt in aarch64-macos x86_64-linux-gnu aarch64-linux-gnu; do
+              echo "=== Cross-compiling runtime/rekernel_host.zig for $tgt (snapshot=$snap) ==="
+              zig build-obj -fllvm -fno-stack-check -fstack-protector \
+                -target "$tgt" -OReleaseFast --dep uk_cfg \
+                -Mroot=runtime/rekernel_host.zig -OReleaseFast -Muk_cfg=/tmp/uk_cfg_ci.zig \
+                -lc -femit-bin="/tmp/rekernel_host_${tgt}_${snap}.o"
+            done
           done
           rm -f /tmp/rekernel_host_*.o /tmp/uk_cfg_ci.zig
 
@@ -49,4 +51,4 @@ jobs:
           ./wabt/build/wasm2c --version
 
       - name: Check Python scripts
-        run: python3 -m py_compile scripts/patch-wasm64-smp.py
+        run: python3 -m py_compile scripts/apply-kernel-patches.py

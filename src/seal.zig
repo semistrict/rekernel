@@ -12,6 +12,7 @@ const cpio = @import("cpio.zig");
 const native = @import("native.zig");
 const spec_mod = @import("spec.zig");
 const unikernel = @import("unikernel.zig");
+const wasm_mod = @import("wasm.zig");
 
 pub const SealOptions = struct {
     spec: spec_mod.UnikernelSpec,
@@ -23,6 +24,8 @@ pub const SealOptions = struct {
     strip: bool = false,
     lib: bool = false,
     lto: bool = false,
+    snapshot: bool = false,
+    snapshot_dax_mib: u32 = 0,
     pgo_generate: ?[]const u8 = null,
     pgo_use: ?[]const u8 = null,
     opt: []const u8 = "O3",
@@ -36,6 +39,7 @@ pub const SealResult = struct {
     header_path: ?[]u8 = null,
     binary_bytes: u64,
     initrd_bytes: usize,
+    snapshot_bytes: usize = 0,
     rootfs_entries: usize,
     apps_linked: usize,
     is_smp: bool,
@@ -148,6 +152,142 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
     defer if (cleanup_tmp_wasm) std.Io.Dir.cwd().deleteFile(io, wasm_to_seal) catch {};
 
     const host_src = try std.fmt.allocPrint(a, "{s}/runtime/rekernel_host.zig", .{opts.repo_root});
+    const do_snapshot = opts.snapshot or spec.snapshot;
+    const snap_dax_mib = if (opts.snapshot_dax_mib > 0) opts.snapshot_dax_mib else spec.snapshot_dax_mib;
+
+    if (do_snapshot) {
+        var s_rand: [6]u8 = undefined;
+        io.random(&s_rand);
+        const s_hex = std.fmt.bytesToHex(s_rand, .lower);
+        const snap_tmp = try std.fmt.allocPrint(a, "{s}/rekernel-snap-{d}-{s}", .{ native.tempBase(), c.getpid(), s_hex });
+        try std.Io.Dir.cwd().createDirPath(io, snap_tmp);
+        defer std.Io.Dir.cwd().deleteTree(io, snap_tmp) catch {};
+
+        // 1. Build a fast -O1 capture binary to execute Linux boot + initrd + kwdax init.
+        const cap_bin = try std.fmt.allocPrint(a, "{s}/capture-bin", .{snap_tmp});
+        const cap_cmdline = try std.fmt.allocPrint(a, "mem={d}M {s} kw.snap=1", .{ spec.memory_mib, spec.cmdline });
+        const cap_built = try native.buildNative(gpa, io, .{
+            .wasm_path = wasm_to_seal,
+            .output_path = cap_bin,
+            .repo_root = opts.repo_root,
+            .host_src = host_src,
+            .initrd_bytes = if (initrd_bytes.len > 0) initrd_bytes else null,
+            .cmdline = cap_cmdline,
+            .ports = "",
+            .memory_mib = spec.memory_mib,
+            .binary_name = binary_name,
+            .opt = "O1",
+            .shards = opts.shards,
+            .lto = false,
+            .lib = false,
+            .strip = false,
+            .wasm2c_override = opts.wasm2c,
+            .cc_override = opts.cc,
+        });
+        gpa.free(cap_built.output_path);
+        if (cap_built.header_path) |h| gpa.free(h);
+
+        // 2. Run capture binary inside Seatbelt/seccomp-bpf until kw_park_snapshot() writes RKRAW001.
+        const raw_snap_path = try std.fmt.allocPrint(a, "{s}/raw.snap", .{snap_tmp});
+        const mem_str = try std.fmt.allocPrint(a, "{d}", .{spec.memory_mib});
+        var cap_argv: std.ArrayList([]const u8) = .empty;
+        try cap_argv.appendSlice(a, &.{
+            cap_bin,
+            "--mem",
+            mem_str,
+            "--cpus",
+            "32",
+            "--no-ports",
+            "--cmdline",
+            cap_cmdline,
+            "--snapshot-out",
+            raw_snap_path,
+        });
+
+        if (snap_dax_mib > 0) {
+            const dax_placeholder = try std.fmt.allocPrint(a, "{s}/dax-slot.img", .{snap_tmp});
+            const f = try std.Io.Dir.cwd().createFile(io, dax_placeholder, .{ .truncate = true });
+            defer f.close(io);
+            try f.setLength(io, @as(u64, snap_dax_mib) * 1024 * 1024);
+            try cap_argv.appendSlice(a, &.{ "--dax", dax_placeholder });
+        }
+
+        try native.runChecked(a, io, cap_argv.items);
+
+        // 3. Compress RKRAW001 -> sparse LZ4 RKSNAP01 blob.
+        const raw_bytes = try std.Io.Dir.cwd().readFileAlloc(io, raw_snap_path, a, .unlimited);
+        const parsed_raw = try wasm_mod.parseRawSnapshot(a, raw_bytes);
+        const enc = try wasm_mod.encodeSnapshotBlob(a, parsed_raw.memory, parsed_raw.monotonic_ns);
+
+        // 4. Rewrite Wasm module: strip start section, filter exports, optional wasm-opt --dce + data strip.
+        const orig_wasm = try std.Io.Dir.cwd().readFileAlloc(io, wasm_to_seal, a, .unlimited);
+        const stripped_start = try wasm_mod.rewriteWasmForSnapshotOpts(a, orig_wasm, false);
+        const snap_wasm_path = try std.fmt.allocPrint(a, "{s}/post-boot.wasm", .{snap_tmp});
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = snap_wasm_path, .data = stripped_start });
+
+        var final_wasm_path = snap_wasm_path;
+        if (native.findWasmOpt(a, io, null)) |wasm_opt_bin| {
+            const dce_path = try std.fmt.allocPrint(a, "{s}/post-boot-dce.wasm", .{snap_tmp});
+            const dce_res = native.runChecked(a, io, &.{
+                wasm_opt_bin,
+                "--enable-memory64",
+                "--enable-threads",
+                "--enable-bulk-memory",
+                "--enable-simd",
+                "--enable-relaxed-simd",
+                "--enable-tail-call",
+                "--enable-extended-const",
+                "--enable-sign-ext",
+                "--enable-nontrapping-float-to-int",
+                "--enable-mutable-globals",
+                "--remove-unused-module-elements",
+                "--dce",
+                "--strip-debug",
+                snap_wasm_path,
+                "-o",
+                dce_path,
+            });
+            if (dce_res) |_| {
+                final_wasm_path = dce_path;
+            } else |_| {}
+        } else |_| {}
+
+        // 5. Build final snapshot-baked native binary (enters kw_resume() directly!).
+        const built = try native.buildNative(gpa, io, .{
+            .wasm_path = final_wasm_path,
+            .output_path = output_abs,
+            .repo_root = opts.repo_root,
+            .host_src = host_src,
+            .initrd_bytes = null,
+            .snapshot_blob = enc.blob,
+            .cmdline = spec.cmdline,
+            .ports = ports_str,
+            .memory_mib = spec.memory_mib,
+            .binary_name = binary_name,
+            .opt = opts.opt,
+            .shards = opts.shards,
+            .lto = opts.lto,
+            .pgo_generate = opts.pgo_generate,
+            .pgo_use = opts.pgo_use,
+            .lib = opts.lib,
+            .strip = opts.strip,
+            .wasm2c_override = opts.wasm2c,
+            .cc_override = opts.cc,
+        });
+
+        return .{
+            .output_path = built.output_path,
+            .header_path = built.header_path,
+            .binary_bytes = built.binary_bytes,
+            .initrd_bytes = initrd_bytes.len,
+            .snapshot_bytes = enc.compressed_bytes,
+            .rootfs_entries = asset_overlay.count(),
+            .apps_linked = spec.apps.items.len,
+            .is_smp = is_smp,
+            .elapsed_ms = monotonicMs(io) - t0,
+        };
+    }
+
     const built = try native.buildNative(gpa, io, .{
         .wasm_path = wasm_to_seal,
         .output_path = output_abs,
@@ -174,6 +314,7 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
         .header_path = built.header_path,
         .binary_bytes = built.binary_bytes,
         .initrd_bytes = initrd_bytes.len,
+        .snapshot_bytes = 0,
         .rootfs_entries = asset_overlay.count(),
         .apps_linked = spec.apps.items.len,
         .is_smp = is_smp,

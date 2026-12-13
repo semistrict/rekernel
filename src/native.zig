@@ -319,6 +319,11 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
     });
     const uk_h_bytes = try std.Io.Dir.cwd().readFileAlloc(io, uk_h, a, .unlimited);
     const is_smp = std.mem.indexOf(u8, uk_h_bytes, "wasm_rt_shared_memory_t") != null;
+    const has_start = std.mem.indexOf(u8, uk_h_bytes, "w2c_uk_0x5Fstart(") != null;
+    const has_resume = std.mem.indexOf(u8, uk_h_bytes, "w2c_uk_kw_resume(") != null;
+    const has_sec_entry = std.mem.indexOf(u8, uk_h_bytes, "w2c_uk_kw_secondary_entry(") != null;
+    const has_sec_resume = std.mem.indexOf(u8, uk_h_bytes, "w2c_uk_kw_secondary_resume(") != null;
+    const has_init_flag = std.mem.indexOf(u8, uk_h_bytes, "w2c_uk_0x5F_wasm_init_memory_flag(") != null;
 
     // 2. Generate embedded asset C + assembly (.incbin).
     var extra_sources: std.ArrayList([]const u8) = .empty;
@@ -335,14 +340,20 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         });
         try extra_sources.append(a, snap_asm);
 
+        const esc_cmd = try cEscapeString(a, opts.cmdline);
+        const esc_ports = try cEscapeString(a, opts.ports);
         const esc_bin = try cEscapeString(a, opts.binary_name);
         const meta_src = try std.fmt.allocPrint(a,
             \\#include <stddef.h>
+            \\const unsigned char uk_embedded_initrd[1] = {{0}};
+            \\const size_t uk_embedded_initrd_len = 0ULL;
+            \\const char uk_embedded_cmdline[] = {s};
+            \\const char uk_embedded_ports[] = {s};
             \\const size_t uk_embedded_snapshot_len = {d}ULL;
             \\const size_t uk_embedded_mem_mib = {d}ULL;
             \\const char uk_embedded_binary_name[] = {s};
             \\
-        , .{ snap_blob.len, opts.memory_mib, esc_bin });
+        , .{ esc_cmd, esc_ports, snap_blob.len, opts.memory_mib, esc_bin });
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = meta_c, .data = meta_src });
     } else if (opts.initrd_bytes) |initrd| {
         if (initrd.len > 0) {
@@ -360,6 +371,8 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
             const meta_src = try std.fmt.allocPrint(a,
                 \\#include <stddef.h>
                 \\const size_t uk_embedded_initrd_len = {d}ULL;
+                \\const unsigned char uk_embedded_snapshot[1] = {{0}};
+                \\const size_t uk_embedded_snapshot_len = 0ULL;
                 \\const char uk_embedded_cmdline[] = {s};
                 \\const char uk_embedded_ports[] = {s};
                 \\const size_t uk_embedded_mem_mib = {d}ULL;
@@ -373,6 +386,8 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
                 \\#include <stddef.h>
                 \\const unsigned char uk_embedded_initrd[1] = {{0}};
                 \\const size_t uk_embedded_initrd_len = 0ULL;
+                \\const unsigned char uk_embedded_snapshot[1] = {{0}};
+                \\const size_t uk_embedded_snapshot_len = 0ULL;
                 \\const char uk_embedded_cmdline[] = {s};
                 \\const char uk_embedded_ports[] = {s};
                 \\const size_t uk_embedded_mem_mib = {d}ULL;
@@ -387,6 +402,8 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
             \\#include <stddef.h>
             \\const unsigned char uk_embedded_initrd[1] = {{0}};
             \\const size_t uk_embedded_initrd_len = 0ULL;
+            \\const unsigned char uk_embedded_snapshot[1] = {{0}};
+            \\const size_t uk_embedded_snapshot_len = 0ULL;
             \\const char uk_embedded_cmdline[] = {s};
             \\const char uk_embedded_ports[] = {s};
             \\const size_t uk_embedded_mem_mib = {d}ULL;
@@ -420,6 +437,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\  WASM_RT_LONGJMP(uk_meta_trap_jmp, code);
         \\}
         \\extern const unsigned char uk_embedded_initrd[];
+        \\extern const unsigned char uk_embedded_snapshot[];
         \\size_t uk_meta_sizeof_inst(void) { return sizeof(w2c_uk); }
         \\void *uk_meta_alloc_mem(uint64_t pages, uint64_t max_pages) {
         \\#ifdef WASM_SMP
@@ -493,10 +511,30 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\  wasm2c_uk_instantiate((w2c_uk *)inst, (struct w2c_env *)env, (struct w2c_unkernel *)uk, (struct w2c_wasi__snapshot__preview1 *)wasi);
         \\}
         \\void uk_meta_free_inst(void *inst) { wasm2c_uk_free((w2c_uk *)inst); }
-        \\void uk_meta_start(void *inst) { w2c_uk_0x5Fstart((w2c_uk *)inst); }
+        \\void uk_meta_start(void *inst) {
+        \\#ifdef REKERNEL_HAS_START
+        \\  w2c_uk_0x5Fstart((w2c_uk *)inst);
+        \\#else
+        \\  (void)inst;
+        \\#endif
+        \\}
+        \\void uk_meta_resume(void *inst) {
+        \\#ifdef REKERNEL_HAS_RESUME
+        \\  w2c_uk_kw_resume((w2c_uk *)inst);
+        \\#else
+        \\  (void)inst;
+        \\#endif
+        \\}
         \\void uk_meta_secondary_entry(void *inst, uint64_t idle) {
-        \\#ifdef WASM_SMP
+        \\#ifdef REKERNEL_HAS_SEC_ENTRY
         \\  w2c_uk_kw_secondary_entry((w2c_uk *)inst, idle);
+        \\#else
+        \\  (void)inst; (void)idle;
+        \\#endif
+        \\}
+        \\void uk_meta_secondary_resume(void *inst, uint64_t idle) {
+        \\#ifdef REKERNEL_HAS_SEC_RESUME
+        \\  w2c_uk_kw_secondary_resume((w2c_uk *)inst, idle);
         \\#else
         \\  (void)inst; (void)idle;
         \\#endif
@@ -504,7 +542,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\void uk_meta_ret_from_fork(void *inst, uint64_t prev, uint64_t next) { w2c_uk_ret_from_fork((w2c_uk *)inst, prev, next); }
         \\uint64_t uk_meta_irq_word_addr(void *inst) { return (uint64_t)*w2c_uk_wasm_host_irqs((w2c_uk *)inst); }
         \\uint64_t uk_meta_init_flag_addr(void *inst) {
-        \\#ifdef WASM_SMP
+        \\#ifdef REKERNEL_HAS_INIT_FLAG
         \\  return (uint64_t)*w2c_uk_0x5F_wasm_init_memory_flag((w2c_uk *)inst);
         \\#else
         \\  (void)inst; return 0;
@@ -528,6 +566,8 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\void uk_meta_set_unwind_target(void *t) { wasm_rt_set_unwind_target((WASM_RT_UNWIND_TARGET *)t); }
         \\const uint8_t *uk_meta_embedded_initrd(void) { return uk_embedded_initrd; }
         \\size_t uk_meta_embedded_initrd_len(void) { return uk_embedded_initrd_len; }
+        \\const uint8_t *uk_meta_embedded_snapshot(void) { return uk_embedded_snapshot; }
+        \\size_t uk_meta_embedded_snapshot_len(void) { return uk_embedded_snapshot_len; }
         \\const char *uk_meta_embedded_cmdline(void) { return uk_embedded_cmdline; }
         \\const char *uk_meta_embedded_ports(void) { return uk_embedded_ports; }
         \\size_t uk_meta_embedded_mem_mib(void) { return uk_embedded_mem_mib; }
@@ -570,7 +610,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\#endif
         \\
     ;
-    if (is_zig_host and opts.snapshot_blob == null) {
+    if (is_zig_host) {
         const existing = try std.Io.Dir.cwd().readFileAlloc(io, meta_c, a, .unlimited);
         const combined = try std.fmt.allocPrint(a, "{s}{s}", .{ existing, zig_host_bridge });
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = meta_c, .data = combined });
@@ -618,9 +658,14 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
     var host_harden_flags: std.ArrayList([]const u8) = .empty;
     try host_harden_flags.append(a, "-fstack-protector-strong");
     try host_harden_flags.append(a, "-ftrivial-auto-var-init=zero");
-    if (is_zig_host and opts.snapshot_blob == null) {
+    if (is_zig_host) {
         try base_flags.append(a, "-DWASM_RT_TRAP_HANDLER=uk_meta_trap_handler");
     }
+    if (has_start) try base_flags.append(a, "-DREKERNEL_HAS_START=1");
+    if (has_resume) try base_flags.append(a, "-DREKERNEL_HAS_RESUME=1");
+    if (has_sec_entry) try base_flags.append(a, "-DREKERNEL_HAS_SEC_ENTRY=1");
+    if (has_sec_resume) try base_flags.append(a, "-DREKERNEL_HAS_SEC_RESUME=1");
+    if (has_init_flag) try base_flags.append(a, "-DREKERNEL_HAS_INIT_FLAG=1");
     if (opts.lib) {
         try base_flags.append(a, "-DKW_W2C_LIB=1");
         try base_flags.append(a, "-DWASM_RT_SKIP_SIGNAL_RECOVERY=1");
@@ -708,9 +753,10 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
     if (is_zig_host) {
         const zig_bin = try findZig(a, io);
         const uk_cfg_path = try std.fmt.allocPrint(a, "{s}/uk_cfg.zig", .{tmp});
-        const cfg_src = try std.fmt.allocPrint(a, "pub const is_smp: bool = {s};\npub const is_lib: bool = {s};\n", .{
+        const cfg_src = try std.fmt.allocPrint(a, "pub const is_smp: bool = {s};\npub const is_lib: bool = {s};\npub const is_snapshot: bool = {s};\n", .{
             if (is_smp) "true" else "false",
             if (opts.lib) "true" else "false",
+            if (opts.snapshot_blob != null) "true" else "false",
         });
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = uk_cfg_path, .data = cfg_src });
         const host_obj = try std.fmt.allocPrint(a, "{s}/host.o", .{tmp});

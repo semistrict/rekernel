@@ -25,13 +25,13 @@ const USAGE =
     \\  rekernel build [flake-ref] [nix-build-args...]
     \\  rekernel seal -o <out> [--spec manifest.json] [--kit DIR] [--app NAME=PATH]... [options]
     \\  rekernel patch-kernel <linux-src> [--extra-patch PATH]... [--extra-config K=V|FILE]...
-    \\  rekernel run [-d] --name <name> [--cpus N] [-p [HOST:]GUEST] [--root-size MiB] [--disk PATH[:ro]] [--dax PATH[:ro]] <binary>
+    \\  rekernel run [-d] --name <name> [--cpus N] [-p [HOST:]GUEST] [--root-size MiB] [--root-mode dax|blk] [--disk PATH[:ro]] [--dax PATH[:ro]] <binary>
     \\  rekernel exec [-e K=V] [-w DIR] <name> <cmd> [args...]
     \\  rekernel ps
     \\  rekernel stop <name>
     \\  rekernel start <name>
     \\  rekernel rm [-f] <name>
-    \\  rekernel mkdisk <out.img> [--size MiB] [--label NAME]
+    \\  rekernel mkdisk <out.img> [--size MiB] [--label NAME] [--fs auto|xfs|ext4|ext2]
     \\
     \\Seal options:
     \\  -o, --output PATH       Output executable (.wasm, native binary, or .a with --lib)
@@ -50,6 +50,8 @@ const USAGE =
     \\  --strip                 Strip symbols from output binary
     \\  --lib                   Emit static C library (.a + unkernel_w2c.h)
     \\  --lto                   Enable ThinLTO across wasm2c shards
+    \\  --snapshot              Bake Wizer-style post-boot RKSNAP01 snapshot (skips kernel boot)
+    \\  --snapshot-dax-mib N    Pre-register N MiB FS-DAX slot in snapshot (implies --snapshot)
     \\  --pgo-gen DIR           Instrument sealed binary to emit LLVM PGO profiles into DIR
     \\  --pgo-use PATH          Optimize sealed binary with merged LLVM PGO profile (.profdata)
     \\  --opt O0|O1|O2|O3       C compiler optimization level (default: O3)
@@ -69,9 +71,9 @@ fn findRepoRoot(gpa: std.mem.Allocator, io: std.Io, env_map: *const std.process.
         if (rr.len > 0) return gpa.dupe(u8, rr);
     }
     if (native.fileExists(io, "runtime/rekernel_host.zig")) {
-        return std.fs.path.resolve(gpa, &.{"."});
+        return std.Io.Dir.cwd().realPathFileAlloc(io, ".", gpa);
     }
-    var cur = try std.fs.path.resolve(gpa, &.{self_exe});
+    var cur = std.Io.Dir.cwd().realPathFileAlloc(io, self_exe, gpa) catch try std.fs.path.resolve(gpa, &.{self_exe});
     // Check installed Nix layout: <prefix>/bin/rekernel -> <prefix>/share/rekernel
     if (std.fs.path.dirname(cur)) |bin_dir| {
         if (std.fs.path.dirname(bin_dir)) |prefix| {
@@ -158,12 +160,13 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, sub, "mkdisk")) {
         if (rest.len < 1) {
-            try std.Io.File.stderr().writeStreamingAll(io, "usage: rekernel mkdisk <out.img> [--size MiB] [--label NAME]\n");
+            try std.Io.File.stderr().writeStreamingAll(io, "usage: rekernel mkdisk <out.img> [--size MiB] [--label NAME] [--fs auto|xfs|ext4|ext2]\n");
             c._exit(1);
         }
         const out_path = rest[0];
         var size_mib: u32 = 256;
         var label: []const u8 = "rekernel-data";
+        var fs_opt: ?[]const u8 = null;
         var i: usize = 1;
         while (i < rest.len) : (i += 1) {
             if (std.mem.eql(u8, rest[i], "--size") and i + 1 < rest.len) {
@@ -172,13 +175,16 @@ pub fn main(init: std.process.Init) !void {
             } else if (std.mem.eql(u8, rest[i], "--label") and i + 1 < rest.len) {
                 i += 1;
                 label = rest[i];
+            } else if (std.mem.eql(u8, rest[i], "--fs") and i + 1 < rest.len) {
+                i += 1;
+                if (!std.mem.eql(u8, rest[i], "auto")) fs_opt = rest[i];
             } else {
                 try std.Io.File.stderr().writeStreamingAll(io, "rekernel mkdisk: unknown option\n");
                 c._exit(1);
             }
         }
-        try ext2.mkfsExt2(gpa, io, out_path, size_mib, label);
-        const msg = try std.fmt.allocPrint(arena, "rekernel: created {d} MiB sparse ext2/ext4 disk {s} (label={s})\n", .{ size_mib, out_path, label });
+        const created_fs = try container.mkfsDaxImage(gpa, io, out_path, size_mib, label, fs_opt);
+        const msg = try std.fmt.allocPrint(arena, "rekernel: created {d} MiB sparse {s} FS-DAX disk {s} (label={s})\n", .{ size_mib, created_fs, out_path, label });
         try std.Io.File.stdout().writeStreamingAll(io, msg);
         return;
     }
@@ -208,7 +214,7 @@ pub fn main(init: std.process.Init) !void {
             c._exit(1);
         }
         const repo_root = try findRepoRoot(arena, io, env_map, self_exe);
-        const script = try std.fmt.allocPrint(arena, "{s}/scripts/patch-wasm64-smp.py", .{repo_root});
+        const script = try std.fmt.allocPrint(arena, "{s}/scripts/apply-kernel-patches.py", .{repo_root});
         var py_argv: std.ArrayList([]const u8) = .empty;
         try py_argv.appendSlice(arena, &.{ "python3", script });
         try py_argv.appendSlice(arena, rest);
@@ -225,6 +231,7 @@ pub fn main(init: std.process.Init) !void {
         var name: []const u8 = "";
         var binary: []const u8 = "";
         var root_size_mib: u32 = 256;
+        var root_mode: []const u8 = "dax";
         var memory_mib: u32 = 128;
         var cpus: u32 = 0;
         var detach = false;
@@ -251,6 +258,9 @@ pub fn main(init: std.process.Init) !void {
             } else if (std.mem.eql(u8, a, "--root-size") and i + 1 < rest.len) {
                 i += 1;
                 root_size_mib = try std.fmt.parseInt(u32, rest[i], 10);
+            } else if (std.mem.eql(u8, a, "--root-mode") and i + 1 < rest.len) {
+                i += 1;
+                root_mode = rest[i];
             } else if (std.mem.eql(u8, a, "--mem") and i + 1 < rest.len) {
                 i += 1;
                 memory_mib = try std.fmt.parseInt(u32, rest[i], 10);
@@ -279,6 +289,7 @@ pub fn main(init: std.process.Init) !void {
             .name = name,
             .binary = binary,
             .root_size_mib = root_size_mib,
+            .root_mode = root_mode,
             .extra_disks = extra_disks.items,
             .dax_disks = dax_disks.items,
             .ports = run_ports.items,
@@ -432,6 +443,8 @@ pub fn main(init: std.process.Init) !void {
     var strip = false;
     var lib = false;
     var lto = false;
+    var snapshot = false;
+    var snapshot_dax_mib: u32 = 0;
     var pgo_generate: ?[]const u8 = null;
     var pgo_use: ?[]const u8 = null;
     var opt: []const u8 = "O3";
@@ -519,6 +532,12 @@ pub fn main(init: std.process.Init) !void {
             lto = true;
         } else if (std.mem.eql(u8, a, "--no-lto")) {
             lto = false;
+        } else if (std.mem.eql(u8, a, "--snapshot")) {
+            snapshot = true;
+        } else if (std.mem.eql(u8, a, "--snapshot-dax-mib") and i + 1 < rest.len) {
+            i += 1;
+            snapshot = true;
+            snapshot_dax_mib = try std.fmt.parseInt(u32, rest[i], 10);
         } else if (std.mem.eql(u8, a, "--pgo-gen") and i + 1 < rest.len) {
             i += 1;
             pgo_generate = rest[i];
@@ -578,6 +597,8 @@ pub fn main(init: std.process.Init) !void {
         .strip = strip,
         .lib = lib,
         .lto = lto,
+        .snapshot = snapshot,
+        .snapshot_dax_mib = snapshot_dax_mib,
         .pgo_generate = pgo_generate,
         .pgo_use = pgo_use,
         .opt = opt,
@@ -590,14 +611,19 @@ pub fn main(init: std.process.Init) !void {
 
     const bin_mib = @as(f64, @floatFromInt(res.binary_bytes)) / 1048576.0;
     const initrd_mib = @as(f64, @floatFromInt(res.initrd_bytes)) / 1048576.0;
+    const snap_str = if (res.snapshot_bytes > 0)
+        try std.fmt.allocPrint(arena, ", RKSNAP01 {d:.2} MiB", .{@as(f64, @floatFromInt(res.snapshot_bytes)) / 1048576.0})
+    else
+        "";
     const summary = try std.fmt.allocPrint(
         arena,
-        "rekernel: sealed {s} ({d:.2} MiB, {d} app(s){s}, initrd {d:.2} MiB / {d} entries, {d} ms)\n",
+        "rekernel: sealed {s} ({d:.2} MiB, {d} app(s){s}{s}, initrd {d:.2} MiB / {d} entries, {d} ms)\n",
         .{
             res.output_path,
             bin_mib,
             res.apps_linked,
             if (res.is_smp) " SMP" else "",
+            snap_str,
             initrd_mib,
             res.rootfs_entries,
             res.elapsed_ms,

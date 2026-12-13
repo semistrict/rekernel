@@ -76,6 +76,8 @@ in
   shards ? null,
   lto ? false,
   strip ? false,
+  snapshot ? false,
+  snapshotDaxMiB ? 0,
   pgoProfile ? null,
   pgoWorkload ? null,
   pgoNativeBuildInputs ? [ ],
@@ -103,7 +105,7 @@ let
 
   specData =
     {
-      inherit name memoryMiB entrypoint cmd cmdline;
+      inherit name memoryMiB entrypoint cmd cmdline snapshot snapshotDaxMiB;
       apps = normalizedApps;
       assets = assetList;
       env = envList;
@@ -139,6 +141,8 @@ let
     ++ lib.optionals (shards != null) [ "--shards" (toString shards) ]
     ++ lib.optional lto "--lto"
     ++ lib.optional strip "--strip"
+    ++ lib.optional snapshot "--snapshot"
+    ++ lib.optionals (snapshotDaxMiB > 0) [ "--snapshot-dax-mib" (toString snapshotDaxMiB) ]
     ++ lib.optional emitLib "--lib"
     ++ extraSealFlags;
 

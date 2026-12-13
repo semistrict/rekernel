@@ -39,6 +39,8 @@ pub const UnikernelSpec = struct {
     entrypoint: []const []const u8 = &.{},
     cmd: []const []const u8 = &.{},
     cmdline: []const u8 = "console=hvc0 quiet",
+    snapshot: bool = false,
+    snapshot_dax_mib: u32 = 0,
 };
 
 fn trimAscii(s: []const u8) []const u8 {
@@ -124,6 +126,8 @@ const JsonSpec = struct {
     entrypoint: []const []const u8 = &.{},
     cmd: []const []const u8 = &.{},
     cmdline: ?[]const u8 = null,
+    snapshot: ?bool = null,
+    snapshotDaxMiB: ?u32 = null,
 };
 
 pub fn parseSpecJson(arena: std.mem.Allocator, content: []const u8) !UnikernelSpec {
@@ -143,6 +147,8 @@ pub fn parseSpecJson(arena: std.mem.Allocator, content: []const u8) !UnikernelSp
     spec.entrypoint = parsed.entrypoint;
     spec.cmd = parsed.cmd;
     if (parsed.cmdline) |cl| spec.cmdline = cl;
+    if (parsed.snapshot) |sn| spec.snapshot = sn;
+    if (parsed.snapshotDaxMiB) |sd| spec.snapshot_dax_mib = sd;
 
     for (parsed.apps) |app| {
         const bn = std.fs.path.basename(app.path);
