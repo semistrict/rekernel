@@ -18,8 +18,44 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Verify Zig 0.17.1
-        run: zig version
+      - name: Setup Zig 0.17.1 & toolchain
+        run: |
+          set -eo pipefail
+          ZIG_VER="0.17.1"
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"
+          if [ -d /opt/homebrew/bin ]; then
+            echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
+          fi
+          find_zig() {
+            for z in "$(command -v zig 2>/dev/null || true)" /opt/homebrew/bin/zig /usr/local/bin/zig /nix/store/*-zig-${ZIG_VER}/bin/zig "$HOME/.local/share/zig-${ZIG_VER}/zig"; do
+              if [ -n "$z" ] && [ -x "$z" ] && "$z" version 2>/dev/null | grep -q "^${ZIG_VER}"; then
+                echo "$(dirname "$z")"
+                return 0
+              fi
+            done
+            return 1
+          }
+          ZIG_BIN_DIR="$(find_zig || true)"
+          if [ -z "$ZIG_BIN_DIR" ]; then
+            OS="$(uname -s)"
+            ARCH="$(uname -m)"
+            case "${OS}-${ARCH}" in
+              Linux-x86_64)  ZIG_SLUG="zig-x86_64-linux-${ZIG_VER}" ;;
+              Linux-aarch64) ZIG_SLUG="zig-aarch64-linux-${ZIG_VER}" ;;
+              Darwin-arm64)  ZIG_SLUG="zig-aarch64-macos-${ZIG_VER}" ;;
+              Darwin-x86_64) ZIG_SLUG="zig-x86_64-macos-${ZIG_VER}" ;;
+              *) echo "Unsupported host ${OS}-${ARCH}" >&2; exit 1 ;;
+            esac
+            ZIG_DIR="$HOME/.local/share/zig-${ZIG_VER}"
+            TMP_TAR="$(mktemp)"
+            curl -fsSL "https://ziglang.org/download/${ZIG_VER}/${ZIG_SLUG}.tar.xz" -o "$TMP_TAR"
+            rm -rf "$ZIG_DIR" && mkdir -p "$ZIG_DIR"
+            tar -xJf "$TMP_TAR" -C "$ZIG_DIR" --strip-components=1
+            rm -f "$TMP_TAR"
+            ZIG_BIN_DIR="$ZIG_DIR"
+          fi
+          echo "$ZIG_BIN_DIR" >> "$GITHUB_PATH"
+          "$ZIG_BIN_DIR/zig" version
 
       - name: Build rekernel CLI (ReleaseSafe)
         run: zig build -Doptimize=ReleaseSafe
