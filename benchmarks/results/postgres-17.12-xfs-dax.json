@@ -1,0 +1,126 @@
+{
+  "suite": "postgresql-17.12-pgbench-xfs-dax",
+  "date": "2026-12-13",
+  "host": {
+    "node": "vultr-cdg-9cd1",
+    "os": "linux",
+    "arch": "x86_64",
+    "cpu": "AMD EPYC (AVX2, BMI2, FSGSBASE)",
+    "host_fs": "xfs (dax=always)"
+  },
+  "guest": {
+    "kernel": "linux-7.3-wasm64-smp",
+    "app": "postgresql-17.12",
+    "storage": "kwdax (/dev/kwdax0, xfs -o dax=always, 512 MiB)",
+    "cpus": 16,
+    "memory_mib": 512,
+    "security": "wasm64-aot-sfi + typed-cfi + zero-jit + seccomp-bpf",
+    "build_flags": ["--opt", "O3", "--lto", "--pgo-use"],
+    "binary_mib": 31.2,
+    "guest_buffers_kb": 0,
+    "guest_cached_kb": 2628,
+    "rcu_stalls": 0
+  },
+  "results": [
+    {
+      "name": "init_async",
+      "args": "-i -s 1",
+      "fsync": false,
+      "unit": "seconds",
+      "native": 0.06,
+      "rekernel_baseline": 0.09,
+      "rekernel_pgo_h2h": 0.07,
+      "rekernel_pgo_peak": 0.07
+    },
+    {
+      "name": "select_c1",
+      "args": "-c 1 -j 1 -S -T 5",
+      "fsync": false,
+      "unit": "tps",
+      "native": 45122.3,
+      "rekernel_baseline": 40360.0,
+      "rekernel_pgo_h2h": 40326.8,
+      "rekernel_pgo_peak": 43299.8
+    },
+    {
+      "name": "select_c4",
+      "args": "-c 4 -j 4 -S -T 5",
+      "fsync": false,
+      "unit": "tps",
+      "native": 176411.6,
+      "rekernel_baseline": 164101.0,
+      "rekernel_pgo_h2h": 200631.7,
+      "rekernel_pgo_peak": 200631.7
+    },
+    {
+      "name": "select_prepared_c4",
+      "args": "-c 4 -j 4 -S -M prepared -T 5",
+      "fsync": false,
+      "unit": "tps",
+      "native": 246148.8,
+      "rekernel_baseline": 208211.0,
+      "rekernel_pgo_h2h": 224248.9,
+      "rekernel_pgo_peak": 267261.1
+    },
+    {
+      "name": "select_prepared_c8",
+      "args": "-c 8 -j 8 -S -M prepared -T 5",
+      "fsync": false,
+      "unit": "tps",
+      "native": 542790.2,
+      "rekernel_baseline": 431940.0,
+      "rekernel_pgo_h2h": 479012.7,
+      "rekernel_pgo_peak": 508378.6
+    },
+    {
+      "name": "tpcb_async_c1",
+      "args": "-c 1 -j 1 -T 5",
+      "fsync": false,
+      "unit": "tps",
+      "native": 6463.1,
+      "rekernel_baseline": 5306.0,
+      "rekernel_pgo_h2h": 6438.0,
+      "rekernel_pgo_peak": 6438.0
+    },
+    {
+      "name": "tpcb_async_c4",
+      "args": "-c 4 -j 4 -T 5",
+      "fsync": false,
+      "unit": "tps",
+      "native": 22056.3,
+      "rekernel_baseline": 16873.0,
+      "rekernel_pgo_h2h": 17829.2,
+      "rekernel_pgo_peak": 19193.2
+    },
+    {
+      "name": "tpcb_async_c8",
+      "args": "-c 8 -j 8 -T 5",
+      "fsync": false,
+      "unit": "tps",
+      "native": 16164.9,
+      "rekernel_baseline": 12554.0,
+      "rekernel_pgo_h2h": 14443.8,
+      "rekernel_pgo_peak": 15043.1
+    },
+    {
+      "name": "tpcb_sync_c1",
+      "args": "-c 1 -j 1 -T 5",
+      "fsync": true,
+      "unit": "tps",
+      "native": 5922.6,
+      "rekernel_baseline": 4141.0,
+      "rekernel_pgo_h2h": 5177.3,
+      "rekernel_pgo_peak": 5748.2
+    },
+    {
+      "name": "tpcb_sync_c4",
+      "args": "-c 4 -j 4 -T 5",
+      "fsync": true,
+      "unit": "tps",
+      "native": 12425.9,
+      "rekernel_baseline": 7920.0,
+      "rekernel_pgo_h2h": 9468.7,
+      "rekernel_pgo_peak": 10904.7
+    }
+  ]
+}

@@ -76,6 +76,9 @@ in
   shards ? null,
   lto ? false,
   strip ? false,
+  pgoProfile ? null,
+  pgoWorkload ? null,
+  pgoNativeBuildInputs ? [ ],
   emitWasmOnly ? false,
   emitLib ? false,
   wasmLd ? null,
@@ -124,10 +127,9 @@ let
     else if emitLib then "$out/lib/lib${name}.a"
     else "$out/bin/${name}";
 
-  sealFlags =
+  sealCommonFlags =
     [
       "--spec" specFile
-      "-o" outTarget
       "--opt" opt
       "--wasm2c" "${wasm2c}/bin/wasm2c"
       "--wasm-clang" wasmClangBin
@@ -139,6 +141,9 @@ let
     ++ lib.optional strip "--strip"
     ++ lib.optional emitLib "--lib"
     ++ extraSealFlags;
+
+  sealCommonStr = lib.concatMapStringsSep " " (x: lib.escapeShellArg (toString x)) sealCommonFlags;
+  hasPgoWorkload = pgoWorkload != null && !emitWasmOnly;
 in
 pkgs.stdenv.mkDerivation {
   pname = name;
@@ -147,7 +152,10 @@ pkgs.stdenv.mkDerivation {
   dontPatchELF = true;
   dontStrip = !strip;
 
-  nativeBuildInputs = [ rekernel wasm2c zig llvmPkgs.clang-unwrapped llvmPkgs.lld ];
+  nativeBuildInputs =
+    [ rekernel wasm2c zig llvmPkgs.clang-unwrapped llvmPkgs.lld ]
+    ++ lib.optional hasPgoWorkload llvmPkgs.llvm
+    ++ pgoNativeBuildInputs;
 
   buildPhase = ''
     runHook preBuild
@@ -158,7 +166,26 @@ pkgs.stdenv.mkDerivation {
     export REKERNEL_ZIG="${zig}/bin/zig"
     export REKERNEL_SHARE_DIR="${rekernel}/share/rekernel"
 
-    rekernel seal ${lib.concatMapStringsSep " " (x: if x == outTarget then "\"${outTarget}\"" else lib.escapeShellArg (toString x)) sealFlags}
+    ${if hasPgoWorkload then ''
+      mkdir -p "$TMPDIR/pgo-raw"
+      rekernel seal ${sealCommonStr} --pgo-gen "$TMPDIR/pgo-raw" -o "$TMPDIR/pgo-gen-bin"
+      export REKERNEL_PGO_BIN="$TMPDIR/pgo-gen-bin"
+      export REKERNEL_PGO_DIR="$TMPDIR/pgo-raw"
+      (
+        ${pgoWorkload}
+      )
+      PGO_VALID=()
+      for f in "$TMPDIR/pgo-raw"/*.profraw; do
+        [ -s "$f" ] || continue
+        if llvm-profdata show "$f" >/dev/null 2>&1; then
+          PGO_VALID+=("$f")
+        fi
+      done
+      llvm-profdata merge -o "$TMPDIR/pgo.profdata" "''${PGO_VALID[@]}"
+      rekernel seal ${sealCommonStr} --pgo-use "$TMPDIR/pgo.profdata" -o "${outTarget}"
+    '' else ''
+      rekernel seal ${sealCommonStr} ${lib.optionalString (pgoProfile != null) "--pgo-use ${lib.escapeShellArg (toString pgoProfile)}"} -o "${outTarget}"
+    ''}
     ${lib.optionalString emitLib ''
       if [ -f "$out/lib/unkernel_w2c.h" ]; then
         mv "$out/lib/unkernel_w2c.h" "$out/include/unkernel_w2c.h"

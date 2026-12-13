@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    name: Build, Test & TSan (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Verify Zig 0.17.1
+        run: zig version
+
+      - name: Build rekernel CLI (ReleaseSafe)
+        run: zig build -Doptimize=ReleaseSafe
+
+      - name: Run unit tests
+        run: zig build test
+
+      - name: Run unit tests with ThreadSanitizer
+        run: zig build test-tsan
+
+      - name: Cross-compile host runtime (aarch64-macos, x86_64-linux-gnu, aarch64-linux-gnu)
+        run: |
+          printf 'pub const is_smp = true;\npub const is_lib = false;\n' > /tmp/uk_cfg_ci.zig
+          for tgt in aarch64-macos x86_64-linux-gnu aarch64-linux-gnu; do
+            echo "=== Cross-compiling runtime/rekernel_host.zig for $tgt ==="
+            zig build-obj -fllvm -fno-stack-check -fstack-protector \
+              -target "$tgt" -OReleaseFast --dep uk_cfg \
+              -Mroot=runtime/rekernel_host.zig -OReleaseFast -Muk_cfg=/tmp/uk_cfg_ci.zig \
+              -lc -femit-bin="/tmp/rekernel_host_${tgt}.o"
+          done
+          rm -f /tmp/rekernel_host_*.o /tmp/uk_cfg_ci.zig
+
+      - name: Build patched wasm2c
+        run: |
+          cmake -S wabt -B wabt/build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=OFF -DBUILD_LIBWASM=OFF
+          cmake --build wabt/build --target wasm2c -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
+          ./wabt/build/wasm2c --version
+
+      - name: Check Python scripts
+        run: python3 -m py_compile scripts/patch-wasm64-smp.py

@@ -3321,6 +3321,8 @@ static int kwdax_flush(struct kwdax_dev *kd)
 {
 	int err;
 
+	if (IS_ENABLED(CONFIG_KW_UNIKERNEL))
+		return kwdax_commit_sync(kd);
 	down_write(&kd->copying);
 	err = kwdax_commit_sync(kd);
 	up_write(&kd->copying);
@@ -3827,6 +3829,49 @@ def apply_extra_patch(patch_file: str) -> None:
         raise SystemExit(f"patch-wasm64-smp: failed to apply extra patch {patch_file}")
     print(f"patch-wasm64-smp: applied extra patch: {os.path.basename(patch_file)}")
 
+
+# Fix SMP data race & cross-CPU false sharing in arch/wasm/kernel/wasi.c:
+# `wasi_time` was a single global shared across all CPUs and both MONOTONIC and
+# REALTIME clocks, so concurrent clock_gettime(REALTIME) + timer tick corrupted
+# monotonic jiffies by ~56 years and caused timer-wheel stalls.
+patch(
+    "arch/wasm/kernel/wasi.c",
+    """static u64 notrace wasi_clock(u32 id)
+{
+\tif (wasi_clock_time_get(id, 1, wasi_ptr(&wasi_time)))
+\t\treturn 0;
+\treturn READ_ONCE(wasi_time);
+}""",
+    """static u64 notrace wasi_clock(u32 id)
+{
+\tu64 t = 0;
+
+\tif (likely(wasi_low(&t, sizeof(t)))) {
+\t\tif (wasi_clock_time_get(id, 1, wasi_ptr(&t)))
+\t\t\treturn 0;
+\t\treturn t;
+\t}
+\tif (wasi_clock_time_get(id, 1, wasi_ptr(&wasi_time)))
+\t\treturn 0;
+\treturn READ_ONCE(wasi_time);
+}""",
+)
+
+# Fix jiffies / jiffies_64 symbol alias in wasm-ld:
+# `jiffies = jiffies_64;` outside SECTIONS in vmlinux.lds resolves to a wrong
+# address in wasm-ld (splitting `jiffies` from `jiffies_64` and causing RCU
+# stalls and billion-iteration timer wheel spins). Define `jiffies` as a true
+# C symbol alias of `jiffies_64` in kernel/time/timer.c instead.
+patch(
+    "kernel/time/timer.c",
+    "__visible u64 jiffies_64 __cacheline_aligned_in_smp = INITIAL_JIFFIES;",
+    "__visible u64 jiffies_64 __cacheline_aligned_in_smp = INITIAL_JIFFIES;\n__visible extern unsigned long volatile jiffies __attribute__((alias(\"jiffies_64\")));",
+)
+patch(
+    "arch/wasm/kernel/vmlinux.lds.S",
+    "jiffies = jiffies_64;",
+    "/* jiffies is defined as a C alias of jiffies_64 in kernel/time/timer.c */",
+)
 
 if ARGS.extra_config:
     defconfig_text = merge_kconfig_lines(defconfig_text, ARGS.extra_config)

@@ -173,8 +173,11 @@ pub fn findWasmOpt(gpa: std.mem.Allocator, io: std.Io, override: ?[]const u8) ![
     return error.WasmOptNotFound;
 }
 
-pub fn runChecked(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
-    const res = try std.process.run(gpa, io, .{ .argv = argv });
+pub fn runCheckedInDir(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8, cwd: ?[]const u8) !void {
+    const res = try std.process.run(gpa, io, .{
+        .argv = argv,
+        .cwd = if (cwd) |dir| .{ .path = dir } else .inherit,
+    });
     defer gpa.free(res.stdout);
     defer gpa.free(res.stderr);
     switch (res.term) {
@@ -185,6 +188,10 @@ pub fn runChecked(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
         _ = std.Io.File.stderr().writeStreamingAll(io, res.stderr) catch {};
     }
     return error.SubprocessFailed;
+}
+
+pub fn runChecked(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
+    return runCheckedInDir(gpa, io, argv, null);
 }
 
 fn cEscapeString(gpa: std.mem.Allocator, s: []const u8) ![]u8 {
@@ -248,6 +255,7 @@ fn buildIncbinAsm(gpa: std.mem.Allocator, sym: []const u8, bin_path: []const u8)
 
 const CompileJob = struct {
     argv: []const []const u8,
+    cwd: ?[]const u8 = null,
 };
 
 const PoolCtx = struct {
@@ -263,7 +271,7 @@ fn workerFn(ctx: *PoolCtx) void {
         if (ctx.failed.load(.acquire)) return;
         const idx = ctx.next_idx.fetchAdd(1, .acq_rel);
         if (idx >= ctx.jobs.len) return;
-        runChecked(ctx.gpa, ctx.io, ctx.jobs[idx].argv) catch {
+        runCheckedInDir(ctx.gpa, ctx.io, ctx.jobs[idx].argv, ctx.jobs[idx].cwd) catch {
             ctx.failed.store(true, .release);
             return;
         };
@@ -526,19 +534,38 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\#ifdef REKERNEL_PGO_GEN
         \\#include <stdio.h>
         \\#include <stdlib.h>
+        \\#include <sys/mman.h>
         \\#include <unistd.h>
-        \\extern void __llvm_profile_set_filename(const char *);
+        \\extern void __llvm_profile_set_filename(const char *Name);
+        \\extern int __llvm_profile_set_file_object(FILE *File, int EnableMerge);
         \\extern int __llvm_profile_write_file(void);
-        \\void uk_meta_pgo_flush(void) {
+        \\#define UK_PGO_MAX_SLOTS 32
+        \\static FILE *uk_pgo_files[UK_PGO_MAX_SLOTS];
+        \\static volatile int *uk_pgo_slot = NULL;
+        \\void uk_meta_pgo_init(void) {
         \\  const char *dir = getenv("REKERNEL_PGO_DIR");
-        \\  if (dir && dir[0]) {
+        \\  if (!dir || !dir[0]) return;
+        \\  void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        \\  if (p == MAP_FAILED) return;
+        \\  uk_pgo_slot = (volatile int *)p;
+        \\  *uk_pgo_slot = 0;
+        \\  for (int i = 0; i < UK_PGO_MAX_SLOTS; i++) {
         \\    char buf[512];
-        \\    snprintf(buf, sizeof(buf), "%s/rk-%d.profraw", dir, (int)getpid());
-        \\    __llvm_profile_set_filename(buf);
+        \\    snprintf(buf, sizeof(buf), "%s/rk-%02d.profraw", dir, i);
+        \\    uk_pgo_files[i] = fopen(buf, "wb");
         \\  }
+        \\}
+        \\void uk_meta_pgo_flush(void) {
+        \\  if (!uk_pgo_slot) return;
+        \\  int slot = __sync_fetch_and_add(uk_pgo_slot, 1);
+        \\  if (slot < 0 || slot >= UK_PGO_MAX_SLOTS || !uk_pgo_files[slot]) return;
+        \\  __llvm_profile_set_filename("rk.profraw");
+        \\  __llvm_profile_set_file_object(uk_pgo_files[slot], 0);
         \\  (void)__llvm_profile_write_file();
+        \\  fflush(uk_pgo_files[slot]);
         \\}
         \\#else
+        \\void uk_meta_pgo_init(void) {}
         \\void uk_meta_pgo_flush(void) {}
         \\#endif
         \\
@@ -606,6 +633,11 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         try base_flags.append(a, "-DWASM_RT_SINGLE_GLOBAL_MEM_BASE=1");
         try base_flags.append(a, "-DWASM_RT_SINGLE_THREAD_UNWIND=1");
         try base_flags.append(a, "-DWASM_RT_FIXED_MEMORY_SIZE=1");
+        if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
+            try base_flags.append(a, "-DWASM_RT_ALLOW_SEGUE=1");
+            try base_flags.append(a, "-DWASM_RT_SEGUE_FREE_SEGMENT=1");
+            try base_flags.append(a, "-mfsgsbase");
+        }
     }
     try base_flags.append(a, try std.fmt.allocPrint(a, "-I{s}", .{runtime_dir}));
     try base_flags.append(a, try std.fmt.allocPrint(a, "-I{s}", .{include_dir}));
@@ -622,10 +654,11 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
     }
     if (opts.pgo_generate) |pg| {
         try std.Io.Dir.cwd().createDirPath(io, pg);
-        const f = try std.fmt.allocPrint(a, "-fprofile-generate={s}", .{pg});
-        try c_only_flags.append(a, f);
+        // Use bare `-fprofile-generate` (without `=dir`) so `__llvm_profile_set_file_object`
+        // can write directly into pre-opened FILE* slots inside Seatbelt/seccomp-bpf.
+        try c_only_flags.append(a, "-fprofile-generate");
         try c_only_flags.append(a, "-DREKERNEL_PGO_GEN=1");
-        try link_flags.append(a, f);
+        try link_flags.append(a, "-fprofile-generate");
     } else if (opts.pgo_use) |pu| {
         const f = try std.fmt.allocPrint(a, "-fprofile-use={s}", .{pu});
         try c_only_flags.append(a, f);
@@ -686,7 +719,12 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         const femit = try std.fmt.allocPrint(a, "-femit-bin={s}", .{host_obj});
         const zopt: []const u8 = if (std.mem.eql(u8, opts.opt, "O0")) "-ODebug" else "-OReleaseFast";
         var zargv: std.ArrayList([]const u8) = .empty;
-        try zargv.appendSlice(a, &.{ zig_bin, "build-obj", "-fllvm", "-fno-stack-check", "--dep", "uk_cfg", mroot, mcfg, "-lc", zopt, femit });
+        // Note: in Zig 0.17.1, `-O*` applies per-module to the *following* `-M...` flag!
+        try zargv.appendSlice(a, &.{ zig_bin, "build-obj", "-fllvm", "-fno-stack-check", "-fstack-protector" });
+        if (!std.mem.eql(u8, opts.opt, "O0") and c.getenv("NIX_BUILD_TOP") == null) {
+            try zargv.append(a, "-mcpu=native");
+        }
+        try zargv.appendSlice(a, &.{ zopt, "--dep", "uk_cfg", mroot, zopt, mcfg, "-lc", femit });
         try jobs.append(a, .{ .argv = try zargv.toOwnedSlice(a) });
         try objs.append(a, host_obj);
     } else {
@@ -707,8 +745,21 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
     for (shard_files.items, 0..) |src, i| {
         var extra: std.ArrayList([]const u8) = .empty;
         try extra.appendSlice(a, c_only_flags.items);
+        if (!std.mem.eql(u8, opts.opt, "O0")) {
+            try extra.append(a, "-fomit-frame-pointer");
+        }
         try extra.append(a, "-w");
-        try addJob(a, &jobs, &objs, cc, base_flags.items, extra.items, src, try std.fmt.allocPrint(a, "{s}/shard_{d}.o", .{ tmp, i }));
+        // Compile shards from `cwd = tmp` with relative basename (`uk_0.c`) so Clang IR PGO
+        // encodes deterministic static symbol keys (`uk_0.c;wrap_w2c_uk_f*`) across temp dirs!
+        const rel_src = std.fs.path.basename(src);
+        const obj = try std.fmt.allocPrint(a, "{s}/shard_{d}.o", .{ tmp, i });
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.append(a, cc);
+        try argv.appendSlice(a, base_flags.items);
+        try argv.appendSlice(a, extra.items);
+        try argv.appendSlice(a, &.{ "-c", rel_src, "-o", obj });
+        try jobs.append(a, .{ .argv = try argv.toOwnedSlice(a), .cwd = tmp });
+        try objs.append(a, obj);
     }
 
     // 5. Compile all C/S files in parallel across CPU cores.

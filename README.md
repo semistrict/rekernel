@@ -1,10 +1,52 @@
 # rekernel
 
-Build and run **pure-Wasm64 SMP sandboxed Linux 7.3 unikernels** and
-**persistent real-disk containers** on **macOS** and **Linux** using **Nix** as
-the declarative build interface and a native **Zig 0.17.1** CLI (`rekernel`) as
-the sealer and container runtime — zero Docker/VM daemon, zero ARM emulation,
-zero JIT, and zero Node.js dependency.
+**An "unkernel unikernel" builder and container runtime**, built on top of
+[unkernel](https://github.com/pithings/unkernel) ([unkernel.dev](https://unkernel.dev/),
+via our [`semistrict/unkernel`](https://github.com/semistrict/unkernel) fork)
+and our patched [`wabt` (`wasm2c`)](https://github.com/semistrict/wabt).
+
+While upstream [unkernel](https://github.com/pithings/unkernel) compiles Linux
+7.x to WebAssembly and emulates unmodified `aarch64` userspace binaries inside
+it, `rekernel` fuses **unkernel's Linux 7.3 `arch/wasm` kernel** together with
+**pure-Wasm64 userspace applications** into a single AOT-compiled,
+multi-process SMP, sandboxed native binary (an **unkernel unikernel**) — using
+**Nix** as the declarative build interface and a native **Zig 0.17.1** CLI
+(`rekernel`) as the sealer and persistent real-disk container runtime.
+
+### Key Properties
+
+- **Full macOS & Linux support:** Native first-class support for both **macOS
+  (`arm64`)** and **Linux (`amd64` and `arm64`)** — same Linux 7.3 guest, same
+  persistent real-disk & FS-DAX storage, same multi-process SMP, and same
+  unconditional sandboxing (macOS Seatbelt / Linux `seccomp-bpf`) across both
+  platforms.
+- **VM-grade (or stronger) sandboxing:** Every instruction runs under strict
+  Wasm64 linear-memory SFI + typed CFI + zero JIT, unconditionally wrapped in
+  macOS Seatbelt or Linux `seccomp-bpf` with zero host filesystem or raw
+  `socket()`/`connect()` authority (see [SECURITY.md](SECURITY.md)).
+- **Native speed:** Pure-Wasm64 Linux + userspace AOT-compiled via `wasm2c`,
+  ThinLTO, PGO, and `SEGUE`, backed by zero-copy host-file FS-DAX (`--dax` +
+  XFS `-o dax=always`) so concurrent processes share host pages with zero guest
+  page-cache duplication (see [benchmarks/](benchmarks/README.md)).
+- **No KVM, hypervisor, or VM daemon required:** Runs as a plain unprivileged
+  executable on macOS and Linux — including nested cloud VMs and containers
+  where `/dev/kvm` or virtualization extensions are unavailable — with full
+  multi-process SMP (`--cpus`, process-split COW `fork()`), zero ARM emulation,
+  and zero Node.js dependency.
+
+### Limitations
+
+- **No RWX / no installing new binaries after seal:** Because the entire guest
+  (Linux 7.3 + userspace) is AOT-compiled with zero JIT and strict no-RWX code
+  execution, you cannot install or execute new compiled binaries inside a
+  running container after sealing. Include every required binary declaratively
+  at build time (`apps = [ ... ]` in Nix or `--app` in `rekernel seal`), or run
+  scripts through an included interpreter (`lua`, `python3`, SQL, etc.).
+- **Unikernel-level isolation boundary:** Processes inside one unikernel share
+  its Wasm64 linear memory (with COW userland globals per forked process); the
+  hard isolation boundary is around the unikernel itself (Wasm64 SFI + CFI +
+  host Seatbelt/`seccomp-bpf`). Run mutually untrusted tenants in separate
+  `rekernel` instances.
 
 ## Declarative Unikernels with Nix
 
@@ -131,6 +173,69 @@ rekernel patch-kernel /path/to/linux-7.3-wasm \
   --extra-config CONFIG_MY_DRIVER=y \
   --extra-config ./kernel-patches/extra.config
 ```
+
+## Profile-Guided Optimization (PGO)
+
+`rekernel` supports two-stage LLVM PGO (including indirect-call value profiling
+for `CALL_INDIRECT` dispatch and multi-process SMP profile merging under the
+always-on Seatbelt/`seccomp-bpf` sandbox).
+
+### Declarative PGO in Nix (`mkUnikernel`)
+
+Pass `pgoWorkload` (and optional `pgoNativeBuildInputs`) to run a
+representative training workload automatically during `nix build`:
+
+```nix
+packages.${system}.default = rekernel.lib.${system}.mkUnikernel {
+  name = "postgres-unikernel";
+  inherit kitDir;
+  apps = [ { name = "postgres"; pkg = pg; bin = "postgres"; } ];
+  ports = [ "15432:5432" ];
+  lto = true;
+  pgoNativeBuildInputs = [ pkgs.postgresql_17 ];
+  pgoWorkload = ''
+    # $REKERNEL_PGO_BIN is the instrumented unikernel; $REKERNEL_PGO_DIR is pre-set.
+    "$REKERNEL_PGO_BIN" --cpus 8 --mem 256 -p 15432:5432 -- \
+      -D /pgdata -c listen_addresses=0.0.0.0 -c port=5432 &
+    PID=$!
+    for _ in $(seq 1 50); do
+      pg_isready -h 127.0.0.1 -p 15432 -q && break
+      sleep 0.2
+    done
+    pgbench -h 127.0.0.1 -p 15432 -U postgres -i -s 1 postgres
+    pgbench -h 127.0.0.1 -p 15432 -U postgres -c 4 -j 4 -S -M prepared -T 3 postgres
+    pgbench -h 127.0.0.1 -p 15432 -U postgres -c 4 -j 4 -T 3 postgres
+    kill -TERM "$PID" && wait "$PID" || true
+  '';
+};
+```
+
+Or pass a pre-merged profile offline with `pgoProfile = ./my-app.profdata;`.
+
+### Manual PGO via CLI (`rekernel seal`)
+
+```sh
+# 1. Seal an instrumented training binary
+rekernel seal --kit "$KIT" --app postgres=postgres_smp.o --lto --opt O3 \
+  --pgo-gen /tmp/pgo-raw -o build/app-pgo-gen
+
+# 2. Run your representative workload (REKERNEL_PGO_DIR pre-opens rk.profraw
+#    before entering Seatbelt/seccomp-bpf so forked SMP workers merge cleanly)
+REKERNEL_PGO_DIR=/tmp/pgo-raw ./build/app-pgo-gen --cpus 8 -- ...
+
+# 3. Merge raw profile data with LLVM
+llvm-profdata merge -o /tmp/app.profdata /tmp/pgo-raw/*.profraw
+
+# 4. Seal the final PGO-optimized binary
+rekernel seal --kit "$KIT" --app postgres=postgres_smp.o --lto --opt O3 \
+  --pgo-use /tmp/app.profdata -o build/app
+```
+
+## Benchmarks
+
+Structured benchmark results (PostgreSQL 17.12 `pgbench` on XFS-DAX, SQLite
+3.54.0, and 16-process FS-DAX page-cache deduplication across macOS `arm64` and
+Linux `amd64`) are tracked in [benchmarks/](benchmarks/README.md).
 
 ## Security Model
 

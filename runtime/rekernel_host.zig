@@ -124,6 +124,7 @@ extern "c" fn shutdown(fd: c_int, how: c_int) c_int;
 extern "c" fn pread(fd: c_int, buf: [*]u8, count: usize, offset: i64) isize;
 extern "c" fn pwrite(fd: c_int, buf: [*]const u8, count: usize, offset: i64) isize;
 extern "c" fn fsync(fd: c_int) c_int;
+extern "c" fn fdatasync(fd: c_int) c_int;
 extern "c" fn msync(addr: *anyopaque, len: usize, flags: c_int) c_int;
 extern "c" fn fallocate(fd: c_int, mode: c_int, offset: i64, len: i64) c_int;
 
@@ -173,6 +174,7 @@ extern "c" fn uk_meta_embedded_initrd_len() usize;
 extern "c" fn uk_meta_embedded_cmdline() [*:0]const u8;
 extern "c" fn uk_meta_embedded_ports() [*:0]const u8;
 extern "c" fn uk_meta_embedded_mem_mib() usize;
+extern "c" fn uk_meta_pgo_init() void;
 extern "c" fn uk_meta_pgo_flush() void;
 
 // ---- Public unkernel_w2c.h ABI structs ----
@@ -1542,6 +1544,13 @@ export fn w2c_unkernel_wasm_driver_dax_commit(uk: *W2cUnkernel, idx: u32, tag: u
     if (idx >= vm.num_dax or !vm.dax_devs[idx].active) return -KW_ENODEV;
     const d = &vm.dax_devs[idx];
     if ((d.flags & KWDAX_F_RO) != 0) return 0;
+    if (comptime is_linux) {
+        // On Linux, fdatasync(fd) flushes all dirty pages of a MAP_SHARED file mapping
+        // directly from the inode radix tree in O(dirty pages), avoiding a full-disk
+        // msync(MS_SYNC) VMA page-table walk on every WAL commit.
+        if (d.fd >= 0 and fdatasync(d.fd) != 0) return -KW_EIO;
+        return 0;
+    }
     const base = vm.mem_data orelse return -KW_EIO;
     if (d.disk_size > 0) {
         if (msync(@ptrCast(base + @as(usize, @intCast(d.phys_base))), @intCast(d.disk_size), MS_SYNC_FLAG) != 0) {
@@ -2026,6 +2035,7 @@ export fn kw_w2c_apply_sandbox() callconv(.c) c_int {
         const SockFprog = extern struct { len: u16, filter: [*]const SockFilter };
         const syscalls = if (is_arm64) [_]u32{
             63, 64, 67, 68, 62, 82, 83, 47, 57, 80, 73, 25, // read/write/pread64/pwrite64/lseek/fsync/fdatasync/fallocate/close/fstat/ppoll/fcntl
+            20, 21, 22, // epoll_create1/epoll_ctl/epoll_pwait
             202, 242, 206, 207, 204, 205, 210, 208, 209, // accept/accept4/sendto/recvfrom/getsockname/getpeername/shutdown/setsockopt/getsockopt (pre-bound listeners only; socket/bind/connect denied)
             222, 215, 226, 227, 233, 214, // mmap/munmap/mprotect/msync/madvise/brk
             113, 101, 115, 278, 98, 134, 135, 139, 124, // clock_gettime/nanosleep/clock_nanosleep/getrandom/futex/rt_sigaction/rt_sigprocmask/rt_sigreturn/sched_yield
@@ -2033,9 +2043,10 @@ export fn kw_w2c_apply_sandbox() callconv(.c) c_int {
             93, 94, // exit/exit_group
         } else [_]u32{
             0, 1, 17, 18, 8, 74, 75, 285, 3, 5, 7, 271, 72, // read/write/pread64/pwrite64/lseek/fsync/fdatasync/fallocate/close/fstat/poll/ppoll/fcntl
+            291, 233, 232, 281, // epoll_create1/epoll_ctl/epoll_wait/epoll_pwait
             43, 288, 44, 45, 51, 52, 48, 54, 55, // accept/accept4/sendto/recvfrom/getsockname/getpeername/shutdown/setsockopt/getsockopt (pre-bound listeners only; socket/bind/connect denied)
             9, 11, 10, 26, 28, 12, // mmap/munmap/mprotect/msync/madvise/brk
-            228, 35, 230, 318, 202, 13, 14, 15, 24, // clock_gettime/nanosleep/clock_nanosleep/getrandom/futex/rt_sigaction/rt_sigprocmask/rt_sigreturn/sched_yield
+            228, 35, 230, 318, 202, 13, 14, 15, 24, 158, // clock_gettime/nanosleep/clock_nanosleep/getrandom/futex/rt_sigaction/rt_sigprocmask/rt_sigreturn/sched_yield/arch_prctl
             56, 131, 61, 62, 234, 39, 186, 273, 334, // clone/sigaltstack/wait4/kill/tgkill/getpid/gettid/set_robust_list/rseq
             60, 231, // exit/exit_group
         };
@@ -2401,7 +2412,7 @@ var g_hnet_fds: [HNET_MAX_FDS]c_int = @splat(-1);
 var g_hnet_wake_pipes: [KW_MAX_CPUS][2]c_int = @splat(.{ -1, -1 });
 var g_hnet_port_mux: ?*PortForwardMux = null;
 
-// Per-process persistent kqueue cache on macOS (auto-closed across fork()).
+// Per-process persistent kqueue (macOS) / epoll (Linux) cache (reset across fork()).
 var g_hnet_kq: c_int = -1;
 var g_hnet_kq_hfd: i32 = -1;
 var g_hnet_kq_fd: c_int = -1;
@@ -2409,6 +2420,9 @@ var g_hnet_kq_ev: u32 = 0;
 var g_hnet_kq_wake_fd: c_int = -1;
 
 fn hnetResetKqueueAfterFork() void {
+    if (comptime is_linux) {
+        if (g_hnet_kq >= 0) _ = c.close(g_hnet_kq);
+    }
     g_hnet_kq = -1;
     g_hnet_kq_hfd = -1;
     g_hnet_kq_fd = -1;
@@ -2668,6 +2682,88 @@ export fn w2c_unkernel_wasm_hnet_poll(
                 }
             }
         }
+    } else if (comptime is_linux) {
+        // Fast persistent epoll path on Linux for single-FD waits (avoids per-call poll() fd table walk).
+        if (count == 1) {
+            const linux = std.os.linux;
+            const hfd = std.mem.readInt(i32, memPtr(vm, hfds_ptr, 4)[0..4], .little);
+            const gev = std.mem.readInt(u32, memPtr(vm, events_ptr, 4)[0..4], .little);
+            const mask = gev & 0x0005; // POLLIN | POLLOUT
+            if (hnetGetFd(hfd)) |fd| {
+                if (mask != 0 and (gev & 0x0002) == 0) {
+                    if (g_hnet_kq < 0) {
+                        const ep_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+                        if (linux.errno(ep_rc) == .SUCCESS) {
+                            g_hnet_kq = @intCast(ep_rc);
+                        }
+                    }
+                    if (g_hnet_kq >= 0) {
+                        if (wake_rfd >= 0 and g_hnet_kq_wake_fd != wake_rfd) {
+                            if (g_hnet_kq_wake_fd >= 0) {
+                                _ = linux.epoll_ctl(g_hnet_kq, linux.EPOLL.CTL_DEL, g_hnet_kq_wake_fd, null);
+                            }
+                            var wev = linux.epoll_event{
+                                .events = linux.EPOLL.IN,
+                                .data = .{ .fd = wake_rfd },
+                            };
+                            if (linux.errno(linux.epoll_ctl(g_hnet_kq, linux.EPOLL.CTL_ADD, wake_rfd, &wev)) == .SUCCESS) {
+                                g_hnet_kq_wake_fd = wake_rfd;
+                            }
+                        }
+
+                        if (g_hnet_kq_hfd != hfd or g_hnet_kq_fd != fd or g_hnet_kq_ev != mask) {
+                            var ep_ev: u32 = linux.EPOLL.RDHUP;
+                            if ((mask & 0x0001) != 0) ep_ev |= linux.EPOLL.IN;
+                            if ((mask & 0x0004) != 0) ep_ev |= linux.EPOLL.OUT;
+                            var ev = linux.epoll_event{
+                                .events = ep_ev,
+                                .data = .{ .fd = fd },
+                            };
+                            if (g_hnet_kq_fd == fd and g_hnet_kq_fd >= 0) {
+                                const mrc = linux.epoll_ctl(g_hnet_kq, linux.EPOLL.CTL_MOD, fd, &ev);
+                                if (linux.errno(mrc) != .SUCCESS) {
+                                    _ = linux.epoll_ctl(g_hnet_kq, linux.EPOLL.CTL_ADD, fd, &ev);
+                                }
+                            } else {
+                                if (g_hnet_kq_fd >= 0) {
+                                    _ = linux.epoll_ctl(g_hnet_kq, linux.EPOLL.CTL_DEL, g_hnet_kq_fd, null);
+                                }
+                                _ = linux.epoll_ctl(g_hnet_kq, linux.EPOLL.CTL_ADD, fd, &ev);
+                            }
+                            g_hnet_kq_hfd = hfd;
+                            g_hnet_kq_fd = fd;
+                            g_hnet_kq_ev = mask;
+                        }
+
+                        var out_evs: [4]linux.epoll_event = undefined;
+                        const er = linux.epoll_pwait(g_hnet_kq, &out_evs, out_evs.len, timeout_ms, null);
+                        const e = linux.errno(er);
+                        if (e != .SUCCESS) {
+                            if (e == .INTR) return 0;
+                            return -hostErrnoToLinux(@intFromEnum(e));
+                        }
+                        var gr: u32 = 0;
+                        const n_out: usize = er;
+                        for (0..n_out) |i| {
+                            const ev = out_evs[i];
+                            if (g_hnet_kq_wake_fd >= 0 and ev.data.fd == g_hnet_kq_wake_fd) {
+                                var drain: [64]u8 = undefined;
+                                while (c.read(g_hnet_kq_wake_fd, &drain, drain.len) > 0) {}
+                                continue;
+                            }
+                            if (ev.data.fd == fd) {
+                                if ((ev.events & linux.EPOLL.IN) != 0) gr |= 0x0001;
+                                if ((ev.events & linux.EPOLL.OUT) != 0) gr |= 0x0004;
+                                if ((ev.events & linux.EPOLL.ERR) != 0) gr |= 0x0008;
+                                if ((ev.events & (linux.EPOLL.HUP | linux.EPOLL.RDHUP)) != 0) gr |= 0x0010 | 0x2000;
+                            }
+                        }
+                        std.mem.writeInt(u32, memPtr(vm, revents_ptr, 4)[0..4], gr, .little);
+                        return if (gr != 0) 1 else 0;
+                    }
+                }
+            }
+        }
     }
 
     var pfds: [65]c.pollfd = undefined;
@@ -2751,6 +2847,11 @@ export fn w2c_unkernel_wasm_hnet_close(uk: *W2cUnkernel, hfd: i32) callconv(.c) 
     const fd = g_hnet_fds[idx];
     if (fd < 0) return -KW_EBADF;
     if (hfd == g_hnet_kq_hfd or fd == g_hnet_kq_fd) {
+        if (comptime is_linux) {
+            if (g_hnet_kq >= 0 and g_hnet_kq_fd >= 0) {
+                _ = std.os.linux.epoll_ctl(g_hnet_kq, std.os.linux.EPOLL.CTL_DEL, g_hnet_kq_fd, null);
+            }
+        }
         g_hnet_kq_hfd = -1;
         g_hnet_kq_fd = -1;
         g_hnet_kq_ev = 0;
@@ -3649,6 +3750,8 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
             port_mux.started = true;
         }
     }
+
+    uk_meta_pgo_init();
 
     if (kw_w2c_apply_sandbox() != 0) {
         perror("rekernel-host: sandbox failed");
