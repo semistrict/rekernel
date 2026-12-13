@@ -16,6 +16,7 @@ const builtin = @import("builtin");
 const c = std.c;
 const cfg = @import("uk_cfg");
 const wire = @import("host_wire.zig");
+const exec_broker = @import("exec_broker.zig");
 
 const is_macos = builtin.os.tag == .macos;
 const is_linux = builtin.os.tag == .linux;
@@ -145,7 +146,9 @@ extern "c" fn wasm_rt_trap(code: c_int) noreturn;
 // Generated uk_embedded_meta.c C-ABI bridge (hides w2c_uk layout, sigsetjmp, and
 // C11 _Atomic volatile wasm_rt_shared_memory_t)
 extern "c" fn uk_meta_sizeof_inst() usize;
+extern "c" fn uk_meta_create_shared_mem_fd(size: u64) c_int;
 extern "c" fn uk_meta_alloc_mem(pages: u64, max_pages: u64) ?*anyopaque;
+extern "c" fn uk_meta_alloc_mem_fd(pages: u64, max_pages: u64, mem_fd: c_int) ?*anyopaque;
 extern "c" fn uk_meta_free_mem(mem: *anyopaque) void;
 extern "c" fn uk_meta_mem_data(mem: *anyopaque) [*]u8;
 extern "c" fn uk_meta_mem_size(mem: *anyopaque) u64;
@@ -153,6 +156,8 @@ extern "c" fn uk_meta_min_mem_pages() u64;
 extern "c" fn uk_meta_max_mem_pages() u64;
 extern "c" fn uk_meta_atomic_wait32(mem: *anyopaque, addr: u64, expected: u32, timeout_ns: i64) u32;
 extern "c" fn uk_meta_atomic_notify(mem: *anyopaque, addr: u64, count: u32) u32;
+extern "c" fn uk_meta_futex_wait32(addr: *anyopaque, expected: u32, timeout_ns: i64) u32;
+extern "c" fn uk_meta_futex_wake32(addr: *anyopaque, count: u32) u32;
 extern "c" fn uk_meta_configure_cow(mem: *anyopaque, cow_offset: u64, cow_size: u64) c_int;
 extern "c" fn uk_meta_map_dax(mem: *anyopaque, phys_base: u64, map_len: u64, window_len: u64, fd: c_int, ro: c_int) c_int;
 extern "c" fn uk_meta_instantiate(inst: *anyopaque, env: *anyopaque, uk: *anyopaque, wasi: *anyopaque) void;
@@ -364,6 +369,7 @@ const SmpCtrl = extern struct {
     exit_code: i32 = 0,
     vsock_tx_lock: i32 = 0,
     egress_lock: i32 = 0,
+    exec_lock: i32 = 0,
 };
 
 const W2cEnv = extern struct {
@@ -403,6 +409,7 @@ pub const KwW2cVm = struct {
     mem_mib: usize = 128,
     mem_data: ?[*]u8 = null,
     mem_size: u64 = 0,
+    ram_bytes: u64 = 0,
     page_size: usize = 4096,
     irq_word_addr: u64 = 0,
     mono_base_host_ns: u64 = 0,
@@ -1992,7 +1999,8 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
         vm.num_cpus = def_cpus;
         const sc_raw = c.mmap(null, @sizeOf(SmpCtrl), .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0);
         if (sc_raw == c.MAP_FAILED) {
-            stopEgressBroker();
+            stopExecBroker();
+    stopEgressBroker();
     kw_w2c_destroy(vm);
             return null;
         }
@@ -2008,13 +2016,30 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
     const max_p = uk_meta_max_mem_pages();
     if (pages < min_p) pages = min_p;
     const alloc_max = if (cfg.is_smp and max_p >= pages) max_p else pages;
-    vm.env.mem = uk_meta_alloc_mem(pages, alloc_max) orelse {
-        stopEgressBroker();
-    kw_w2c_destroy(vm);
-        return null;
-    };
+    if (g_want_shared_mem_fd) {
+        const mfd = uk_meta_create_shared_mem_fd(pages * 65536);
+        if (mfd < 0) {
+            stopEgressBroker();
+            kw_w2c_destroy(vm);
+            return null;
+        }
+        vm.env.mem = uk_meta_alloc_mem_fd(pages, alloc_max, mfd) orelse {
+            _ = c.close(mfd);
+            stopEgressBroker();
+            kw_w2c_destroy(vm);
+            return null;
+        };
+        g_exec_mem_fd = mfd;
+    } else {
+        vm.env.mem = uk_meta_alloc_mem(pages, alloc_max) orelse {
+            stopEgressBroker();
+            kw_w2c_destroy(vm);
+            return null;
+        };
+    }
     vm.mem_data = uk_meta_mem_data(vm.env.mem.?);
     vm.mem_size = uk_meta_mem_size(vm.env.mem.?);
+    vm.ram_bytes = vm.mem_size;
 
     if (cfg_opt) |co| {
         if (co.dax_devs != null and co.num_dax > 0) {
@@ -2025,20 +2050,23 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
                 const spec = co.dax_devs.?[di];
                 if (spec.fd < 0) {
                     writeStderr("rekernel-host: invalid dax fd\n");
-                    stopEgressBroker();
+                    stopExecBroker();
+    stopEgressBroker();
     kw_w2c_destroy(vm);
                     return null;
                 }
                 const raw_size = fdFileSize(spec.fd) orelse {
                     perror("rekernel-host: lseek dax");
-                    stopEgressBroker();
+                    stopExecBroker();
+    stopEgressBroker();
     kw_w2c_destroy(vm);
                     return null;
                 };
                 const disk_size: u64 = raw_size & ~(dax_ps - 1);
                 if (disk_size == 0) {
                     writeStderr("rekernel-host: dax image smaller than host page size\n");
-                    stopEgressBroker();
+                    stopExecBroker();
+    stopEgressBroker();
     kw_w2c_destroy(vm);
                     return null;
                 }
@@ -2046,13 +2074,15 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
                 const section_span: u64 = (window_len + KWDAX_SECTION_SIZE - 1) & ~(KWDAX_SECTION_SIZE - 1);
                 if (next_base > KWDAX_VA_LIMIT or section_span > KWDAX_VA_LIMIT - next_base) {
                     writeStderr("rekernel-host: dax windows exceed 16 GiB linear VA limit\n");
-                    stopEgressBroker();
+                    stopExecBroker();
+    stopEgressBroker();
     kw_w2c_destroy(vm);
                     return null;
                 }
                 if (uk_meta_map_dax(vm.env.mem.?, next_base, disk_size, window_len, spec.fd, spec.ro) != 0) {
                     perror("rekernel-host: mmap dax window");
-                    stopEgressBroker();
+                    stopExecBroker();
+    stopEgressBroker();
     kw_w2c_destroy(vm);
                     return null;
                 }
@@ -2089,14 +2119,16 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
         const snap_blob = uk_meta_embedded_snapshot()[0..snap_len];
         if (!restoreRksnap01(vm, snap_blob)) {
             writeStderr("rekernel-host: failed to restore RKSNAP01 snapshot\n");
-            stopEgressBroker();
+            stopExecBroker();
+    stopEgressBroker();
     kw_w2c_destroy(vm);
             return null;
         }
     }
 
     vm.inst = calloc(1, uk_meta_sizeof_inst()) orelse {
-        stopEgressBroker();
+        stopExecBroker();
+    stopEgressBroker();
     kw_w2c_destroy(vm);
         return null;
     };
@@ -3218,6 +3250,7 @@ fn spawnEgressBroker(allow_specs: []const [*:0]const u8, dns_info: HostDnsInfo) 
             _ = prctl(PR_SET_PDEATHSIG, @as(c_long, @intFromEnum(c.SIG.KILL)), @as(c_long, 0), @as(c_long, 0), @as(c_long, 0));
         }
         _ = c.close(pair[1]);
+        if (g_exec_mem_fd >= 0) _ = c.close(g_exec_mem_fd);
         closeHostOnlyFdsInChild();
         egressBrokerLoop(pair[0], allow_specs, dns_info);
     }
@@ -3236,6 +3269,151 @@ fn stopEgressBroker() void {
         _ = waitpid(g_egress_broker_pid, null, 0);
         g_egress_broker_pid = 0;
     }
+}
+
+// ---- Opt-in Pre-sandbox Dynamic Wasm Compilation & Execution Broker (--enable-wasm-exec) ----
+// Strictly disabled by default; never enabled during --snapshot-out.
+
+var g_want_shared_mem_fd: bool = false;
+var g_exec_mem_fd: c_int = -1;
+var g_exec_fd: c_int = -1;
+var g_exec_broker_pid: c.pid_t = 0;
+
+fn spawnExecBroker(
+    mem_fd: c_int,
+    ram_bytes: u64,
+    page_size: u64,
+    cache_override: ?[]const u8,
+    builder_override: ?[]const u8,
+) bool {
+    if (mem_fd < 0) return false;
+    var pair: [2]c_int = .{ -1, -1 };
+    if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair) != 0) return false;
+    _ = c.fcntl(pair[0], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+    _ = c.fcntl(pair[1], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+
+    const bcfg = exec_broker.initDefaultConfig(mem_fd, ram_bytes, page_size, cache_override, builder_override);
+
+    const pid = c.fork();
+    if (pid < 0) {
+        _ = c.close(pair[0]);
+        _ = c.close(pair[1]);
+        return false;
+    }
+    if (pid == 0) {
+        if (is_linux) {
+            const PR_SET_PDEATHSIG: c_int = 1;
+            _ = prctl(PR_SET_PDEATHSIG, @as(c_long, @intFromEnum(c.SIG.KILL)), @as(c_long, 0), @as(c_long, 0), @as(c_long, 0));
+        }
+        _ = c.close(pair[1]);
+        if (g_egress_fd >= 0) _ = c.close(g_egress_fd);
+        closeHostOnlyFdsInChild();
+        exec_broker.brokerLoop(pair[0], bcfg);
+    }
+    _ = c.close(pair[0]);
+    g_exec_fd = pair[1];
+    g_exec_broker_pid = pid;
+    // On Linux and macOS UP, the container process no longer needs mem_fd after mmap.
+    // On macOS SMP, uk_meta_configure_cow() closes uk_meta_shared_mem_fd during early boot.
+    if (!(is_macos and cfg.is_smp)) {
+        _ = c.close(g_exec_mem_fd);
+        g_exec_mem_fd = -1;
+    }
+    return true;
+}
+
+fn stopExecBroker() void {
+    if (g_exec_fd >= 0) {
+        _ = c.close(g_exec_fd);
+        g_exec_fd = -1;
+    }
+    if (g_exec_broker_pid > 0) {
+        _ = waitpid(g_exec_broker_pid, null, 0);
+        g_exec_broker_pid = 0;
+    }
+}
+
+export fn w2c_unkernel_wasm_exec_caps(_: *W2cUnkernel) callconv(.c) u32 {
+    return if (g_exec_fd >= 0) 1 else 0;
+}
+
+export fn w2c_unkernel_wasm_exec_spawn(
+    uk: *W2cUnkernel,
+    wasm_ptr: u64,
+    wasm_len: u32,
+    shm_ptr: u64,
+    shm_len: u32,
+    flags: u32,
+) callconv(.c) i32 {
+    const vm = uk.vm.?;
+    if (vm.snapshot_out_fd >= 0 or g_exec_fd < 0) return -KW_EACCES;
+    if (wasm_len < 8 or wasm_len > wire.MAX_WASM_EXEC_BYTES) return -KW_EINVAL;
+    if (shm_len < wire.DYN_SHM_MIN_LEN or shm_len > wire.DYN_SHM_MAX_LEN) return -KW_EINVAL;
+    const ram_bytes = vm.ram_bytes;
+    const ps: u64 = @intCast(vm.page_size);
+    if (ps == 0 or (shm_ptr % ps) != 0 or (shm_len % ps) != 0) return -KW_EINVAL;
+    if (shm_ptr > ram_bytes or shm_len > ram_bytes - shm_ptr) return -KW_EINVAL;
+    if (wasm_ptr > ram_bytes or wasm_len > ram_bytes - wasm_ptr) return -KW_EINVAL;
+
+    const base = vm.mem_data orelse return -KW_EIO;
+    const wasm_slice = base[wasm_ptr .. wasm_ptr + wasm_len];
+
+    var req: wire.ExecBrokerReqHdr = .{
+        .wasm_len = wasm_len,
+        .shm_off = shm_ptr,
+        .shm_len = shm_len,
+        .flags = flags,
+    };
+
+    if (cfg.is_smp) {
+        if (vm.smp_ctrl) |sc| {
+            while (@cmpxchgWeak(i32, &sc.exec_lock, 0, 1, .acquire, .monotonic) != null) {
+                std.atomic.spinLoopHint();
+            }
+        }
+    }
+    defer if (cfg.is_smp) {
+        if (vm.smp_ctrl) |sc| {
+            @atomicStore(i32, &sc.exec_lock, 0, .release);
+        }
+    };
+
+    if (!writeAllFd(g_exec_fd, @ptrCast(&req), @sizeOf(wire.ExecBrokerReqHdr))) return -KW_EIO;
+    if (!writeAllFd(g_exec_fd, wasm_slice.ptr, wasm_slice.len)) return -KW_EIO;
+
+    var resp: wire.ExecBrokerResp = .{ .status = -KW_EIO };
+    if (!readAllFd(g_exec_fd, @ptrCast(&resp), @sizeOf(wire.ExecBrokerResp))) return -KW_EIO;
+    if (resp.status != 0) return resp.status;
+
+    if (resp.cache_hit != 0) {
+        const hdr: *wire.RkDynShmHdr = @ptrCast(@alignCast(base + shm_ptr));
+        hdr.flags |= wire.DYN_FLAG_CACHE_HIT;
+    }
+    return @intCast(resp.child_handle);
+}
+
+export fn w2c_unkernel_wasm_exec_wait_state(
+    uk: *W2cUnkernel,
+    shm_ptr: u64,
+    expected: u32,
+    timeout_ns: i64,
+) callconv(.c) u32 {
+    const vm = uk.vm.?;
+    const base = vm.mem_data orelse return 2;
+    const state_off: u64 = @offsetOf(wire.RkDynShmHdr, "state");
+    if ((shm_ptr & 3) != 0 or shm_ptr > vm.ram_bytes or @sizeOf(wire.RkDynShmHdr) > vm.ram_bytes - shm_ptr) return 1;
+    return uk_meta_futex_wait32(@ptrCast(base + shm_ptr + state_off), expected, timeout_ns);
+}
+
+export fn w2c_unkernel_wasm_exec_wake_state(
+    uk: *W2cUnkernel,
+    shm_ptr: u64,
+) callconv(.c) u32 {
+    const vm = uk.vm.?;
+    const base = vm.mem_data orelse return 0;
+    const state_off: u64 = @offsetOf(wire.RkDynShmHdr, "state");
+    if ((shm_ptr & 3) != 0 or shm_ptr > vm.ram_bytes or @sizeOf(wire.RkDynShmHdr) > vm.ram_bytes - shm_ptr) return 0;
+    return uk_meta_futex_wake32(@ptrCast(base + shm_ptr + state_off), 1);
 }
 
 export fn w2c_unkernel_wasm_hnet_connect(
@@ -3850,6 +4028,9 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     var snapshot_out_fd: c_int = -1;
     var no_ports = false;
     var no_net = false;
+    var enable_wasm_exec = false;
+    var wasm_exec_cache: ?[]const u8 = null;
+    var wasm_exec_builder: ?[]const u8 = null;
     var allow_hosts: [MAX_EGRESS_ALLOW_SPECS][*:0]const u8 = undefined;
     var num_allow_hosts: usize = 0;
     var ports_overridden = false;
@@ -4021,6 +4202,20 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
             no_net = true;
             continue;
         }
+        if (!passthrough and std.mem.eql(u8, arg, "--enable-wasm-exec")) {
+            enable_wasm_exec = true;
+            continue;
+        }
+        if (!passthrough and std.mem.eql(u8, arg, "--wasm-exec-cache") and i + 1 < uargc) {
+            i += 1;
+            wasm_exec_cache = cSpan(argv[i].?);
+            continue;
+        }
+        if (!passthrough and std.mem.eql(u8, arg, "--wasm-exec-builder") and i + 1 < uargc) {
+            i += 1;
+            wasm_exec_builder = cSpan(argv[i].?);
+            continue;
+        }
         if (!passthrough and std.mem.eql(u8, arg, "--allow-host") and i + 1 < uargc) {
             i += 1;
             if (num_allow_hosts >= MAX_EGRESS_ALLOW_SPECS) {
@@ -4137,6 +4332,9 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         vm_cfg.vsock = &vsock_ops;
     }
 
+    if (snapshot_out_fd >= 0) enable_wasm_exec = false;
+    g_want_shared_mem_fd = enable_wasm_exec;
+
     const vm = kw_w2c_create(&vm_cfg) orelse {
         writeStderr("rekernel-host: failed to create VM\n");
         return 255;
@@ -4202,8 +4400,20 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     if (!no_net and snapshot_out_fd < 0) {
         if (!spawnEgressBroker(allow_hosts[0..num_allow_hosts], host_dns)) {
             perror("rekernel-host: spawn egress broker");
+            stopExecBroker();
             stopEgressBroker();
-    kw_w2c_destroy(vm);
+            kw_w2c_destroy(vm);
+            return 255;
+        }
+    }
+
+    // Opt-in pre-sandbox dynamic Wasm exec broker (strictly disabled by default; requires --enable-wasm-exec).
+    if (enable_wasm_exec and snapshot_out_fd < 0 and g_exec_mem_fd >= 0) {
+        if (!spawnExecBroker(g_exec_mem_fd, vm.ram_bytes, @intCast(vm.page_size), wasm_exec_cache, wasm_exec_builder)) {
+            perror("rekernel-host: spawn wasm-exec broker");
+            stopExecBroker();
+            stopEgressBroker();
+            kw_w2c_destroy(vm);
             return 255;
         }
     }
@@ -4212,6 +4422,7 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
 
     if (kw_w2c_apply_sandbox() != 0) {
         perror("rekernel-host: sandbox failed");
+        stopExecBroker();
         stopEgressBroker();
         kw_w2c_destroy(vm);
         return 255;
@@ -4245,6 +4456,7 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         _ = c.close(internal_vsock_pair[0]);
         _ = c.close(internal_vsock_pair[1]);
     }
+    stopExecBroker();
     stopEgressBroker();
     kw_w2c_destroy(vm);
     for (0..num_disks) |k| {

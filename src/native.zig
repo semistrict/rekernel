@@ -487,6 +487,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
     const zig_host_bridge =
         \\
         \\#include <setjmp.h>
+        \\#include <stdio.h>
         \\#include <stdlib.h>
         \\#include <string.h>
         \\#include <errno.h>
@@ -495,9 +496,25 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\#include <unistd.h>
         \\#include <sys/mman.h>
         \\#include <sys/socket.h>
+        \\#include <sys/stat.h>
+        \\#include <sys/resource.h>
         \\#include <netinet/in.h>
         \\#include <netinet/tcp.h>
         \\#include <netdb.h>
+        \\#include <stdatomic.h>
+        \\#include <time.h>
+        \\#if defined(__APPLE__)
+        \\#include <os/os_sync_wait_on_address.h>
+        \\#include <mach/mach_time.h>
+        \\extern int sandbox_init(const char *profile, uint64_t flags, char **errorbuf);
+        \\extern void sandbox_free_error(char *errorbuf);
+        \\#elif defined(__linux__)
+        \\#include <linux/futex.h>
+        \\#include <linux/filter.h>
+        \\#include <linux/seccomp.h>
+        \\#include <sys/prctl.h>
+        \\#include <sys/syscall.h>
+        \\#endif
         \\#if defined(__APPLE__) || defined(__GLIBC__)
         \\#include <execinfo.h>
         \\#endif
@@ -518,27 +535,98 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\extern const unsigned char uk_embedded_initrd[];
         \\extern const unsigned char uk_embedded_snapshot[];
         \\size_t uk_meta_sizeof_inst(void) { return sizeof(w2c_uk); }
-        \\void *uk_meta_alloc_mem(uint64_t pages, uint64_t max_pages) {
+        \\static int uk_meta_shared_mem_fd = -1;
+        \\static int uk_meta_up_mmap_active = 0;
+        \\int uk_meta_create_shared_mem_fd(uint64_t size) {
+        \\  int fd = -1;
+        \\#if defined(__linux__) && defined(SYS_memfd_create)
+        \\  fd = (int)syscall(SYS_memfd_create, "rekernel-mem", 0);
+        \\  if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
+        \\#endif
+        \\  if (fd < 0) {
+        \\    const char *tmp = getenv("TMPDIR");
+        \\    if (!tmp || !tmp[0]) tmp = "/tmp";
+        \\    char path[512];
+        \\    int n = snprintf(path, sizeof(path), "%s/rekernel-mem-XXXXXX", tmp);
+        \\    if (n <= 0 || n >= (int)sizeof(path)) return -1;
+        \\    fd = mkstemp(path);
+        \\    if (fd >= 0) {
+        \\      unlink(path);
+        \\      fcntl(fd, F_SETFD, FD_CLOEXEC);
+        \\    }
+        \\  }
+        \\  if (fd < 0) return -1;
+        \\  if (size > 0 && ftruncate(fd, (off_t)size) != 0) {
+        \\    close(fd);
+        \\    return -1;
+        \\  }
+        \\  return fd;
+        \\}
+        \\void *uk_meta_alloc_mem_fd(uint64_t pages, uint64_t max_pages, int mem_fd) {
+        \\  uk_meta_shared_mem_fd = -1;
+        \\  uk_meta_up_mmap_active = 0;
         \\#ifdef WASM_SMP
         \\  wasm_rt_shared_memory_t *m = (wasm_rt_shared_memory_t *)calloc(1, sizeof(*m));
         \\  if (!m) return NULL;
         \\  wasm_rt_allocate_memory_shared(m, pages, max_pages, true, 65536);
+        \\  if (mem_fd >= 0) {
+        \\    if (ftruncate(mem_fd, (off_t)m->size) != 0) {
+        \\      wasm_rt_free_memory_shared(m);
+        \\      free(m);
+        \\      return NULL;
+        \\    }
+        \\    void *mapped = mmap((void *)m->data, (size_t)m->size, PROT_READ | PROT_WRITE,
+        \\                        MAP_SHARED | MAP_FIXED, mem_fd, 0);
+        \\    if (mapped != (void *)m->data) {
+        \\      wasm_rt_free_memory_shared(m);
+        \\      free(m);
+        \\      return NULL;
+        \\    }
+        \\    uk_meta_shared_mem_fd = mem_fd;
+        \\  }
         \\#else
         \\  wasm_rt_memory_t *m = (wasm_rt_memory_t *)calloc(1, sizeof(*m));
         \\  if (!m) return NULL;
         \\  wasm_rt_allocate_memory(m, pages, max_pages, true, 65536);
+        \\  if (mem_fd >= 0) {
+        \\    if (ftruncate(mem_fd, (off_t)m->size) != 0) {
+        \\      wasm_rt_free_memory(m);
+        \\      free(m);
+        \\      return NULL;
+        \\    }
+        \\    void *mapped = mmap(NULL, (size_t)m->size, PROT_READ | PROT_WRITE,
+        \\                        MAP_SHARED, mem_fd, 0);
+        \\    if (mapped == MAP_FAILED) {
+        \\      wasm_rt_free_memory(m);
+        \\      free(m);
+        \\      return NULL;
+        \\    }
+        \\    free(m->data);
+        \\    m->data = (uint8_t *)mapped;
+        \\    uk_meta_shared_mem_fd = mem_fd;
+        \\    uk_meta_up_mmap_active = 1;
+        \\  }
         \\#endif
         \\#if defined(__linux__) && defined(MADV_HUGEPAGE)
-        \\  madvise((void *)m->data, m->size, MADV_HUGEPAGE);
+        \\  if (mem_fd < 0) madvise((void *)m->data, m->size, MADV_HUGEPAGE);
         \\#endif
         \\  return m;
+        \\}
+        \\void *uk_meta_alloc_mem(uint64_t pages, uint64_t max_pages) {
+        \\  return uk_meta_alloc_mem_fd(pages, max_pages, -1);
         \\}
         \\void uk_meta_free_mem(void *mem) {
         \\  if (!mem) return;
         \\#ifdef WASM_SMP
         \\  wasm_rt_free_memory_shared((wasm_rt_shared_memory_t *)mem);
         \\#else
-        \\  wasm_rt_free_memory((wasm_rt_memory_t *)mem);
+        \\  if (uk_meta_up_mmap_active) {
+        \\    wasm_rt_memory_t *m = (wasm_rt_memory_t *)mem;
+        \\    if (m->data && m->size) munmap(m->data, (size_t)m->size);
+        \\    uk_meta_up_mmap_active = 0;
+        \\  } else {
+        \\    wasm_rt_free_memory((wasm_rt_memory_t *)mem);
+        \\  }
         \\#endif
         \\  free(mem);
         \\}
@@ -584,11 +672,145 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\  (void)mem; (void)addr; (void)count; return 0;
         \\#endif
         \\}
+        \\uint32_t uk_meta_futex_wait32(void *addr, uint32_t expected, int64_t timeout_ns) {
+        \\  _Atomic uint32_t *p = (_Atomic uint32_t *)addr;
+        \\  if (atomic_load_explicit(p, memory_order_acquire) != expected) return 1;
+        \\  if (timeout_ns == 0) return 2;
+        \\#if defined(__APPLE__)
+        \\  int rc;
+        \\  if (timeout_ns < 0) {
+        \\    rc = os_sync_wait_on_address(addr, expected, sizeof(uint32_t), OS_SYNC_WAIT_ON_ADDRESS_SHARED);
+        \\  } else {
+        \\    rc = os_sync_wait_on_address_with_timeout(addr, expected, sizeof(uint32_t),
+        \\      OS_SYNC_WAIT_ON_ADDRESS_SHARED, OS_CLOCK_MACH_ABSOLUTE_TIME, (uint64_t)timeout_ns);
+        \\  }
+        \\  if (rc >= 0) return 0;
+        \\  if (errno == ETIMEDOUT) return 2;
+        \\  return (atomic_load_explicit(p, memory_order_acquire) != expected) ? 1 : 0;
+        \\#elif defined(__linux__)
+        \\  struct timespec ts;
+        \\  struct timespec *tsp = NULL;
+        \\  if (timeout_ns > 0) {
+        \\    ts.tv_sec = (time_t)(timeout_ns / 1000000000LL);
+        \\    ts.tv_nsec = (long)(timeout_ns % 1000000000LL);
+        \\    tsp = &ts;
+        \\  }
+        \\  long rc = syscall(SYS_futex, (uint32_t *)addr, FUTEX_WAIT, expected, tsp, NULL, 0);
+        \\  if (rc == 0) return 0;
+        \\  if (errno == EAGAIN) return 1;
+        \\  if (errno == ETIMEDOUT) return 2;
+        \\  return 0;
+        \\#else
+        \\  (void)timeout_ns; return 2;
+        \\#endif
+        \\}
+        \\uint32_t uk_meta_futex_wake32(void *addr, uint32_t count) {
+        \\  if (count == 0) return 0;
+        \\#if defined(__APPLE__)
+        \\  int rc = os_sync_wake_by_address_all(addr, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+        \\  return (rc == 0) ? count : 0;
+        \\#elif defined(__linux__)
+        \\  long rc = syscall(SYS_futex, (uint32_t *)addr, FUTEX_WAKE, (int)count, NULL, NULL, 0);
+        \\  return (rc > 0) ? (uint32_t)rc : 0;
+        \\#else
+        \\  (void)addr; (void)count; return 0;
+        \\#endif
+        \\}
         \\int uk_meta_configure_cow(void *mem, uint64_t cow_offset, uint64_t cow_size) {
         \\#ifdef WASM_SMP
-        \\  return wasm_rt_configure_cow_region_shared((wasm_rt_shared_memory_t *)mem, cow_offset, cow_size);
+        \\  if (uk_meta_shared_mem_fd < 0) {
+        \\    return wasm_rt_configure_cow_region_shared((wasm_rt_shared_memory_t *)mem, cow_offset, cow_size);
+        \\  }
+        \\  wasm_rt_shared_memory_t *m = (wasm_rt_shared_memory_t *)mem;
+        \\  if (!m || !m->data || cow_size == 0) return -1;
+        \\  uint64_t ram_bytes = (m->ram_size != 0 && m->ram_size <= m->size) ? m->ram_size : m->size;
+        \\  if (cow_offset > ram_bytes || cow_size > ram_bytes - cow_offset) return -1;
+        \\  long ps = sysconf(_SC_PAGESIZE);
+        \\  if (ps <= 0 || (cow_offset % (uint64_t)ps) != 0 || (cow_size % (uint64_t)ps) != 0) return -1;
+        \\  uint8_t *base = (uint8_t *)m->data;
+        \\  uint8_t *saved = (uint8_t *)mmap(NULL, (size_t)cow_size, PROT_READ | PROT_WRITE,
+        \\                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        \\  if (saved == MAP_FAILED) return -1;
+        \\  memcpy(saved, base + cow_offset, (size_t)cow_size);
+        \\  if (mmap(base + cow_offset, (size_t)cow_size, PROT_READ | PROT_WRITE,
+        \\           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != (void *)(base + cow_offset)) {
+        \\    munmap(saved, (size_t)cow_size);
+        \\    return -1;
+        \\  }
+        \\  memcpy(base + cow_offset, saved, (size_t)cow_size);
+        \\  munmap(saved, (size_t)cow_size);
+        \\#if defined(__APPLE__)
+        \\  /* Keep prefix/suffix backed by uk_meta_shared_mem_fd so both forked SMP children
+        \\   * and freshly exec'd dynamic AOT children share the identical VM object. */
+        \\  if (cow_offset > 0) {
+        \\    if (mmap(base, (size_t)cow_offset, PROT_READ | PROT_WRITE,
+        \\             MAP_SHARED | MAP_FIXED, uk_meta_shared_mem_fd, 0) != (void *)base) return -1;
+        \\  }
+        \\  uint64_t tail_off = cow_offset + cow_size;
+        \\  if (tail_off < ram_bytes) {
+        \\    if (mmap(base + tail_off, (size_t)(ram_bytes - tail_off), PROT_READ | PROT_WRITE,
+        \\             MAP_SHARED | MAP_FIXED, uk_meta_shared_mem_fd, (off_t)tail_off) != (void *)(base + tail_off)) return -1;
+        \\  }
+        \\  close(uk_meta_shared_mem_fd);
+        \\  uk_meta_shared_mem_fd = -1;
+        \\#endif
+        \\  return 0;
         \\#else
         \\  (void)mem; (void)cow_offset; (void)cow_size; return -1;
+        \\#endif
+        \\}
+        \\int uk_meta_apply_cc_sandbox(const char *job_dir) {
+        \\  struct rlimit rl;
+        \\  rl.rlim_cur = 120; rl.rlim_max = 120;
+        \\  setrlimit(RLIMIT_CPU, &rl);
+        \\  rl.rlim_cur = 512ULL * 1024 * 1024; rl.rlim_max = 512ULL * 1024 * 1024;
+        \\  setrlimit(RLIMIT_FSIZE, &rl);
+        \\#if defined(__APPLE__)
+        \\  char resolved[1024];
+        \\  const char *wdir = job_dir ? job_dir : "/tmp";
+        \\  if (realpath(wdir, resolved) != NULL) wdir = resolved;
+        \\  char prof[2048];
+        \\  /* Deny all network and all host writes outside the single ephemeral job_dir. */
+        \\  int n = snprintf(prof, sizeof(prof),
+        \\    "(version 1)\n"
+        \\    "(allow default)\n"
+        \\    "(deny network*)\n"
+        \\    "(deny file-write*)\n"
+        \\    "(allow file-write* (subpath \"%s\"))\n"
+        \\    "(allow file-write* (literal \"/dev/null\"))\n",
+        \\    wdir);
+        \\  if (n <= 0 || n >= (int)sizeof(prof)) return -1;
+        \\  char *err = NULL;
+        \\  int rc = sandbox_init(prof, 0, &err);
+        \\  if (err) sandbox_free_error(err);
+        \\  return rc;
+        \\#elif defined(__linux__)
+        \\  (void)job_dir;
+        \\  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return -1;
+        \\  /* Block network socket creation (socket/connect/bind/listen/accept/accept4) via seccomp-bpf. */
+        \\#if defined(__x86_64__)
+        \\  const uint32_t nr_socket = 41, nr_connect = 42, nr_accept = 43, nr_bind = 49, nr_listen = 50, nr_accept4 = 288;
+        \\#elif defined(__aarch64__)
+        \\  const uint32_t nr_socket = 198, nr_connect = 203, nr_accept = 202, nr_bind = 200, nr_listen = 201, nr_accept4 = 242;
+        \\#else
+        \\  return 0;
+        \\#endif
+        \\  struct sock_filter filter[] = {
+        \\    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, nr)),
+        \\    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr_socket, 5, 0),
+        \\    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr_connect, 4, 0),
+        \\    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr_accept, 3, 0),
+        \\    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr_bind, 2, 0),
+        \\    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr_listen, 1, 0),
+        \\    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr_accept4, 0, 1),
+        \\    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES),
+        \\    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        \\  };
+        \\  struct sock_fprog prog = { (unsigned short)(sizeof(filter) / sizeof(filter[0])), filter };
+        \\  return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog, 0, 0);
+        \\#else
+        \\  (void)job_dir;
+        \\  return 0;
         \\#endif
         \\}
         \\int uk_meta_map_dax(void *mem, uint64_t phys_base, uint64_t map_len, uint64_t window_len, int fd, int ro) {

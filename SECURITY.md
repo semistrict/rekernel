@@ -173,6 +173,82 @@ failure to apply the sandbox aborts startup):
   memory before OS sandbox activation and before any secondary CPU / forked
   process starts.
 
+### Layer 5 — Opt-In Dynamic Wasm Execution Broker (`--enable-wasm-exec`, Disabled by Default)
+
+By default, `rekernel` executes **only** ahead-of-time sealed code baked into
+`kw_prog_table[]`. Attempting to `execve()` a newly compiled `.wasm` binary on
+disk fails with `EACCES`, and no compilation broker or shared memory file
+descriptor is created.
+
+Passing `--enable-wasm-exec` (on a sealed binary or `rekernel run`) opts into
+executing guest-compiled `.wasm` binaries (e.g., from in-guest **Zig**, **Go**
+`GOOS=wasip1 GOARCH=wasm`, **C/Clang**, or **Rust** `wasm32-wasip1`) without
+relaxing the container's OS sandbox or introducing JIT/`PROT_EXEC`:
+
+#### What enabling `--enable-wasm-exec` allows
+
+1. **In-guest dynamic `.wasm` execution:** Guest processes can write valid
+   `wasm64` (`env.memory` + `env.kw_uk_*`) or `wasm32-wasip1`
+   (`wasi_snapshot_preview1.*` + exported `memory`) binaries to guest storage
+   and execute them via POSIX `execve()`.
+2. **Host CPU & cache disk usage:** On a content-addressed cache miss
+   (`SHA-256(wasm_bytes)`), the pre-sandbox Exec Broker runs bounded
+   compilation work on the host and writes the resulting native AOT executable
+   under `~/.rekernel/wasm-exec-cache` (overridable via `--wasm-exec-cache`).
+   Repeated runs of identical `.wasm` bytes hit the cache immediately with zero
+   recompilation.
+3. **Unconditionally disabled for snapshots:** `--enable-wasm-exec` is always
+   forced off during `--snapshot-out` to preserve deterministic snapshot
+   boundaries.
+
+#### How the Exec Broker preserves zero sandbox relaxation
+
+```text
+Guest process inside container (Seatbelt / seccomp-bpf, NO PROT_EXEC / NO execve / NO FS)
+  execve("/tmp/app.wasm")
+    │  wasm_exec_spawn(wasm_bytes, shm_off, shm_len)  [bounds-checked against guest RAM]
+    ▼  private AF_UNIX socketpair (pre-opened before sandbox)
+Pre-sandbox Exec Broker (host sibling process, content-addressed SHA-256 cache)
+  ├─ Cache HIT  ──► spawn cached AOT binary directly
+  └─ Cache MISS ──►
+       1. Sealed `rekernel-wasm-builder` sandbox (Wasm SFI + Seatbelt/seccomp + --no-net)
+            parses untrusted .wasm bytes from ephemeral raw --disk, enforces narrow import
+            allowlist, emits dyn.h + dyn.c (host never parses untrusted .wasm bytes)
+       2. Host defense-in-depth validation of dyn.h (strictly rejects `unkernel.*` or any
+            module outside `env.kw_uk_*` and standard `wasi_snapshot_preview1.*`)
+       3. OS-sandboxed host `cc` (macOS Seatbelt denying net + writes outside ephemeral job dir;
+            Linux seccomp-bpf denying network + RLIMIT_CPU/RLIMIT_FSIZE) compiles dyn.c +
+            trusted dyn_glue.c and links against pre-built `libdynhost.a`
+       4. Ad-hoc `codesign --force --sign -` on macOS, atomic rename into cache
+    │
+    ▼  spawn cached AOT binary with ONLY FD 3 (`mem_fd`)
+Dynamic AOT Child (`libdynhost.a` + compiled `.wasm`)
+  1. Maps ONLY the 2 MiB `RkDynShm` mailbox window from `mem_fd` (NEVER maps Linux kernel RAM)
+  2. Immediately closes `mem_fd`
+  3. Unconditionally installs stricter default-deny Seatbelt / seccomp-bpf
+     (NO fork, NO execve, NO open/openat, NO socket, BPF-enforced NO PROT_EXEC)
+  4. Executes Wasm code in a private linear memory; proxies narrow syscalls via `RkDynShm`
+```
+
+#### Security trade-offs to understand before enabling
+
+- **Container OS sandbox (Layer 3) is unchanged:** Running container processes
+  never gain `PROT_EXEC`, `MAP_JIT`, `dlopen`, `execve`, host filesystem access,
+  or host network access.
+- **Dynamic child OS sandbox (Layer 3) is stricter than the container:** Every
+  spawned dynamic child runs under default-deny Seatbelt / `seccomp-bpf` with no
+  `fork`, no `exec`, no `open`, no `socket`, explicit `PROT_EXEC` denial, and no
+  access to the container's Linux kernel linear memory.
+- **Layer 1 SFI caveat for untrusted compiler bugs:** Because `dyn.c` emitted by
+  the sandboxed builder is compiled by the host C compiler into native machine
+  code, a 0-day miscompilation or code-execution vulnerability in `wasm2c` or the
+  host C compiler triggered by crafted `.wasm` input could theoretically violate
+  Layer 1 (Wasm SFI) inside that dynamic child process. Even in that worst case,
+  the dynamic child remains trapped by Layer 3 (Seatbelt/`seccomp-bpf`), holds
+  no host filesystem/network capabilities, and can only access its own 2 MiB
+  `RkDynShm` mailbox window. Leave `--enable-wasm-exec` off (the default) when
+  running sealed workloads that do not need in-guest compilation.
+
 ---
 
 ## 3. Explicit Limitations & Non-Goals

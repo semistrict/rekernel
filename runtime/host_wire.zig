@@ -298,3 +298,321 @@ pub fn validateVsockFrame(pkt: []const u8) bool {
     if (op < 1 or op > 7) return false; // REQUEST..CREDIT_REQUEST
     return true;
 }
+
+// ---- Opt-in Dynamic Wasm Exec Broker & Shared-Memory Syscall RPC Protocol ----
+// Disabled by default (--enable-wasm-exec). Mirrors the pre-sandbox egress
+// broker: guest container processes NEVER gain PROT_EXEC, MAP_JIT, execve,
+// dlopen, or host FS access. Untrusted .wasm bytes travel over a pre-sandbox
+// AF_UNIX socketpair to the broker, are transpiled inside a sealed rekernel
+// builder sandbox, linked/signed into a content-addressed AOT executable, and
+// run as a fresh Seatbelt/seccomp-bpf child attached ONLY to RkDynShm via mem_fd.
+
+pub const EXEC_REQ_MAGIC: [4]u8 = .{ 'R', 'K', 'E', 'X' };
+pub const EXEC_PROTOCOL_VERSION: u32 = 1;
+pub const MAX_WASM_EXEC_BYTES: u32 = 32 * 1024 * 1024;
+pub const DYN_SHM_MIN_LEN: u32 = 64 * 1024;
+pub const DYN_SHM_MAX_LEN: u32 = 16 * 1024 * 1024;
+
+pub const DYN_SHM_MAGIC: u32 = 0x524B4459; // 'RKDY'
+pub const DYN_SHM_VERSION: u32 = 1;
+
+pub const DYN_STATE_IDLE: u32 = 0;
+pub const DYN_STATE_SYSCALL_REQ: u32 = 1;
+pub const DYN_STATE_SYSCALL_DONE: u32 = 2;
+pub const DYN_STATE_CHILD_EXITED: u32 = 3;
+pub const DYN_STATE_CHILD_TRAPPED: u32 = 4;
+
+pub const DYN_ABI_WASM64_UK: u32 = 1;
+pub const DYN_ABI_WASM32_WASIP1: u32 = 2;
+
+pub const DYN_FLAG_CACHE_HIT: u32 = 1 << 0;
+
+pub const ExecBrokerReqHdr = extern struct {
+    magic: [4]u8 = EXEC_REQ_MAGIC,
+    version: u32 = EXEC_PROTOCOL_VERSION,
+    wasm_len: u32 = 0,
+    shm_len: u32 = 0,
+    shm_off: u64 = 0,
+    cpu_id: u32 = 0,
+    flags: u32 = 0,
+};
+
+pub const ExecBrokerResp = extern struct {
+    status: i32 = -13, // -EACCES default
+    child_handle: u32 = 0,
+    cache_hit: u8 = 0,
+    abi_kind: u8 = 0,
+    pad: [2]u8 = .{ 0, 0 },
+};
+
+pub const RkDynShmHdr = extern struct {
+    magic: u32 = DYN_SHM_MAGIC,
+    version: u32 = DYN_SHM_VERSION,
+    state: u32 = DYN_STATE_IDLE,
+    exit_code: i32 = 0,
+    trap_code: i32 = 0,
+    abi_kind: u32 = 0,
+    flags: u32 = 0,
+    bounce_off: u32 = 0,
+    bounce_cap: u32 = 0,
+    bounce_len: u32 = 0,
+    argc: u32 = 0,
+    envc: u32 = 0,
+    argv_off: u32 = 0,
+    argv_len: u32 = 0,
+    envp_off: u32 = 0,
+    envp_len: u32 = 0,
+    sys_nr: i64 = 0,
+    sys_a0: i64 = 0,
+    sys_a1: i64 = 0,
+    sys_a2: i64 = 0,
+    sys_a3: i64 = 0,
+    sys_a4: i64 = 0,
+    sys_a5: i64 = 0,
+    sys_ret: i64 = 0,
+};
+
+pub const BUILDER_IN_MAGIC: [8]u8 = "RKBLD001".*;
+pub const BUILDER_OUT_MAGIC: [8]u8 = "RKOUT001".*;
+pub const BUILDER_IN_DATA_OFF: u32 = 4096;
+pub const BUILDER_OUT_KIND_C: u32 = 1;
+pub const BUILDER_OUT_KIND_OBJ: u32 = 2;
+
+pub const RkBuilderInHdr = extern struct {
+    magic: [8]u8 = BUILDER_IN_MAGIC,
+    wasm_len: u32 = 0,
+    out_off: u32 = 0,
+    out_cap: u32 = 0,
+    flags: u32 = 0,
+};
+
+pub const RkBuilderOutHdr = extern struct {
+    magic: [8]u8 = BUILDER_OUT_MAGIC,
+    status: i32 = -1,
+    kind: u32 = 0,
+    abi_kind: u32 = 0,
+    hdr_len: u32 = 0,
+    code_len: u32 = 0,
+    err_len: u32 = 0,
+};
+
+pub fn validateExecBrokerReq(hdr: *const ExecBrokerReqHdr, ram_bytes: u64, page_size: u64) bool {
+    if (!std.mem.eql(u8, &hdr.magic, &EXEC_REQ_MAGIC)) return false;
+    if (hdr.version != EXEC_PROTOCOL_VERSION) return false;
+    if (hdr.wasm_len < 8 or hdr.wasm_len > MAX_WASM_EXEC_BYTES) return false;
+    if (hdr.shm_len < DYN_SHM_MIN_LEN or hdr.shm_len > DYN_SHM_MAX_LEN) return false;
+    if (page_size == 0 or (hdr.shm_off % page_size) != 0 or (hdr.shm_len % page_size) != 0) return false;
+    if (hdr.shm_off > ram_bytes or hdr.shm_len > ram_bytes - hdr.shm_off) return false;
+    return true;
+}
+
+pub fn validateDynShmHdr(hdr: *const RkDynShmHdr, shm_len: u32) bool {
+    if (hdr.magic != DYN_SHM_MAGIC or hdr.version != DYN_SHM_VERSION) return false;
+    const hdr_sz: u32 = @sizeOf(RkDynShmHdr);
+    if (shm_len < hdr_sz) return false;
+    if (hdr.argv_off < hdr_sz or hdr.argv_off > shm_len or hdr.argv_len > shm_len - hdr.argv_off) return false;
+    if (hdr.envp_off < hdr_sz or hdr.envp_off > shm_len or hdr.envp_len > shm_len - hdr.envp_off) return false;
+    if (hdr.bounce_off < hdr_sz or hdr.bounce_off > shm_len or hdr.bounce_cap > shm_len - hdr.bounce_off) return false;
+    if (hdr.bounce_len > hdr.bounce_cap) return false;
+    return true;
+}
+
+pub const DynEntryKind = enum(u8) {
+    none = 0,
+    kw_unikernel_entry = 1,
+    wasi_start = 2,
+    main_argc_argv_64 = 3,
+    main_argc_argv_32 = 4,
+    __main_argc_argv_64 = 5,
+    __main_argc_argv_32 = 6,
+    main_void = 7,
+    __main_void = 8,
+};
+
+pub const DynHeaderInfo = struct {
+    abi_kind: u32 = 0,
+    imports_env: bool = false,
+    imports_wasi: bool = false,
+    imports_env_memory: bool = false,
+    exports_memory: bool = false,
+    is_shared_mem: bool = false,
+    is_memory64: bool = false,
+    entry_kind: DynEntryKind = .none,
+    inst_param_count: u8 = 0,
+    /// Order of import module params in wasm2c_dyn_instantiate: 1 = env, 2 = wasi
+    inst_params: [4]u8 = .{ 0, 0, 0, 0 },
+};
+
+fn isAllowedEnvImport(name: []const u8) bool {
+    const allowed = [_][]const u8{
+        "memory",
+        "kw_uk_syscall",
+        "kw_uk_tls_get",
+        "kw_uk_tls_set",
+        "kw_uk_poll",
+        "kw_uk_unmap_exit",
+        "kw_uk_clone",
+    };
+    for (allowed) |a| {
+        if (std.mem.eql(u8, name, a)) return true;
+    }
+    return false;
+}
+
+fn isAllowedWasiImport(name: []const u8) bool {
+    const allowed = [_][]const u8{
+        "args_sizes_get",
+        "args_get",
+        "environ_sizes_get",
+        "environ_get",
+        "clock_res_get",
+        "clock_time_get",
+        "fd_advise",
+        "fd_allocate",
+        "fd_close",
+        "fd_datasync",
+        "fd_fdstat_get",
+        "fd_fdstat_set_flags",
+        "fd_fdstat_set_rights",
+        "fd_filestat_get",
+        "fd_filestat_set_size",
+        "fd_filestat_set_times",
+        "fd_pread",
+        "fd_prestat_get",
+        "fd_prestat_dir_name",
+        "fd_pwrite",
+        "fd_read",
+        "fd_readdir",
+        "fd_renumber",
+        "fd_seek",
+        "fd_sync",
+        "fd_tell",
+        "fd_write",
+        "path_create_directory",
+        "path_filestat_get",
+        "path_filestat_set_times",
+        "path_link",
+        "path_open",
+        "path_readlink",
+        "path_remove_directory",
+        "path_rename",
+        "path_symlink",
+        "path_unlink_file",
+        "poll_oneoff",
+        "proc_exit",
+        "proc_raise",
+        "random_get",
+        "sched_yield",
+        "sock_accept",
+        "sock_recv",
+        "sock_send",
+        "sock_shutdown",
+    };
+    for (allowed) |a| {
+        if (std.mem.eql(u8, name, a)) return true;
+    }
+    return false;
+}
+
+/// Strictly validate a wasm2c-generated `dyn.h` header against the narrow
+/// allowed guest syscall ABI (`env.memory` + `env.kw_uk_*` OR `wasi_snapshot_preview1.*`).
+/// Rejects any unknown import module or disallowed import function (including `unkernel.*`).
+pub fn validateDynWasm2cHeader(hdr: []const u8) ?DynHeaderInfo {
+    if (hdr.len == 0 or hdr.len > 4 * 1024 * 1024) return null;
+    var info: DynHeaderInfo = .{};
+
+    info.is_shared_mem = std.mem.indexOf(u8, hdr, "wasm_rt_shared_memory_t") != null;
+    info.imports_env_memory = std.mem.indexOf(u8, hdr, "wasm2c_dyn_min_env_memory") != null;
+    info.exports_memory = std.mem.indexOf(u8, hdr, "* w2c_dyn_memory(w2c_dyn* instance);") != null or
+        std.mem.indexOf(u8, hdr, "*w2c_dyn_memory(w2c_dyn* instance);") != null;
+
+    if (std.mem.indexOf(u8, hdr, "wasm2c_dyn_is64_env_memory") != null) {
+        if (std.mem.indexOf(u8, hdr, "wasm2c_dyn_is64_env_memory = 1;") != null) {
+            info.is_memory64 = true;
+        }
+    }
+
+    // Parse wasm2c_dyn_instantiate(...) signature strictly.
+    const sig_needle = "void wasm2c_dyn_instantiate(";
+    const sig_pos = std.mem.indexOf(u8, hdr, sig_needle) orelse return null;
+    const after_sig = hdr[sig_pos + sig_needle.len ..];
+    const close_paren = std.mem.indexOfScalar(u8, after_sig, ')') orelse return null;
+    var pit = std.mem.splitScalar(u8, after_sig[0..close_paren], ',');
+    var p_idx: usize = 0;
+    while (pit.next()) |raw_p| : (p_idx += 1) {
+        if (p_idx == 0) continue; // w2c_dyn*
+        const p = std.mem.trim(u8, raw_p, " \t\r\n");
+        if (p.len == 0) continue;
+        if (info.inst_param_count >= info.inst_params.len) return null;
+        if (std.mem.indexOf(u8, p, "w2c_env") != null) {
+            info.imports_env = true;
+            info.inst_params[info.inst_param_count] = 1;
+            info.inst_param_count += 1;
+        } else if (std.mem.indexOf(u8, p, "w2c_wasi__snapshot__preview1") != null) {
+            info.imports_wasi = true;
+            info.inst_params[info.inst_param_count] = 2;
+            info.inst_param_count += 1;
+        } else {
+            // Strictly reject unkernel or any non-allowlisted import module!
+            return null;
+        }
+    }
+
+    // Validate EVERY /* import: 'MODULE' 'NAME' */ declaration emitted by wasm2c.
+    var pos: usize = 0;
+    const imp_prefix = "/* import: '";
+    while (std.mem.indexOfPos(u8, hdr, pos, imp_prefix)) |found| {
+        const mod_start = found + imp_prefix.len;
+        const mod_end = std.mem.indexOfScalarPos(u8, hdr, mod_start, '\'') orelse return null;
+        const mod_name = hdr[mod_start..mod_end];
+        const sep = "' '";
+        if (mod_end + sep.len > hdr.len or !std.mem.eql(u8, hdr[mod_end .. mod_end + sep.len], sep)) return null;
+        const sym_start = mod_end + sep.len;
+        const sym_end = std.mem.indexOfScalarPos(u8, hdr, sym_start, '\'') orelse return null;
+        const sym_name = hdr[sym_start..sym_end];
+        if (std.mem.eql(u8, mod_name, "env")) {
+            if (!isAllowedEnvImport(sym_name)) return null;
+        } else if (std.mem.eql(u8, mod_name, "wasi_snapshot_preview1")) {
+            if (!isAllowedWasiImport(sym_name)) return null;
+        } else {
+            return null;
+        }
+        pos = sym_end + 1;
+    }
+
+    // Detect exported entrypoint (narrow allowlist).
+    if (std.mem.indexOf(u8, hdr, "u32 w2c_dyn_kw_unikernel_entry(w2c_dyn*, u32, u64, u64);") != null) {
+        info.entry_kind = .kw_unikernel_entry;
+        info.is_memory64 = true;
+    } else if (std.mem.indexOf(u8, hdr, "void w2c_dyn_0x5Fstart(w2c_dyn*);") != null) {
+        info.entry_kind = .wasi_start;
+    } else if (std.mem.indexOf(u8, hdr, "u32 w2c_dyn_main(w2c_dyn*, u32, u64);") != null) {
+        info.entry_kind = .main_argc_argv_64;
+        info.is_memory64 = true;
+    } else if (std.mem.indexOf(u8, hdr, "u32 w2c_dyn_0x5F_main_argc_argv(w2c_dyn*, u32, u64);") != null) {
+        info.entry_kind = .__main_argc_argv_64;
+        info.is_memory64 = true;
+    } else if (std.mem.indexOf(u8, hdr, "u32 w2c_dyn_main(w2c_dyn*, u32, u32);") != null) {
+        info.entry_kind = .main_argc_argv_32;
+    } else if (std.mem.indexOf(u8, hdr, "u32 w2c_dyn_0x5F_main_argc_argv(w2c_dyn*, u32, u32);") != null) {
+        info.entry_kind = .__main_argc_argv_32;
+    } else if (std.mem.indexOf(u8, hdr, "u32 w2c_dyn_main(w2c_dyn*);") != null) {
+        info.entry_kind = .main_void;
+    } else if (std.mem.indexOf(u8, hdr, "u32 w2c_dyn_0x5F_main_void(w2c_dyn*);") != null) {
+        info.entry_kind = .__main_void;
+    } else {
+        return null;
+    }
+
+    // Determine ABI kind.
+    if (info.imports_wasi) {
+        info.abi_kind = DYN_ABI_WASM32_WASIP1;
+    } else {
+        info.abi_kind = DYN_ABI_WASM64_UK;
+    }
+
+    // Require at least one memory (imported env.memory or exported memory).
+    if (!info.imports_env_memory and !info.exports_memory) return null;
+
+    return info;
+}

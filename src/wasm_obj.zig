@@ -299,6 +299,12 @@ pub fn localizeWasmObject(arena: std.mem.Allocator, input: []const u8, opts: Loc
         } else if (id == 0) {
             var sp = body_start;
             const sec_name = try readStr(sec_slice, &sp);
+            if (std.mem.eql(u8, sec_name, "name")) {
+                // Drop optional debug `name` section: `wasm-ld -r` on C++ COMDATs can emit
+                // duplicate function indices here; linking names live in the `linking` section.
+                p = body_end;
+                continue;
+            }
             if (std.mem.eql(u8, sec_name, "linking")) {
                 saw_linking = true;
                 const ver = try readUleb(sec_slice, &sp);
@@ -551,6 +557,12 @@ pub fn inspectRelocatableObject(arena: std.mem.Allocator, input: []const u8) !Re
         } else if (id == 0) {
             var sp = body_start;
             const sec_name = try readStr(sec_slice, &sp);
+            if (std.mem.eql(u8, sec_name, "name")) {
+                // Drop optional debug `name` section: `wasm-ld -r` on C++ COMDATs can emit
+                // duplicate function indices here; linking names live in the `linking` section.
+                p = body_end;
+                continue;
+            }
             if (std.mem.eql(u8, sec_name, "linking")) {
                 const ver = try readUleb(sec_slice, &sp);
                 if (ver != 2) return error.UnsupportedLinkingVersion;

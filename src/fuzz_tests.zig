@@ -477,3 +477,108 @@ test "fuzz XFS template parser, superblock stamper, and Castagnoli CRC32C" {
         },
     });
 }
+
+// ---- 8. Dynamic Wasm Exec Broker wire & narrow ABI header validation ----
+
+fn fuzzDynExecWireOne(_: void, smith: *std.testing.Smith) !void {
+    @disableInstrumentation();
+    var buf: [4096]u8 = undefined;
+    const input = buf[0..smith.slice(&buf)];
+
+    // A) Untrusted wasm2c dyn.h header validation must NEVER accept unkernel.* imports!
+    if (host_wire.validateDynWasm2cHeader(input)) |info| {
+        try std.testing.expect(info.entry_kind != .none);
+        try std.testing.expect(info.imports_env_memory or info.exports_memory);
+        try std.testing.expect(std.mem.indexOf(u8, input, "/* import: 'unkernel'") == null);
+        try std.testing.expect(std.mem.indexOf(u8, input, "w2c_unkernel") == null);
+    }
+
+    // B) Untrusted ExecBrokerReqHdr validation must enforce alignment and RAM bounds.
+    if (input.len >= @sizeOf(host_wire.ExecBrokerReqHdr)) {
+        var req: host_wire.ExecBrokerReqHdr = undefined;
+        @memcpy(std.mem.asBytes(&req), input[0..@sizeOf(host_wire.ExecBrokerReqHdr)]);
+        const ram_bytes: u64 = 128 * 1024 * 1024;
+        if (host_wire.validateExecBrokerReq(&req, ram_bytes, 16384)) {
+            try std.testing.expect(req.wasm_len >= 8 and req.wasm_len <= host_wire.MAX_WASM_EXEC_BYTES);
+            try std.testing.expect(req.shm_len >= host_wire.DYN_SHM_MIN_LEN and req.shm_len <= host_wire.DYN_SHM_MAX_LEN);
+            try std.testing.expectEqual(@as(u64, 0), req.shm_off % 16384);
+            try std.testing.expectEqual(@as(u32, 0), req.shm_len % 16384);
+            try std.testing.expect(req.shm_off <= ram_bytes and req.shm_len <= ram_bytes - req.shm_off);
+        }
+    }
+
+    // C) Untrusted RkDynShmHdr validation must enforce non-overlapping/in-bounds slices.
+    if (input.len >= @sizeOf(host_wire.RkDynShmHdr)) {
+        var hdr: host_wire.RkDynShmHdr = undefined;
+        @memcpy(std.mem.asBytes(&hdr), input[0..@sizeOf(host_wire.RkDynShmHdr)]);
+        const shm_len: u32 = 2 * 1024 * 1024;
+        if (host_wire.validateDynShmHdr(&hdr, shm_len)) {
+            try std.testing.expectEqual(host_wire.DYN_SHM_MAGIC, hdr.magic);
+            try std.testing.expectEqual(host_wire.DYN_SHM_VERSION, hdr.version);
+            try std.testing.expect(hdr.bounce_off + hdr.bounce_cap <= shm_len);
+            try std.testing.expect(hdr.argv_off + hdr.argv_len <= shm_len);
+            try std.testing.expect(hdr.envp_off + hdr.envp_len <= shm_len);
+        }
+    }
+}
+
+test "dyn wasm2c header allowlist accepts narrow wasm64-uk and wasip1, rejects unkernel" {
+    const valid_uk =
+        \\extern const u64 wasm2c_dyn_min_env_memory;
+        \\extern const u8 wasm2c_dyn_is64_env_memory = 1;
+        \\/* import: 'env' 'memory' */
+        \\wasm_rt_memory_t* w2c_env_memory(struct w2c_env*);
+        \\/* import: 'env' 'kw_uk_syscall' */
+        \\u64 w2c_env_kw_uk_syscall(struct w2c_env*, u64, u64, u64, u64, u64, u64, u64);
+        \\void wasm2c_dyn_instantiate(w2c_dyn*, struct w2c_env*);
+        \\u32 w2c_dyn_kw_unikernel_entry(w2c_dyn*, u32, u64, u64);
+    ;
+    const uk_info = host_wire.validateDynWasm2cHeader(valid_uk) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(host_wire.DYN_ABI_WASM64_UK, uk_info.abi_kind);
+    try std.testing.expectEqual(host_wire.DynEntryKind.kw_unikernel_entry, uk_info.entry_kind);
+    try std.testing.expect(uk_info.imports_env_memory);
+    try std.testing.expect(uk_info.is_memory64);
+
+    const valid_wasi =
+        \\/* import: 'wasi_snapshot_preview1' 'fd_write' */
+        \\u32 w2c_wasi__snapshot__preview1_fd_write(struct w2c_wasi__snapshot__preview1*, u32, u32, u32, u32);
+        \\/* import: 'wasi_snapshot_preview1' 'proc_exit' */
+        \\void w2c_wasi__snapshot__preview1_proc_exit(struct w2c_wasi__snapshot__preview1*, u32);
+        \\void wasm2c_dyn_instantiate(w2c_dyn*, struct w2c_wasi__snapshot__preview1*);
+        \\wasm_rt_memory_t* w2c_dyn_memory(w2c_dyn* instance);
+        \\void w2c_dyn_0x5Fstart(w2c_dyn*);
+    ;
+    const wasi_info = host_wire.validateDynWasm2cHeader(valid_wasi) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(host_wire.DYN_ABI_WASM32_WASIP1, wasi_info.abi_kind);
+    try std.testing.expectEqual(host_wire.DynEntryKind.wasi_start, wasi_info.entry_kind);
+    try std.testing.expect(wasi_info.exports_memory);
+
+    const forbidden_unkernel =
+        \\/* import: 'unkernel' 'wasm_exec_spawn' */
+        \\u32 w2c_unkernel_wasm_exec_spawn(struct w2c_unkernel*, u64, u32, u64, u32, u32);
+        \\void wasm2c_dyn_instantiate(w2c_dyn*, struct w2c_unkernel*);
+        \\wasm_rt_memory_t* w2c_dyn_memory(w2c_dyn* instance);
+        \\void w2c_dyn_0x5Fstart(w2c_dyn*);
+    ;
+    try std.testing.expect(host_wire.validateDynWasm2cHeader(forbidden_unkernel) == null);
+
+    const forbidden_env =
+        \\/* import: 'env' 'system' */
+        \\u32 w2c_env_system(struct w2c_env*, u64);
+        \\void wasm2c_dyn_instantiate(w2c_dyn*, struct w2c_env*);
+        \\wasm_rt_memory_t* w2c_dyn_memory(w2c_dyn* instance);
+        \\u32 w2c_dyn_main(w2c_dyn*);
+    ;
+    try std.testing.expect(host_wire.validateDynWasm2cHeader(forbidden_env) == null);
+}
+
+test "fuzz dynamic wasm exec broker wire and ABI header validator" {
+    try std.testing.fuzz({}, fuzzDynExecWireOne, .{
+        .corpus = &.{
+            seedSlice("void wasm2c_dyn_instantiate(w2c_dyn*, struct w2c_wasi__snapshot__preview1*);\n/* import: 'wasi_snapshot_preview1' 'fd_write' */\nwasm_rt_memory_t* w2c_dyn_memory(w2c_dyn* instance);\nvoid w2c_dyn_0x5Fstart(w2c_dyn*);\n"),
+            seedSlice("void wasm2c_dyn_instantiate(w2c_dyn*, struct w2c_unkernel*);\n/* import: 'unkernel' 'wasm_halt' */\n"),
+            seedSlice("RKEX0001\x01\x00\x00\x00\x10\x00\x00\x00\x00\x40\x00\x00\x00\x00\x00\x00\x00\x00\x20\x00\x00\x00\x00\x00"),
+            seedSlice(""),
+        },
+    });
+}

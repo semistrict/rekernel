@@ -42,6 +42,9 @@ pub const ContainerState = struct {
     ports: []const []const u8 = &.{},
     no_net: bool = false,
     allow_hosts: []const []const u8 = &.{},
+    enable_wasm_exec: bool = false,
+    wasm_exec_cache: ?[]const u8 = null,
+    wasm_exec_builder: ?[]const u8 = null,
     socket_path: []const u8,
     cpus: u32 = 0,
     memory_mib: u32,
@@ -60,6 +63,9 @@ pub const RunContainerOptions = struct {
     ports: []const []const u8 = &.{},
     no_net: bool = false,
     allow_hosts: []const []const u8 = &.{},
+    enable_wasm_exec: bool = false,
+    wasm_exec_cache: ?[]const u8 = null,
+    wasm_exec_builder: ?[]const u8 = null,
     cpus: u32 = 0,
     detach: bool = false,
     memory_mib: u32 = 128,
@@ -552,6 +558,15 @@ pub fn superviseContainer(
     for (state.allow_hosts) |ah| {
         try argv.appendSlice(a, &.{ "--allow-host", ah });
     }
+    if (state.enable_wasm_exec) {
+        try argv.append(a, "--enable-wasm-exec");
+        if (state.wasm_exec_cache) |cdir| {
+            try argv.appendSlice(a, &.{ "--wasm-exec-cache", cdir });
+        }
+        if (state.wasm_exec_builder) |bpath| {
+            try argv.appendSlice(a, &.{ "--wasm-exec-builder", bpath });
+        }
+    }
     const vsock_fd_str = try std.fmt.allocPrint(a, "{d}", .{guest_vsock_fd});
     try argv.appendSlice(a, &.{ "--vsock-fd", vsock_fd_str });
     if (guest_ports_env.items.len > 0) {
@@ -725,6 +740,9 @@ pub fn runContainer(
         .ports = opts.ports,
         .no_net = opts.no_net,
         .allow_hosts = opts.allow_hosts,
+        .enable_wasm_exec = opts.enable_wasm_exec,
+        .wasm_exec_cache = opts.wasm_exec_cache,
+        .wasm_exec_builder = opts.wasm_exec_builder,
         .socket_path = sock_path,
         .cpus = opts.cpus,
         .memory_mib = opts.memory_mib,
