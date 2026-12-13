@@ -24,7 +24,7 @@ Wasm sandbox. There is no unsandboxed native execution mode.
 
 ```text
 +-------------------------------------------------------------------------+
-| Host OS Sandbox (--sandbox): macOS Seatbelt / Linux seccomp-bpf         |
+| Host OS Sandbox (always-on): macOS Seatbelt / Linux seccomp-bpf           |
 | (irreversibly inherited by every forked host process; no exec/FS/net)   |
 |                                                                         |
 |  +-----------------------------+   +-----------------------------+      |
@@ -116,11 +116,13 @@ guest process** while keeping every Wasm SFI and CFI guarantee intact:
      fatal trap (using `PR_SET_PDEATHSIG` on Linux and a pipe-EOF watchdog on
      macOS so no orphaned child processes survive).
 
-### Layer 3 — Host OS Sandbox (`--sandbox`)
+### Layer 3 — Unconditional Host OS Sandbox
 
 Before entering guest execution (and after opening only the explicitly configured
-`--disk` / `--blk-fd` / `--vsock-fd` descriptors), the host process irreversibly
-drops OS privileges:
+`--disk` / `--blk-fd` / `--vsock-fd` descriptors and pre-binding declared `-p`
+listeners), the host process unconditionally and irreversibly drops OS
+privileges (there is no opt-out flag; failure to apply the sandbox aborts
+startup):
 
 - **macOS (Seatbelt):**
   - Default-deny policy (`(version 1)(deny default)`).

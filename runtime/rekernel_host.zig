@@ -8,7 +8,7 @@
 //     MAP_SHARED Wasm64 linear memory (+ optional MAP_PRIVATE COW user region)
 //   - Host-private SMP control plane (PIDs, FDs, shutdown) OUTSIDE Wasm memory
 //   - Capability-only kwblk (/dev/wda..) and kwvsock (AF_VSOCK) I/O
-//   - Irreversible host OS sandbox: macOS Seatbelt / Linux seccomp-bpf (--sandbox)
+//   - Unconditional host OS sandbox: macOS Seatbelt / Linux seccomp-bpf (always enforced)
 //   - Both standalone CLI executable mode and --lib static C library ABI (unkernel_w2c.h)
 
 const std = @import("std");
@@ -1877,7 +1877,7 @@ export fn kw_w2c_apply_sandbox() callconv(.c) c_int {
         const SockFprog = extern struct { len: u16, filter: [*]const SockFilter };
         const syscalls = if (is_arm64) [_]u32{
             63, 64, 67, 68, 82, 83, 57, 80, 73, 25, // read/write/pread64/pwrite64/fsync/fdatasync/close/fstat/ppoll/fcntl
-            242, 206, 207, 204, 205, 210, 208, 209, // accept4/sendto/recvfrom/getsockname/getpeername/shutdown/setsockopt/getsockopt (pre-bound listeners only; socket/bind/connect denied)
+            202, 242, 206, 207, 204, 205, 210, 208, 209, // accept/accept4/sendto/recvfrom/getsockname/getpeername/shutdown/setsockopt/getsockopt (pre-bound listeners only; socket/bind/connect denied)
             222, 215, 226, 233, 214, // mmap/munmap/mprotect/madvise/brk
             113, 101, 115, 278, 98, 135, 139, 124, // clock_gettime/nanosleep/clock_nanosleep/getrandom/futex/rt_sigprocmask/rt_sigreturn/sched_yield
             220, 132, 260, 129, 131, // clone/sigaltstack/wait4/kill/tgkill
@@ -2237,7 +2237,7 @@ const PortForwardMux = struct {
 };
 
 // ---- Capability-only direct host sockets (wasm_hnet_*) for declared PORTs ----
-// Pre-bound listening FDs are created BEFORE Seatbelt/seccomp (--sandbox);
+// Pre-bound listening FDs are created BEFORE entering Seatbelt/seccomp;
 // accepted client FDs are inherited directly by forked guest worker processes,
 // giving 1-hop native TCP latency with zero socket()/bind()/connect() authority
 // and strict Wasm linear-memory SFI bounds checks on every buffer.
@@ -3178,7 +3178,6 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     defer if (initrd_buf) |b| free(b);
 
     var vsock_fd: c_int = -1;
-    var enable_sandbox = false;
     var no_ports = false;
     var ports_overridden = false;
     var req_cpus: u32 = 0;
@@ -3288,10 +3287,6 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
             no_ports = true;
             num_ports = 0;
             ports_overridden = true;
-            continue;
-        }
-        if (!passthrough and std.mem.eql(u8, arg, "--sandbox")) {
-            enable_sandbox = true;
             continue;
         }
         if (!passthrough and std.mem.eql(u8, arg, "--env") and i + 1 < uargc) {
@@ -3450,12 +3445,10 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         }
     }
 
-    if (enable_sandbox) {
-        if (kw_w2c_apply_sandbox() != 0) {
-            perror("rekernel-host: --sandbox failed");
-            kw_w2c_destroy(vm);
-            return 255;
-        }
+    if (kw_w2c_apply_sandbox() != 0) {
+        perror("rekernel-host: sandbox failed");
+        kw_w2c_destroy(vm);
+        return 255;
     }
 
     const rc = kw_w2c_run(vm);

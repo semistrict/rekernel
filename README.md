@@ -42,11 +42,12 @@ zero JIT, and zero Node.js dependency.
 }
 ```
 
-Build with `nix build` (or `rekernel build`) and run directly under the host OS
-sandbox (`--sandbox`) with full multi-process SMP (`--cpus`):
+Build with `nix build` (or `rekernel build`) and run directly — the host OS
+sandbox (macOS Seatbelt / Linux `seccomp-bpf`) is unconditionally enforced on
+every boot, with full multi-process SMP (`--cpus`):
 
 ```sh
-./result/bin/postgres-unikernel --sandbox --cpus 16
+./result/bin/postgres-unikernel --cpus 16
 ```
 
 ## Direct CLI Sealing (`rekernel seal`)
@@ -62,7 +63,7 @@ zig build test
   --entrypoint /usr/bin/hello \
   -o build/hello-unikernel
 
-./build/hello-unikernel --sandbox --cpus 4
+./build/hello-unikernel --cpus 4
 ```
 
 ## Real-Disk Persistent Containers (`run` / `exec` / `stop` / `start`)
@@ -72,7 +73,7 @@ zig build test
 rekernel mkdisk vol.img --size 256 --label pgdata
 
 # Start a detached container backed by persistent ext4 disks & exposed ports
-rekernel run -d --name pg --cpus 16 -p 5432:5432 --disk vol.img --sandbox ./result/bin/postgres-unikernel
+rekernel run -d --name pg --cpus 16 -p 5432:5432 --disk vol.img ./result/bin/postgres-unikernel
 
 # Inspect, exec, stop (flushes disk), restart, and remove
 rekernel ps

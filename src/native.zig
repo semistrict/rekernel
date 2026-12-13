@@ -26,7 +26,6 @@ pub const NativeBuildOptions = struct {
     lto: bool = false,
     lib: bool = false,
     strip: bool = false,
-    harden: bool = true,
     pgo_generate: ?[]const u8 = null,
     pgo_use: ?[]const u8 = null,
     wasm2c_override: ?[]const u8 = null,
@@ -583,10 +582,8 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         }
     }
     var host_harden_flags: std.ArrayList([]const u8) = .empty;
-    if (opts.harden) {
-        try host_harden_flags.append(a, "-fstack-protector-strong");
-        try host_harden_flags.append(a, "-ftrivial-auto-var-init=zero");
-    }
+    try host_harden_flags.append(a, "-fstack-protector-strong");
+    try host_harden_flags.append(a, "-ftrivial-auto-var-init=zero");
     if (is_zig_host and opts.snapshot_blob == null) {
         try base_flags.append(a, "-DWASM_RT_TRAP_HANDLER=uk_meta_trap_handler");
     }

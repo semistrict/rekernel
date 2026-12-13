@@ -31,8 +31,8 @@ emulation, and zero Node.js dependency.
    - Compiles Linux 7.3 + pure-Wasm64 userspace via `wasm2c` AOT (Wasm
      linear-memory SFI + typed CFI + zero JIT) with one host OS process per
      vCPU/guest process over `MAP_SHARED` linear memory + `MAP_PRIVATE` COW
-     userland globals, wrapped in macOS Seatbelt or Linux `seccomp-bpf`
-     (`--sandbox`).
+     userland globals, unconditionally wrapped in macOS Seatbelt or Linux
+     `seccomp-bpf` on every boot (zero unsandboxed mode or opt-out flag).
 
 ## Layout
 

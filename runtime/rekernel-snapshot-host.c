@@ -1801,7 +1801,6 @@ int main(int argc, char **argv) {
 	size_t num_disks = 0;
 
 	int vsock_fd = -1;
-	int enable_sandbox = 0;
 	int passthrough = 0;
 	int have_env = 0;
 	int have_cmd = 0;
@@ -1856,10 +1855,6 @@ int main(int argc, char **argv) {
 			vsock_fd = (int)strtol(argv[++i], NULL, 10);
 			continue;
 		}
-		if (!passthrough && strcmp(argv[i], "--sandbox") == 0) {
-			enable_sandbox = 1;
-			continue;
-		}
 		if (!passthrough && strcmp(argv[i], "--env") == 0 && i + 1 < argc) {
 			append_env_export(cmdline, sizeof(cmdline), argv[++i]);
 			have_env = 1;
@@ -1908,12 +1903,10 @@ int main(int argc, char **argv) {
 			vsock_bridge.rx_started = 1;
 	}
 
-	if (enable_sandbox) {
-		if (kw_w2c_apply_sandbox() != 0) {
-			perror("rekernel: --sandbox failed");
-			kw_w2c_destroy(vm);
-			return 255;
-		}
+	if (kw_w2c_apply_sandbox() != 0) {
+		perror("rekernel: sandbox failed");
+		kw_w2c_destroy(vm);
+		return 255;
 	}
 
 	int rc = kw_w2c_run(vm);

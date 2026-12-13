@@ -165,7 +165,6 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
         .pgo_use = opts.pgo_use,
         .lib = opts.lib,
         .strip = opts.strip,
-        .harden = true,
         .wasm2c_override = opts.wasm2c,
         .cc_override = opts.cc,
     });

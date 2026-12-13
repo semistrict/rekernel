@@ -37,7 +37,6 @@ pub const ContainerState = struct {
     extra_disks: []const []const u8,
     ports: []const []const u8 = &.{},
     socket_path: []const u8,
-    sandbox: bool,
     cpus: u32 = 0,
     memory_mib: u32,
     pid: i32,
@@ -50,7 +49,6 @@ pub const RunContainerOptions = struct {
     root_size_mib: u32 = 256,
     extra_disks: []const []const u8 = &.{},
     ports: []const []const u8 = &.{},
-    sandbox: bool = false,
     cpus: u32 = 0,
     detach: bool = false,
     memory_mib: u32 = 128,
@@ -477,7 +475,6 @@ pub fn superviseContainer(
     // Build argv for sealed binary.
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.append(a, state.binary);
-    if (state.sandbox) try argv.append(a, "--sandbox");
     if (state.cpus > 0) {
         const cpus_str = try std.fmt.allocPrint(a, "{d}", .{state.cpus});
         try argv.appendSlice(a, &.{ "--cpus", cpus_str });
@@ -629,7 +626,6 @@ pub fn runContainer(
         .extra_disks = resolved_disks.items,
         .ports = opts.ports,
         .socket_path = sock_path,
-        .sandbox = opts.sandbox,
         .cpus = opts.cpus,
         .memory_mib = opts.memory_mib,
         .pid = 0,
@@ -722,7 +718,6 @@ pub fn startContainer(
         .root_size_mib = state.root_size_mib,
         .extra_disks = state.extra_disks,
         .ports = state.ports,
-        .sandbox = state.sandbox,
         .cpus = state.cpus,
         .detach = true,
         .memory_mib = state.memory_mib,

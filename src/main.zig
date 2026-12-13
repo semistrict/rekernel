@@ -24,7 +24,7 @@ const USAGE =
     \\Usage:
     \\  rekernel build [flake-ref] [nix-build-args...]
     \\  rekernel seal -o <out> [--spec manifest.json] [--kit DIR] [--app NAME=PATH]... [options]
-    \\  rekernel run [-d] --name <name> [--cpus N] [-p [HOST:]GUEST] [--root-size MiB] [--disk PATH[:ro]] [--sandbox] <binary>
+    \\  rekernel run [-d] --name <name> [--cpus N] [-p [HOST:]GUEST] [--root-size MiB] [--disk PATH[:ro]] <binary>
     \\  rekernel exec [-e K=V] [-w DIR] <name> <cmd> [args...]
     \\  rekernel ps
     \\  rekernel stop <name>
@@ -205,7 +205,6 @@ pub fn main(init: std.process.Init) !void {
         var memory_mib: u32 = 128;
         var cpus: u32 = 0;
         var detach = false;
-        var sandbox = false;
         var home_override: ?[]const u8 = null;
         var extra_disks: std.ArrayList([]const u8) = .empty;
         var run_ports: std.ArrayList([]const u8) = .empty;
@@ -215,8 +214,6 @@ pub fn main(init: std.process.Init) !void {
             const a = rest[i];
             if (std.mem.eql(u8, a, "-d") or std.mem.eql(u8, a, "--detach")) {
                 detach = true;
-            } else if (std.mem.eql(u8, a, "--sandbox")) {
-                sandbox = true;
             } else if (std.mem.eql(u8, a, "--cpus") and i + 1 < rest.len) {
                 i += 1;
                 cpus = try std.fmt.parseInt(u32, rest[i], 10);
@@ -248,7 +245,7 @@ pub fn main(init: std.process.Init) !void {
             }
         }
         if (name.len == 0 or binary.len == 0) {
-            try std.Io.File.stderr().writeStreamingAll(io, "usage: rekernel run [-d] --name <name> [--root-size MiB] [--disk PATH[:ro]] [--sandbox] <binary>\n");
+            try std.Io.File.stderr().writeStreamingAll(io, "usage: rekernel run [-d] --name <name> [--root-size MiB] [--disk PATH[:ro]] <binary>\n");
             c._exit(1);
         }
         try container.runContainer(gpa, io, env_map, self_exe, .{
@@ -257,7 +254,6 @@ pub fn main(init: std.process.Init) !void {
             .root_size_mib = root_size_mib,
             .extra_disks = extra_disks.items,
             .ports = run_ports.items,
-            .sandbox = sandbox,
             .cpus = cpus,
             .detach = detach,
             .memory_mib = memory_mib,
