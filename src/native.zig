@@ -269,16 +269,20 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
 
     // 1. Transpile wasm64 -> sharded C via wasm2c.
     const uk_c = try std.fmt.allocPrint(a, "{s}/uk.c", .{tmp});
+    const uk_h = try std.fmt.allocPrint(a, "{s}/uk.h", .{tmp});
     const num_outputs_arg = try std.fmt.allocPrint(a, "--num-outputs={d}", .{shards});
     try runChecked(a, io, &.{
         wasm2c_bin,
         opts.wasm_path,
+        "--enable-threads",
         "--no-debug-names",
         "--module-name=uk",
         num_outputs_arg,
         "-o",
         uk_c,
     });
+    const uk_h_bytes = try std.Io.Dir.cwd().readFileAlloc(io, uk_h, a, .unlimited);
+    const is_smp = std.mem.indexOf(u8, uk_h_bytes, "wasm_rt_shared_memory_t") != null;
 
     // 2. Generate embedded asset C + assembly (.incbin).
     var extra_sources: std.ArrayList([]const u8) = .empty;
@@ -382,6 +386,9 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         try base_flags.append(a, "-DKW_W2C_LIB=1");
         try base_flags.append(a, "-DWASM_RT_SKIP_SIGNAL_RECOVERY=1");
     }
+    if (is_smp) {
+        try base_flags.append(a, "-DWASM_SMP=1");
+    }
     try base_flags.append(a, try std.fmt.allocPrint(a, "-I{s}", .{runtime_dir}));
     try base_flags.append(a, try std.fmt.allocPrint(a, "-I{s}", .{include_dir}));
     try base_flags.append(a, try std.fmt.allocPrint(a, "-I{s}", .{tmp}));
@@ -481,7 +488,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
 
     // 6. Link executable or archive static library (.a + unkernel_w2c.h).
     if (std.fs.path.dirname(opts.output_path)) |parent| {
-        if (parent.len > 0) try std.Io.Dir.cwd().createDirPath(io, parent);
+        if (parent.len > 0) std.Io.Dir.cwd().createDirPath(io, parent) catch {};
     }
     var header_out: ?[]u8 = null;
     if (opts.lib) {

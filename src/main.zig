@@ -20,7 +20,7 @@ pub const seal = @import("seal.zig");
 const USAGE =
     \\Usage:
     \\  rekernel build [context-dir] -o <out> --kernel <vmlinux> --initrd <base.cpio> [options]
-    \\  rekernel run [-d] --name <name> [--root-size MiB] [--disk PATH[:ro]] [--sandbox] <binary>
+    \\  rekernel run [-d] --name <name> [--cpus N] [--root-size MiB] [--disk PATH[:ro]] [--sandbox] <binary>
     \\  rekernel exec [-e K=V] [-w DIR] <name> <cmd> [args...]
     \\  rekernel ps
     \\  rekernel stop <name>
@@ -169,6 +169,7 @@ pub fn main(init: std.process.Init) !void {
         var binary: []const u8 = "";
         var root_size_mib: u32 = 256;
         var memory_mib: u32 = 128;
+        var cpus: u32 = 0;
         var detach = false;
         var sandbox = false;
         var home_override: ?[]const u8 = null;
@@ -181,6 +182,9 @@ pub fn main(init: std.process.Init) !void {
                 detach = true;
             } else if (std.mem.eql(u8, a, "--sandbox")) {
                 sandbox = true;
+            } else if (std.mem.eql(u8, a, "--cpus") and i + 1 < rest.len) {
+                i += 1;
+                cpus = try std.fmt.parseInt(u32, rest[i], 10);
             } else if (std.mem.eql(u8, a, "--name") and i + 1 < rest.len) {
                 i += 1;
                 name = rest[i];
@@ -214,6 +218,7 @@ pub fn main(init: std.process.Init) !void {
             .root_size_mib = root_size_mib,
             .extra_disks = extra_disks.items,
             .sandbox = sandbox,
+            .cpus = cpus,
             .detach = detach,
             .memory_mib = memory_mib,
             .home_override = home_override,

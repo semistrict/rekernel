@@ -194,9 +194,15 @@ struct vsock_pkt {
 	uint8_t data[];
 };
 
+#ifdef WASM_SMP
+typedef wasm_rt_shared_memory_t kw_wasm_mem_t;
+#else
+typedef wasm_rt_memory_t kw_wasm_mem_t;
+#endif
+
 /* wasm2c import environment structs carry a back-pointer to the owning VM. */
 struct w2c_env {
-	wasm_rt_memory_t mem;
+	kw_wasm_mem_t mem;
 	struct kw_w2c_vm *vm;
 };
 
@@ -273,7 +279,7 @@ static void init_wasm_rt_once(void) {
 static inline uint8_t *mem_ptr(struct kw_w2c_vm *vm, uint64_t addr, size_t len) {
 	if (len > vm->env.mem.size || addr > vm->env.mem.size - len)
 		wasm_rt_trap(WASM_RT_TRAP_OOB);
-	return vm->env.mem.data + addr;
+	return (uint8_t *)vm->env.mem.data + addr;
 }
 
 static inline void mem_write_u16(struct kw_w2c_vm *vm, uint64_t addr, uint16_t v) {
@@ -306,7 +312,7 @@ static inline uint64_t mem_read_u64(struct kw_w2c_vm *vm, uint64_t addr) {
 	return v;
 }
 
-wasm_rt_memory_t *w2c_env_memory(struct w2c_env *env) {
+kw_wasm_mem_t *w2c_env_memory(struct w2c_env *env) {
 	return &env->mem;
 }
 
@@ -784,7 +790,7 @@ u32 w2c_wasi__snapshot__preview1_poll_oneoff(
 	int pending_irq = 0;
 	if (vm->irq_word_addr && vm->irq_word_addr + 4 <= vm->env.mem.size) {
 		uint32_t wval = __atomic_load_n(
-			(uint32_t *)(vm->env.mem.data + vm->irq_word_addr), __ATOMIC_ACQUIRE);
+			(uint32_t *)(void *)((uint8_t *)vm->env.mem.data + vm->irq_word_addr), __ATOMIC_ACQUIRE);
 		if (wval != 0)
 			pending_irq = 1;
 	}
@@ -955,12 +961,12 @@ u32 w2c_unkernel_wasm_snapshot_point(struct w2c_unkernel *uk,
 			vm->exit_code = 251;
 			siglongjmp(vm->exit_jmp, 1);
 		}
-		memcpy(copy, vm->env.mem.data, mem_len);
+		memcpy(copy, (const void *)vm->env.mem.data, mem_len);
 		uint64_t free_bytes = 0;
 		if (free_map && free_bits && free_map < mem_len) {
 			uint64_t max_pages = mem_len / 4096ULL;
 			uint64_t bits = free_bits < max_pages ? free_bits : max_pages;
-			const uint8_t *bm = vm->env.mem.data + free_map;
+			const uint8_t *bm = (const uint8_t *)vm->env.mem.data + free_map;
 			size_t bm_max = mem_len - (size_t)free_map;
 			for (uint64_t pg = 0; pg < bits; pg++) {
 				size_t bi = (size_t)(pg >> 3);
@@ -1182,10 +1188,26 @@ u32 w2c_unkernel_wasm_driver_vsock_recv(struct w2c_unkernel *uk, u64 buf_ptr, u3
 
 /* ---- Optional SMP, JIT, and other host device stubs ---- */
 
-u64 w2c_unkernel_wasm_init_flag(struct w2c_unkernel *uk) { (void)uk; return 0; }
+u64 w2c_unkernel_wasm_init_flag(struct w2c_unkernel *uk) {
+#ifdef WASM_SMP
+	return *w2c_uk_0x5F_wasm_init_memory_flag(&uk->vm->inst);
+#else
+	(void)uk;
+	return 0;
+#endif
+}
 u32 w2c_unkernel_wasm_cpu_count(struct w2c_unkernel *uk) { (void)uk; return 1; }
 u32 w2c_unkernel_wasm_cpu_start(struct w2c_unkernel *uk, u32 cpu, u64 idle) { (void)uk; (void)cpu; (void)idle; return (u32)-KW_ENODEV; }
 void w2c_unkernel_wasm_stack_drop(struct w2c_unkernel *uk, u64 task) { (void)uk; (void)task; }
+
+u32 w2c_unkernel_wasm_driver_wasm_init(struct w2c_unkernel *uk) { (void)uk; return (u32)-KW_ENODEV; }
+void w2c_unkernel_wasm_driver_wasm_kill(struct w2c_unkernel *uk, u32 a) { (void)uk; (void)a; }
+u32 w2c_unkernel_wasm_driver_wasm_load(struct w2c_unkernel *uk, u64 a, u32 b, u64 c, u32 d, u32 e) { (void)uk; (void)a; (void)b; (void)c; (void)d; (void)e; return (u32)-KW_ENODEV; }
+u32 w2c_unkernel_wasm_driver_wasm_poll(struct w2c_unkernel *uk, u32 a, u64 b, u32 c, u64 d, u64 e, u32 f) { (void)uk; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; return 0; }
+u32 w2c_unkernel_wasm_driver_wasm_probe(struct w2c_unkernel *uk, u64 a, u32 b) { (void)uk; (void)a; (void)b; return 0; }
+u32 w2c_unkernel_wasm_driver_wasm_ready(struct w2c_unkernel *uk) { (void)uk; return 0; }
+void w2c_unkernel_wasm_driver_wasm_reply(struct w2c_unkernel *uk, u32 a, u64 b, u32 c) { (void)uk; (void)a; (void)b; (void)c; }
+u32 w2c_unkernel_wasm_driver_wasm_start(struct w2c_unkernel *uk, u32 a, u32 b, u64 c, u32 d, u64 e) { (void)uk; (void)a; (void)b; (void)c; (void)d; (void)e; return (u32)-KW_ENODEV; }
 
 /* kwemu JIT disabled in pure AOT wasm2c builds (decoded-op tier runs natively) */
 u32 w2c_unkernel_kw_host_jit_caps(struct w2c_unkernel *uk) { (void)uk; return 0; }
@@ -1271,7 +1293,7 @@ void kw_w2c_raise_irq(kw_w2c_vm_t *vm, uint32_t irq_bit) {
 	if (!vm || !vm->instantiated || irq_bit >= 24)
 		return;
 	if (vm->irq_word_addr && vm->irq_word_addr + 4 <= vm->env.mem.size) {
-		__atomic_fetch_or((uint32_t *)(vm->env.mem.data + vm->irq_word_addr),
+		__atomic_fetch_or((uint32_t *)(void *)((uint8_t *)vm->env.mem.data + vm->irq_word_addr),
 		                  1u << irq_bit, __ATOMIC_RELEASE);
 	}
 	wake_vm(vm);
@@ -1386,9 +1408,15 @@ kw_w2c_vm_t *kw_w2c_create(const kw_w2c_config_t *cfg) {
 	vm->wasi_env.vm = vm;
 
 	u64 pages = (u64)vm->mem_mib * 16ULL;
+#ifdef WASM_SMP
+	if (pages < wasm2c_uk_min_env_memory) pages = wasm2c_uk_min_env_memory;
+	u64 max_pages = wasm2c_uk_max_env_memory >= pages ? wasm2c_uk_max_env_memory : pages;
+	wasm_rt_allocate_memory_shared(&vm->env.mem, pages, max_pages, true, 65536);
+#else
 	wasm_rt_allocate_memory(&vm->env.mem, pages, pages, true, 65536);
+#endif
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-	madvise(vm->env.mem.data, vm->env.mem.size, MADV_HUGEPAGE);
+	madvise((void *)vm->env.mem.data, vm->env.mem.size, MADV_HUGEPAGE);
 #endif
 
 	wasm2c_uk_instantiate(&vm->inst, &vm->env, &vm->uk_env, &vm->wasi_env);
@@ -1440,7 +1468,11 @@ void kw_w2c_destroy(kw_w2c_vm_t *vm) {
 		wasm2c_uk_free(&vm->inst);
 		vm->instantiated = 0;
 	}
+#ifdef WASM_SMP
+	wasm_rt_free_memory_shared(&vm->env.mem);
+#else
 	wasm_rt_free_memory(&vm->env.mem);
+#endif
 	pthread_mutex_lock(&vm->vsock_mu);
 	struct vsock_pkt *p = vm->vsock_rx_head;
 	while (p) {

@@ -43,7 +43,7 @@ and zero Node.js dependency.
 - `src/container.zig` — Docker-like real-disk container lifecycle & Unix control socket supervisor
 - `src/seal.zig` — orchestrates layers, real-disk container init (`switch_root`), and `--snapshot` + DCE
 - `SECURITY.md` — Wasm SFI + process-split SMP COW + Seatbelt/seccomp security model
-- `runtime/` — host runtimes (`rekernel-builder-host.c`, `rekernel-snapshot-host.c`)
+- `runtime/` — host runtimes (`rekernel-host.c`, `rekernel-builder-host.c`, `rekernel-snapshot-host.c`)
 - `wabt/` — git submodule (`semistrict/wabt`, `wasm2c` compiler & C Wasm runtime)
 - `unkernel/` — git submodule (`semistrict/unkernel`)
 
