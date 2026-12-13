@@ -3,18 +3,27 @@
 // Parser for Rekernelfile / Dockerfile build recipes.
 
 import { readFileSync } from "node:fs";
+import path from "node:path";
 
 export interface CopyStep {
 	sources: string[];
 	dest: string;
 }
 
+export type BuildStep =
+	| { kind: "env"; env: Record<string, string> }
+	| { kind: "workdir"; dir: string }
+	| { kind: "copy"; sources: string[]; dest: string }
+	| { kind: "run"; command: string };
+
 export interface RekernelSpec {
 	from: string;
 	memoryMiB: number;
 	env: Record<string, string>;
+	workdir?: string;
 	copies: CopyStep[];
 	runs: string[];
+	steps: BuildStep[];
 	profile?: string;
 	entrypoint: string[];
 	cmd: string[];
@@ -69,6 +78,7 @@ export function parseRekernelfile(content: string): RekernelSpec {
 		env: {},
 		copies: [],
 		runs: [],
+		steps: [],
 		entrypoint: [],
 		cmd: [],
 	};
@@ -86,6 +96,7 @@ export function parseRekernelfile(content: string): RekernelSpec {
 		logicalLines.push({ lineNo: startNo, text: line });
 	}
 
+	let curWorkdir = "/";
 	for (const { lineNo, text } of logicalLines) {
 		const m = /^([A-Za-z_][A-Za-z0-9_-]*)\s+(.*)$/.exec(text);
 		if (!m) throw new Error(`line ${lineNo}: invalid instruction: ${text}`);
@@ -102,32 +113,52 @@ export function parseRekernelfile(content: string): RekernelSpec {
 			spec.memoryMiB = n;
 			break;
 		}
+		case "WORKDIR": {
+			const toks = splitTokens(rest);
+			if (toks.length !== 1 || !toks[0]) throw new Error(`line ${lineNo}: invalid WORKDIR: ${rest}`);
+			const dir = toks[0]!;
+			curWorkdir = dir.startsWith("/") ? path.posix.normalize(dir) : path.posix.resolve(curWorkdir, dir);
+			spec.workdir = curWorkdir;
+			spec.steps.push({ kind: "workdir", dir: curWorkdir });
+			break;
+		}
 		case "ENV": {
+			const stepEnv: Record<string, string> = {};
 			const eq = rest.indexOf("=");
 			if (eq > 0 && !/\s/.test(rest.slice(0, eq))) {
 				for (const tok of splitTokens(rest)) {
 					const idx = tok.indexOf("=");
 					if (idx <= 0) throw new Error(`line ${lineNo}: invalid ENV token: ${tok}`);
-					spec.env[tok.slice(0, idx)] = tok.slice(idx + 1);
+					const k = tok.slice(0, idx);
+					const v = tok.slice(idx + 1);
+					spec.env[k] = v;
+					stepEnv[k] = v;
 				}
 			} else {
 				const sp = rest.search(/\s/);
 				if (sp <= 0) throw new Error(`line ${lineNo}: invalid ENV: ${rest}`);
-				spec.env[rest.slice(0, sp)] = rest.slice(sp).trim();
+				const k = rest.slice(0, sp);
+				const v = rest.slice(sp).trim();
+				spec.env[k] = v;
+				stepEnv[k] = v;
 			}
+			spec.steps.push({ kind: "env", env: stepEnv });
 			break;
 		}
 		case "COPY": {
 			const toks = splitTokens(rest);
 			if (toks.length < 2) throw new Error(`line ${lineNo}: COPY needs <src...> <dst>`);
-			spec.copies.push({
+			const step: CopyStep = {
 				sources: toks.slice(0, -1),
 				dest: toks[toks.length - 1]!,
-			});
+			};
+			spec.copies.push(step);
+			spec.steps.push({ kind: "copy", sources: step.sources, dest: step.dest });
 			break;
 		}
 		case "RUN":
 			spec.runs.push(rest);
+			spec.steps.push({ kind: "run", command: rest });
 			break;
 		case "PROFILE":
 			spec.profile = rest;

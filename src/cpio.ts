@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 rekernel contributors
-// Reproducible SVR4 newc CPIO archive reader, overlay merger, and writer.
+// Reproducible SVR4 newc CPIO archive reader, overlay merger, delta diff, and writer.
 
 import { lstatSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
 import path from "node:path";
@@ -14,6 +14,13 @@ export interface CpioEntry {
 	rdevmajor?: number;
 	rdevminor?: number;
 	data: Uint8Array;
+}
+
+export interface LayerDelta {
+	/** Created or modified entries (files, dirs, symlinks, device nodes), sorted by path. */
+	upserts: CpioEntry[];
+	/** Normalized paths deleted relative to parent, sorted by path. */
+	deletes: string[];
 }
 
 const enc = new TextEncoder();
@@ -31,12 +38,33 @@ function readHex8(buf: Uint8Array, off: number): number {
 	return Number.parseInt(dec.decode(buf.subarray(off, off + 8)), 16) >>> 0;
 }
 
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) {
+		if (a[i] !== b[i]) return false;
+	}
+	return true;
+}
+
+function entriesEqual(a: CpioEntry, b: CpioEntry): boolean {
+	return (
+		a.mode === b.mode &&
+		a.uid === b.uid &&
+		a.gid === b.gid &&
+		(a.rdevmajor ?? 0) === (b.rdevmajor ?? 0) &&
+		(a.rdevminor ?? 0) === (b.rdevminor ?? 0) &&
+		bytesEqual(a.data, b.data)
+	);
+}
+
 export function isGzip(buf: Uint8Array): boolean {
 	return buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b;
 }
 
 export function normalizeCpioPath(p: string): string {
-	const cleaned = p.replace(/^\/+/, "").replace(/\/+/g, "/").replace(/\/$/, "");
+	let cleaned = p.replace(/\/+/g, "/");
+	while (cleaned.startsWith("./")) cleaned = cleaned.slice(2);
+	cleaned = cleaned.replace(/^\/+/, "").replace(/\/$/, "");
 	return cleaned;
 }
 
@@ -45,20 +73,42 @@ export function readCpio(raw: Uint8Array): CpioEntry[] {
 	const entries: CpioEntry[] = [];
 	let off = 0;
 
+	// Track SVR4 newc hardlink groups per concatenated archive segment (up to TRAILER!!!).
+	// In newc format, hardlinked regular files share (devmajor, devminor, ino) with nlink > 1,
+	// and only one entry (typically the last) carries the non-zero file payload.
+	let hardlinkGroups = new Map<string, CpioEntry[]>();
+	const flushHardlinks = () => {
+		for (const group of hardlinkGroups.values()) {
+			if (group.length < 2) continue;
+			const donor = group.find((e) => e.data.length > 0);
+			if (!donor) continue;
+			for (const e of group) {
+				if (e.data.length === 0) {
+					e.data = donor.data.slice();
+				}
+			}
+		}
+		hardlinkGroups = new Map();
+	};
+
 	while (off + 110 <= buf.length) {
 		const magic = dec.decode(buf.subarray(off, off + 6));
 		if (magic !== "070701" && magic !== "070702") {
-			// Skip zero padding between concatenated cpio archives
+			// Skip zero padding between concatenated cpio archives or trailing block padding
 			if (buf[off] === 0) {
 				off = align4(off + 1);
 				continue;
 			}
 			throw new Error(`cpio: invalid magic "${magic}" at offset ${off}`);
 		}
+		const ino = readHex8(buf, off + 6);
 		const mode = readHex8(buf, off + 14);
 		const uid = readHex8(buf, off + 22);
 		const gid = readHex8(buf, off + 30);
+		const nlink = readHex8(buf, off + 38);
 		const filesize = readHex8(buf, off + 54);
+		const devmajor = readHex8(buf, off + 62);
+		const devminor = readHex8(buf, off + 70);
 		const rdevmajor = readHex8(buf, off + 78);
 		const rdevminor = readHex8(buf, off + 86);
 		const namesize = readHex8(buf, off + 94);
@@ -70,10 +120,13 @@ export function readCpio(raw: Uint8Array): CpioEntry[] {
 		const dataEnd = dataStart + filesize;
 		off = align4(dataEnd);
 
-		if (name === "TRAILER!!!") break;
+		if (name === "TRAILER!!!") {
+			flushHardlinks();
+			continue;
+		}
 		const norm = normalizeCpioPath(name);
 		if (!norm || norm === ".") continue;
-		entries.push({
+		const entry: CpioEntry = {
 			path: norm,
 			mode,
 			uid,
@@ -81,9 +134,21 @@ export function readCpio(raw: Uint8Array): CpioEntry[] {
 			rdevmajor,
 			rdevminor,
 			data: buf.slice(dataStart, dataEnd),
-		});
+		};
+		entries.push(entry);
+
+		if ((mode & 0o170000) === 0o100000 && nlink > 1) {
+			const key = `${devmajor}:${devminor}:${ino}`;
+			let group = hardlinkGroups.get(key);
+			if (!group) {
+				group = [];
+				hardlinkGroups.set(key, group);
+			}
+			group.push(entry);
+		}
 	}
 
+	flushHardlinks();
 	return entries;
 }
 
@@ -134,6 +199,49 @@ export function writeCpio(entries: Iterable<CpioEntry>): Uint8Array {
 	return out;
 }
 
+function isIgnoredPath(p: string, ignorePrefixes: readonly string[]): boolean {
+	for (const prefix of ignorePrefixes) {
+		if (p === prefix || p.startsWith(`${prefix}/`)) return true;
+	}
+	return false;
+}
+
+export function diffRootfs(
+	before: RootfsOverlay,
+	after: RootfsOverlay,
+	ignorePrefixes: readonly string[] = [],
+): LayerDelta {
+	const upserts: CpioEntry[] = [];
+	const deletes: string[] = [];
+
+	for (const [p, afterEntry] of after.entries()) {
+		if (isIgnoredPath(p, ignorePrefixes)) continue;
+		const beforeEntry = before.get(p);
+		if (!beforeEntry || !entriesEqual(beforeEntry, afterEntry)) {
+			upserts.push({
+				path: afterEntry.path,
+				mode: afterEntry.mode,
+				uid: afterEntry.uid,
+				gid: afterEntry.gid,
+				rdevmajor: afterEntry.rdevmajor ?? 0,
+				rdevminor: afterEntry.rdevminor ?? 0,
+				data: afterEntry.data.slice(),
+			});
+		}
+	}
+
+	for (const p of before.keys()) {
+		if (isIgnoredPath(p, ignorePrefixes)) continue;
+		if (!after.has(p)) {
+			deletes.push(p);
+		}
+	}
+
+	upserts.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+	deletes.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+	return { upserts, deletes };
+}
+
 export class RootfsOverlay {
 	#entries = new Map<string, CpioEntry>();
 
@@ -141,6 +249,58 @@ export class RootfsOverlay {
 		for (const e of readCpio(cpioBytes)) {
 			this.#entries.set(e.path, e);
 		}
+	}
+
+	clone(): RootfsOverlay {
+		const copy = new RootfsOverlay();
+		for (const [k, e] of this.#entries) {
+			copy.#entries.set(k, {
+				path: e.path,
+				mode: e.mode,
+				uid: e.uid,
+				gid: e.gid,
+				rdevmajor: e.rdevmajor,
+				rdevminor: e.rdevminor,
+				data: e.data,
+			});
+		}
+		return copy;
+	}
+
+	has(guestPath: string): boolean {
+		return this.#entries.has(normalizeCpioPath(guestPath));
+	}
+
+	get(guestPath: string): CpioEntry | undefined {
+		return this.#entries.get(normalizeCpioPath(guestPath));
+	}
+
+	setEntry(entry: CpioEntry): void {
+		const norm = normalizeCpioPath(entry.path);
+		if (!norm || norm === ".") return;
+		const parent = path.posix.dirname(norm);
+		if (parent && parent !== ".") this.ensureDir(parent);
+		this.#entries.set(norm, {
+			path: norm,
+			mode: entry.mode,
+			uid: entry.uid,
+			gid: entry.gid,
+			rdevmajor: entry.rdevmajor ?? 0,
+			rdevminor: entry.rdevminor ?? 0,
+			data: entry.data,
+		});
+	}
+
+	delete(guestPath: string): boolean {
+		return this.#entries.delete(normalizeCpioPath(guestPath));
+	}
+
+	keys(): IterableIterator<string> {
+		return this.#entries.keys();
+	}
+
+	entries(): IterableIterator<[string, CpioEntry]> {
+		return this.#entries.entries();
 	}
 
 	ensureDir(dirPath: string, mode = 0o040755): void {
@@ -170,6 +330,19 @@ export class RootfsOverlay {
 		});
 	}
 
+	addSymlink(guestPath: string, target: string): void {
+		const norm = normalizeCpioPath(guestPath);
+		const parent = path.posix.dirname(norm);
+		if (parent && parent !== ".") this.ensureDir(parent);
+		this.#entries.set(norm, {
+			path: norm,
+			mode: 0o120777,
+			uid: 0,
+			gid: 0,
+			data: enc.encode(target),
+		});
+	}
+
 	copyHostPath(hostPath: string, guestDest: string): void {
 		const st = lstatSync(hostPath);
 		const destIsDir = guestDest.endsWith("/");
@@ -183,20 +356,21 @@ export class RootfsOverlay {
 			}
 		} else if (st.isSymbolicLink()) {
 			const target = readlinkSync(hostPath);
-			const norm = normalizeCpioPath(destIsDir ? `${guestDest}/${path.basename(hostPath)}` : guestDest);
-			const parent = path.posix.dirname(norm);
-			if (parent && parent !== ".") this.ensureDir(parent);
-			this.#entries.set(norm, {
-				path: norm,
-				mode: 0o120777,
-				uid: 0,
-				gid: 0,
-				data: enc.encode(target),
-			});
+			const targetGuest = destIsDir ? `${guestDest}/${path.basename(hostPath)}` : guestDest;
+			this.addSymlink(targetGuest, target);
 		} else if (st.isFile()) {
 			const targetGuest = destIsDir ? `${guestDest}/${path.basename(hostPath)}` : guestDest;
 			const perms = (st.mode & 0o777) || 0o644;
 			this.addFile(targetGuest, new Uint8Array(readFileSync(hostPath)), perms);
+		}
+	}
+
+	applyDelta(delta: LayerDelta): void {
+		for (const delPath of delta.deletes) {
+			this.#entries.delete(normalizeCpioPath(delPath));
+		}
+		for (const entry of delta.upserts) {
+			this.setEntry(entry);
 		}
 	}
 

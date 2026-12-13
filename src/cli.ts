@@ -17,6 +17,8 @@ Options:
   --kernel PATH         Wasm64 Linux kernel (vmlinux)
   --initrd PATH         Base initrd cpio archive
   --mode sandbox|fast   Execution profile (default: sandbox)
+  --cache-dir PATH      Layer cache directory (default: <context>/.rekernel/cache)
+  --no-cache            Bypass layer cache and re-execute all COPY/RUN layers
   --lib                 Emit static C library (.a + unkernel_w2c.h)
   --pgo                 Run PROFILE step to build PGO-optimized binary
   --lto                 Enable ThinLTO across wasm2c shards
@@ -53,6 +55,8 @@ async function main(argv: string[]): Promise<void> {
 	let output = "";
 	let kernelWasm = process.env.REKERNEL_KERNEL ?? "";
 	let baseInitrd = process.env.REKERNEL_INITRD ?? "";
+	let cacheDir = process.env.REKERNEL_CACHE_DIR;
+	let noCache = false;
 	let mode: "sandbox" | "fast" = "sandbox";
 	let lib = false;
 	let pgo = false;
@@ -73,6 +77,8 @@ async function main(argv: string[]): Promise<void> {
 		else if (a === "-o" || a === "--output") output = next();
 		else if (a === "--kernel") kernelWasm = next();
 		else if (a === "--initrd") baseInitrd = next();
+		else if (a === "--cache-dir") cacheDir = next();
+		else if (a === "--no-cache") noCache = true;
 		else if (a === "--mode") mode = next() as "sandbox" | "fast";
 		else if (a === "--lib") lib = true;
 		else if (a === "--pgo") pgo = true;
@@ -90,13 +96,16 @@ async function main(argv: string[]): Promise<void> {
 	if (!baseInitrd) throw new Error("missing --initrd PATH (or REKERNEL_INITRD)");
 
 	const res = await sealRekernel({
-		contextDir, file, output, kernelWasm, baseInitrd, mode, lib, pgo, lto, opt, shards, wasm2c, cc,
+		contextDir, file, output, kernelWasm, baseInitrd, cacheDir, noCache, mode, lib, pgo, lto, opt, shards, wasm2c, cc,
 	});
 	const mib = (n: number) => `${(n / 1048576).toFixed(2)} MiB`;
+	const layerSummary = res.layers.length > 0
+		? `, layers ${res.cacheHits} cached/${res.cacheMisses} built (${res.runsExecuted} RUN, ${res.layerElapsedMs} ms)`
+		: "";
 	console.log(
 		`rekernel: sealed ${res.outputPath} (${mib(res.binaryBytes)}, ` +
 		`initrd ${mib(res.initrdBytes)} / ${res.rootfsEntries} entries` +
-		`${res.pgoUsed ? ", PGO" : ""}, ${res.elapsedMs} ms)`,
+		`${layerSummary}${res.pgoUsed ? ", PGO" : ""}, ${res.elapsedMs} ms)`,
 	);
 	if (res.headerPath) console.log(`  header: ${res.headerPath}`);
 }
