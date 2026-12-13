@@ -484,6 +484,12 @@ fn readU64(b: []const u8, off: usize) LiftError!u64 {
     return std.mem.readInt(u64, b[off..][0..8], .little);
 }
 
+fn addU64(a: u64, b: u64) ?u64 {
+    const res = @addWithOverflow(a, b);
+    if (res[1] != 0) return null;
+    return res[0];
+}
+
 fn alignUp64(v: u64, a: u64) u64 {
     return (v + a - 1) & ~(a - 1);
 }
@@ -498,8 +504,9 @@ fn findSegForVa(segs: []const LoadSeg, va: u64, len: u64) ?usize {
 }
 
 fn readSegWord(seg: *const LoadSeg, va: u64) u32 {
+    if (va < seg.vaddr) return 0;
     const rel = va - seg.vaddr;
-    if (rel + 4 <= seg.data.len) {
+    if (rel <= seg.data.len and seg.data.len - rel >= 4) {
         return std.mem.readInt(u32, seg.data[@intCast(rel)..][0..4], .little);
     }
     return 0;
@@ -508,7 +515,8 @@ fn readSegWord(seg: *const LoadSeg, va: u64) u32 {
 fn isExecVa(segs: []const LoadSeg, va: u64) bool {
     if ((va & 3) != 0) return false;
     for (segs) |s| {
-        if ((s.flags & PF_X) != 0 and va >= s.vaddr and va + 4 <= s.vaddr + s.filesz) {
+        const seg_end = s.vaddr + s.filesz;
+        if ((s.flags & PF_X) != 0 and va >= s.vaddr and va <= seg_end and seg_end - va >= 4) {
             return true;
         }
     }
@@ -566,12 +574,13 @@ fn parseElfAndPartition(a: std.mem.Allocator, elf: []const u8) LiftError!ParsedE
     if (load_count == 0 or min_vaddr == std.math.maxInt(u64)) return error.InvalidElf;
 
     const load_bias: u64 = if (e_type == ET_DYN and min_vaddr < MIN_LOAD_VA) PIE_LOAD_BIAS else 0;
-    if (min_vaddr + load_bias < MIN_LOAD_VA) return error.UnsupportedElf;
+    const biased_min_vaddr = addU64(min_vaddr, load_bias) orelse return error.ElfTooLarge;
+    if (biased_min_vaddr < MIN_LOAD_VA) return error.UnsupportedElf;
 
     var segs = try a.alloc(LoadSeg, load_count);
     var si: usize = 0;
     var max_end: u64 = 0;
-    var phdr_va: u64 = if (has_pt_phdr) pt_phdr_vaddr + load_bias else 0;
+    var phdr_va: u64 = if (has_pt_phdr) (addU64(pt_phdr_vaddr, load_bias) orelse return error.InvalidElf) else 0;
 
     for (0..e_phnum) |i| {
         const off: usize = @intCast(e_phoff + @as(u64, i) * e_phentsize);
@@ -612,7 +621,7 @@ fn parseElfAndPartition(a: std.mem.Allocator, elf: []const u8) LiftError!ParsedE
         si += 1;
     }
 
-    const entry_va = e_entry + load_bias;
+    const entry_va = addU64(e_entry, load_bias) orelse return error.NoExecutableCode;
     if (!isExecVa(segs, entry_va)) return error.NoExecutableCode;
 
     // Collect function/entry seed PCs
@@ -624,11 +633,11 @@ fn parseElfAndPartition(a: std.mem.Allocator, elf: []const u8) LiftError!ParsedE
         var rela_va: u64 = 0;
         var rela_sz: u64 = 0;
         var pos: u64 = 0;
-        while (pos + 16 <= dyn_sz) : (pos += 16) {
+        while (dyn_sz - pos >= 16) : (pos += 16) {
             const tag: i64 = @bitCast(try readU64(elf, @intCast(dyn_off + pos)));
             const val = try readU64(elf, @intCast(dyn_off + pos + 8));
             if (tag == DT_NULL) break;
-            if (tag == DT_RELA) rela_va = val + load_bias;
+            if (tag == DT_RELA) rela_va = addU64(val, load_bias) orelse 0;
             if (tag == DT_RELASZ) rela_sz = val;
         }
         if (rela_va != 0 and rela_sz > 0) {
@@ -636,19 +645,20 @@ fn parseElfAndPartition(a: std.mem.Allocator, elf: []const u8) LiftError!ParsedE
                 const rseg = &segs[rseg_idx];
                 const rel_base = rela_va - rseg.vaddr;
                 var ro: u64 = 0;
-                while (ro + 24 <= rela_sz and rel_base + ro + 24 <= rseg.data.len) : (ro += 24) {
+                while (rela_sz - ro >= 24 and rel_base <= rseg.data.len and rseg.data.len - rel_base >= ro and rseg.data.len - rel_base - ro >= 24) : (ro += 24) {
                     const r_offset = std.mem.readInt(u64, rseg.data[@intCast(rel_base + ro)..][0..8], .little);
                     const r_info = std.mem.readInt(u64, rseg.data[@intCast(rel_base + ro + 8)..][0..8], .little);
                     const r_addend: i64 = @bitCast(std.mem.readInt(u64, rseg.data[@intCast(rel_base + ro + 16)..][0..8], .little));
                     if (@as(u32, @truncate(r_info)) == R_AARCH64_RELATIVE) {
                         const target_val: u64 = @bitCast(@as(i64, @bitCast(load_bias)) +% r_addend);
                         if (isExecVa(segs, target_val)) try seeds.append(a, target_val);
-                        const patch_va = r_offset + load_bias;
-                        if (findSegForVa(segs, patch_va, 8)) |pseg_idx| {
-                            const pseg = &segs[pseg_idx];
-                            const prel = patch_va - pseg.vaddr;
-                            if (prel + 8 <= pseg.data.len) {
-                                std.mem.writeInt(u64, pseg.data[@intCast(prel)..][0..8], target_val, .little);
+                        if (addU64(r_offset, load_bias)) |patch_va| {
+                            if (findSegForVa(segs, patch_va, 8)) |pseg_idx| {
+                                const pseg = &segs[pseg_idx];
+                                const prel = patch_va - pseg.vaddr;
+                                if (prel <= pseg.data.len and pseg.data.len - prel >= 8) {
+                                    std.mem.writeInt(u64, pseg.data[@intCast(prel)..][0..8], target_val, .little);
+                                }
                             }
                         }
                     }
@@ -670,23 +680,25 @@ fn parseElfAndPartition(a: std.mem.Allocator, elf: []const u8) LiftError!ParsedE
                 if (sh_offset > elf.len or sh_size > elf.len - sh_offset) continue;
                 if (sh_type == SHT_SYMTAB and sh_entsize >= 24) {
                     var pos: u64 = 0;
-                    while (pos + sh_entsize <= sh_size) : (pos += sh_entsize) {
+                    while (sh_size - pos >= sh_entsize) : (pos += sh_entsize) {
                         const so: usize = @intCast(sh_offset + pos);
                         const st_info = elf[so + 4];
                         if ((st_info & 0x0f) == STT_FUNC) {
-                            const st_value = (try readU64(elf, so + 8)) + load_bias;
-                            if (isExecVa(segs, st_value)) try seeds.append(a, st_value);
+                            if (addU64(try readU64(elf, so + 8), load_bias)) |st_value| {
+                                if (isExecVa(segs, st_value)) try seeds.append(a, st_value);
+                            }
                         }
                     }
                 } else if (sh_type == SHT_INIT_ARRAY or sh_type == SHT_FINI_ARRAY) {
                     var pos: u64 = 0;
-                    while (pos + 8 <= sh_size) : (pos += 8) {
-                        const ptr = (try readU64(elf, @intCast(sh_offset + pos))) + load_bias;
-                        if (isExecVa(segs, ptr)) try seeds.append(a, ptr);
+                    while (sh_size - pos >= 8) : (pos += 8) {
+                        if (addU64(try readU64(elf, @intCast(sh_offset + pos)), load_bias)) |ptr| {
+                            if (isExecVa(segs, ptr)) try seeds.append(a, ptr);
+                        }
                     }
                 } else if (sh_type == SHT_RELA and sh_entsize >= 24) {
                     var pos: u64 = 0;
-                    while (pos + sh_entsize <= sh_size) : (pos += sh_entsize) {
+                    while (sh_size - pos >= sh_entsize) : (pos += sh_entsize) {
                         const ro: usize = @intCast(sh_offset + pos);
                         const r_info = try readU64(elf, ro + 8);
                         if (@as(u32, @truncate(r_info)) == R_AARCH64_RELATIVE) {

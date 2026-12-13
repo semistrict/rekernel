@@ -133,6 +133,9 @@ const LINUX_EINVAL: i64 = 22;
 const LINUX_ENOSYS: i64 = 38;
 const LINUX_MAP_FIXED: i64 = 0x10;
 const LINUX_MAP_ANONYMOUS: i64 = 0x20;
+const LINUX_MREMAP_MAYMOVE: u64 = 1;
+const LINUX_MREMAP_FIXED: u64 = 2;
+const LINUX_MREMAP_DONTUNMAP: u64 = 4;
 const LINUX_O_RDONLY: i64 = 0;
 const LINUX_O_WRONLY: i64 = 1;
 const LINUX_O_RDWR: i64 = 2;
@@ -338,12 +341,14 @@ fn rpcSyscall(nr: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) i64
 }
 
 fn ensureLinearAlloc(bytes: u64) ?u64 {
-    const aligned = (bytes + 65535) & ~@as(u64, 65535);
+    const sum = std.math.add(u64, bytes, 65535) catch return null;
+    const aligned = sum & ~@as(u64, 65535);
+    if (aligned > std.math.maxInt(usize)) return null;
     const cur_sz = dyn_glue_mem_size();
     if (g_dyn.mmap_cur == 0) {
         g_dyn.mmap_cur = (cur_sz + 65535) & ~@as(u64, 65535);
     }
-    const need_end = g_dyn.mmap_cur + aligned;
+    const need_end = std.math.add(u64, g_dyn.mmap_cur, aligned) catch return null;
     if (need_end > cur_sz) {
         const delta_pages = (need_end - cur_sz + 65535) / 65536;
         if (dyn_glue_mem_grow(delta_pages) == std.math.maxInt(u64)) return null;
@@ -474,14 +479,76 @@ export fn w2c_env_kw_uk_syscall(
             break :blk @intCast(ptr);
         },
         NR_MREMAP => blk: {
-            if (a2_u == 0) break :blk -LINUX_EINVAL;
+            // mremap(old_address=a0, old_size=a1, new_size=a2, flags=a3, new_address=a4)
+            if (a2_u == 0 or (a0_u & 4095) != 0) break :blk -LINUX_EINVAL;
+            if ((a3_u & ~(LINUX_MREMAP_MAYMOVE | LINUX_MREMAP_FIXED | LINUX_MREMAP_DONTUNMAP)) != 0) {
+                break :blk -LINUX_EINVAL;
+            }
+            const maymove = (a3_u & LINUX_MREMAP_MAYMOVE) != 0;
+            const fixed = (a3_u & LINUX_MREMAP_FIXED) != 0;
+            const dontunmap = (a3_u & LINUX_MREMAP_DONTUNMAP) != 0;
+            if (fixed and !maymove) break :blk -LINUX_EINVAL;
+            if (dontunmap and (!maymove or a1_u != a2_u)) break :blk -LINUX_EINVAL;
+
+            if (fixed) {
+                if (a4_u == 0 or (a4_u & 4095) != 0) break :blk -LINUX_EINVAL;
+                const old_end = std.math.add(u64, a0_u, a1_u) catch break :blk -LINUX_EINVAL;
+                const new_end = std.math.add(u64, a4_u, a2_u) catch break :blk -LINUX_EINVAL;
+                if (a0_u < new_end and a4_u < old_end) break :blk -LINUX_EINVAL;
+                if (a2_u > std.math.maxInt(usize)) break :blk -LINUX_ENOMEM;
+                const dst = dynMemPtr(a4_u, @intCast(a2_u)) orelse break :blk -LINUX_ENOMEM;
+                const copy_len = @min(a1_u, a2_u);
+                if (copy_len > 0) {
+                    const src = dynMemPtr(a0_u, @intCast(copy_len)) orelse break :blk -LINUX_EFAULT;
+                    @memcpy(dst[0..@intCast(copy_len)], src[0..@intCast(copy_len)]);
+                }
+                if (a2_u > copy_len) {
+                    @memset(dst[@intCast(copy_len)..@intCast(a2_u)], 0);
+                }
+                break :blk @intCast(a4_u);
+            }
+
+            if (dontunmap) {
+                if (a1_u > std.math.maxInt(usize)) break :blk -LINUX_ENOMEM;
+                if (a1_u > 0 and dynMemPtr(a0_u, @intCast(a1_u)) == null) break :blk -LINUX_EFAULT;
+                const ptr = ensureLinearAlloc(a2_u) orelse break :blk -LINUX_ENOMEM;
+                if (a1_u > 0) {
+                    const src = dynMemPtr(a0_u, @intCast(a1_u)) orelse break :blk -LINUX_EFAULT;
+                    const dst = dynMemPtr(ptr, @intCast(a1_u)) orelse break :blk -LINUX_ENOMEM;
+                    @memcpy(dst[0..@intCast(a1_u)], src[0..@intCast(a1_u)]);
+                }
+                break :blk @intCast(ptr);
+            }
+
             if (a2_u <= a1_u) break :blk @intCast(a0_u);
+
+            // Attempt in-place growth when old mapping sits at the bump-allocator frontier.
+            if (a0_u != 0 and a1_u > 0 and a1_u <= std.math.maxInt(usize) and g_dyn.mmap_cur != 0 and dynMemPtr(a0_u, @intCast(a1_u)) != null) {
+                const old_aligned = (std.math.add(u64, a1_u, 65535) catch break :blk -LINUX_ENOMEM) & ~@as(u64, 65535);
+                const new_aligned = (std.math.add(u64, a2_u, 65535) catch break :blk -LINUX_ENOMEM) & ~@as(u64, 65535);
+                if (std.math.add(u64, a0_u, old_aligned)) |old_end| {
+                    if (old_end == g_dyn.mmap_cur) {
+                        const extra = new_aligned - old_aligned;
+                        if (extra > 0 and ensureLinearAlloc(extra) == null) break :blk -LINUX_ENOMEM;
+                        const tail_end = @min(a2_u, old_aligned);
+                        if (tail_end > a1_u) {
+                            if (dynMemPtr(a0_u + a1_u, @intCast(tail_end - a1_u))) |tail| {
+                                @memset(tail[0..@intCast(tail_end - a1_u)], 0);
+                            }
+                        }
+                        break :blk @intCast(a0_u);
+                    }
+                } else |_| {}
+            }
+
+            if (!maymove) break :blk -LINUX_ENOMEM;
+            if (a1_u > std.math.maxInt(usize)) break :blk -LINUX_ENOMEM;
+            if (a1_u > 0 and dynMemPtr(a0_u, @intCast(a1_u)) == null) break :blk -LINUX_EFAULT;
             const ptr = ensureLinearAlloc(a2_u) orelse break :blk -LINUX_ENOMEM;
-            const copy_len = @min(a1_u, a2_u);
-            if (copy_len > 0) {
-                const src = dynMemPtr(a0_u, copy_len) orelse break :blk -LINUX_EFAULT;
-                const dst = dynMemPtr(ptr, copy_len) orelse break :blk -LINUX_ENOMEM;
-                @memcpy(dst[0..@intCast(copy_len)], src[0..@intCast(copy_len)]);
+            if (a1_u > 0) {
+                const src = dynMemPtr(a0_u, @intCast(a1_u)) orelse break :blk -LINUX_EFAULT;
+                const dst = dynMemPtr(ptr, @intCast(a1_u)) orelse break :blk -LINUX_ENOMEM;
+                @memcpy(dst[0..@intCast(a1_u)], src[0..@intCast(a1_u)]);
             }
             break :blk @intCast(ptr);
         },

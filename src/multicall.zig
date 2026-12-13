@@ -499,11 +499,25 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\        errno = ENOEXEC;
         \\        return -1;
         \\    }
+        \\    size_t wasm_len = (size_t)st.st_size;
         \\    unsigned char magic[20];
         \\    memset(magic, 0, sizeof(magic));
-        \\    ssize_t mr = read(fd, magic, sizeof(magic));
+        \\    size_t magic_want = wasm_len < sizeof(magic) ? wasm_len : sizeof(magic);
+        \\    size_t mr = 0;
+        \\    while (mr < magic_want) {
+        \\        ssize_t n = read(fd, magic + mr, magic_want - mr);
+        \\        if (n < 0) {
+        \\            if (errno == EINTR) continue;
+        \\            int e = errno;
+        \\            close(fd);
+        \\            errno = e;
+        \\            return -1;
+        \\        }
+        \\        if (n == 0) break;
+        \\        mr += (size_t)n;
+        \\    }
         \\    int is_wasm = (mr >= 8 && magic[0] == 0x00 && magic[1] == 'a' && magic[2] == 's' && magic[3] == 'm');
-        \\    int is_arm64_elf = (mr >= 20 && st.st_size >= 64 &&
+        \\    int is_arm64_elf = (mr >= 20 && wasm_len >= 64 &&
         \\                        magic[0] == 0x7f && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F' &&
         \\                        magic[4] == 2 && magic[5] == 1 &&
         \\                        magic[18] == 183 && magic[19] == 0);
@@ -520,14 +534,14 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\        return -1;
         \\    }
         \\    uint32_t spawn_flags = is_arm64_elf ? RK_EXEC_F_ALLOW_ARM64 : 0u;
-        \\    size_t wasm_len = (size_t)st.st_size;
         \\    uint8_t *wasm_buf = (uint8_t *)malloc(wasm_len);
         \\    if (!wasm_buf) {
         \\        close(fd);
         \\        errno = ENOMEM;
         \\        return -1;
         \\    }
-        \\    size_t got = (size_t)mr;
+        \\    size_t got = mr;
+        \\    if (got > wasm_len) got = wasm_len;
         \\    memcpy(wasm_buf, magic, got);
         \\    while (got < wasm_len) {
         \\        ssize_t n = read(fd, wasm_buf + got, wasm_len - got);
@@ -674,18 +688,25 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\int execve(const char *path, char *const argv[], char *const envp[]) {
         \\    const kw_prog_entry_t *entry = kw_multicall_lookup_exact(path);
         \\    if (!entry) {
-        \\        /* If path points to a real Wasm or aarch64 ELF binary on disk, dispatch it via the
-        \\         * opt-in dynamic exec broker before falling back to basename lookup. */
-        \\        int probe_fd = (path && path[0]) ? open(path, O_RDONLY) : -1;
-        \\        if (probe_fd >= 0) {
-        \\            unsigned char m[20];
-        \\            memset(m, 0, sizeof(m));
-        \\            ssize_t nr = read(probe_fd, m, sizeof(m));
-        \\            close(probe_fd);
-        \\            if ((nr >= 4 && m[0] == 0x00 && m[1] == 'a' && m[2] == 's' && m[3] == 'm') ||
-        \\                (nr >= 20 && m[0] == 0x7f && m[1] == 'E' && m[2] == 'L' && m[3] == 'F' &&
-        \\                 m[4] == 2 && m[5] == 1 && m[18] == 183 && m[19] == 0)) {
-        \\                return rk_execve_dynamic_wasm(path, argv, envp);
+        \\        /* If opt-in dynamic exec is enabled and path points to an enabled Wasm or
+        \\         * aarch64 ELF binary on disk, dispatch it via the broker before falling back
+        \\         * to basename lookup. When disabled, preserve default basename lookup. */
+        \\        uint32_t caps = rk_wasm_exec_caps();
+        \\        if (caps != 0 && path && path[0]) {
+        \\            int probe_fd = open(path, O_RDONLY);
+        \\            if (probe_fd >= 0) {
+        \\                unsigned char m[20];
+        \\                memset(m, 0, sizeof(m));
+        \\                ssize_t nr = read(probe_fd, m, sizeof(m));
+        \\                close(probe_fd);
+        \\                int match_wasm = ((caps & RK_EXEC_CAP_WASM) != 0) &&
+        \\                    nr >= 4 && m[0] == 0x00 && m[1] == 'a' && m[2] == 's' && m[3] == 'm';
+        \\                int match_arm64 = ((caps & RK_EXEC_CAP_ARM64) != 0) &&
+        \\                    nr >= 20 && m[0] == 0x7f && m[1] == 'E' && m[2] == 'L' && m[3] == 'F' &&
+        \\                    m[4] == 2 && m[5] == 1 && m[18] == 183 && m[19] == 0;
+        \\                if (match_wasm || match_arm64) {
+        \\                    return rk_execve_dynamic_wasm(path, argv, envp);
+        \\                }
         \\            }
         \\        }
         \\        entry = kw_multicall_lookup(path);

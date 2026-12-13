@@ -73,7 +73,7 @@ bool write_all_at(int fd, uint64_t off, const void* buf, size_t len) {
   return true;
 }
 
-bool is_allowed_env_import(std::string_view name) {
+bool is_allowed_env_import(std::string_view name, bool allow_a64_step) {
   static constexpr std::string_view kAllowed[] = {
       "memory",
       "kw_uk_syscall",
@@ -82,11 +82,11 @@ bool is_allowed_env_import(std::string_view name) {
       "kw_uk_poll",
       "kw_uk_unmap_exit",
       "kw_uk_clone",
-      "kw_a64_step",
   };
   for (std::string_view a : kAllowed) {
     if (name == a) return true;
   }
+  if (allow_a64_step && name == "kw_a64_step") return true;
   return false;
 }
 
@@ -256,6 +256,7 @@ int main(int argc, char** argv) {
   }
 
   // Opt-in flat-memory AOT lifting of static aarch64 ELF binaries inside the sealed builder!
+  bool is_lifted_arm64 = false;
   if (wasm_bytes.size() >= 64 && memcmp(wasm_bytes.data(), "\x7f" "ELF", 4) == 0) {
     if ((in_hdr.flags & RK_BUILDER_F_ALLOW_ARM64) == 0) {
       write_error_out(fd, in_hdr.out_off, in_hdr.out_cap, -EACCES,
@@ -276,6 +277,7 @@ int main(int argc, char** argv) {
     }
     wasm_bytes.assign(lifted_ptr, lifted_ptr + lifted_len);
     rk_a64_free_buf(lifted_ptr);
+    is_lifted_arm64 = true;
   }
 
   WriteCOptions write_opts;
@@ -316,7 +318,7 @@ int main(int argc, char** argv) {
   bool saw_wasi = false;
   for (const Import* imp : module.imports) {
     if (imp->module_name == "env") {
-      if (!is_allowed_env_import(imp->field_name)) {
+      if (!is_allowed_env_import(imp->field_name, is_lifted_arm64)) {
         std::string msg = "disallowed env import: " + imp->field_name;
         write_error_out(fd, in_hdr.out_off, in_hdr.out_cap, -EACCES, msg);
         close(fd);

@@ -20,6 +20,7 @@ const vsock = @import("vsock.zig");
 const xfs = @import("xfs.zig");
 const host_wire = @import("host_wire");
 const a64_aot = @import("a64_aot");
+const a64_step = @import("a64_step");
 
 fn seedSlice(comptime data: []const u8) []const u8 {
     return comptime blk: {
@@ -486,12 +487,13 @@ fn fuzzDynExecWireOne(_: void, smith: *std.testing.Smith) !void {
     var buf: [4096]u8 = undefined;
     const input = buf[0..smith.slice(&buf)];
 
-    // A) Untrusted wasm2c dyn.h header validation must NEVER accept unkernel.* imports!
+    // A) Untrusted wasm2c dyn.h header validation must NEVER accept unkernel.* or kw_a64_step by default!
     if (host_wire.validateDynWasm2cHeader(input)) |info| {
         try std.testing.expect(info.entry_kind != .none);
         try std.testing.expect(info.imports_env_memory or info.exports_memory);
         try std.testing.expect(std.mem.indexOf(u8, input, "/* import: 'unkernel'") == null);
         try std.testing.expect(std.mem.indexOf(u8, input, "w2c_unkernel") == null);
+        try std.testing.expect(std.mem.indexOf(u8, input, "/* import: 'env' 'kw_a64_step' */") == null);
     }
 
     // B) Untrusted ExecBrokerReqHdr validation must enforce alignment and RAM bounds.
@@ -566,7 +568,10 @@ test "dyn wasm2c header allowlist accepts narrow wasm64-uk and wasip1, rejects u
         \\void wasm2c_dyn_instantiate(w2c_dyn*, struct w2c_env*);
         \\u32 w2c_dyn_kw_unikernel_entry(w2c_dyn*, u32, u64, u64);
     ;
-    const a64_info = host_wire.validateDynWasm2cHeader(valid_a64) orelse return error.TestUnexpectedResult;
+    // Plain .wasm jobs MUST reject kw_a64_step (default deny when --enable-arm64-exec is off)!
+    try std.testing.expect(host_wire.validateDynWasm2cHeader(valid_a64) == null);
+    // Broker-lifted ARM64 jobs explicitly opt in with allow_a64_step = true.
+    const a64_info = host_wire.validateDynWasm2cHeaderWithOpts(valid_a64, true) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(host_wire.DYN_ABI_WASM64_UK, a64_info.abi_kind);
     try std.testing.expectEqual(host_wire.DynEntryKind.kw_unikernel_entry, a64_info.entry_kind);
 
@@ -657,13 +662,69 @@ test "a64_aot lifts minimal static aarch64 ELF to valid memory64 wasm and reject
     var x86 = valid;
     std.mem.writeInt(u16, x86[18..20], 62, .little);
     try std.testing.expectError(error.UnsupportedElf, a64_aot.liftElfToWasm64(std.testing.allocator, &x86));
+
+    // Reject overflowing e_entry = 0xFFFFFFFFFFFFFFFC deterministically without wrapping/panicking
+    var bad_entry = valid;
+    std.mem.writeInt(u64, bad_entry[24..32], 0xffff_ffff_ffff_fffc, .little);
+    try std.testing.expectError(error.NoExecutableCode, a64_aot.liftElfToWasm64(std.testing.allocator, &bad_entry));
+
+    // Also test ET_DYN (PIE load_bias != 0) with overflowing e_entry
+    var bad_pie_entry = valid;
+    std.mem.writeInt(u16, bad_pie_entry[16..18], 3, .little); // ET_DYN
+    std.mem.writeInt(u64, bad_pie_entry[80..88], 0, .little); // p_vaddr = 0 -> triggers PIE_LOAD_BIAS
+    std.mem.writeInt(u64, bad_pie_entry[24..32], 0xffff_ffff_ffff_fffc, .little);
+    try std.testing.expectError(error.NoExecutableCode, a64_aot.liftElfToWasm64(std.testing.allocator, &bad_pie_entry));
+}
+
+test "a64_step LD4R and LD4 single-lane load all 4 registers and advance pointer by 4*esize" {
+    var regs: a64_step.A64Regs = std.mem.zeroes(a64_step.A64Regs);
+    var mem: [128]u8 = @splat(0);
+
+    // 1) ld4r {v0.16b-v3.16b}, [x0], #4  (Q=1, post=1, L=1, R=1, rm=31, opcode=7, S=0, size=0, rn=0, rt=0)
+    mem[16] = 0x11;
+    mem[17] = 0x22;
+    mem[18] = 0x33;
+    mem[19] = 0x44;
+    regs.x[0] = 16;
+    const ld4r_16b_post: u32 = 0x4dff_e000;
+    try std.testing.expectEqual(@as(u32, 0), a64_step.stepInsnForTest(&regs, &mem, ld4r_16b_post));
+    try std.testing.expectEqual(@as(u64, 20), regs.x[0]);
+    try std.testing.expectEqual(@as(u64, 0x1111_1111_1111_1111), regs.v[0][0]);
+    try std.testing.expectEqual(@as(u64, 0x1111_1111_1111_1111), regs.v[0][1]);
+    try std.testing.expectEqual(@as(u64, 0x2222_2222_2222_2222), regs.v[1][0]);
+    try std.testing.expectEqual(@as(u64, 0x2222_2222_2222_2222), regs.v[1][1]);
+    try std.testing.expectEqual(@as(u64, 0x3333_3333_3333_3333), regs.v[2][0]);
+    try std.testing.expectEqual(@as(u64, 0x3333_3333_3333_3333), regs.v[2][1]);
+    try std.testing.expectEqual(@as(u64, 0x4444_4444_4444_4444), regs.v[3][0]);
+    try std.testing.expectEqual(@as(u64, 0x4444_4444_4444_4444), regs.v[3][1]);
+
+    // 2) ld4 {v0.s-v3.s}[1], [x1], #16  (Q=0, post=1, L=1, R=1, rm=31, opcode=5, S=1, size=0, rn=1, rt=0)
+    regs = std.mem.zeroes(a64_step.A64Regs);
+    std.mem.writeInt(u32, mem[32..36], 0xaaaa_1111, .little);
+    std.mem.writeInt(u32, mem[36..40], 0xbbbb_2222, .little);
+    std.mem.writeInt(u32, mem[40..44], 0xcccc_3333, .little);
+    std.mem.writeInt(u32, mem[44..48], 0xdddd_4444, .little);
+    regs.x[1] = 32;
+    const ld4_s_lane1_post: u32 = 0x0dff_b020;
+    try std.testing.expectEqual(@as(u32, 0), a64_step.stepInsnForTest(&regs, &mem, ld4_s_lane1_post));
+    try std.testing.expectEqual(@as(u64, 48), regs.x[1]);
+    try std.testing.expectEqual(@as(u64, 0xaaaa_1111_0000_0000), regs.v[0][0]);
+    try std.testing.expectEqual(@as(u64, 0xbbbb_2222_0000_0000), regs.v[1][0]);
+    try std.testing.expectEqual(@as(u64, 0xcccc_3333_0000_0000), regs.v[2][0]);
+    try std.testing.expectEqual(@as(u64, 0xdddd_4444_0000_0000), regs.v[3][0]);
 }
 
 test "fuzz a64 elf lifter" {
     const valid = comptime buildMinimalValidA64Elf();
+    const ovf_entry = comptime blk: {
+        var b = buildMinimalValidA64Elf();
+        std.mem.writeInt(u64, b[24..32], 0xffff_ffff_ffff_fffc, .little);
+        break :blk b;
+    };
     try std.testing.fuzz({}, fuzzA64ElfLifterOne, .{
         .corpus = &.{
             seedSlice(&valid),
+            seedSlice(&ovf_entry),
             seedSlice("\x7fELF\x02\x01\x01\x00"),
             seedSlice(""),
         },

@@ -37,6 +37,12 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const a64_step_mod = b.createModule(.{
+        .root_source_file = b.path("runtime/a64_step.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
 
     const unit_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -58,6 +64,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "host_wire", .module = host_wire_mod },
             .{ .name = "a64_aot", .module = a64_aot_mod },
+            .{ .name = "a64_step", .module = a64_step_mod },
         },
     });
 

@@ -20,6 +20,11 @@ extern "c" fn wasm_rt_trap(code: c_int) noreturn;
 const WASM_RT_TRAP_OOB: c_int = 1;
 const WASM_RT_TRAP_UNREACHABLE: c_int = 5;
 
+inline fn trap(code: c_int) noreturn {
+    if (@import("builtin").is_test) @panic("a64_step trap");
+    wasm_rt_trap(code);
+}
+
 pub const A64Regs = extern struct {
     x: [31]u64,
     sp: u64,
@@ -37,7 +42,7 @@ const Mem = struct {
     size: u64,
 
     fn ptr(self: Mem, va: u64, len: u64) [*]u8 {
-        if (va > self.size or len > self.size - va) wasm_rt_trap(WASM_RT_TRAP_OOB);
+        if (va > self.size or len > self.size - va) trap(WASM_RT_TRAP_OOB);
         return self.base + @as(usize, @intCast(va));
     }
 
@@ -369,7 +374,7 @@ fn execAdvSimdLdSt(r: *A64Regs, mem: Mem, w: u32) bool {
         const opcode: u3 = @truncate((w >> 13) & 7);
         const S: u1 = @truncate((w >> 12) & 1);
         const size: u2 = @truncate((w >> 10) & 3);
-        const selem: usize = (@as(usize, opcode & 1) << 1) | @as(usize, R) + 1;
+        const selem: usize = ((@as(usize, opcode & 1) << 1) | @as(usize, R)) + 1;
         const scale_op = opcode >> 1;
         var addr = getX(r, rn, true);
         const base_addr = addr;
@@ -1268,7 +1273,7 @@ fn execFallbackInsn(r: *A64Regs, mem: Mem, w: u32) u32 {
             8 => arg, // SWP
             else => {
                 reportUnsupported(r.pc, w);
-                wasm_rt_trap(WASM_RT_TRAP_UNREACHABLE);
+                trap(WASM_RT_TRAP_UNREACHABLE);
             },
         };
         switch (size) {
@@ -1308,7 +1313,7 @@ fn execFallbackInsn(r: *A64Regs, mem: Mem, w: u32) u32 {
     }
 
     reportUnsupported(r.pc, w);
-    wasm_rt_trap(WASM_RT_TRAP_UNREACHABLE);
+    trap(WASM_RT_TRAP_UNREACHABLE);
 }
 
 fn addSubFlags(is64: bool, is_sub: bool, a_in: u64, b_in: u64) struct { res: u64, nzcv: u32 } {
@@ -1673,18 +1678,24 @@ fn reportUnsupported(pc: u64, w: u32) void {
 /// inside Wasm64 linear memory. Returns 0 on normal retirement, 1 on SVC,
 /// or traps on OOB / illegal instruction.
 pub export fn w2c_env_kw_a64_step(_: ?*anyopaque, regs_ptr: u64, pc: u64) callconv(.c) u32 {
-    const mem_base = dyn_glue_mem_data() orelse wasm_rt_trap(WASM_RT_TRAP_OOB);
+    if (@import("builtin").is_test) unreachable;
+    const mem_base = dyn_glue_mem_data() orelse trap(WASM_RT_TRAP_OOB);
     const mem_size = dyn_glue_mem_size();
     const regs_sz: u64 = @sizeOf(A64Regs);
     if ((regs_ptr & 15) != 0 or regs_ptr > mem_size or regs_sz > mem_size - regs_ptr) {
-        wasm_rt_trap(WASM_RT_TRAP_OOB);
+        trap(WASM_RT_TRAP_OOB);
     }
     if ((pc & 3) != 0 or pc > mem_size or 4 > mem_size - pc) {
-        wasm_rt_trap(WASM_RT_TRAP_OOB);
+        trap(WASM_RT_TRAP_OOB);
     }
     const mem: Mem = .{ .base = mem_base, .size = mem_size };
     const regs: *A64Regs = @ptrCast(@alignCast(mem_base + @as(usize, @intCast(regs_ptr))));
     regs.pc = pc;
     const w = mem.readInt(u32, pc);
+    return execFallbackInsn(regs, mem, w);
+}
+
+pub fn stepInsnForTest(regs: *A64Regs, mem_buf: []u8, w: u32) u32 {
+    const mem: Mem = .{ .base = mem_buf.ptr, .size = mem_buf.len };
     return execFallbackInsn(regs, mem, w);
 }

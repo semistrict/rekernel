@@ -448,7 +448,7 @@ pub const DynHeaderInfo = struct {
     inst_params: [4]u8 = .{ 0, 0, 0, 0 },
 };
 
-fn isAllowedEnvImport(name: []const u8) bool {
+fn isAllowedEnvImport(name: []const u8, allow_a64_step: bool) bool {
     const allowed = [_][]const u8{
         "memory",
         "kw_uk_syscall",
@@ -457,11 +457,11 @@ fn isAllowedEnvImport(name: []const u8) bool {
         "kw_uk_poll",
         "kw_uk_unmap_exit",
         "kw_uk_clone",
-        "kw_a64_step",
     };
     for (allowed) |a| {
         if (std.mem.eql(u8, name, a)) return true;
     }
+    if (allow_a64_step and std.mem.eql(u8, name, "kw_a64_step")) return true;
     return false;
 }
 
@@ -522,8 +522,14 @@ fn isAllowedWasiImport(name: []const u8) bool {
 
 /// Strictly validate a wasm2c-generated `dyn.h` header against the narrow
 /// allowed guest syscall ABI (`env.memory` + `env.kw_uk_*` OR `wasi_snapshot_preview1.*`).
-/// Rejects any unknown import module or disallowed import function (including `unkernel.*`).
+/// Rejects `env.kw_a64_step` by default (plain `.wasm` modules cannot invoke the native A64 step fallback).
 pub fn validateDynWasm2cHeader(hdr: []const u8) ?DynHeaderInfo {
+    return validateDynWasm2cHeaderWithOpts(hdr, false);
+}
+
+/// Same as `validateDynWasm2cHeader`, with explicit opt-in `allow_a64_step` for
+/// broker-lifted static ARM64 ELF jobs (`--enable-arm64-exec`).
+pub fn validateDynWasm2cHeaderWithOpts(hdr: []const u8, allow_a64_step: bool) ?DynHeaderInfo {
     if (hdr.len == 0 or hdr.len > 4 * 1024 * 1024) return null;
     var info: DynHeaderInfo = .{};
 
@@ -577,7 +583,7 @@ pub fn validateDynWasm2cHeader(hdr: []const u8) ?DynHeaderInfo {
         const sym_end = std.mem.indexOfScalarPos(u8, hdr, sym_start, '\'') orelse return null;
         const sym_name = hdr[sym_start..sym_end];
         if (std.mem.eql(u8, mod_name, "env")) {
-            if (!isAllowedEnvImport(sym_name)) return null;
+            if (!isAllowedEnvImport(sym_name, allow_a64_step)) return null;
         } else if (std.mem.eql(u8, mod_name, "wasi_snapshot_preview1")) {
             if (!isAllowedWasiImport(sym_name)) return null;
         } else {

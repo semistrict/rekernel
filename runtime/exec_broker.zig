@@ -658,7 +658,7 @@ fn compileWasmViaSandboxedBuilder(
     if (!preadAll(img_fd, h_off + h_slice.len, c_slice.ptr, c_slice.len)) return -KW_EIO;
 
     // 4. Host defense-in-depth validation of generated dyn.h against narrow ABI allowlist!
-    const h_info = wire.validateDynWasm2cHeader(h_slice) orelse {
+    const h_info = wire.validateDynWasm2cHeaderWithOpts(h_slice, is_arm64_job) orelse {
         if (cfg.trace) writeStderr("[wasm-exec-broker] dyn.h failed narrow ABI validation\n");
         return -KW_EACCES;
     };
@@ -918,7 +918,7 @@ pub fn brokerLoop(sock_fd: c_int, cfg: ExecBrokerConfig) noreturn {
         const hex = std.fmt.bytesToHex(digest, .lower);
 
         var cache_path_buf: [1200]u8 = undefined;
-        const cache_path_z = fmtZ(&cache_path_buf, "{s}/v2-{s}-{s}-{s}", .{
+        const cache_path_z = fmtZ(&cache_path_buf, "{s}/v3-{s}-{s}-{s}", .{
             bufSlice(&cfg.cache_dir),
             os_tag,
             arch_tag,
