@@ -56,13 +56,16 @@ or produce an ultimate native binary that **always executes completely safely**.
    `BUG_ON()`. Added `validateVsockFrame()` in `runtime/host_wire.zig` (and
    coverage-guided fuzzing in `src/fuzz_tests.zig`) to reject mismatched lengths
    and invalid vsock types/opcodes at the host boundary.
-8. **Guest SMP CPU-hotplug vs. `kwvsock` IRQ wakeup race (open guest finding,
-   safely contained by host sandbox):** Under `--cpus 4` with concurrent COW
-   `fork()` teardown and high-rate `--vsock-fd` IRQ wakeups on macOS, Linux's
-   guest scheduler occasionally triggers `BUG: failure at
-   kernel/sched/core.c:3756/select_fallback_rq()`. The Wasm SFI + Seatbelt host
-   boundary cleanly contains the guest panic (`rc=253`, zero host crash, zero
-   leaked processes); tracked for follow-up in `semistrict/unkernel`.
+8. **Guest SMP CPU-hotplug vs. `kwvsock` IRQ wakeup race**
+   (`unkernel/kernel/patches/linux/wasm-unikernel-smp-cow-fork-hnet-dax.patch`):
+   Caught by `--phase exec` under `--cpus 4` with concurrent COW `fork()` teardown
+   and high-rate `--vsock-fd` IRQ wakeups! Non-per-CPU kernel threads could run on
+   an ephemeral COW-fork CPU `N > 0`, get `migration_disabled = 1` +
+   `cpus_ptr = cpumask_of(N)` under `CONFIG_ARCH_TASKS_STAY_ON_CPU`, and then hit
+   `BUG: failure at kernel/sched/core.c:3756/select_fallback_rq()` when woken after
+   `kw_uk_cpu_down(N)`. Fixed in `kernel/sched/core.c` by keeping multi-CPU kernel
+   threads on CPU 0 in `is_cpu_allowed()` and clearing stale migration pinning on
+   offline CPUs in `select_fallback_rq()`.
 
 ## Running the Fuzzers
 

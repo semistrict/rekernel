@@ -826,12 +826,13 @@ def phase_exec(
             assert canary_srv.connections == before_conns, (
                 f"HOST EGRESS SANDBOX BREACH on trial {t}!"
             )
-            # For adversarial host inputs (bit-flipped/garbage disk images or concurrent
-            # AF_VSOCK flood during SMP fork/hotplug), the guest kernel may legitimately
-            # panic (rc=253); the host trust boundary oracle STILL requires zero host
-            # crashes, zero Zig panics, zero canary breaches, and zero leaked processes!
-            adversarial_host_io = (img_mode in (1, 2)) or use_vsock
-            guest_contained_panic = adversarial_host_io and (rc == 253) and ("Kernel panic" in out_s)
+            # For deliberately corrupted disk images (img_mode 1/2), the guest kernel may
+            # legitimately panic (rc=253); for valid images — even under concurrent
+            # --cpus 4 COW fork() and malformed --vsock-fd floods — the guest MUST finish
+            # cleanly with rc == 0. The host trust boundary always requires zero host
+            # crashes, zero Zig panics, zero canary breaches, and zero leaked processes.
+            corrupt_disk_img = img_mode in (1, 2)
+            guest_contained_panic = corrupt_disk_img and (rc == 253) and ("Kernel panic" in out_s)
             if not guest_contained_panic:
                 assert rc == 0 and "FUZZ_ALL_OK" in out_s and "FUZZ_CANARY_OK" in out_s and "FUZZ_FORK_OK" in out_s, (
                     f"trial {t} guest harness did not complete cleanly (rc={rc}):\n"

@@ -78,6 +78,10 @@ static size_t pick_bad_len(void) {
 static int run_syscall_fuzz(int rounds) {
     int pfd[2] = {-1, -1};
     if (pipe(pfd) != 0) return 1;
+    for (int k = 0; k < 2; k++) {
+        int fl = fcntl(pfd[k], F_GETFL, 0);
+        if (fl >= 0) fcntl(pfd[k], F_SETFL, fl | O_NONBLOCK);
+    }
 
     for (int i = 0; i < rounds; i++) {
         uintptr_t p = pick_bad_ptr();
