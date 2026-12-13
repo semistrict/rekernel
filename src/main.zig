@@ -28,7 +28,7 @@ const USAGE =
     \\  rekernel seal -o <out> [--spec manifest.json] [--kit DIR] [--app NAME=PATH]... [options]
     \\  rekernel build-builder --kit DIR [-o DIR] [--opt O2] [--snapshot] [tool-options]
     \\  rekernel patch-kernel <linux-src> [--extra-patch PATH]... [--extra-config K=V|FILE]...
-    \\  rekernel run [-d] --name <name> [--cpus N] [-p [HOST:]GUEST] [--no-net] [--allow-host HOST[:PORT]] [--enable-wasm-exec] [--wasm-exec-cache DIR] [--wasm-exec-builder PATH] [--root-size MiB] [--root-mode dax|blk] [--disk PATH[:ro]] [--dax PATH[:ro]] <binary>
+    \\  rekernel run [-d] --name <name> [--cpus N] [-p [HOST:]GUEST] [--no-net] [--allow-host HOST[:PORT]] [--enable-wasm-exec] [--enable-arm64-exec] [--wasm-exec-cache DIR] [--wasm-exec-builder PATH] [--root-size MiB] [--root-mode dax|blk] [--disk PATH[:ro]] [--dax PATH[:ro]] <binary>
     \\  rekernel exec [-e K=V] [-w DIR] <name> <cmd> [args...]
     \\  rekernel ps
     \\  rekernel stop <name>
@@ -334,6 +334,7 @@ pub fn main(init: std.process.Init) !void {
         var no_net = false;
         var allow_hosts: std.ArrayList([]const u8) = .empty;
         var enable_wasm_exec = false;
+        var enable_arm64_exec = false;
         var wasm_exec_cache: ?[]const u8 = null;
         var wasm_exec_builder: ?[]const u8 = null;
 
@@ -349,6 +350,8 @@ pub fn main(init: std.process.Init) !void {
                 try allow_hosts.append(arena, rest[i]);
             } else if (std.mem.eql(u8, a, "--enable-wasm-exec")) {
                 enable_wasm_exec = true;
+            } else if (std.mem.eql(u8, a, "--enable-arm64-exec")) {
+                enable_arm64_exec = true;
             } else if (std.mem.eql(u8, a, "--wasm-exec-cache") and i + 1 < rest.len) {
                 i += 1;
                 wasm_exec_cache = rest[i];
@@ -406,6 +409,7 @@ pub fn main(init: std.process.Init) !void {
             .no_net = no_net,
             .allow_hosts = allow_hosts.items,
             .enable_wasm_exec = enable_wasm_exec,
+            .enable_arm64_exec = enable_arm64_exec,
             .wasm_exec_cache = wasm_exec_cache,
             .wasm_exec_builder = wasm_exec_builder,
             .cpus = cpus,

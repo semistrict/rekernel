@@ -414,6 +414,24 @@ pub fn buildDynHostLib(
     try jobs.append(a, .{ .argv = try zargv.toOwnedSlice(a) });
     try objs.append(a, dyn_host_o);
 
+    // 1b. Compile runtime/a64_step.zig -> a64_step.o (cold fallback for AOT-lifted ARM64 ELFs)
+    const a64_step_src = try std.fmt.allocPrint(a, "{s}/runtime/a64_step.zig", .{repo_root});
+    const a64_step_o = try std.fmt.allocPrint(a, "{s}/a64_step.o", .{tmp});
+    var a64_argv: std.ArrayList([]const u8) = .empty;
+    try a64_argv.appendSlice(a, &.{
+        zig_bin,
+        "build-obj",
+        "-fllvm",
+        "-fno-stack-check",
+        "-fstack-protector",
+        zopt,
+        try std.fmt.allocPrint(a, "-Mroot={s}", .{a64_step_src}),
+        "-lc",
+        try std.fmt.allocPrint(a, "-femit-bin={s}", .{a64_step_o}),
+    });
+    try jobs.append(a, .{ .argv = try a64_argv.toOwnedSlice(a) });
+    try objs.append(a, a64_step_o);
+
     // 2. Compile wabt wasm-rt-*.c (compiled with WASM_RT_TRAP_HANDLER=dyn_glue_trap_handler).
     const rt_files = [_][]const u8{
         try std.fmt.allocPrint(a, "{s}/wasm-rt-impl.c", .{runtime_dir}),
@@ -662,6 +680,31 @@ pub fn buildWasmBuilder(gpa: std.mem.Allocator, io: std.Io, opts: BuildBuilderOp
         try argv.appendSlice(a, &.{ "-c", src, "-o", obj });
         try jobs.append(a, .{ .argv = try argv.toOwnedSlice(a) });
         try objs.append(a, obj);
+    }
+
+    // Compile pure-Zig flat-memory A64 ELF -> Wasm64 AOT lifter into wasm64 object.
+    {
+        const a64_aot_src = try std.fmt.allocPrint(a, "{s}/runtime/a64_aot.zig", .{opts.repo_root});
+        const a64_aot_o = try std.fmt.allocPrint(a, "{s}/a64_aot.o", .{tmp});
+        const mcpu: []const u8 = if (is_smp)
+            "-mcpu=generic+bulk_memory+mutable_globals+sign_ext+nontrapping_fptoint+atomics"
+        else
+            "-mcpu=generic+bulk_memory+mutable_globals+sign_ext+nontrapping_fptoint";
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.appendSlice(a, &.{
+            zig_bin,
+            "build-obj",
+            "-target",
+            "wasm64-freestanding",
+            mcpu,
+            "-OReleaseSmall",
+            "-fstrip",
+            "-fno-stack-protector",
+            try std.fmt.allocPrint(a, "-Mroot={s}", .{a64_aot_src}),
+            try std.fmt.allocPrint(a, "-femit-bin={s}", .{a64_aot_o}),
+        });
+        try jobs.append(a, .{ .argv = try argv.toOwnedSlice(a) });
+        try objs.append(a, a64_aot_o);
     }
 
     // Compile minimal libcxx runtime sources needed by std::string / std::unordered_map.

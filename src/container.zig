@@ -43,6 +43,7 @@ pub const ContainerState = struct {
     no_net: bool = false,
     allow_hosts: []const []const u8 = &.{},
     enable_wasm_exec: bool = false,
+    enable_arm64_exec: bool = false,
     wasm_exec_cache: ?[]const u8 = null,
     wasm_exec_builder: ?[]const u8 = null,
     socket_path: []const u8,
@@ -64,6 +65,7 @@ pub const RunContainerOptions = struct {
     no_net: bool = false,
     allow_hosts: []const []const u8 = &.{},
     enable_wasm_exec: bool = false,
+    enable_arm64_exec: bool = false,
     wasm_exec_cache: ?[]const u8 = null,
     wasm_exec_builder: ?[]const u8 = null,
     cpus: u32 = 0,
@@ -560,6 +562,11 @@ pub fn superviseContainer(
     }
     if (state.enable_wasm_exec) {
         try argv.append(a, "--enable-wasm-exec");
+    }
+    if (state.enable_arm64_exec) {
+        try argv.append(a, "--enable-arm64-exec");
+    }
+    if (state.enable_wasm_exec or state.enable_arm64_exec) {
         if (state.wasm_exec_cache) |cdir| {
             try argv.appendSlice(a, &.{ "--wasm-exec-cache", cdir });
         }
@@ -741,6 +748,7 @@ pub fn runContainer(
         .no_net = opts.no_net,
         .allow_hosts = opts.allow_hosts,
         .enable_wasm_exec = opts.enable_wasm_exec,
+        .enable_arm64_exec = opts.enable_arm64_exec,
         .wasm_exec_cache = opts.wasm_exec_cache,
         .wasm_exec_builder = opts.wasm_exec_builder,
         .socket_path = sock_path,

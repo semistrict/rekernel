@@ -67,17 +67,22 @@ const NR_FDATASYNC: i64 = 83;
 const NR_EXIT: i64 = 93;
 const NR_EXIT_GROUP: i64 = 94;
 const NR_SET_TID_ADDRESS: i64 = 96;
+const NR_FUTEX: i64 = 98;
 const NR_SET_ROBUST_LIST: i64 = 99;
 const NR_NANOSLEEP: i64 = 101;
 const NR_CLOCK_GETTIME: i64 = 113;
 const NR_CLOCK_GETRES: i64 = 114;
+const NR_SCHED_GETAFFINITY: i64 = 123;
 const NR_SCHED_YIELD: i64 = 124;
 const NR_KILL: i64 = 129;
+const NR_TKILL: i64 = 130;
+const NR_TGKILL: i64 = 131;
 const NR_SIGALTSTACK: i64 = 132;
 const NR_RT_SIGACTION: i64 = 134;
 const NR_RT_SIGPROCMASK: i64 = 135;
 const NR_UNAME: i64 = 160;
 const NR_UMASK: i64 = 166;
+const NR_PRCTL: i64 = 167;
 const NR_GETPID: i64 = 172;
 const NR_GETPPID: i64 = 173;
 const NR_GETUID: i64 = 174;
@@ -97,14 +102,19 @@ const NR_RECVFROM: i64 = 207;
 const NR_SHUTDOWN: i64 = 210;
 const NR_BRK: i64 = 214;
 const NR_MUNMAP: i64 = 215;
+const NR_MREMAP: i64 = 216;
+const NR_CLONE: i64 = 220;
 const NR_EXECVE: i64 = 221;
 const NR_MMAP: i64 = 222;
 const NR_MPROTECT: i64 = 226;
 const NR_MADVISE: i64 = 233;
 const NR_ACCEPT4: i64 = 242;
+const NR_PRLIMIT64: i64 = 261;
 const NR_RENAMEAT2: i64 = 276;
 const NR_GETRANDOM: i64 = 278;
+const NR_MEMBARRIER: i64 = 283;
 const NR_STATX: i64 = 291;
+const NR_RSEQ: i64 = 293;
 const NR_FACCESSAT2: i64 = 439;
 
 const LINUX_AT_FDCWD: i64 = -100;
@@ -112,6 +122,7 @@ const LINUX_EPERM: i64 = 1;
 const LINUX_ENOENT: i64 = 2;
 const LINUX_EIO: i64 = 5;
 const LINUX_EBADF: i64 = 9;
+const LINUX_EAGAIN: i64 = 11;
 const LINUX_ENOMEM: i64 = 12;
 const LINUX_EACCES: i64 = 13;
 const LINUX_EFAULT: i64 = 14;
@@ -120,6 +131,7 @@ const LINUX_ENOTDIR: i64 = 20;
 const LINUX_EISDIR: i64 = 21;
 const LINUX_EINVAL: i64 = 22;
 const LINUX_ENOSYS: i64 = 38;
+const LINUX_MAP_FIXED: i64 = 0x10;
 const LINUX_MAP_ANONYMOUS: i64 = 0x20;
 const LINUX_O_RDONLY: i64 = 0;
 const LINUX_O_WRONLY: i64 = 1;
@@ -443,7 +455,14 @@ export fn w2c_env_kw_uk_syscall(
         },
         NR_MMAP => blk: {
             if (a1_u == 0) break :blk -LINUX_EINVAL;
-            const ptr = ensureLinearAlloc(a1_u) orelse break :blk -LINUX_ENOMEM;
+            var ptr: u64 = 0;
+            if ((a3 & LINUX_MAP_FIXED) != 0 and a0_u != 0) {
+                const target = dynMemPtr(a0_u, a1_u) orelse break :blk -LINUX_ENOMEM;
+                @memset(target[0..@intCast(a1_u)], 0);
+                ptr = a0_u;
+            } else {
+                ptr = ensureLinearAlloc(a1_u) orelse break :blk -LINUX_ENOMEM;
+            }
             if ((a3 & LINUX_MAP_ANONYMOUS) == 0 and a4 >= 0) {
                 var done: u64 = 0;
                 while (done < a1_u) {
@@ -454,7 +473,59 @@ export fn w2c_env_kw_uk_syscall(
             }
             break :blk @intCast(ptr);
         },
-        NR_MUNMAP, NR_MPROTECT, NR_MADVISE, NR_SET_ROBUST_LIST, NR_SIGALTSTACK, NR_RT_SIGACTION, NR_RT_SIGPROCMASK => 0,
+        NR_MREMAP => blk: {
+            if (a2_u == 0) break :blk -LINUX_EINVAL;
+            if (a2_u <= a1_u) break :blk @intCast(a0_u);
+            const ptr = ensureLinearAlloc(a2_u) orelse break :blk -LINUX_ENOMEM;
+            const copy_len = @min(a1_u, a2_u);
+            if (copy_len > 0) {
+                const src = dynMemPtr(a0_u, copy_len) orelse break :blk -LINUX_EFAULT;
+                const dst = dynMemPtr(ptr, copy_len) orelse break :blk -LINUX_ENOMEM;
+                @memcpy(dst[0..@intCast(copy_len)], src[0..@intCast(copy_len)]);
+            }
+            break :blk @intCast(ptr);
+        },
+        NR_MUNMAP, NR_MPROTECT, NR_MADVISE, NR_SET_ROBUST_LIST, NR_SIGALTSTACK, NR_RT_SIGACTION, NR_RT_SIGPROCMASK, NR_MEMBARRIER => 0,
+        NR_PRCTL => 0,
+        NR_RSEQ, NR_CLONE => -LINUX_ENOSYS,
+        NR_SCHED_GETAFFINITY => blk: {
+            if (a1_u < 8) break :blk -LINUX_EINVAL;
+            const dst = dynMemPtr(a2_u, 8) orelse break :blk -LINUX_EFAULT;
+            @memset(dst[0..8], 0);
+            dst[0] = 1; // 1 vCPU online
+            break :blk 8;
+        },
+        NR_PRLIMIT64 => blk: {
+            // a0=pid, a1=resource, a2=new_limit, a3=old_limit
+            if (a3_u != 0) {
+                const dst = dynMemPtr(a3_u, 16) orelse break :blk -LINUX_EFAULT;
+                const lim: u64 = switch (a1) {
+                    3 => 4 * 1024 * 1024, // RLIMIT_STACK = 4 MiB
+                    7 => 1024, // RLIMIT_NOFILE = 1024
+                    else => ~@as(u64, 0), // RLIM_INFINITY
+                };
+                std.mem.writeInt(u64, dst[0..8], lim, .little);
+                std.mem.writeInt(u64, dst[8..16], lim, .little);
+            }
+            break :blk 0;
+        },
+        NR_FUTEX => blk: {
+            const cmd = a1_u & 0x7f;
+            if (cmd == 0 or cmd == 9) { // FUTEX_WAIT / FUTEX_WAIT_BITSET (single-threaded)
+                const cur = dynMemReadU32(a0_u) orelse break :blk -LINUX_EFAULT;
+                if (cur != @as(u32, @truncate(a2_u))) break :blk -LINUX_EAGAIN;
+                break :blk 0;
+            }
+            if (cmd == 1 or cmd == 10) break :blk 0; // FUTEX_WAKE / FUTEX_WAKE_BITSET
+            break :blk 0;
+        },
+        NR_TKILL, NR_TGKILL => blk: {
+            const sig = if (nr == NR_TGKILL) a2 else a1;
+            if (sig == 6 or sig == 9 or sig == 11 or sig == 15) {
+                dyn_glue_exit_longjmp(@intCast((128 + sig) & 0xff));
+            }
+            break :blk 0;
+        },
         NR_SET_TID_ADDRESS => rpcSyscall(NR_GETPID, 0, 0, 0, 0, 0, 0),
         NR_READ => doReadChunked(false, a0, a1_u, a2_u, 0),
         NR_PREAD64 => doReadChunked(true, a0, a1_u, a2_u, a3),

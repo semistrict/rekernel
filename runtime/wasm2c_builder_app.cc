@@ -33,6 +33,12 @@
 
 #include "dyn_exec_wire.h"
 
+extern "C" {
+int rk_a64_elf_to_wasm64(const uint8_t* elf_ptr, size_t elf_len,
+                         uint8_t** out_ptr, size_t* out_len);
+void rk_a64_free_buf(void* ptr);
+}
+
 using namespace wabt;
 
 namespace {
@@ -76,6 +82,7 @@ bool is_allowed_env_import(std::string_view name) {
       "kw_uk_poll",
       "kw_uk_unmap_exit",
       "kw_uk_clone",
+      "kw_a64_step",
   };
   for (std::string_view a : kAllowed) {
     if (name == a) return true;
@@ -135,6 +142,81 @@ bool write_error_out(int fd, uint32_t out_off, uint32_t out_cap, int32_t status,
   return true;
 }
 
+class PwriteStream : public Stream {
+ public:
+  PwriteStream(int fd, uint64_t base_off, uint64_t max_bytes)
+      : fd_(fd), base_off_(base_off), max_bytes_(max_bytes) {
+    buf_.reserve(kBufSize);
+  }
+  size_t total_written() const { return max_off_; }
+  void Flush() override {
+    if (buf_.empty()) return;
+    if (!write_all_at(fd_, base_off_ + buf_off_, buf_.data(), buf_.size())) {
+      overflow_ = true;
+    }
+    buf_.clear();
+  }
+  bool ok() const { return !overflow_; }
+
+ protected:
+  Result WriteDataImpl(size_t offset, ByteSpan data) override {
+    if (overflow_) return Result::Error;
+    if (offset > max_bytes_ || data.size() > max_bytes_ - offset) {
+      overflow_ = true;
+      return Result::Error;
+    }
+    if (offset + data.size() > max_off_) max_off_ = offset + data.size();
+    if (!buf_.empty() && offset == buf_off_ + buf_.size() &&
+        buf_.size() + data.size() <= kBufSize) {
+      buf_.insert(buf_.end(), data.begin(), data.end());
+      return Result::Ok;
+    }
+    Flush();
+    if (overflow_) return Result::Error;
+    if (data.size() <= kBufSize) {
+      buf_off_ = offset;
+      buf_.assign(data.begin(), data.end());
+      return Result::Ok;
+    }
+    if (!write_all_at(fd_, base_off_ + offset, data.data(), data.size())) {
+      overflow_ = true;
+      return Result::Error;
+    }
+    return Result::Ok;
+  }
+
+  Result MoveDataImpl(size_t dst_offset, size_t src_offset, size_t size) override {
+    Flush();
+    if (overflow_) return Result::Error;
+    if (dst_offset > max_bytes_ || size > max_bytes_ - dst_offset ||
+        src_offset > max_bytes_ || size > max_bytes_ - src_offset) {
+      overflow_ = true;
+      return Result::Error;
+    }
+    std::vector<uint8_t> tmp(size);
+    if (!read_all_at(fd_, base_off_ + src_offset, tmp.data(), size)) return Result::Error;
+    if (!write_all_at(fd_, base_off_ + dst_offset, tmp.data(), size)) return Result::Error;
+    if (dst_offset + size > max_off_) max_off_ = dst_offset + size;
+    return Result::Ok;
+  }
+
+  Result TruncateImpl(size_t size) override {
+    Flush();
+    if (size < max_off_) max_off_ = size;
+    return Result::Ok;
+  }
+
+ private:
+  static constexpr size_t kBufSize = 256 * 1024;
+  int fd_;
+  uint64_t base_off_;
+  uint64_t max_bytes_;
+  size_t max_off_ = 0;
+  size_t buf_off_ = 0;
+  std::vector<uint8_t> buf_;
+  bool overflow_ = false;
+};
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -173,6 +255,29 @@ int main(int argc, char** argv) {
     return 0;
   }
 
+  // Opt-in flat-memory AOT lifting of static aarch64 ELF binaries inside the sealed builder!
+  if (wasm_bytes.size() >= 64 && memcmp(wasm_bytes.data(), "\x7f" "ELF", 4) == 0) {
+    if ((in_hdr.flags & RK_BUILDER_F_ALLOW_ARM64) == 0) {
+      write_error_out(fd, in_hdr.out_off, in_hdr.out_cap, -EACCES,
+                      "arm64 ELF execution disabled (pass --enable-arm64-exec)");
+      close(fd);
+      return 0;
+    }
+    uint8_t* lifted_ptr = nullptr;
+    size_t lifted_len = 0;
+    int lrc = rk_a64_elf_to_wasm64(wasm_bytes.data(), wasm_bytes.size(),
+                                   &lifted_ptr, &lifted_len);
+    if (lrc != 0 || !lifted_ptr || lifted_len < 8) {
+      if (lifted_ptr) rk_a64_free_buf(lifted_ptr);
+      write_error_out(fd, in_hdr.out_off, in_hdr.out_cap, lrc < 0 ? lrc : -ENOEXEC,
+                      "a64 ELF lifting failed");
+      close(fd);
+      return 0;
+    }
+    wasm_bytes.assign(lifted_ptr, lifted_ptr + lifted_len);
+    rk_a64_free_buf(lifted_ptr);
+  }
+
   WriteCOptions write_opts;
   write_opts.module_name = "dyn";
   write_opts.features.enable_memory64();
@@ -196,6 +301,8 @@ int main(int argc, char** argv) {
     close(fd);
     return 0;
   }
+  wasm_bytes.clear();
+  wasm_bytes.shrink_to_fit();
 
   if (Failed(ValidateModule(&module, &errors, write_opts.features))) {
     std::string msg = FormatErrorsToString(errors, Location::Type::Binary);
@@ -238,8 +345,19 @@ int main(int argc, char** argv) {
   }
   (void)ApplyNames(&module);
 
+  static constexpr uint64_t kHdrReserve = 65536;
+  if (in_hdr.out_cap <= sizeof(struct rk_builder_out_hdr) + kHdrReserve) {
+    write_error_out(fd, in_hdr.out_off, in_hdr.out_cap, -ENOSPC, "builder output cap too small");
+    close(fd);
+    return 0;
+  }
+  const uint64_t c_stage_off = static_cast<uint64_t>(in_hdr.out_off) +
+                               sizeof(struct rk_builder_out_hdr) + kHdrReserve;
+  const uint64_t c_max_bytes = static_cast<uint64_t>(in_hdr.out_cap) -
+                               sizeof(struct rk_builder_out_hdr) - kHdrReserve;
+
   MemoryStream h_stream;
-  MemoryStream c_stream;
+  PwriteStream c_stream(fd, c_stage_off, c_max_bytes);
   std::vector<Stream*> c_streams = {&c_stream};
   if (Failed(WriteC(std::move(c_streams), &h_stream, &c_stream, "dyn.h", "", &module,
                     write_opts))) {
@@ -247,14 +365,38 @@ int main(int argc, char** argv) {
     close(fd);
     return 0;
   }
-
-  const auto& h_buf = h_stream.output_buffer().data;
-  const auto& c_buf = c_stream.output_buffer().data;
-  size_t total_needed = sizeof(struct rk_builder_out_hdr) + h_buf.size() + c_buf.size();
-  if (total_needed > in_hdr.out_cap) {
+  c_stream.Flush();
+  if (!c_stream.ok()) {
     write_error_out(fd, in_hdr.out_off, in_hdr.out_cap, -ENOSPC, "generated C exceeds builder buffer");
     close(fd);
     return 0;
+  }
+
+  const auto& h_buf = h_stream.output_buffer().data;
+  const size_t code_len = c_stream.total_written();
+  if (h_buf.size() > kHdrReserve ||
+      sizeof(struct rk_builder_out_hdr) + h_buf.size() + code_len > in_hdr.out_cap) {
+    write_error_out(fd, in_hdr.out_off, in_hdr.out_cap, -ENOSPC, "generated header/C exceeds builder buffer");
+    close(fd);
+    return 0;
+  }
+
+  // Shift staged C down to sit immediately after dyn.h (non-overlapping downward copy in 256 KiB chunks).
+  const uint64_t h_off = static_cast<uint64_t>(in_hdr.out_off) + sizeof(struct rk_builder_out_hdr);
+  const uint64_t c_dst_off = h_off + h_buf.size();
+  if (c_dst_off != c_stage_off && code_len > 0) {
+    std::vector<uint8_t> chunk(256 * 1024);
+    size_t moved = 0;
+    while (moved < code_len) {
+      size_t take = code_len - moved;
+      if (take > chunk.size()) take = chunk.size();
+      if (!read_all_at(fd, c_stage_off + moved, chunk.data(), take) ||
+          !write_all_at(fd, c_dst_off + moved, chunk.data(), take)) {
+        close(fd);
+        return 7;
+      }
+      moved += take;
+    }
   }
 
   struct rk_builder_out_hdr out;
@@ -264,23 +406,16 @@ int main(int argc, char** argv) {
   out.kind = RK_BUILDER_OUT_KIND_C;
   out.abi_kind = saw_wasi ? RK_DYN_ABI_WASM32_WASIP1 : RK_DYN_ABI_WASM64_UK;
   out.hdr_len = static_cast<uint32_t>(h_buf.size());
-  out.code_len = static_cast<uint32_t>(c_buf.size());
+  out.code_len = static_cast<uint32_t>(code_len);
   out.err_len = 0;
 
-  uint64_t pos = in_hdr.out_off;
-  if (!write_all_at(fd, pos, &out, sizeof(out))) {
+  if (!write_all_at(fd, in_hdr.out_off, &out, sizeof(out))) {
     close(fd);
     return 5;
   }
-  pos += sizeof(out);
-  if (!h_buf.empty() && !write_all_at(fd, pos, h_buf.data(), h_buf.size())) {
+  if (!h_buf.empty() && !write_all_at(fd, h_off, h_buf.data(), h_buf.size())) {
     close(fd);
     return 6;
-  }
-  pos += h_buf.size();
-  if (!c_buf.empty() && !write_all_at(fd, pos, c_buf.data(), c_buf.size())) {
-    close(fd);
-    return 7;
   }
 
   fsync(fd);

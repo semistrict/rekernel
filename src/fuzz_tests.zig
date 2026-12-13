@@ -19,6 +19,7 @@ const wasm_obj = @import("wasm_obj.zig");
 const vsock = @import("vsock.zig");
 const xfs = @import("xfs.zig");
 const host_wire = @import("host_wire");
+const a64_aot = @import("a64_aot");
 
 fn seedSlice(comptime data: []const u8) []const u8 {
     return comptime blk: {
@@ -553,6 +554,22 @@ test "dyn wasm2c header allowlist accepts narrow wasm64-uk and wasip1, rejects u
     try std.testing.expectEqual(host_wire.DynEntryKind.wasi_start, wasi_info.entry_kind);
     try std.testing.expect(wasi_info.exports_memory);
 
+    const valid_a64 =
+        \\extern const u64 wasm2c_dyn_min_env_memory;
+        \\extern const u8 wasm2c_dyn_is64_env_memory = 1;
+        \\/* import: 'env' 'memory' */
+        \\wasm_rt_memory_t* w2c_env_memory(struct w2c_env*);
+        \\/* import: 'env' 'kw_uk_syscall' */
+        \\u64 w2c_env_kw_uk_syscall(struct w2c_env*, u64, u64, u64, u64, u64, u64, u64);
+        \\/* import: 'env' 'kw_a64_step' */
+        \\u32 w2c_env_kw_a64_step(struct w2c_env*, u64, u64);
+        \\void wasm2c_dyn_instantiate(w2c_dyn*, struct w2c_env*);
+        \\u32 w2c_dyn_kw_unikernel_entry(w2c_dyn*, u32, u64, u64);
+    ;
+    const a64_info = host_wire.validateDynWasm2cHeader(valid_a64) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(host_wire.DYN_ABI_WASM64_UK, a64_info.abi_kind);
+    try std.testing.expectEqual(host_wire.DynEntryKind.kw_unikernel_entry, a64_info.entry_kind);
+
     const forbidden_unkernel =
         \\/* import: 'unkernel' 'wasm_exec_spawn' */
         \\u32 w2c_unkernel_wasm_exec_spawn(struct w2c_unkernel*, u64, u32, u64, u32, u32);
@@ -578,6 +595,76 @@ test "fuzz dynamic wasm exec broker wire and ABI header validator" {
             seedSlice("void wasm2c_dyn_instantiate(w2c_dyn*, struct w2c_wasi__snapshot__preview1*);\n/* import: 'wasi_snapshot_preview1' 'fd_write' */\nwasm_rt_memory_t* w2c_dyn_memory(w2c_dyn* instance);\nvoid w2c_dyn_0x5Fstart(w2c_dyn*);\n"),
             seedSlice("void wasm2c_dyn_instantiate(w2c_dyn*, struct w2c_unkernel*);\n/* import: 'unkernel' 'wasm_halt' */\n"),
             seedSlice("RKEX0001\x01\x00\x00\x00\x10\x00\x00\x00\x00\x40\x00\x00\x00\x00\x00\x00\x00\x00\x20\x00\x00\x00\x00\x00"),
+            seedSlice(""),
+        },
+    });
+}
+
+fn buildMinimalValidA64Elf() [136]u8 {
+    var buf: [136]u8 = @splat(0);
+    // ELF64 LE ET_EXEC EM_AARCH64, 1 PT_LOAD at 0x400000 containing 4 A64 instructions (movz x0,#7; movz x8,#93; svc #0; ret)
+    @memcpy(buf[0..4], "\x7fELF");
+    buf[4] = 2; // ELFCLASS64
+    buf[5] = 1; // ELFDATA2LSB
+    buf[6] = 1; // EV_CURRENT
+    std.mem.writeInt(u16, buf[16..18], 2, .little); // ET_EXEC
+    std.mem.writeInt(u16, buf[18..20], 183, .little); // EM_AARCH64
+    std.mem.writeInt(u32, buf[20..24], 1, .little);
+    std.mem.writeInt(u64, buf[24..32], 0x400000 + 120, .little); // e_entry
+    std.mem.writeInt(u64, buf[32..40], 64, .little); // e_phoff
+    std.mem.writeInt(u16, buf[52..54], 64, .little); // e_ehsize
+    std.mem.writeInt(u16, buf[54..56], 56, .little); // e_phentsize
+    std.mem.writeInt(u16, buf[56..58], 1, .little); // e_phnum
+    // Program header 0 at offset 64: PT_LOAD PF_R|PF_X
+    std.mem.writeInt(u32, buf[64..68], 1, .little); // PT_LOAD
+    std.mem.writeInt(u32, buf[68..72], 5, .little); // PF_R | PF_X
+    std.mem.writeInt(u64, buf[72..80], 0, .little); // p_offset
+    std.mem.writeInt(u64, buf[80..88], 0x400000, .little); // p_vaddr
+    std.mem.writeInt(u64, buf[88..96], 0x400000, .little); // p_paddr
+    std.mem.writeInt(u64, buf[96..104], 136, .little); // p_filesz
+    std.mem.writeInt(u64, buf[104..112], 136, .little); // p_memsz
+    std.mem.writeInt(u64, buf[112..120], 4096, .little); // p_align
+    // Code at offset 120 (VA 0x400078): movz x0,#7; movz x8,#93; svc #0; ret
+    std.mem.writeInt(u32, buf[120..124], 0xd28000e0, .little);
+    std.mem.writeInt(u32, buf[124..128], 0xd2800ba8, .little);
+    std.mem.writeInt(u32, buf[128..132], 0xd4000001, .little);
+    std.mem.writeInt(u32, buf[132..136], 0xd65f03c0, .little);
+    return buf;
+}
+
+fn fuzzA64ElfLifterOne(_: void, smith: *std.testing.Smith) !void {
+    @disableInstrumentation();
+    var buf: [4096]u8 = undefined;
+    const input = buf[0..smith.slice(&buf)];
+    const lifted = a64_aot.liftElfToWasm64(std.testing.allocator, input) catch return;
+    defer std.testing.allocator.free(lifted);
+    try std.testing.expect(lifted.len >= 8);
+    try std.testing.expectEqualSlices(u8, "\x00asm\x01\x00\x00\x00", lifted[0..8]);
+    const info = try wasm.inspectWasm(lifted);
+    try std.testing.expectEqual(@as(usize, 3), info.imports);
+    try std.testing.expect(info.functions >= 8);
+}
+
+test "a64_aot lifts minimal static aarch64 ELF to valid memory64 wasm and rejects x86_64" {
+    const valid = buildMinimalValidA64Elf();
+    const lifted = try a64_aot.liftElfToWasm64(std.testing.allocator, &valid);
+    defer std.testing.allocator.free(lifted);
+    const info = try wasm.inspectWasm(lifted);
+    try std.testing.expectEqual(@as(usize, 3), info.imports);
+    try std.testing.expect(info.functions >= 8);
+
+    // Reject x86_64 ELF (e_machine = 62)
+    var x86 = valid;
+    std.mem.writeInt(u16, x86[18..20], 62, .little);
+    try std.testing.expectError(error.UnsupportedElf, a64_aot.liftElfToWasm64(std.testing.allocator, &x86));
+}
+
+test "fuzz a64 elf lifter" {
+    const valid = comptime buildMinimalValidA64Elf();
+    try std.testing.fuzz({}, fuzzA64ElfLifterOne, .{
+        .corpus = &.{
+            seedSlice(&valid),
+            seedSlice("\x7fELF\x02\x01\x01\x00"),
             seedSlice(""),
         },
     });

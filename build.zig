@@ -32,6 +32,11 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const a64_aot_mod = b.createModule(.{
+        .root_source_file = b.path("runtime/a64_aot.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
 
     const unit_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -52,6 +57,7 @@ pub fn build(b: *std.Build) void {
         .sanitize_thread = tsan,
         .imports = &.{
             .{ .name = "host_wire", .module = host_wire_mod },
+            .{ .name = "a64_aot", .module = a64_aot_mod },
         },
     });
 
@@ -76,6 +82,7 @@ pub fn build(b: *std.Build) void {
         "fuzz LZ4 differential",
         "fuzz host wire",
         "fuzz XFS template",
+        "fuzz a64 elf lifter",
     };
     const fuzz_step = b.step("fuzz", "Run all coverage-guided Zig fuzz targets (pass --fuzz or --fuzz=50K)");
     var prev_fuzz: ?*std.Build.Step = null;

@@ -327,6 +327,11 @@ pub const DYN_ABI_WASM32_WASIP1: u32 = 2;
 
 pub const DYN_FLAG_CACHE_HIT: u32 = 1 << 0;
 
+pub const EXEC_CAP_WASM: u32 = 1 << 0;
+pub const EXEC_CAP_ARM64: u32 = 1 << 1;
+pub const EXEC_F_ALLOW_ARM64: u32 = 1 << 0;
+pub const BUILDER_F_ALLOW_ARM64: u32 = 1 << 0;
+
 pub const ExecBrokerReqHdr = extern struct {
     magic: [4]u8 = EXEC_REQ_MAGIC,
     version: u32 = EXEC_PROTOCOL_VERSION,
@@ -452,6 +457,7 @@ fn isAllowedEnvImport(name: []const u8) bool {
         "kw_uk_poll",
         "kw_uk_unmap_exit",
         "kw_uk_clone",
+        "kw_a64_step",
     };
     for (allowed) |a| {
         if (std.mem.eql(u8, name, a)) return true;

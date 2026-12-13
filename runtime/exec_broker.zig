@@ -53,6 +53,8 @@ pub const ExecBrokerConfig = struct {
     builder_dir: [1024]u8 = @splat(0),
     builder_bin: [1024]u8 = @splat(0),
     cc_bin: [512]u8 = @splat(0),
+    allow_wasm: bool = false,
+    allow_arm64: bool = false,
     trace: bool = false,
 };
 
@@ -205,11 +207,15 @@ pub fn initDefaultConfig(
     page_size: u64,
     cache_override: ?[]const u8,
     builder_override: ?[]const u8,
+    allow_wasm: bool,
+    allow_arm64: bool,
 ) ExecBrokerConfig {
     var cfg: ExecBrokerConfig = .{
         .mem_fd = mem_fd,
         .ram_bytes = ram_bytes,
         .page_size = page_size,
+        .allow_wasm = allow_wasm,
+        .allow_arm64 = allow_arm64,
         .trace = (c.getenv("REKERNEL_WASM_EXEC_TRACE") != null),
     };
 
@@ -518,6 +524,7 @@ fn compileWasmViaSandboxedBuilder(
     wasm_bytes: []const u8,
     cache_path_z: [*:0]const u8,
     job_seq: u32,
+    builder_flags: u32,
     abi_kind_out: *u8,
 ) i32 {
     const builder_bin = bufSlice(&cfg.builder_bin);
@@ -575,8 +582,11 @@ fn compileWasmViaSandboxedBuilder(
     }
 
     // 1. Prepare raw block job.img for the sealed rekernel-wasm-builder sandbox.
+    const is_arm64_job = (builder_flags & wire.BUILDER_F_ALLOW_ARM64) != 0;
     const out_off: u32 = @intCast((@as(u64, wire.BUILDER_IN_DATA_OFF) + wasm_bytes.len + 4095) & ~@as(u64, 4095));
-    const out_cap: u32 = @intCast(@min(@as(u64, 128 * 1024 * 1024), @max(@as(u64, 16 * 1024 * 1024), @as(u64, wasm_bytes.len) * 24)));
+    const min_cap: u64 = if (is_arm64_job) 64 * 1024 * 1024 else 16 * 1024 * 1024;
+    const mult: u64 = if (is_arm64_job) 160 else 24;
+    const out_cap: u32 = @intCast(@min(@as(u64, 160 * 1024 * 1024), @max(min_cap, @as(u64, wasm_bytes.len) * mult)));
     const total_img_sz: u64 = @as(u64, out_off) + @as(u64, out_cap);
 
     const img_fd = c.open(job_img_z.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, @as(c.mode_t, 0o600));
@@ -588,14 +598,21 @@ fn compileWasmViaSandboxedBuilder(
         .wasm_len = @intCast(wasm_bytes.len),
         .out_off = out_off,
         .out_cap = out_cap,
-        .flags = 0,
+        .flags = builder_flags,
     };
     if (!pwriteAll(img_fd, 0, @ptrCast(&in_hdr), @sizeOf(wire.RkBuilderInHdr))) return -KW_EIO;
     if (!pwriteAll(img_fd, wire.BUILDER_IN_DATA_OFF, wasm_bytes.ptr, wasm_bytes.len)) return -KW_EIO;
 
     // 2. Execute sealed `rekernel-wasm-builder` sandbox (Wasm SFI + Seatbelt/seccomp + --no-net)!
     if (cfg.trace) writeStderr("[wasm-exec-broker] running sealed rekernel-wasm-builder sandbox...\n");
-    const builder_mem: [*:0]const u8 = if (wasm_bytes.len > 512 * 1024) "768" else "384";
+    const builder_mem: [*:0]const u8 = if (is_arm64_job and wasm_bytes.len > 400 * 1024)
+        "1536"
+    else if (is_arm64_job and wasm_bytes.len > 150 * 1024)
+        "1024"
+    else if (is_arm64_job or wasm_bytes.len > 512 * 1024)
+        "768"
+    else
+        "384";
     var b_argv = [_:null]?[*:0]const u8{
         @ptrCast(&cfg.builder_bin),
         "--no-net",
@@ -876,19 +893,32 @@ pub fn brokerLoop(sock_fd: c_int, cfg: ExecBrokerConfig) noreturn {
         const wasm_bytes: []u8 = @as([*]u8, @ptrCast(raw_buf))[0..req.wasm_len];
         if (!readAllFd(sock_fd, wasm_bytes.ptr, wasm_bytes.len)) break;
 
-        if (wasm_bytes.len < 8 or !std.mem.eql(u8, wasm_bytes[0..4], "\x00asm")) {
+        const is_wasm = wasm_bytes.len >= 8 and std.mem.eql(u8, wasm_bytes[0..4], "\x00asm");
+        const is_elf = wasm_bytes.len >= 64 and std.mem.eql(u8, wasm_bytes[0..4], "\x7fELF");
+        if (!is_wasm and !is_elf) {
             resp.status = -KW_ENOEXEC;
             _ = writeAllFd(sock_fd, @ptrCast(&resp), @sizeOf(wire.ExecBrokerResp));
             continue;
         }
+        if (is_wasm and !cfg.allow_wasm) {
+            resp.status = -KW_EACCES;
+            _ = writeAllFd(sock_fd, @ptrCast(&resp), @sizeOf(wire.ExecBrokerResp));
+            continue;
+        }
+        if (is_elf and (!cfg.allow_arm64 or (req.flags & wire.EXEC_F_ALLOW_ARM64) == 0)) {
+            resp.status = -KW_EACCES;
+            _ = writeAllFd(sock_fd, @ptrCast(&resp), @sizeOf(wire.ExecBrokerResp));
+            continue;
+        }
+        const builder_flags: u32 = if (is_elf) wire.BUILDER_F_ALLOW_ARM64 else 0;
 
-        // Content-address by SHA-256(wasm_bytes)!
+        // Content-address by SHA-256(payload)!
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(wasm_bytes, &digest, .{});
         const hex = std.fmt.bytesToHex(digest, .lower);
 
         var cache_path_buf: [1200]u8 = undefined;
-        const cache_path_z = fmtZ(&cache_path_buf, "{s}/v1-{s}-{s}-{s}", .{
+        const cache_path_z = fmtZ(&cache_path_buf, "{s}/v2-{s}-{s}-{s}", .{
             bufSlice(&cfg.cache_dir),
             os_tag,
             arch_tag,
@@ -912,10 +942,14 @@ pub fn brokerLoop(sock_fd: c_int, cfg: ExecBrokerConfig) noreturn {
             job_seq +%= 1;
             if (cfg.trace) {
                 var tbuf: [256]u8 = undefined;
-                const ts = std.fmt.bufPrint(&tbuf, "[wasm-exec-broker] CACHE MISS sha256={s} ({d} bytes)\n", .{ hex[0..16], wasm_bytes.len }) catch "";
+                const ts = std.fmt.bufPrint(&tbuf, "[wasm-exec-broker] CACHE MISS ({s}) sha256={s} ({d} bytes)\n", .{
+                    if (is_elf) "arm64-elf" else "wasm",
+                    hex[0..16],
+                    wasm_bytes.len,
+                }) catch "";
                 writeStderr(ts);
             }
-            const crc = compileWasmViaSandboxedBuilder(&cfg, wasm_bytes, cache_path_z.ptr, job_seq, &abi_kind);
+            const crc = compileWasmViaSandboxedBuilder(&cfg, wasm_bytes, cache_path_z.ptr, job_seq, builder_flags, &abi_kind);
             if (crc != 0) {
                 resp.status = crc;
                 _ = writeAllFd(sock_fd, @ptrCast(&resp), @sizeOf(wire.ExecBrokerResp));

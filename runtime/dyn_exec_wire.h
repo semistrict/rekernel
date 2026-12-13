@@ -22,6 +22,11 @@
 
 #define RK_DYN_FLAG_CACHE_HIT      (1U << 0)
 
+#define RK_EXEC_CAP_WASM           (1U << 0)
+#define RK_EXEC_CAP_ARM64          (1U << 1)
+#define RK_EXEC_F_ALLOW_ARM64      (1U << 0)
+#define RK_BUILDER_F_ALLOW_ARM64   (1U << 0)
+
 #define RK_DYN_SHM_SIZE            (2U * 1024U * 1024U)
 #define RK_DYN_MAX_WASM_BYTES      (32U * 1024U * 1024U)
 

@@ -3433,6 +3433,7 @@ fn stopEgressBroker() void {
 var g_want_shared_mem_fd: bool = false;
 var g_exec_mem_fd: c_int = -1;
 var g_exec_fd: c_int = -1;
+var g_exec_caps: u32 = 0;
 var g_exec_broker_pid: c.pid_t = 0;
 
 fn spawnExecBroker(
@@ -3441,14 +3442,16 @@ fn spawnExecBroker(
     page_size: u64,
     cache_override: ?[]const u8,
     builder_override: ?[]const u8,
+    allow_wasm: bool,
+    allow_arm64: bool,
 ) bool {
-    if (mem_fd < 0) return false;
+    if (mem_fd < 0 or (!allow_wasm and !allow_arm64)) return false;
     var pair: [2]c_int = .{ -1, -1 };
     if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair) != 0) return false;
     _ = c.fcntl(pair[0], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
     _ = c.fcntl(pair[1], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
 
-    const bcfg = exec_broker.initDefaultConfig(mem_fd, ram_bytes, page_size, cache_override, builder_override);
+    const bcfg = exec_broker.initDefaultConfig(mem_fd, ram_bytes, page_size, cache_override, builder_override, allow_wasm, allow_arm64);
 
     const pid = c.fork();
     if (pid < 0) {
@@ -3468,6 +3471,7 @@ fn spawnExecBroker(
     }
     _ = c.close(pair[0]);
     g_exec_fd = pair[1];
+    g_exec_caps = (if (allow_wasm) wire.EXEC_CAP_WASM else 0) | (if (allow_arm64) wire.EXEC_CAP_ARM64 else 0);
     g_exec_broker_pid = pid;
     // On Linux and macOS UP, the container process no longer needs mem_fd after mmap.
     // On macOS SMP, uk_meta_configure_cow() closes uk_meta_shared_mem_fd during early boot.
@@ -3479,6 +3483,7 @@ fn spawnExecBroker(
 }
 
 fn stopExecBroker() void {
+    g_exec_caps = 0;
     if (g_exec_fd >= 0) {
         _ = c.close(g_exec_fd);
         g_exec_fd = -1;
@@ -3490,7 +3495,7 @@ fn stopExecBroker() void {
 }
 
 export fn w2c_unkernel_wasm_exec_caps(_: *W2cUnkernel) callconv(.c) u32 {
-    return if (g_exec_fd >= 0) 1 else 0;
+    return if (g_exec_fd >= 0) g_exec_caps else 0;
 }
 
 export fn w2c_unkernel_wasm_exec_spawn(
@@ -4185,6 +4190,7 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     var no_ports = false;
     var no_net = false;
     var enable_wasm_exec = false;
+    var enable_arm64_exec = false;
     var wasm_exec_cache: ?[]const u8 = null;
     var wasm_exec_builder: ?[]const u8 = null;
     var allow_hosts: [MAX_EGRESS_ALLOW_SPECS][*:0]const u8 = undefined;
@@ -4362,6 +4368,10 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
             enable_wasm_exec = true;
             continue;
         }
+        if (!passthrough and std.mem.eql(u8, arg, "--enable-arm64-exec")) {
+            enable_arm64_exec = true;
+            continue;
+        }
         if (!passthrough and std.mem.eql(u8, arg, "--wasm-exec-cache") and i + 1 < uargc) {
             i += 1;
             wasm_exec_cache = cSpan(argv[i].?);
@@ -4488,8 +4498,11 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         vm_cfg.vsock = &vsock_ops;
     }
 
-    if (snapshot_out_fd >= 0) enable_wasm_exec = false;
-    g_want_shared_mem_fd = enable_wasm_exec;
+    if (snapshot_out_fd >= 0) {
+        enable_wasm_exec = false;
+        enable_arm64_exec = false;
+    }
+    g_want_shared_mem_fd = enable_wasm_exec or enable_arm64_exec;
 
     const vm = kw_w2c_create(&vm_cfg) orelse {
         writeStderr("rekernel-host: failed to create VM\n");
@@ -4563,10 +4576,10 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         }
     }
 
-    // Opt-in pre-sandbox dynamic Wasm exec broker (strictly disabled by default; requires --enable-wasm-exec).
-    if (enable_wasm_exec and snapshot_out_fd < 0 and g_exec_mem_fd >= 0) {
-        if (!spawnExecBroker(g_exec_mem_fd, vm.ram_bytes, @intCast(vm.page_size), wasm_exec_cache, wasm_exec_builder)) {
-            perror("rekernel-host: spawn wasm-exec broker");
+    // Opt-in pre-sandbox dynamic exec broker (strictly disabled by default; requires --enable-wasm-exec or --enable-arm64-exec).
+    if ((enable_wasm_exec or enable_arm64_exec) and snapshot_out_fd < 0 and g_exec_mem_fd >= 0) {
+        if (!spawnExecBroker(g_exec_mem_fd, vm.ram_bytes, @intCast(vm.page_size), wasm_exec_cache, wasm_exec_builder, enable_wasm_exec, enable_arm64_exec)) {
+            perror("rekernel-host: spawn dynamic exec broker");
             stopExecBroker();
             stopEgressBroker();
             kw_w2c_destroy(vm);
