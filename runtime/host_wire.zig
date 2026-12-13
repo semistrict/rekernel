@@ -628,3 +628,102 @@ pub fn validateDynWasm2cHeaderWithOpts(hdr: []const u8, allow_a64_step: bool) ?D
 
     return info;
 }
+
+// ---- Parallel Deterministic Cluster Mode Wire Protocol (CMB Lookahead) ----
+
+pub const CLUSTER_MAGIC: u32 = 0x524B434C; // "RKCL"
+pub const CLUSTER_VERSION: u32 = 1;
+pub const CLUSTER_MAX_NODES: usize = 64;
+pub const CLUSTER_MAX_PAYLOAD: usize = 16384;
+pub const CLUSTER_MAX_BATCH_EVENTS: usize = 256;
+
+pub const CLUSTER_SYNC_FLAG_BLOCKED: u32 = 1 << 0;
+pub const CLUSTER_SYNC_FLAG_EXITING: u32 = 1 << 1;
+
+pub const CLUSTER_RESP_FLAG_SHUTDOWN: u32 = 1 << 0;
+
+pub const CLUSTER_EV_CONNECT: u8 = 1;
+pub const CLUSTER_EV_CONN_ACK: u8 = 2;
+pub const CLUSTER_EV_DATA: u8 = 3;
+pub const CLUSTER_EV_FIN: u8 = 4;
+pub const CLUSTER_EV_RST: u8 = 5;
+
+pub const ClusterHello = extern struct {
+    magic: u32 = CLUSTER_MAGIC,
+    version: u32 = CLUSTER_VERSION,
+    node_id: u32 = 0,
+    num_nodes: u32 = 1,
+    seed: u64 = 1,
+    epoch_sec: u64 = 1_704_067_200,
+    lookahead_ns: u64 = 1_000_000,
+    fuel_quantum: u64 = 100_000,
+    fuel_ns_per_unit: u64 = 10,
+    schedule: u64 = 0,
+    verify_hash: u32 = 0,
+    _pad: u32 = 0,
+};
+
+pub const ClusterSyncReq = extern struct {
+    vtime_ns: u64 = 0,
+    want_vtime_ns: u64 = 0,
+    flags: u32 = 0,
+    exit_code: i32 = 0,
+    num_tx: u32 = 0,
+    _pad: u32 = 0,
+};
+
+pub const ClusterSyncResp = extern struct {
+    horizon_ns: u64 = 0,
+    jump_vtime_ns: u64 = 0,
+    flags: u32 = 0,
+    num_rx: u32 = 0,
+};
+
+pub const ClusterNetEvent = extern struct {
+    emit_vtime_ns: u64 = 0,
+    deliver_vtime_ns: u64 = 0,
+    conn_id: u64 = 0,
+    src_node: u32 = 0,
+    dst_node: u32 = 0,
+    src_seq: u64 = 0,
+    src_port: u16 = 0,
+    dst_port: u16 = 0,
+    kind: u8 = 0,
+    dir: u8 = 0, // 0 = client->server, 1 = server->client
+    status: i16 = 0,
+    payload_len: u32 = 0,
+};
+
+pub fn clusterNodeToIpv4(node_id: u32) [4]u8 {
+    return .{ 10, 0, 0, @intCast((node_id % 250) + 1) };
+}
+
+pub fn clusterIpv4ToNode(addr: [4]u8, num_nodes: u32) ?u32 {
+    if (addr[0] != 10 or addr[1] != 0 or addr[2] != 0) return null;
+    if (addr[3] == 0) return null;
+    const id: u32 = @as(u32, addr[3]) - 1;
+    if (id >= num_nodes or id >= CLUSTER_MAX_NODES) return null;
+    return id;
+}
+
+pub fn validateClusterHello(h: *const ClusterHello) bool {
+    if (h.magic != CLUSTER_MAGIC or h.version != CLUSTER_VERSION) return false;
+    if (h.num_nodes == 0 or h.num_nodes > CLUSTER_MAX_NODES) return false;
+    if (h.node_id >= h.num_nodes) return false;
+    if (h.lookahead_ns == 0) return false;
+    return true;
+}
+
+pub fn validateClusterNetEvent(ev: *const ClusterNetEvent, num_nodes: u32) bool {
+    if (ev.kind < CLUSTER_EV_CONNECT or ev.kind > CLUSTER_EV_RST) return false;
+    if (ev.src_node >= num_nodes or ev.dst_node >= num_nodes) return false;
+    if (ev.payload_len > CLUSTER_MAX_PAYLOAD) return false;
+    if (ev.kind != CLUSTER_EV_DATA and ev.payload_len != 0) return false;
+    return true;
+}
+
+pub fn clusterEventLessThan(a: *const ClusterNetEvent, b: *const ClusterNetEvent) bool {
+    if (a.deliver_vtime_ns != b.deliver_vtime_ns) return a.deliver_vtime_ns < b.deliver_vtime_ns;
+    if (a.src_node != b.src_node) return a.src_node < b.src_node;
+    return a.src_seq < b.src_seq;
+}

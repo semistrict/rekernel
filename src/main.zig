@@ -21,6 +21,7 @@ pub const vsock = @import("vsock.zig");
 pub const container = @import("container.zig");
 pub const seal = @import("seal.zig");
 pub const wasm_builder = @import("wasm_builder.zig");
+pub const cluster = @import("cluster.zig");
 
 const USAGE =
     \\Usage:
@@ -35,6 +36,7 @@ const USAGE =
     \\  rekernel start <name>
     \\  rekernel rm [-f] <name>
     \\  rekernel mkdisk <out.img> [--size MiB] [--label NAME] [--fs xfs|ext4|ext2]
+    \\  rekernel cluster [--nodes N] [--seed U64] [--epoch U64] [--lookahead-ns U64] [--schedule U64] [--verify-hash] <binary> [-- <guest-args>...]
     \\
     \\Seal options:
     \\  -o, --output PATH       Output executable (.wasm, native binary, or .a with --lib)
@@ -198,6 +200,95 @@ pub fn main(init: std.process.Init) !void {
         };
         const msg = try std.fmt.allocPrint(arena, "rekernel: created {d} MiB sparse {s} FS-DAX disk {s} (label={s})\n", .{ size_mib, created_fs, out_path, label });
         try std.Io.File.stdout().writeStreamingAll(io, msg);
+        return;
+    }
+
+    if (std.mem.eql(u8, sub, "cluster")) {
+        var opts: cluster.ClusterOptions = .{ .binary = "" };
+        var guest_args: std.ArrayList([]const u8) = .empty;
+        var node_envs: std.ArrayList(cluster.NodeEnvOverride) = .empty;
+        var node_bins: std.ArrayList(cluster.NodeBinOverride) = .empty;
+        var passthrough = false;
+
+        var i: usize = 0;
+        while (i < rest.len) : (i += 1) {
+            const a = rest[i];
+            if (!passthrough and std.mem.eql(u8, a, "--")) {
+                passthrough = true;
+                continue;
+            }
+            if (passthrough) {
+                try guest_args.append(arena, a);
+                continue;
+            }
+            if ((std.mem.eql(u8, a, "-n") or std.mem.eql(u8, a, "--nodes")) and i + 1 < rest.len) {
+                i += 1;
+                opts.num_nodes = try std.fmt.parseInt(u32, rest[i], 10);
+            } else if (std.mem.eql(u8, a, "--seed") and i + 1 < rest.len) {
+                i += 1;
+                opts.seed = try std.fmt.parseInt(u64, rest[i], 0);
+            } else if (std.mem.eql(u8, a, "--epoch") and i + 1 < rest.len) {
+                i += 1;
+                opts.epoch_sec = try std.fmt.parseInt(u64, rest[i], 0);
+            } else if (std.mem.eql(u8, a, "--lookahead-ns") and i + 1 < rest.len) {
+                i += 1;
+                opts.lookahead_ns = try std.fmt.parseInt(u64, rest[i], 0);
+            } else if (std.mem.eql(u8, a, "--schedule") and i + 1 < rest.len) {
+                i += 1;
+                opts.schedule = try std.fmt.parseInt(u64, rest[i], 0);
+            } else if (std.mem.eql(u8, a, "--fuel-quantum") and i + 1 < rest.len) {
+                i += 1;
+                opts.fuel_quantum = try std.fmt.parseInt(u64, rest[i], 0);
+            } else if (std.mem.eql(u8, a, "--fuel-ns") and i + 1 < rest.len) {
+                i += 1;
+                opts.fuel_ns_per_unit = try std.fmt.parseInt(u64, rest[i], 0);
+            } else if (std.mem.eql(u8, a, "--cpus") and i + 1 < rest.len) {
+                i += 1;
+                opts.cpus = try std.fmt.parseInt(u32, rest[i], 10);
+            } else if (std.mem.eql(u8, a, "--mem") and i + 1 < rest.len) {
+                i += 1;
+                opts.mem_mib = try std.fmt.parseInt(u32, rest[i], 10);
+            } else if (std.mem.eql(u8, a, "--verify-hash")) {
+                opts.verify_hash = true;
+            } else if (std.mem.eql(u8, a, "--quiet") or std.mem.eql(u8, a, "-q")) {
+                opts.quiet = true;
+            } else if (std.mem.eql(u8, a, "--node-env") and i + 1 < rest.len) {
+                i += 1;
+                const spec = rest[i];
+                const colon = std.mem.indexOfScalar(u8, spec, ':') orelse std.mem.indexOfScalar(u8, spec, '=') orelse {
+                    try std.Io.File.stderr().writeStreamingAll(io, "rekernel cluster: --node-env expects ID:KEY=VAL\n");
+                    c._exit(1);
+                };
+                const nid = try std.fmt.parseInt(u32, spec[0..colon], 10);
+                try node_envs.append(arena, .{ .node_id = nid, .kv = spec[colon + 1 ..] });
+            } else if (std.mem.eql(u8, a, "--node-bin") and i + 1 < rest.len) {
+                i += 1;
+                const spec = rest[i];
+                const eq = std.mem.indexOfScalar(u8, spec, '=') orelse {
+                    try std.Io.File.stderr().writeStreamingAll(io, "rekernel cluster: --node-bin expects ID=PATH\n");
+                    c._exit(1);
+                };
+                const nid = try std.fmt.parseInt(u32, spec[0..eq], 10);
+                try node_bins.append(arena, .{ .node_id = nid, .path = spec[eq + 1 ..] });
+            } else if (std.mem.startsWith(u8, a, "-")) {
+                const emsg = try std.fmt.allocPrint(arena, "rekernel cluster: unknown option {s}\n", .{a});
+                try std.Io.File.stderr().writeStreamingAll(io, emsg);
+                c._exit(1);
+            } else if (opts.binary.len == 0) {
+                opts.binary = a;
+            } else {
+                try guest_args.append(arena, a);
+            }
+        }
+        if (opts.binary.len == 0) {
+            try std.Io.File.stderr().writeStreamingAll(io, "usage: rekernel cluster [--nodes N] [--seed U64] [--lookahead-ns U64] [--verify-hash] <binary> [-- <guest-args>...]\n");
+            c._exit(1);
+        }
+        opts.guest_args = guest_args.items;
+        opts.node_envs = node_envs.items;
+        opts.node_bins = node_bins.items;
+        const rc = try cluster.runCluster(gpa, io, opts);
+        if (rc != 0) c._exit(@intCast(rc));
         return;
     }
 

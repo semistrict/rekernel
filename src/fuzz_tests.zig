@@ -523,6 +523,25 @@ fn fuzzDynExecWireOne(_: void, smith: *std.testing.Smith) !void {
             try std.testing.expect(hdr.envp_off + hdr.envp_len <= shm_len);
         }
     }
+
+    // D) Untrusted ClusterHello / ClusterNetEvent validation.
+    if (input.len >= @sizeOf(host_wire.ClusterHello)) {
+        var ch: host_wire.ClusterHello = undefined;
+        @memcpy(std.mem.asBytes(&ch), input[0..@sizeOf(host_wire.ClusterHello)]);
+        if (host_wire.validateClusterHello(&ch)) {
+            try std.testing.expect(ch.num_nodes > 0 and ch.num_nodes <= host_wire.CLUSTER_MAX_NODES);
+            try std.testing.expect(ch.node_id < ch.num_nodes);
+            try std.testing.expect(ch.lookahead_ns > 0);
+        }
+    }
+    if (input.len >= @sizeOf(host_wire.ClusterNetEvent)) {
+        var ev: host_wire.ClusterNetEvent = undefined;
+        @memcpy(std.mem.asBytes(&ev), input[0..@sizeOf(host_wire.ClusterNetEvent)]);
+        if (host_wire.validateClusterNetEvent(&ev, 8)) {
+            try std.testing.expect(ev.src_node < 8 and ev.dst_node < 8);
+            try std.testing.expect(ev.payload_len <= host_wire.CLUSTER_MAX_PAYLOAD);
+        }
+    }
 }
 
 test "dyn wasm2c header allowlist accepts narrow wasm64-uk and wasip1, rejects unkernel" {

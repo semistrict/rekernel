@@ -223,6 +223,24 @@ same `.wasm` binary on **macOS Apple Silicon (`arm64`)** and **Linux (`amd64`)**
 produces the **exact same 256-bit `REKERNEL_DET_HASH`**, virtual timestamp,
 random bytes, and `fork()` interleaving trace.
 
+### Parallel Deterministic Multi-Node Clusters (`rekernel cluster`)
+
+Run `N` sandboxed unikernel nodes in **true parallel** across host OS processes
+and CPU cores with Chandy–Misra–Bryant (CMB) bounded-lookahead barriers over
+virtual `hnet` TCP sockets (`10.0.0.1` .. `10.0.0.N`):
+
+```sh
+# Run an 8-node parallel deterministic cluster with 1 ms virtual link latency
+rekernel cluster --nodes 8 --seed 42 --epoch 1704067200 --lookahead-ns 1000000 --verify-hash ./build/myapp
+```
+
+Each node receives `REKERNEL_NODE_ID`, `REKERNEL_CLUSTER_NODES`, and
+`REKERNEL_NODE_IP` automatically, uses standard POSIX TCP sockets
+(`bind`/`listen`/`accept`/`connect`/`send`/`recv`/`poll`), runs concurrently up
+to the safe horizon `GVT + lookahead_ns`, and produces identical per-node
+`REKERNEL_DET_HASH` and combined `REKERNEL_CLUSTER_HASH` digests across runs,
+core counts, and host ISAs (**macOS `arm64` ↔ Linux `amd64`**).
+
 ## Custom Guest Kernel Patches (`mkKernelKit` / `patch-kernel`)
 
 Downstream projects can apply custom guest Linux 7.3 patches and Kconfig

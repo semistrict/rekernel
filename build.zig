@@ -8,12 +8,21 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const tsan = b.option(bool, "tsan", "Enable ThreadSanitizer race detection") orelse false;
 
+    const host_wire_mod = b.createModule(.{
+        .root_source_file = b.path("runtime/host_wire.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .sanitize_thread = tsan,
+        .imports = &.{
+            .{ .name = "host_wire", .module = host_wire_mod },
+        },
     });
 
     const exe = b.addExecutable(.{
@@ -27,11 +36,6 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the rekernel CLI");
     run_step.dependOn(&run_cmd.step);
 
-    const host_wire_mod = b.createModule(.{
-        .root_source_file = b.path("runtime/host_wire.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
     const a64_aot_mod = b.createModule(.{
         .root_source_file = b.path("runtime/a64_aot.zig"),
         .target = target,
@@ -51,6 +55,9 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .link_libc = true,
             .sanitize_thread = tsan,
+            .imports = &.{
+                .{ .name = "host_wire", .module = host_wire_mod },
+            },
         }),
     });
     const run_unit_tests = b.addRunArtifact(unit_tests);
@@ -116,6 +123,9 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .link_libc = true,
             .sanitize_thread = true,
+            .imports = &.{
+                .{ .name = "host_wire", .module = host_wire_mod },
+            },
         }),
     });
     const run_tsan_tests = b.addRunArtifact(tsan_tests);
