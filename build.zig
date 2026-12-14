@@ -13,6 +13,11 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const a64_aot_mod = b.createModule(.{
+        .root_source_file = b.path("runtime/a64_aot.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
 
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -22,6 +27,7 @@ pub fn build(b: *std.Build) void {
         .sanitize_thread = tsan,
         .imports = &.{
             .{ .name = "host_wire", .module = host_wire_mod },
+            .{ .name = "a64_aot", .module = a64_aot_mod },
         },
     });
 
@@ -36,11 +42,6 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the rekernel CLI");
     run_step.dependOn(&run_cmd.step);
 
-    const a64_aot_mod = b.createModule(.{
-        .root_source_file = b.path("runtime/a64_aot.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
     const a64_step_mod = b.createModule(.{
         .root_source_file = b.path("runtime/a64_step.zig"),
         .target = target,
@@ -74,6 +75,7 @@ pub fn build(b: *std.Build) void {
             .sanitize_thread = tsan,
             .imports = &.{
                 .{ .name = "host_wire", .module = host_wire_mod },
+                .{ .name = "a64_aot", .module = a64_aot_mod },
             },
         }),
     });
@@ -151,6 +153,7 @@ pub fn build(b: *std.Build) void {
             .sanitize_thread = true,
             .imports = &.{
                 .{ .name = "host_wire", .module = host_wire_mod },
+                .{ .name = "a64_aot", .module = a64_aot_mod },
             },
         }),
     });

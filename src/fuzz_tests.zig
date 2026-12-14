@@ -868,3 +868,69 @@ test "fuzz jit canonicalizer" {
         },
     });
 }
+
+test "a64_aot LiftOptions high base_va shared memory and a64_step AdvSIMD widening/scalar" {
+    // 1. Verify liftElfToWasm64WithOpts at 14 GiB base_va + shared memory + signal export + O(1) dispatch cache.
+    const a = std.testing.allocator;
+    // Minimal valid 64-bit little-endian AArch64 static-PIE ELF with 1 PT_LOAD:
+    //   movi v0.2d, #0 (0x6f00e400); mov x0, #0 (0xd2800000); ret (0xd65f03c0)
+    var elf_buf: [0x200]u8 = @splat(0);
+    @memcpy(elf_buf[0..4], "\x7fELF");
+    elf_buf[4] = 2; // ELFCLASS64
+    elf_buf[5] = 1; // ELFDATA2LSB
+    elf_buf[6] = 1; // EV_CURRENT
+    std.mem.writeInt(u16, elf_buf[16..18], 3, .little); // ET_DYN (static-PIE)
+    std.mem.writeInt(u16, elf_buf[18..20], 183, .little); // EM_AARCH64
+    std.mem.writeInt(u32, elf_buf[20..24], 1, .little);
+    std.mem.writeInt(u64, elf_buf[24..32], 0x100, .little); // e_entry
+    std.mem.writeInt(u64, elf_buf[32..40], 64, .little); // e_phoff
+    std.mem.writeInt(u16, elf_buf[52..54], 64, .little); // e_ehsize
+    std.mem.writeInt(u16, elf_buf[54..56], 56, .little); // e_phentsize
+    std.mem.writeInt(u16, elf_buf[56..58], 1, .little); // e_phnum
+    // PT_LOAD at offset 64
+    std.mem.writeInt(u32, elf_buf[64..68], 1, .little); // PT_LOAD
+    std.mem.writeInt(u32, elf_buf[68..72], 5, .little); // PF_R | PF_X
+    std.mem.writeInt(u64, elf_buf[72..80], 0, .little); // p_offset
+    std.mem.writeInt(u64, elf_buf[80..88], 0, .little); // p_vaddr
+    std.mem.writeInt(u64, elf_buf[96..104], 0x120, .little); // p_filesz
+    std.mem.writeInt(u64, elf_buf[104..112], 0x120, .little); // p_memsz
+    std.mem.writeInt(u32, elf_buf[0x100..0x104], 0x6f00_e400, .little); // movi v0.2d, #0
+    std.mem.writeInt(u32, elf_buf[0x104..0x108], 0xd280_0000, .little); // mov x0, #0
+    std.mem.writeInt(u32, elf_buf[0x108..0x10c], 0xd65f_03c0, .little); // ret
+
+    const wasm_bytes = try a64_aot.liftElfToWasm64WithOpts(a, &elf_buf, .{
+        .base_va = 0x3_8000_0000,
+        .arena_size = 64 * 1024 * 1024,
+        .shared_memory = true,
+        .max_region_insns = 4096,
+        .max_pages = 262144,
+    });
+    defer a.free(wasm_bytes);
+    try std.testing.expectEqualSlices(u8, "\x00asm\x01\x00\x00\x00", wasm_bytes[0..8]);
+    try std.testing.expect(std.mem.indexOf(u8, wasm_bytes, "kw_unikernel_entry") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wasm_bytes, "kw_a64_signal_call") != null);
+    _ = try wasm.inspectWasm(wasm_bytes);
+
+    // 2. Regression: UMULL v1.2d, v0.2s, v1.2s (0x2ea1c001) must compute widening multiply
+    //    and NEVER misdecode as STP writing to [x0]!
+    var regs: a64_step.A64Regs = std.mem.zeroes(a64_step.A64Regs);
+    var mem_buf: [64]u8 = @splat(0xaa);
+    regs.x[0] = 0; // if misdecoded as STP [x0], this would clobber mem_buf[0..8]!
+    regs.v[0][0] = (@as(u64, 7) << 32) | 3;
+    regs.v[1][0] = (@as(u64, 11) << 32) | 0x0aad71cf;
+    try std.testing.expectEqual(@as(u32, 0), a64_step.stepInsnForTest(&regs, &mem_buf, 0x2ea1_c001));
+    try std.testing.expectEqual(@as(u64, 3 * @as(u64, 0x0aad71cf)), regs.v[1][0]);
+    try std.testing.expectEqual(@as(u64, 7 * 11), regs.v[1][1]);
+    try std.testing.expectEqual(@as(u8, 0xaa), mem_buf[0]);
+
+    // 3. Scalar AdvSIMD SCVTF s2, s2 (0x5e21d842) + FABD d0, d1, d2 (0x7ee2d420)
+    regs.v[2][0] = @as(u32, @bitCast(@as(i32, -42)));
+    try std.testing.expectEqual(@as(u32, 0), a64_step.stepInsnForTest(&regs, &mem_buf, 0x5e21_d842));
+    const f_out: f32 = @bitCast(@as(u32, @truncate(regs.v[2][0])));
+    try std.testing.expectEqual(@as(f32, -42.0), f_out);
+    regs.v[1][0] = @bitCast(@as(f64, 1.5));
+    regs.v[2][0] = @bitCast(@as(f64, 4.0));
+    try std.testing.expectEqual(@as(u32, 0), a64_step.stepInsnForTest(&regs, &mem_buf, 0x7ee2_d420));
+    const d_out: f64 = @bitCast(regs.v[0][0]);
+    try std.testing.expectEqual(@as(f64, 2.5), d_out);
+}

@@ -45,26 +45,30 @@ Wasm SFI + unconditional macOS Seatbelt / Linux `seccomp-bpf` (zero runtime
   (`O3 + LTO + PGO`, `--deterministic-fuel`) + deterministic Wasm64 `pgbench`
   client over 2-node `rekernel cluster` (`--lookahead-ns 100000`, `16,527` virtual TCP events).
 
-### Final-Round Results
+### Final-Round Results (3-Way Deterministic PostgreSQL 17.12 Comparison)
 
-| Variant | Binary Size | Wall Time (Idle) | Cache Hits / Misses | Hit Rate | `steps` | `vtime_ns` | Guest Checksum | Determinism Verified |
-|---|---:|---:|---:|---:|---:|---:|---|---|
-| **ARM64 PG17 `--no-jit` (`O3+LTO`)** | `35.80 MiB` | `13.11 s` | `0 / 0` (interp) | — | `26,946` | `39,698,619,800` | `100000\|167053` | Exact match to Baked JIT |
-| **ARM64 PG17 Baked JIT (`O3+LTO+PGO`, `seed=42`)** | `38.09 MiB` (`2,596` blks) | **`8.74 s`** (`7.32 s` warm) | **`3,051 / 0`** | **`100.00%`** | **`26,946`** | **`39,698,619,800`** | **`100000\|167053`** | Bit-exact `REKERNEL_DET_HASH` across runs & load (`ae30eb82...`) |
-| **ARM64 PG17 Baked JIT (`O3+LTO+PGO`, unseen `seed=999`)** | `38.09 MiB` (`2,596` blks) | **`7.32 s`** | **`3,003 / 47`** | **`98.46%`** | — | `39,687,940,000` | `100000\|26726` | Zero re-seal on unseen seed |
-| **ARM64 PG17 Baked JIT (`O3+LTO+PGO`, unseen `seed=1337`)** | `38.09 MiB` (`2,596` blks) | **`7.41 s`** | **`2,990 / 42`** | **`98.61%`** | — | `39,717,884,000` | `100000\|26395` | Zero re-seal on unseen seed |
-| **Pure-Wasm64 PG17 (`O3+LTO+PGO`, 2-node cluster)** | `116.00 MiB` (incl. `72 MiB` initrd) | **`0.62 s`** (`622 ms`) | N/A (100% static Wasm64) | **`100%` AOT** | `25` (client) | `1,975,949,620` | `100000\|75391` | Bit-exact `REKERNEL_CLUSTER_HASH` (`bc431d0f...`) |
+| Variant | Binary Size | Wall Time | Ratio vs Pure-Wasm64 | Speedup vs `kwemu` JIT | Cache Hit Rate | `SELECT_2000` (vtps) | `TPCB_RW_500` (vtps) | Guest Checksum | Determinism Verified |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---|
+| **ARM64 PG17 `kwemu --no-jit` (`O3+LTO`)** | `35.80 MiB` | `13.11 s` | `22.5×` | `0.56×` | — (interp) | — | — | `100000\|167053` | Exact match to Baked JIT |
+| **ARM64 PG17 `kwemu` Baked JIT (`O3+LTO+PGO`, `seed=42`)** | `38.09 MiB` (`2,596` blks) | `7.32–8.74 s` | `12.6×–15.0×` | `1.00×` | **`100.00%`** (`3,051/0`) | — | — | `100000\|167053` | Bit-exact `REKERNEL_DET_HASH` (`ae30eb82...`) |
+| **ARM64 PG17 `kwemu` Baked JIT (unseen `seed=999` / `1337`)** | `38.09 MiB` | `7.32–7.41 s` | `12.6×` | `1.00×` | **`98.5–98.6%`** | — | — | `100000\|26726` | Zero re-seal on unseen seeds |
+| **ARM64 PG17 Static `a64_aot` (`-O1`, baseline)** | `249.52 MiB` | `1.35 s` (`1,349 ms`) | `2.32×` | **`5.4×–6.5×`** | **`100%` Static AOT** | `469.3` | `67.5` | `100000\|75391` | Bit-exact `REKERNEL_CLUSTER_HASH` (`7240d724...`) |
+| **ARM64 PG17 Static `a64_aot` (`O3+LTO+PGO`, `seed=42`)** | `198.84 MiB` (incl. `72 MiB` initrd) | **`1.18 s`** (`1,184 ms` warm / `1,249 ms` cold) | **`2.03×`** | **`6.2×–7.4×`** (`11.1×` vs interp) | **`100%` Static AOT** (`0` misses) | **`469.6`** (`96.0%`) | **`67.6`** (`96.6%`) | **`100000\|75391`** | Bit-exact `REKERNEL_CLUSTER_HASH` (`f1120b2b...`) across all runs |
+| **ARM64 PG17 Static `a64_aot` (`O3+LTO+PGO`, unseen `seed=999`)** | `198.84 MiB` | **`1.17 s`** (`1,174 ms`) | **`2.02×`** | **`6.2×–7.4×`** | **`100%` Static AOT** (`0` misses) | **`469.6`** | **`67.6`** | **`100000\|75391`** | Bit-exact `REKERNEL_CLUSTER_HASH` (`14e2fd0f...`), zero re-seal |
+| **Pure-Wasm64 PG17 (`O3+LTO+PGO`, 2-node cluster)** | `116.00 MiB` (incl. `72 MiB` initrd) | **`0.58 s`** (`582 ms` warm / `617–708 ms` cold) | **`1.00×`** | **`12.6×–15.0×`** (`22.5×` vs interp) | **`100%` Static AOT** | `489.2` | `70.0` | `100000\|75391` | Bit-exact `REKERNEL_CLUSTER_HASH` (`3074e7cc...`) |
 
 ### Key Takeaways
 
+- **Whole-Function Static ARM64 -> Wasm64 AOT (`rekernel seal --arm64-app`) vs `kwemu`:**
+  Lifting static-PIE `aarch64-linux-musl` PostgreSQL 17.12 directly to Wasm64 via `a64_aot` (direct `BL` calls, 2,048-entry O(1) indirect-call dispatch cache, inline `MOVI #0`/128-bit bitwise ops, 4,096-insn regions, 14 GiB `MAP_PRIVATE` COW arena, direct in-process `kw_uk_syscall` + table-0 Unix signal trampoline, zero `kwemu` / zero software MMU) cuts deterministic ARM64 PostgreSQL wall time from **`7.32–8.74 s` down to `1.17–1.18 s`** (**`6.2×–7.4×` faster than `kwemu` Baked JIT, `11.1×` faster than `kwemu --no-jit`**) — closing the gap to hand-compiled Pure-Wasm64 (`0.58 s` warm) to just **`2.0×`** wall time (`96%+` of Pure-Wasm64 virtual TPS), with **zero cache misses even on unseen simulation seeds (`seed=999`)** and identical SQL checksum (`100000|75391`).
 - **Pure-Wasm64 vs ARM64-in-`kwemu`:** Compiling PostgreSQL directly to pure-Wasm64
-  (`0.62 s` end-to-end) is **`11.8×–14.1×` faster** than emulating unmodified ARM64
-  PostgreSQL even with 100% AOT-cached JIT blocks (`7.32–8.74 s`), and **`21.1×`
-  faster** than interpreted ARM64 (`13.11 s`) — because pure-Wasm64 skips ELF
-  emulation, software MMU/TLB translation, and Alpine userspace boot entirely.
-- **ARM64 JIT Cache Impact:** On unmodified ARM64 PostgreSQL (which includes full
-  Linux boot + `initdb` + `pgbench` init + 2,500 txns), baking `2,596` canonicalized
-  blocks with `O3 + LTO + PGO` cuts wall time by **`1.50×–1.79×`** (`13.11 s -> 7.32–8.74 s`)
+  (`0.58–0.62 s` end-to-end) is **`12.6×–15.0×` faster** than emulating unmodified ARM64
+  PostgreSQL in `kwemu` (`7.32–8.74 s`), and **`22.5×` faster** than interpreted ARM64
+  (`13.11 s`) — because pure-Wasm64 skips ELF emulation, software MMU/TLB translation,
+  and Alpine userspace boot entirely.
+- **ARM64 JIT Cache Impact:** On unmodified dynamic ARM64 ELFs (or guest JITs like Java C2)
+  running inside full Alpine Linux + `kwemu`, baking `2,596` canonicalized blocks with
+  `O3 + LTO + PGO` cuts wall time by **`1.50×–1.79×`** (`13.11 s -> 7.32–8.74 s`)
   with **`0` cache misses** on repeated runs and **`98.5%+` hits** on unseen seeds.
 - **100% Cache-State-Invariant Determinism:** `--no-jit` and `Baked JIT + O3 + LTO + PGO`
   agree on the exact `steps` (`26,946`), exact `vtime_ns` (`39,698,619,800 ns`),

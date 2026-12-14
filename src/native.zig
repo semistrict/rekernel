@@ -7,6 +7,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const c = std.c;
+const a64_aot = @import("a64_aot");
 const jit_cache = @import("jit_cache.zig");
 const wasm = @import("wasm.zig");
 
@@ -21,6 +22,9 @@ pub const NativeBuildOptions = struct {
     memory_mib: u32 = 128,
     /// When set, embeds RKSNAP01 post-boot snapshot instead of initrd/cmdline.
     snapshot_blob: ?[]const u8 = null,
+    /// When set, statically lifts a static ARM64 ELF binary to Wasm64 via `a64_aot`
+    /// and fuses it directly with Linux 7.3's `kw_uk_syscall` (zero `kwemu`).
+    arm64_app_path: ?[]const u8 = null,
     binary_name: []const u8 = "rekernel-box",
     opt: []const u8 = "O3",
     shards: ?u32 = null,
@@ -361,10 +365,52 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
     if (opts.deterministic_fuel) {
         try wasm2c_argv.append(a, "--deterministic-fuel");
     }
+    if (opts.arm64_app_path != null) {
+        try wasm2c_argv.append(a, "--a64-host-entry");
+    }
     try wasm2c_argv.appendSlice(a, &.{ "-o", uk_c });
     try runChecked(a, io, wasm2c_argv.items);
     const uk_h_bytes = try std.Io.Dir.cwd().readFileAlloc(io, uk_h, a, .unlimited);
     const is_smp = std.mem.indexOf(u8, uk_h_bytes, "wasm_rt_shared_memory_t") != null;
+
+    // 1b. Optional whole-function static ARM64 -> Wasm64 AOT app lifting.
+    // Place the 64 MiB MAP_PRIVATE COW arena at 14 GiB (>= 4 GiB, inside the 16 GiB
+    // memory64 guard reservation) so Linux's `kw_uk_ptr_ok` accepts all pointers in
+    // [4 GiB, wasm_linear_end) with zero kernel patches while leaving [4 GiB, 14 GiB)
+    // completely free for `--dax` disks and keeping Linux RAM untouched in [0, ram_bytes).
+    const a64_arena_base: u64 = 0x3_8000_0000;
+    const a64_arena_size: u64 = 64 * 1024 * 1024;
+    var has_a64_app = false;
+    if (opts.arm64_app_path) |elf_path| {
+        const elf_bytes = try std.Io.Dir.cwd().readFileAlloc(io, elf_path, a, .unlimited);
+        const a64_wasm_bytes = try a64_aot.liftElfToWasm64WithOpts(a, elf_bytes, .{
+            .base_va = a64_arena_base,
+            .arena_size = a64_arena_size,
+            .shared_memory = is_smp,
+            .max_region_insns = 4096,
+            .max_pages = 262144,
+        });
+        const a64_wasm_path = try std.fmt.allocPrint(a, "{s}/a64app.wasm", .{tmp});
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = a64_wasm_path, .data = a64_wasm_bytes });
+        const a64_c = try std.fmt.allocPrint(a, "{s}/a64app.c", .{tmp});
+        const a64_shards: u32 = if (a64_wasm_bytes.len >= 8 * 1024 * 1024) 32 else 16;
+        const a64_num_out = try std.fmt.allocPrint(a, "--num-outputs={d}", .{a64_shards});
+        var a64_w2c: std.ArrayList([]const u8) = .empty;
+        try a64_w2c.appendSlice(a, &.{
+            wasm2c_bin,
+            a64_wasm_path,
+            "--enable-threads",
+            "--no-debug-names",
+            "--module-name=a64app",
+            a64_num_out,
+        });
+        if (opts.deterministic_fuel) {
+            try a64_w2c.append(a, "--deterministic-fuel");
+        }
+        try a64_w2c.appendSlice(a, &.{ "-o", a64_c });
+        try runChecked(a, io, a64_w2c.items);
+        has_a64_app = true;
+    }
     const has_start = std.mem.indexOf(u8, uk_h_bytes, "void w2c_uk_0x5Fstart(w2c_uk*);") != null;
     const has_resume = std.mem.indexOf(u8, uk_h_bytes, "void w2c_uk_kw_resume(w2c_uk*);") != null;
     const has_sec_entry = std.mem.indexOf(u8, uk_h_bytes, "void w2c_uk_kw_secondary_entry(w2c_uk*, u64);") != null;
@@ -1144,7 +1190,78 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
     if (is_zig_host) {
         const existing = try std.Io.Dir.cwd().readFileAlloc(io, meta_c, a, .unlimited);
         const jit_glue = try jit_cache.generateMetaGlue(a, jit_prep.modules);
-        const combined = try std.fmt.allocPrint(a, "{s}\n#define REKERNEL_INST_ARGS {s}\n{s}\n{s}", .{ existing, inst_call_args, zig_host_bridge, jit_glue });
+        const a64_glue = if (has_a64_app) try std.fmt.allocPrint(a,
+            \\#include "a64app.h"
+            \\extern u64 w2c_uk_kw_uk_syscall_host(void *inst, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6);
+            \\extern u32 w2c_uk_install_sig_trampoline(void *raw_inst, void (*fn)(void *, u32));
+            \\static void *g_a64_mem = NULL;
+            \\static w2c_a64app g_a64_inst;
+            \\static int g_a64_inst_inited = 0;
+            \\uint8_t *dyn_glue_mem_data(void) {{ return g_a64_mem ? uk_meta_mem_data(g_a64_mem) : NULL; }}
+            \\uint64_t dyn_glue_mem_size(void) {{ return g_a64_mem ? uk_meta_mem_size(g_a64_mem) : 0ULL; }}
+            \\uint8_t uk_meta_has_a64_app(void) {{ return 1; }}
+            \\uint64_t uk_meta_a64_arena_base(void) {{ return 0x{x}ULL; }}
+            \\uint64_t uk_meta_a64_arena_size(void) {{ return 0x{x}ULL; }}
+            \\int uk_meta_a64_configure_cow(void *mem) {{
+            \\  if (!mem) return -1;
+            \\  g_a64_mem = mem;
+            \\#ifdef WASM_SMP
+            \\  wasm_rt_shared_memory_t *m = (wasm_rt_shared_memory_t *)mem;
+            \\#else
+            \\  wasm_rt_memory_t *m = (wasm_rt_memory_t *)mem;
+            \\#endif
+            \\  if (!m->data) return -1;
+            \\  uint64_t base = uk_meta_a64_arena_base();
+            \\  uint64_t size = uk_meta_a64_arena_size();
+            \\  uint64_t end = base + size;
+            \\  void *target = (uint8_t *)m->data + base;
+            \\  void *mapped = mmap(target, (size_t)size, PROT_READ | PROT_WRITE,
+            \\                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+            \\  if (mapped != target) return -1;
+            \\  if (end > m->size) {{
+            \\    m->size = end;
+            \\    m->pages = end / m->page_size;
+            \\  }}
+            \\  return 0;
+            \\}}
+            \\uint64_t uk_meta_uk_syscall(void *uk_inst, uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {{
+            \\  return w2c_uk_kw_uk_syscall_host(uk_inst, nr, a0, a1, a2, a3, a4, a5);
+            \\}}
+            \\uint32_t uk_meta_a64_install_sig_trampoline(void *uk_inst, void (*fn)(void *, uint32_t)) {{
+            \\  return w2c_uk_install_sig_trampoline(uk_inst, fn);
+            \\}}
+            \\uint32_t uk_meta_a64_enter(void *env, uint32_t argc, uint64_t argv, uint64_t envp) {{
+            \\  if (!g_a64_inst_inited) {{
+            \\    wasm2c_a64app_instantiate(&g_a64_inst, (struct w2c_env *)env);
+            \\    g_a64_inst_inited = 1;
+            \\  }}
+            \\  return w2c_a64app_kw_unikernel_entry(&g_a64_inst, argc, argv, envp);
+            \\}}
+            \\void uk_meta_a64_signal_call(uint64_t handler_pc, uint32_t sig) {{
+            \\  if (!g_a64_inst_inited) return;
+            \\  w2c_a64app_kw_a64_signal_call(&g_a64_inst, handler_pc, sig);
+            \\}}
+            \\
+        , .{ a64_arena_base, a64_arena_size }) else
+            \\uint8_t uk_meta_has_a64_app(void) { return 0; }
+            \\uint64_t uk_meta_a64_arena_base(void) { return 0; }
+            \\uint64_t uk_meta_a64_arena_size(void) { return 0; }
+            \\int uk_meta_a64_configure_cow(void *mem) { (void)mem; return -1; }
+            \\uint64_t uk_meta_uk_syscall(void *uk_inst, uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
+            \\  (void)uk_inst; (void)nr; (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return (uint64_t)-38LL;
+            \\}
+            \\uint32_t uk_meta_a64_install_sig_trampoline(void *uk_inst, void (*fn)(void *, uint32_t)) {
+            \\  (void)uk_inst; (void)fn; return 0;
+            \\}
+            \\uint32_t uk_meta_a64_enter(void *env, uint32_t argc, uint64_t argv, uint64_t envp) {
+            \\  (void)env; (void)argc; (void)argv; (void)envp; return 1;
+            \\}
+            \\void uk_meta_a64_signal_call(uint64_t handler_pc, uint32_t sig) {
+            \\  (void)handler_pc; (void)sig;
+            \\}
+            \\
+        ;
+        const combined = try std.fmt.allocPrint(a, "{s}\n#define REKERNEL_INST_ARGS {s}\n{s}\n{s}\n{s}", .{ existing, inst_call_args, zig_host_bridge, jit_glue, a64_glue });
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = meta_c, .data = combined });
     }
 
@@ -1155,11 +1272,12 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         defer dir.close(io);
         var it = dir.iterate();
         while (try it.next(io)) |ent| {
-            if (std.mem.startsWith(u8, ent.name, "uk") and std.mem.endsWith(u8, ent.name, ".c")) {
-                if (std.mem.eql(u8, ent.name, "uk.c") or std.mem.startsWith(u8, ent.name, "uk_")) {
-                    if (!std.mem.eql(u8, ent.name, "uk_embedded_meta.c")) {
-                        try shard_files.append(a, try std.fmt.allocPrint(a, "{s}/{s}", .{ tmp, ent.name }));
-                    }
+            if (std.mem.endsWith(u8, ent.name, ".c")) {
+                const is_uk_shard = (std.mem.eql(u8, ent.name, "uk.c") or std.mem.startsWith(u8, ent.name, "uk_")) and
+                    !std.mem.eql(u8, ent.name, "uk_embedded_meta.c");
+                const is_a64_shard = has_a64_app and (std.mem.eql(u8, ent.name, "a64app.c") or std.mem.startsWith(u8, ent.name, "a64app_"));
+                if (is_uk_shard or is_a64_shard) {
+                    try shard_files.append(a, try std.fmt.allocPrint(a, "{s}/{s}", .{ tmp, ent.name }));
                 }
             }
         }
@@ -1323,6 +1441,20 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         try zargv.appendSlice(a, &.{ zopt, "--dep", "uk_cfg", mroot, zopt, mcfg, "-lc", femit });
         try jobs.append(a, .{ .argv = try zargv.toOwnedSlice(a) });
         try objs.append(a, host_obj);
+        if (has_a64_app) {
+            const step_src = try std.fmt.allocPrint(a, "{s}/runtime/a64_step.zig", .{opts.repo_root});
+            const step_obj = try std.fmt.allocPrint(a, "{s}/a64_step.o", .{tmp});
+            const step_mroot = try std.fmt.allocPrint(a, "-Mroot={s}", .{step_src});
+            const step_femit = try std.fmt.allocPrint(a, "-femit-bin={s}", .{step_obj});
+            var sargv: std.ArrayList([]const u8) = .empty;
+            try sargv.appendSlice(a, &.{ zig_bin, "build-obj", "-fllvm", "-fno-stack-check", "-fstack-protector" });
+            if (!std.mem.eql(u8, opts.opt, "O0") and c.getenv("NIX_BUILD_TOP") == null) {
+                try sargv.append(a, "-mcpu=native");
+            }
+            try sargv.appendSlice(a, &.{ zopt, step_mroot, "-lc", step_femit });
+            try jobs.append(a, .{ .argv = try sargv.toOwnedSlice(a) });
+            try objs.append(a, step_obj);
+        }
         if (builtin.os.tag == .macos and !opts.lib) {
             const disp_m = try std.fmt.allocPrint(a, "{s}/runtime/rekernel_display_macos.m", .{opts.repo_root});
             if (fileExists(io, disp_m)) {

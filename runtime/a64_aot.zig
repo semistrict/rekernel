@@ -27,15 +27,31 @@ pub const LiftError = error{
     OutOfMemory,
 };
 
-// Fixed Wasm64 linear memory layout (below 0x10000):
+pub const LiftOptions = struct {
+    /// Non-zero places the entire lifted ARM64 ELF + regs + stack inside a fixed
+    /// COW userland arena `[base_va .. base_va + arena_size)` of a fused Linux 7.3
+    /// Wasm64 unikernel (e.g. `base_va = 0x4000_0000`, `arena_size = 64 MiB`).
+    base_va: u64 = 0,
+    arena_size: u64 = 0,
+    /// Import shared memory64 (`flags = 0x07`) to share `wasm_rt_shared_memory_t`
+    /// with an SMP `CONFIG_KW_UNIKERNEL` Linux 7.3 instance.
+    shared_memory: bool = false,
+    /// Maximum instructions per lifted Wasm64 region function (larger keeps whole
+    /// hot functions together so LLVM optimizes intra-function loops cleanly).
+    max_region_insns: usize = MAX_REGION_INSNS,
+    /// Maximum linear memory pages declared on the `env.memory` import.
+    max_pages: u64 = WASM_MAX_PAGES,
+};
+
+// Fixed Wasm64 linear memory layout (below 0x10000) for standalone mode:
 pub const REGS_VA: u64 = 0x1000; // struct kw_regs (800 bytes, 16-byte aligned)
 pub const AUX_RAND_VA: u64 = 0x1400; // 16 bytes for AT_RANDOM
 const PIE_LOAD_BIAS: u64 = 0x0040_0000;
 const MIN_LOAD_VA: u64 = 0x0001_0000;
 const MAX_ELF_SPAN: u64 = 256 * 1024 * 1024; // 256 MiB cap against sparse DoS headers
 const STACK_SIZE: u64 = 4 * 1024 * 1024; // 4 MiB initial guest stack
-const WASM_MAX_PAGES: u64 = 16384; // 1 GiB max Wasm64 linear memory
-const MAX_REGION_INSNS: usize = 256; // keeps per-function C compilation fast
+const WASM_MAX_PAGES: u64 = 16384; // 1 GiB default max Wasm64 linear memory
+const MAX_REGION_INSNS: usize = 256; // default region size
 const MAX_CALL_DEPTH: i32 = 256;
 
 // Offsets inside struct kw_regs at REGS_VA:
@@ -426,8 +442,10 @@ const FN_FALLBACK: u32 = 4;
 const FN_DISPATCH_STEP: u32 = 5;
 const FN_DISPATCH_LOOP: u32 = 6;
 const FN_DO_CALL: u32 = 7;
-const FN_ENTRY: u32 = 8;
-const FN_REGIONS_BASE: u32 = 9;
+const FN_DO_CALL_TAIL: u32 = 8;
+const FN_ENTRY: u32 = 9;
+const FN_SIG_CALL: u32 = 10;
+const FN_REGIONS_BASE: u32 = 11;
 
 // Type indices:
 const TY_SYSCALL: u32 = 0; // (i64 x7) -> i64
@@ -437,6 +455,7 @@ const TY_REGION: u32 = 3; // (i64) -> i64
 const TY_VOID_I64: u32 = 4; // (i64) -> void
 const TY_ENTRY: u32 = 5; // (i32, i64, i64) -> i32
 const TY_DO_CALL: u32 = 6; // (i64, i32) -> i64
+const TY_SIG_CALL: u32 = 7; // (i64, i32) -> void
 
 // ---- Parsed ELF structures ----
 
@@ -458,6 +477,8 @@ const Region = struct {
 const ParsedElf = struct {
     entry_va: u64,
     load_bias: u64,
+    regs_va: u64,
+    aux_rand_va: u64,
     phdr_va: u64,
     phent: u16,
     phnum: u16,
@@ -523,7 +544,7 @@ fn isExecVa(segs: []const LoadSeg, va: u64) bool {
     return false;
 }
 
-fn parseElfAndPartition(a: std.mem.Allocator, elf: []const u8) LiftError!ParsedElf {
+fn parseElfAndPartition(a: std.mem.Allocator, elf: []const u8, opts: LiftOptions) LiftError!ParsedElf {
     if (elf.len < 64) return error.InvalidElf;
     if (!std.mem.eql(u8, elf[0..4], "\x7fELF")) return error.InvalidElf;
     if (elf[4] != 2 or elf[5] != 1) return error.UnsupportedElf; // 64-bit little-endian only
@@ -573,9 +594,18 @@ fn parseElfAndPartition(a: std.mem.Allocator, elf: []const u8) LiftError!ParsedE
     }
     if (load_count == 0 or min_vaddr == std.math.maxInt(u64)) return error.InvalidElf;
 
-    const load_bias: u64 = if (e_type == ET_DYN and min_vaddr < MIN_LOAD_VA) PIE_LOAD_BIAS else 0;
+    const regs_va: u64 = if (opts.base_va != 0) opts.base_va + 0x1000 else REGS_VA;
+    const aux_rand_va: u64 = if (opts.base_va != 0) opts.base_va + 0x1400 else AUX_RAND_VA;
+    const min_allowed_va: u64 = if (opts.base_va != 0) opts.base_va + MIN_LOAD_VA else MIN_LOAD_VA;
+    const pie_bias: u64 = if (opts.base_va != 0) opts.base_va + MIN_LOAD_VA else PIE_LOAD_BIAS;
+    const max_allowed_end: u64 = if (opts.base_va != 0) blk: {
+        const arena = if (opts.arena_size >= STACK_SIZE + 2 * 1024 * 1024) opts.arena_size else 64 * 1024 * 1024;
+        break :blk addU64(opts.base_va, arena - STACK_SIZE) orelse return error.ElfTooLarge;
+    } else MAX_ELF_SPAN;
+
+    const load_bias: u64 = if (e_type == ET_DYN and (opts.base_va != 0 or min_vaddr < MIN_LOAD_VA)) pie_bias else 0;
     const biased_min_vaddr = addU64(min_vaddr, load_bias) orelse return error.ElfTooLarge;
-    if (biased_min_vaddr < MIN_LOAD_VA) return error.UnsupportedElf;
+    if (biased_min_vaddr < min_allowed_va) return error.UnsupportedElf;
 
     var segs = try a.alloc(LoadSeg, load_count);
     var si: usize = 0;
@@ -599,7 +629,7 @@ fn parseElfAndPartition(a: std.mem.Allocator, elf: []const u8) LiftError!ParsedE
         if (add_va[1] != 0) return error.ElfTooLarge;
         const p_vaddr = add_va[0];
         const add_end = @addWithOverflow(p_vaddr, p_memsz);
-        if (add_end[1] != 0 or add_end[0] > MAX_ELF_SPAN) return error.ElfTooLarge;
+        if (add_end[1] != 0 or add_end[0] > max_allowed_end) return error.ElfTooLarge;
         if (add_end[0] > max_end) max_end = add_end[0];
 
         if (!has_pt_phdr and p_offset <= e_phoff and e_phoff + ph_total <= p_offset + p_filesz) {
@@ -791,16 +821,17 @@ fn parseElfAndPartition(a: std.mem.Allocator, elf: []const u8) LiftError!ParsedE
         }
         try cuts.append(a, seg_end);
 
+        const max_insns = @max(@as(usize, 64), opts.max_region_insns);
         for (0..cuts.items.len - 1) |ci| {
             var cur = cuts.items[ci];
             const limit = cuts.items[ci + 1];
             while (cur < limit) {
-                const max_end_pc = @min(limit, cur + MAX_REGION_INSNS * 4);
+                const max_end_pc = @min(limit, cur + max_insns * 4);
                 var next_end = max_end_pc;
                 // Prefer splitting right after a RET/B/BR if we have to split a large chunk
                 if (max_end_pc < limit) {
                     var scan = max_end_pc;
-                    const min_split = cur + (MAX_REGION_INSNS / 2) * 4;
+                    const min_split = cur + (max_insns / 2) * 4;
                     while (scan > min_split) {
                         scan -= 4;
                         const w = readSegWord(seg, scan);
@@ -826,13 +857,18 @@ fn parseElfAndPartition(a: std.mem.Allocator, elf: []const u8) LiftError!ParsedE
     }.lessThan);
 
     const max_vaddr = alignUp64(max_end, 65536);
-    const stack_top = max_vaddr + STACK_SIZE;
+    const stack_top = if (opts.base_va != 0) blk: {
+        const arena = if (opts.arena_size >= STACK_SIZE + 2 * 1024 * 1024) opts.arena_size else 64 * 1024 * 1024;
+        break :blk alignUp64(opts.base_va + arena, 65536);
+    } else max_vaddr + STACK_SIZE;
     const initial_pages = stack_top / 65536;
-    if (initial_pages > WASM_MAX_PAGES) return error.ElfTooLarge;
+    if (initial_pages > opts.max_pages) return error.ElfTooLarge;
 
     return .{
         .entry_va = entry_va,
         .load_bias = load_bias,
+        .regs_va = regs_va,
+        .aux_rand_va = aux_rand_va,
         .phdr_va = phdr_va,
         .phent = e_phentsize,
         .phnum = e_phnum,
@@ -1354,7 +1390,9 @@ const RegionCtx = struct {
         try self.loadUsedFromGlobals();
     }
 
-    /// Emit a compact direct BL or indirect BLR call via shared helper $do_call(target_pc, fn_idx).
+    /// Emit a direct Wasm `call $fn_target` for statically resolved BL targets
+    /// (enabling LLVM cross-function inlining + LTO + PGO with zero call_indirect),
+    /// or delegate indirect BLR / dynamic targets to $do_call(target_pc, -1).
     fn emitCall(self: *RegionCtx, pc: u64, direct_target: ?u64, reg_target: ?u5) !void {
         const ret_pc = pc + 4;
         if (reg_target) |rt| {
@@ -1368,17 +1406,63 @@ const RegionCtx = struct {
         try self.flushWrittenToGlobals();
 
         if (direct_target) |tpc| {
-            try self.b.k64(tpc);
             if (findRegionForPc(self.elf.regions, tpc)) |ridx| {
-                try self.b.k32(@intCast(ridx));
+                // Fast path: direct Wasm call into the target region (zero call_indirect!)
+                try self.b.gget(G_DEPTH);
+                try self.b.k32(MAX_CALL_DEPTH);
+                try self.b.byte(W.i32_lt_s);
+                try self.b.byte(W.if_op);
+                try self.b.byte(W.i64_t);
+                {
+                    try self.b.gget(G_DEPTH);
+                    try self.b.k32(1);
+                    try self.b.byte(W.i32_add);
+                    try self.b.gset(G_DEPTH);
+
+                    try self.b.k64(tpc);
+                    try self.b.callFn(FN_REGIONS_BASE + @as(u32, @intCast(ridx)));
+                    try self.b.ltee(L_T0);
+
+                    // Cold path: if callee exited without RET (tail call / multi-region function),
+                    // finish the call in $do_call_tail.
+                    try self.b.k64(0);
+                    try self.b.byte(W.i64_ne);
+                    try self.b.gget(G_IS_RET);
+                    try self.b.byte(W.i32_eqz);
+                    try self.b.byte(W.i32_and);
+                    try self.b.byte(W.if_op);
+                    try self.b.byte(W.void_t);
+                    {
+                        try self.b.lget(L_T0);
+                        try self.b.callFn(FN_DO_CALL_TAIL);
+                        try self.b.lset(L_T0);
+                    }
+                    try self.b.byte(W.end);
+
+                    try self.b.gget(G_DEPTH);
+                    try self.b.k32(1);
+                    try self.b.byte(W.i32_sub);
+                    try self.b.gset(G_DEPTH);
+
+                    try self.b.lget(L_T0);
+                }
+                try self.b.byte(W.else_op);
+                {
+                    try self.b.k32(0);
+                    try self.b.gset(G_IS_RET);
+                    try self.b.k64(tpc);
+                }
+                try self.b.byte(W.end);
             } else {
+                try self.b.k64(tpc);
                 try self.b.k32(-1);
+                try self.b.callFn(FN_DO_CALL);
             }
         } else {
             try self.b.lget(L_T4);
             try self.b.k32(-1);
+            try self.b.callFn(FN_DO_CALL);
         }
-        try self.b.callFn(FN_DO_CALL);
         try self.b.ltee(L_T0);
         try self.b.k64(ret_pc);
         try self.b.byte(W.i64_ne);
@@ -1495,8 +1579,8 @@ const RegionCtx = struct {
     }
 
     fn emitVLoad(self: *RegionCtx, rt: u5, nbytes: u8) !void {
-        // Expects flat address in L_T0. Writes to V[rt] at REGS_VA + OFF_V0 + rt*16, zeroing upper bytes!
-        const voff = REGS_VA + OFF_V0 + @as(u64, rt) * 16;
+        // Expects flat address in L_T0. Writes to V[rt] at elf.regs_va + OFF_V0 + rt*16, zeroing upper bytes!
+        const voff = self.elf.regs_va + OFF_V0 + @as(u64, rt) * 16;
         switch (nbytes) {
             1 => {
                 try self.b.k64(voff);
@@ -1549,8 +1633,8 @@ const RegionCtx = struct {
     }
 
     fn emitVStore(self: *RegionCtx, rt: u5, nbytes: u8) !void {
-        // Expects flat address in L_T0. Reads V[rt] from REGS_VA + OFF_V0 + rt*16.
-        const voff = REGS_VA + OFF_V0 + @as(u64, rt) * 16;
+        // Expects flat address in L_T0. Reads V[rt] from elf.regs_va + OFF_V0 + rt*16.
+        const voff = self.elf.regs_va + OFF_V0 + @as(u64, rt) * 16;
         switch (nbytes) {
             1, 2, 4, 8 => {
                 try self.b.lget(L_T0);
@@ -3014,13 +3098,13 @@ const RegionCtx = struct {
     }
 
     fn emitLoadS(self: *RegionCtx, r: u5) !void {
-        try self.b.k64(REGS_VA + OFF_V0 + @as(u64, r) * 16);
+        try self.b.k64(self.elf.regs_va + OFF_V0 + @as(u64, r) * 16);
         try self.b.memop(W.f32_load, 0);
     }
 
     fn emitStoreS(self: *RegionCtx, r: u5) !void {
         // Expects f32 in L_S0; writes low 32 bits and zeroes upper 96 bits of V[r]
-        const voff = REGS_VA + OFF_V0 + @as(u64, r) * 16;
+        const voff = self.elf.regs_va + OFF_V0 + @as(u64, r) * 16;
         try self.b.k64(voff);
         try self.b.lget(L_S0);
         try self.b.byte(W.i32_reinterpret_f32);
@@ -3032,13 +3116,13 @@ const RegionCtx = struct {
     }
 
     fn emitLoadD(self: *RegionCtx, r: u5) !void {
-        try self.b.k64(REGS_VA + OFF_V0 + @as(u64, r) * 16);
+        try self.b.k64(self.elf.regs_va + OFF_V0 + @as(u64, r) * 16);
         try self.b.memop(W.f64_load, 0);
     }
 
     fn emitStoreD(self: *RegionCtx, r: u5) !void {
         // Expects f64 in L_F0; writes low 64 bits and zeroes upper 64 bits of V[r]
-        const voff = REGS_VA + OFF_V0 + @as(u64, r) * 16;
+        const voff = self.elf.regs_va + OFF_V0 + @as(u64, r) * 16;
         try self.b.k64(voff);
         try self.b.lget(L_F0);
         try self.b.memop(W.f64_store, 0);
@@ -3048,7 +3132,55 @@ const RegionCtx = struct {
     }
 
     fn emitFpSimd(self: *RegionCtx, pc: u64, w: u32) !bool {
-        // Scalar FP only (bit28=1, bit30=0, bit24=0); AdvSIMD falls back cleanly to env.kw_a64_step.
+        // Inline ultra-common AdvSIMD zero-init & 128-bit bitwise ops (avoiding FN_FALLBACK 32-GPR spill!)
+        // MOVI Vd.2d / Dd, #0: 0 Q 1 0111100000000 11100100000 Rd (0x2f00e400 / 0x6f00e400)
+        if ((w & 0xbfff_ffe0) == 0x2f00_e400) {
+            const rd: u5 = @truncate(w & 0x1f);
+            const voff = self.elf.regs_va + OFF_V0 + @as(u64, rd) * 16;
+            try self.b.k64(voff);
+            try self.b.k64(0);
+            try self.b.memop(W.i64_store, 0);
+            try self.b.k64(voff + 8);
+            try self.b.k64(0);
+            try self.b.memop(W.i64_store, 0);
+            return false;
+        }
+        // 128-bit AND (4e201c00), ORR/MOV (4ea01c00), EOR (6e201c00): 0 1 U 01110 size 1 Rm 000111 Rn Rd
+        if ((w & 0xdf20_fc00) == 0x4e20_1c00) {
+            const u_bit = ((w >> 29) & 1) != 0;
+            const sz: u2 = @truncate((w >> 22) & 3);
+            const op: ?u8 = if (!u_bit and sz == 0)
+                W.i64_and
+            else if (!u_bit and sz == 2)
+                W.i64_or
+            else if (u_bit and sz == 0)
+                W.i64_xor
+            else
+                null;
+            if (op) |wop| {
+                const rd: u5 = @truncate(w & 0x1f);
+                const rn: u5 = @truncate((w >> 5) & 0x1f);
+                const rm: u5 = @truncate((w >> 16) & 0x1f);
+                const vd = self.elf.regs_va + OFF_V0 + @as(u64, rd) * 16;
+                const vn = self.elf.regs_va + OFF_V0 + @as(u64, rn) * 16;
+                const vm = self.elf.regs_va + OFF_V0 + @as(u64, rm) * 16;
+                for ([_]u64{ 0, 8 }) |lane| {
+                    try self.b.k64(vd + lane);
+                    try self.b.k64(vn + lane);
+                    try self.b.memop(W.i64_load, 0);
+                    if (wop == W.i64_or and rn == rm) {
+                        // MOV Vd.16b, Vn.16b — single load+store!
+                    } else {
+                        try self.b.k64(vm + lane);
+                        try self.b.memop(W.i64_load, 0);
+                        try self.b.byte(wop);
+                    }
+                    try self.b.memop(W.i64_store, 0);
+                }
+                return false;
+            }
+        }
+        // Scalar FP only (bit28=1, bit30=0, bit24=0); other AdvSIMD falls back cleanly to env.kw_a64_step.
         if ((w & 0x5f00_0000) != 0x1e00_0000) {
             try self.emitFallback(pc);
             return false;
@@ -3116,18 +3248,18 @@ const RegionCtx = struct {
             // FMOV GPR <-> FP: rmode=0, opcode=6 (FP->GPR) or opcode=7 (GPR->FP)
             if (rmode == 0 and opcode == 6 and sf == is_d) {
                 if (is_d) {
-                    try self.b.k64(REGS_VA + OFF_V0 + @as(u64, rn) * 16);
+                    try self.b.k64(self.elf.regs_va + OFF_V0 + @as(u64, rn) * 16);
                     try self.b.memop(W.i64_load, 0);
                     try self.setReg(rd, false);
                 } else {
-                    try self.b.k64(REGS_VA + OFF_V0 + @as(u64, rn) * 16);
+                    try self.b.k64(self.elf.regs_va + OFF_V0 + @as(u64, rn) * 16);
                     try self.b.memop(W.i64_load32_u, 0);
                     try self.setReg(rd, false);
                 }
                 return false;
             }
             if (rmode == 0 and opcode == 7 and sf == is_d) {
-                const voff = REGS_VA + OFF_V0 + @as(u64, rd) * 16;
+                const voff = self.elf.regs_va + OFF_V0 + @as(u64, rd) * 16;
                 try self.b.k64(voff);
                 try self.getReg(rn, false);
                 if (!is_d) {
@@ -3289,7 +3421,7 @@ const RegionCtx = struct {
         // 4. FP immediate: FMOV Sd/Dd, #imm8: bit31=0, bit21=1, bits[12:5]=10000000
         if ((w & 0xff20_1fe0) == 0x1e20_1000) {
             const imm8: u8 = @truncate((w >> 13) & 0xff);
-            const voff = REGS_VA + OFF_V0 + @as(u64, rd) * 16;
+            const voff = self.elf.regs_va + OFF_V0 + @as(u64, rd) * 16;
             try self.b.k64(voff);
             if (is_d) {
                 try self.b.k64(decodeFpImm64(imm8));
@@ -3483,9 +3615,9 @@ fn emitSmulhBody(a: std.mem.Allocator) ![]u8 {
     return try b.list.toOwnedSlice(a);
 }
 
-fn emitFallbackFnBody(a: std.mem.Allocator) ![]u8 {
+fn emitFallbackFnBody(a: std.mem.Allocator, regs_va: u64) ![]u8 {
     // $step_fallback(pc: i64) -> next_pc: i64
-    // Spills g_x0..g_x30, g_sp, pc, g_nzcv, g_tpidr to REGS_VA, calls env.kw_a64_step(REGS_VA, pc),
+    // Spills g_x0..g_x30, g_sp, pc, g_nzcv, g_tpidr to regs_va, calls env.kw_a64_step(regs_va, pc),
     // handles SVC if return == 1, reloads globals, and returns regs.pc!
     var b = Buf.init(a);
     try b.uleb32(1);
@@ -3495,43 +3627,43 @@ fn emitFallbackFnBody(a: std.mem.Allocator) ![]u8 {
     // Spill x[0..30]
     var r: u32 = 0;
     while (r < 31) : (r += 1) {
-        try b.k64(REGS_VA + OFF_X0 + @as(u64, r) * 8);
+        try b.k64(regs_va + OFF_X0 + @as(u64, r) * 8);
         try b.gget(r);
         try b.memop(W.i64_store, 0);
     }
-    try b.k64(REGS_VA + OFF_SP);
+    try b.k64(regs_va + OFF_SP);
     try b.gget(G_SP);
     try b.memop(W.i64_store, 0);
-    try b.k64(REGS_VA + OFF_PC);
+    try b.k64(regs_va + OFF_PC);
     try b.lget(0);
     try b.memop(W.i64_store, 0);
-    try b.k64(REGS_VA + OFF_NZCV);
+    try b.k64(regs_va + OFF_NZCV);
     try b.gget(G_NZCV);
     try b.memop(W.i32_store, 0);
-    try b.k64(REGS_VA + OFF_TPIDR);
+    try b.k64(regs_va + OFF_TPIDR);
     try b.gget(G_TPIDR);
     try b.memop(W.i64_store, 0);
 
-    // Call env.kw_a64_step(REGS_VA, pc)
-    try b.k64(REGS_VA);
+    // Call env.kw_a64_step(regs_va, pc)
+    try b.k64(regs_va);
     try b.lget(0);
     try b.callFn(FN_A64_STEP);
     try b.lset(1);
 
-    // Reload globals from REGS_VA
+    // Reload globals from regs_va
     r = 0;
     while (r < 31) : (r += 1) {
-        try b.k64(REGS_VA + OFF_X0 + @as(u64, r) * 8);
+        try b.k64(regs_va + OFF_X0 + @as(u64, r) * 8);
         try b.memop(W.i64_load, 0);
         try b.gset(r);
     }
-    try b.k64(REGS_VA + OFF_SP);
+    try b.k64(regs_va + OFF_SP);
     try b.memop(W.i64_load, 0);
     try b.gset(G_SP);
-    try b.k64(REGS_VA + OFF_NZCV);
+    try b.k64(regs_va + OFF_NZCV);
     try b.memop(W.i32_load, 0);
     try b.gset(G_NZCV);
-    try b.k64(REGS_VA + OFF_TPIDR);
+    try b.k64(regs_va + OFF_TPIDR);
     try b.memop(W.i64_load, 0);
     try b.gset(G_TPIDR);
 
@@ -3555,13 +3687,13 @@ fn emitFallbackFnBody(a: std.mem.Allocator) ![]u8 {
     try b.byte(W.end);
 
     // Return updated regs.pc
-    try b.k64(REGS_VA + OFF_PC);
+    try b.k64(regs_va + OFF_PC);
     try b.memop(W.i64_load, 0);
     try b.byte(W.end);
     return try b.list.toOwnedSlice(a);
 }
 
-fn emitBinarySearchRegions(b: *Buf, regions: []const Region, lo: usize, hi: usize) !void {
+fn emitBinarySearchRegionIdx(b: *Buf, regions: []const Region, lo: usize, hi: usize) !void {
     if (lo >= hi) {
         try b.byte(W.unreachable_op);
         return;
@@ -3576,13 +3708,9 @@ fn emitBinarySearchRegions(b: *Buf, regions: []const Region, lo: usize, hi: usiz
         try b.byte(W.i64_lt_u);
         try b.byte(W.i32_and);
         try b.byte(W.if_op);
-        try b.byte(W.i64_t);
+        try b.byte(W.i32_t);
         {
-            try b.lget(0);
             try b.k32(@intCast(lo));
-            try b.byte(W.call_indirect);
-            try b.uleb32(TY_REGION);
-            try b.uleb32(0);
         }
         try b.byte(W.else_op);
         try b.byte(W.unreachable_op);
@@ -3594,19 +3722,82 @@ fn emitBinarySearchRegions(b: *Buf, regions: []const Region, lo: usize, hi: usiz
     try b.k64(regions[mid].start);
     try b.byte(W.i64_lt_u);
     try b.byte(W.if_op);
-    try b.byte(W.i64_t);
-    try emitBinarySearchRegions(b, regions, lo, mid);
+    try b.byte(W.i32_t);
+    try emitBinarySearchRegionIdx(b, regions, lo, mid);
     try b.byte(W.else_op);
-    try emitBinarySearchRegions(b, regions, mid, hi);
+    try emitBinarySearchRegionIdx(b, regions, mid, hi);
     try b.byte(W.end);
 }
 
-fn emitDispatchStepBody(a: std.mem.Allocator, regions: []const Region) ![]u8 {
+fn emitDispatchStepBody(a: std.mem.Allocator, regions: []const Region, cache_va: u64) ![]u8 {
     // $dispatch_step(pc: i64) -> next_pc: i64
+    // When cache_va != 0, probe a 2048-entry (32 KiB) direct-mapped PC -> table_idx
+    // cache at [cache_va .. cache_va + 0x8000) in O(1) before falling back to binary search.
     var b = Buf.init(a);
-    try b.uleb32(0); // no extra locals
-    try emitBinarySearchRegions(&b, regions, 0, regions.len);
-    try b.byte(W.end);
+    if (cache_va != 0) {
+        // Local 1: slot_va (i64), Local 2: ridx (i32)
+        try b.uleb32(2);
+        try b.uleb32(1);
+        try b.byte(W.i64_t);
+        try b.uleb32(1);
+        try b.byte(W.i32_t);
+
+        // slot_va = cache_va + ((pc & 0x1ffc) << 2)
+        try b.k64(cache_va);
+        try b.lget(0);
+        try b.k64(0x1ffc);
+        try b.byte(W.i64_and);
+        try b.k64(2);
+        try b.byte(W.i64_shl);
+        try b.byte(W.i64_add);
+        try b.ltee(1);
+        try b.memop(W.i64_load, 0);
+        try b.lget(0);
+        try b.byte(W.i64_eq);
+        try b.byte(W.if_op);
+        try b.byte(W.void_t);
+        {
+            try b.lget(0);
+            try b.lget(1);
+            try b.memop(W.i64_load, 8);
+            try b.byte(W.i32_wrap_i64);
+            try b.byte(W.call_indirect);
+            try b.uleb32(TY_REGION);
+            try b.uleb32(0);
+            try b.byte(W.return_op);
+        }
+        try b.byte(W.end);
+
+        // Cold miss: binary search for region index, populate cache slot, then call_indirect.
+        try emitBinarySearchRegionIdx(&b, regions, 0, regions.len);
+        try b.lset(2);
+        try b.lget(1);
+        try b.lget(0);
+        try b.memop(W.i64_store, 0);
+        try b.lget(1);
+        try b.lget(2);
+        try b.byte(W.i64_extend_i32_u);
+        try b.memop(W.i64_store, 8);
+        try b.lget(0);
+        try b.lget(2);
+        try b.byte(W.call_indirect);
+        try b.uleb32(TY_REGION);
+        try b.uleb32(0);
+        try b.byte(W.end);
+    } else {
+        // Local 1: ridx (i32)
+        try b.uleb32(1);
+        try b.uleb32(1);
+        try b.byte(W.i32_t);
+        try emitBinarySearchRegionIdx(&b, regions, 0, regions.len);
+        try b.lset(1);
+        try b.lget(0);
+        try b.lget(1);
+        try b.byte(W.call_indirect);
+        try b.uleb32(TY_REGION);
+        try b.uleb32(0);
+        try b.byte(W.end);
+    }
     return try b.list.toOwnedSlice(a);
 }
 
@@ -3713,6 +3904,99 @@ fn emitDoCallBody(a: std.mem.Allocator) ![]u8 {
     return try b.list.toOwnedSlice(a);
 }
 
+fn emitDoCallTailBody(a: std.mem.Allocator) ![]u8 {
+    // $do_call_tail(next_pc: i64 [0]) -> final_pc: i64
+    // Cold loop for direct BL callees that tail-call or span multiple regions before RET.
+    var b = Buf.init(a);
+    try b.uleb32(0);
+    try b.byte(W.loop);
+    try b.byte(W.void_t);
+    {
+        try b.lget(0);
+        try b.k64(0);
+        try b.byte(W.i64_ne);
+        try b.gget(G_IS_RET);
+        try b.byte(W.i32_eqz);
+        try b.byte(W.i32_and);
+        try b.byte(W.if_op);
+        try b.byte(W.void_t);
+        {
+            try b.lget(0);
+            try b.callFn(FN_DISPATCH_STEP);
+            try b.lset(0);
+            try b.brTo(1);
+        }
+        try b.byte(W.end);
+    }
+    try b.byte(W.end);
+    try b.lget(0);
+    try b.byte(W.end);
+    return try b.list.toOwnedSlice(a);
+}
+
+fn emitSignalCallBody(a: std.mem.Allocator) ![]u8 {
+    // kw_a64_signal_call(handler_pc: i64 [0], sig: i32 [1]) -> void
+    // Saves all architectural globals into Wasm locals, invokes handler_pc(sig)
+    // with x30=0 sentinel on a 16-byte aligned frame below g_sp, and restores globals.
+    // Locals: 2..33 = saved g_x0..g_x30, g_sp (32 x i64), 34..36 = saved nzcv/is_ret/depth (3 x i32)
+    var b = Buf.init(a);
+    try b.uleb32(2);
+    try b.uleb32(32);
+    try b.byte(W.i64_t);
+    try b.uleb32(3);
+    try b.byte(W.i32_t);
+
+    // Save g_x0..g_x30, g_sp
+    var r: u32 = 0;
+    while (r < 32) : (r += 1) {
+        try b.gget(r);
+        try b.lset(2 + r);
+    }
+    try b.gget(G_NZCV);
+    try b.lset(34);
+    try b.gget(G_IS_RET);
+    try b.lset(35);
+    try b.gget(G_DEPTH);
+    try b.lset(36);
+
+    // Set up signal frame: sp = (g_sp - 128) & ~15, x0 = sig, x30 = 0, is_ret = 0, depth = 0
+    try b.gget(G_SP);
+    try b.k64(128);
+    try b.byte(W.i64_sub);
+    try b.k64(~@as(u64, 15));
+    try b.byte(W.i64_and);
+    try b.gset(G_SP);
+
+    try b.lget(1);
+    try b.byte(W.i64_extend_i32_s);
+    try b.gset(0);
+    try b.k64(0);
+    try b.gset(30);
+    try b.k32(0);
+    try b.gset(G_IS_RET);
+    try b.k32(0);
+    try b.gset(G_DEPTH);
+
+    try b.lget(0);
+    try b.callFn(FN_DISPATCH_LOOP);
+
+    // Restore all globals
+    r = 0;
+    while (r < 32) : (r += 1) {
+        try b.lget(2 + r);
+        try b.gset(r);
+    }
+    try b.lget(34);
+    try b.gset(G_NZCV);
+    try b.lget(35);
+    try b.gset(G_IS_RET);
+    try b.lget(36);
+    try b.gset(G_DEPTH);
+
+    try b.byte(W.end);
+    return try b.list.toOwnedSlice(a);
+}
+
 fn emitEntryFnBody(a: std.mem.Allocator, elf: *const ParsedElf) ![]u8 {
     // kw_unikernel_entry(argc: i32, argv: i64, envp: i64) -> i32
     // Builds Linux aarch64 initial stack right below elf.stack_top:
@@ -3724,9 +4008,9 @@ fn emitEntryFnBody(a: std.mem.Allocator, elf: *const ParsedElf) ![]u8 {
     try b.uleb32(5);
     try b.byte(W.i64_t);
 
-    // Populate AUX_RAND_VA (16 bytes) via getrandom(278, AUX_RAND_VA, 16, 0)
+    // Populate aux_rand_va (16 bytes) via getrandom(278, aux_rand_va, 16, 0)
     try b.k64(278);
-    try b.k64(AUX_RAND_VA);
+    try b.k64(elf.aux_rand_va);
     try b.k64(16);
     try b.k64(0);
     try b.k64(0);
@@ -3901,7 +4185,7 @@ fn emitEntryFnBody(a: std.mem.Allocator, elf: *const ParsedElf) ![]u8 {
         .{ AT_HWCAP, A64_HWCAP },
         .{ AT_CLKTCK, 100 },
         .{ AT_SECURE, 0 },
-        .{ AT_RANDOM, AUX_RAND_VA },
+        .{ AT_RANDOM, elf.aux_rand_va },
         .{ AT_NULL, 0 },
     };
     for (auxv, 0..) |kv, ai| {
@@ -4241,11 +4525,15 @@ fn emitRegionBody(a: std.mem.Allocator, elf: *const ParsedElf, region: Region) !
 // ---- Top-level Wasm64 module assembler ----
 
 pub fn liftElfToWasm64(gpa: std.mem.Allocator, elf_bytes: []const u8) LiftError![]u8 {
+    return liftElfToWasm64WithOpts(gpa, elf_bytes, .{});
+}
+
+pub fn liftElfToWasm64WithOpts(gpa: std.mem.Allocator, elf_bytes: []const u8, opts: LiftOptions) LiftError![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
 
-    const elf = try parseElfAndPartition(a, elf_bytes);
+    const elf = try parseElfAndPartition(a, elf_bytes, opts);
     const num_regions: u32 = @intCast(elf.regions.len);
 
     var out = Buf.init(a);
@@ -4254,7 +4542,7 @@ pub fn liftElfToWasm64(gpa: std.mem.Allocator, elf_bytes: []const u8) LiftError!
     // 1. Type Section
     {
         var s = Buf.init(a);
-        try s.uleb32(7);
+        try s.uleb32(8);
         // TY_SYSCALL (0): (i64 x7) -> i64
         try s.byte(0x60);
         try s.uleb32(7);
@@ -4301,11 +4589,17 @@ pub fn liftElfToWasm64(gpa: std.mem.Allocator, elf_bytes: []const u8) LiftError!
         try s.byte(W.i32_t);
         try s.uleb32(1);
         try s.byte(W.i64_t);
+        // TY_SIG_CALL (7): (i64, i32) -> void
+        try s.byte(0x60);
+        try s.uleb32(2);
+        try s.byte(W.i64_t);
+        try s.byte(W.i32_t);
+        try s.uleb32(0);
 
         try out.section(1, s.list.items);
     }
 
-    // 2. Import Section: env.memory (memory64), env.kw_uk_syscall, env.kw_a64_step
+    // 2. Import Section: env.memory (memory64 [shared]), env.kw_uk_syscall, env.kw_a64_step
     {
         var s = Buf.init(a);
         try s.uleb32(3);
@@ -4313,9 +4607,9 @@ pub fn liftElfToWasm64(gpa: std.mem.Allocator, elf_bytes: []const u8) LiftError!
         try s.str("env");
         try s.str("memory");
         try s.byte(0x02); // memory
-        try s.byte(0x05); // flags: memory64 (0x04) | has_max (0x01)
+        try s.byte(if (opts.shared_memory) 0x07 else 0x05); // memory64 (0x04) | shared (0x02)? | has_max (0x01)
         try s.uleb64(elf.initial_pages);
-        try s.uleb64(WASM_MAX_PAGES);
+        try s.uleb64(opts.max_pages);
         // env.kw_uk_syscall (func 0)
         try s.str("env");
         try s.str("kw_uk_syscall");
@@ -4333,14 +4627,16 @@ pub fn liftElfToWasm64(gpa: std.mem.Allocator, elf_bytes: []const u8) LiftError!
     // 3. Function Section
     {
         var s = Buf.init(a);
-        try s.uleb32(7 + num_regions);
+        try s.uleb32(9 + num_regions);
         try s.uleb32(TY_I64_I64_I64); // 2: $umulh
         try s.uleb32(TY_I64_I64_I64); // 3: $smulh
         try s.uleb32(TY_REGION); // 4: $step_fallback
         try s.uleb32(TY_REGION); // 5: $dispatch_step
         try s.uleb32(TY_VOID_I64); // 6: $dispatch_loop
         try s.uleb32(TY_DO_CALL); // 7: $do_call
-        try s.uleb32(TY_ENTRY); // 8: kw_unikernel_entry
+        try s.uleb32(TY_REGION); // 8: $do_call_tail
+        try s.uleb32(TY_ENTRY); // 9: kw_unikernel_entry
+        try s.uleb32(TY_SIG_CALL); // 10: kw_a64_signal_call
         for (0..num_regions) |_| try s.uleb32(TY_REGION);
         try out.section(3, s.list.items);
     }
@@ -4389,13 +4685,16 @@ pub fn liftElfToWasm64(gpa: std.mem.Allocator, elf_bytes: []const u8) LiftError!
         try out.section(6, s.list.items);
     }
 
-    // 7. Export Section: kw_unikernel_entry
+    // 7. Export Section: kw_unikernel_entry, kw_a64_signal_call
     {
         var s = Buf.init(a);
-        try s.uleb32(1);
+        try s.uleb32(2);
         try s.str("kw_unikernel_entry");
         try s.byte(0x00);
         try s.uleb32(FN_ENTRY);
+        try s.str("kw_a64_signal_call");
+        try s.byte(0x00);
+        try s.uleb32(FN_SIG_CALL);
         try out.section(7, s.list.items);
     }
 
@@ -4416,16 +4715,19 @@ pub fn liftElfToWasm64(gpa: std.mem.Allocator, elf_bytes: []const u8) LiftError!
     // 10. Code Section
     {
         var s = Buf.init(a);
-        try s.uleb32(7 + num_regions);
+        try s.uleb32(9 + num_regions);
 
+        const dispatch_cache_va: u64 = if (opts.base_va != 0) opts.base_va + 0x8000 else 0;
         const helpers = [_][]const u8{
             try emitUmulhBody(a),
             try emitSmulhBody(a),
-            try emitFallbackFnBody(a),
-            try emitDispatchStepBody(a, elf.regions),
+            try emitFallbackFnBody(a, elf.regs_va),
+            try emitDispatchStepBody(a, elf.regions, dispatch_cache_va),
             try emitDispatchLoopBody(a),
             try emitDoCallBody(a),
+            try emitDoCallTailBody(a),
             try emitEntryFnBody(a, &elf),
+            try emitSignalCallBody(a),
         };
         for (helpers) |body| {
             try s.uleb32(@intCast(body.len));

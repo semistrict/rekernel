@@ -231,6 +231,14 @@ extern "c" fn uk_meta_recv_fd(sock: c_int, buf: *anyopaque, len: usize, fd_out: 
 extern "c" fn uk_meta_get_so_error(fd: c_int) c_int;
 extern "c" fn uk_meta_broker_connect(linux_af: c_int, sock_type: c_int, addr16: [*]const u8, port_be: u16, nonblock: c_int, out_fd: *c_int) c_int;
 extern "c" fn uk_meta_resolve_host(host: [*:0]const u8, out_af: [*]u8, out_addrs16: [*]u8, max_addrs: c_int) c_int;
+extern "c" fn uk_meta_has_a64_app() u8;
+extern "c" fn uk_meta_a64_arena_base() u64;
+extern "c" fn uk_meta_a64_arena_size() u64;
+extern "c" fn uk_meta_a64_configure_cow(mem: *anyopaque) c_int;
+extern "c" fn uk_meta_uk_syscall(uk_inst: *anyopaque, nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) u64;
+extern "c" fn uk_meta_a64_install_sig_trampoline(uk_inst: *anyopaque, fn_ptr: *const fn (?*anyopaque, u32) callconv(.c) void) u32;
+extern "c" fn uk_meta_a64_enter(env: *anyopaque, argc: u32, argv: u64, envp: u64) u32;
+extern "c" fn uk_meta_a64_signal_call(handler_pc: u64, sig: u32) void;
 
 // ---- Public unkernel_w2c.h ABI structs ----
 
@@ -691,6 +699,232 @@ export fn w2c_env_memory(env: *W2cEnv) callconv(.c) ?*anyopaque {
 
 export fn w2c_env_table(env: *W2cEnv) callconv(.c) ?*anyopaque {
     return env.table;
+}
+
+// ---- Whole-function static ARM64 -> Wasm64 AOT app bridge (--arm64-app) ----
+
+var g_a64_arena_mapped: bool = false;
+var g_a64_sig_handlers: [65]u64 = @splat(0);
+var g_a64_sig_trampoline_idx: u32 = 0;
+
+fn a64SignalTrampoline(_: ?*anyopaque, sig: u32) callconv(.c) void {
+    if (sig >= 1 and sig <= 64) {
+        const pc = g_a64_sig_handlers[sig];
+        if (pc > 1) {
+            uk_meta_a64_signal_call(pc, sig);
+        }
+    }
+}
+
+export fn w2c_env_kw_uk_syscall(
+    env: *W2cEnv,
+    nr: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+) callconv(.c) u64 {
+    const vm = env.vm orelse tls_vm orelse return @bitCast(@as(i64, -38));
+    const uk_inst = vm.inst orelse return @bitCast(@as(i64, -38));
+
+    // Translate ARM64 signal handler PC <-> Wasm table 0 trampoline slot on rt_sigaction (134).
+    if (nr == 134) {
+        const sig = a0;
+        const act_ptr = a1;
+        const oact_ptr = a2;
+        if (sig >= 1 and sig <= 64) {
+            const sidx: usize = @intCast(sig);
+            const prev_pc = g_a64_sig_handlers[sidx];
+            if (act_ptr != 0) {
+                const orig_handler = memReadU64(vm, act_ptr);
+                const scratch_act = uk_meta_a64_arena_base() + 0x1800;
+                const src = memPtr(vm, act_ptr, 32);
+                const dst = memPtr(vm, scratch_act, 32);
+                @memcpy(dst[0..32], src[0..32]);
+                if (orig_handler > 1 and g_a64_sig_trampoline_idx != 0) {
+                    memWriteU64(vm, scratch_act, @as(u64, g_a64_sig_trampoline_idx));
+                }
+                const rc = uk_meta_uk_syscall(uk_inst, nr, sig, scratch_act, oact_ptr, a3, a4, a5);
+                if (rc == 0) {
+                    g_a64_sig_handlers[sidx] = orig_handler;
+                    if (oact_ptr != 0) {
+                        memWriteU64(vm, oact_ptr, prev_pc);
+                    }
+                }
+                return rc;
+            } else if (oact_ptr != 0) {
+                const rc = uk_meta_uk_syscall(uk_inst, nr, sig, 0, oact_ptr, a3, a4, a5);
+                if (rc == 0) {
+                    memWriteU64(vm, oact_ptr, prev_pc);
+                }
+                return rc;
+            }
+        }
+    }
+
+    return uk_meta_uk_syscall(uk_inst, nr, a0, a1, a2, a3, a4, a5);
+}
+
+fn a64NextCmdTok(s: []const u8, pos: *usize, out: []u8) ?[]const u8 {
+    var i = pos.*;
+    while (i < s.len and (s[i] == ' ' or s[i] == '\t')) i += 1;
+    if (i >= s.len) {
+        pos.* = i;
+        return null;
+    }
+    var n: usize = 0;
+    if (s[i] == '"') {
+        i += 1;
+        while (i < s.len and s[i] != '"') {
+            if (s[i] == '\\' and i + 1 < s.len) i += 1;
+            if (n < out.len) {
+                out[n] = s[i];
+                n += 1;
+            }
+            i += 1;
+        }
+        if (i < s.len and s[i] == '"') i += 1;
+    } else {
+        while (i < s.len and s[i] != ' ' and s[i] != '\t') {
+            if (n < out.len) {
+                out[n] = s[i];
+                n += 1;
+            }
+            i += 1;
+        }
+    }
+    pos.* = i;
+    return out[0..n];
+}
+
+export fn rekernel_a64_enter_main(uk_inst: ?*anyopaque, orig_argc: u32, orig_argv: u64) callconv(.c) u32 {
+    const vm = tls_vm orelse return 1;
+    const inst = uk_inst orelse vm.inst orelse return 1;
+    const mem = vm.env.mem orelse return 1;
+
+    if (!g_a64_arena_mapped) {
+        if (uk_meta_a64_configure_cow(mem) != 0) {
+            writeStderr("rekernel-host: failed to map a64app COW arena\n");
+            return 1;
+        }
+        vm.mem_data = uk_meta_mem_data(mem);
+        vm.mem_size = uk_meta_mem_size(mem);
+        g_a64_arena_mapped = true;
+    }
+
+    g_a64_sig_trampoline_idx = uk_meta_a64_install_sig_trampoline(inst, &a64SignalTrampoline);
+
+    // Build argv and envp cleanly in COW scratch [a64_base + 0x2000 .. a64_base + 0x8000).
+    const base = uk_meta_a64_arena_base();
+    const scratch_start: u64 = base + 0x2000;
+    const scratch_end: u64 = base + 0x8000;
+    const argv_table: u64 = scratch_start; // up to 128 ptrs = 1024 bytes
+    const envp_table: u64 = scratch_start + 0x400; // up to 128 ptrs = 1024 bytes
+    var str_cursor: u64 = scratch_start + 0x800;
+
+    const writeStr = struct {
+        fn w(v: *KwW2cVm, cursor: *u64, limit: u64, bytes: []const u8) u64 {
+            const need: u64 = @intCast(bytes.len + 1);
+            if (cursor.* + need > limit) return 0;
+            const addr = cursor.*;
+            const dst = memPtr(v, addr, bytes.len + 1);
+            @memcpy(dst[0..bytes.len], bytes);
+            dst[bytes.len] = 0;
+            cursor.* += need;
+            return addr;
+        }
+    }.w;
+
+    var argv_ptrs: [127]u64 = @splat(0);
+    var envp_ptrs: [127]u64 = @splat(0);
+    var argc: u32 = 0;
+    var envc: u32 = 0;
+
+    // Default environment
+    const def_envs = [_][]const u8{
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "HOME=/root",
+        "TERM=xterm-256color",
+    };
+    for (def_envs) |ev| {
+        const p = writeStr(vm, &str_cursor, scratch_end, ev);
+        if (p != 0 and envc < envp_ptrs.len) {
+            envp_ptrs[envc] = p;
+            envc += 1;
+        }
+    }
+
+    var argv0_override: [256]u8 = undefined;
+    var argv0_len: usize = 0;
+    var saw_sep = false;
+    const cmd = cmdlineSlice(vm);
+    var pos: usize = 0;
+    var tok_buf: [2048]u8 = undefined;
+    while (a64NextCmdTok(cmd, &pos, &tok_buf)) |tok| {
+        if (std.mem.startsWith(u8, tok, "kw.env.")) {
+            const kv = tok["kw.env.".len..];
+            const p = writeStr(vm, &str_cursor, scratch_end, kv);
+            if (p != 0 and envc < envp_ptrs.len) {
+                envp_ptrs[envc] = p;
+                envc += 1;
+            }
+            continue;
+        }
+        if (std.mem.startsWith(u8, tok, "kw.dns=") or std.mem.startsWith(u8, tok, "kw.net=")) {
+            continue;
+        }
+        if (!saw_sep) {
+            if (std.mem.eql(u8, tok, "--")) {
+                saw_sep = true;
+                // Reserve argv[0] slot once we see `--`
+                const a0_slice: []const u8 = if (argv0_len > 0) argv0_override[0..argv0_len] else "/usr/bin/app";
+                const a0_ptr = writeStr(vm, &str_cursor, scratch_end, a0_slice);
+                if (a0_ptr != 0) {
+                    argv_ptrs[0] = a0_ptr;
+                    argc = 1;
+                }
+            } else if (std.mem.startsWith(u8, tok, "kw.argv0=")) {
+                const v = tok["kw.argv0=".len..];
+                const cn = @min(v.len, argv0_override.len);
+                @memcpy(argv0_override[0..cn], v[0..cn]);
+                argv0_len = cn;
+            }
+        } else {
+            if (argc < argv_ptrs.len) {
+                const p = writeStr(vm, &str_cursor, scratch_end, tok);
+                if (p != 0) {
+                    argv_ptrs[argc] = p;
+                    argc += 1;
+                }
+            }
+        }
+    }
+
+    for (0..envc) |ei| {
+        memWriteU64(vm, envp_table + @as(u64, @intCast(ei)) * 8, envp_ptrs[ei]);
+    }
+    memWriteU64(vm, envp_table + @as(u64, envc) * 8, 0);
+
+    var final_argc = orig_argc;
+    var final_argv = orig_argv;
+    if (saw_sep and argc > 0) {
+        for (0..argc) |ai| {
+            memWriteU64(vm, argv_table + @as(u64, @intCast(ai)) * 8, argv_ptrs[ai]);
+        }
+        memWriteU64(vm, argv_table + @as(u64, argc) * 8, 0);
+        final_argc = argc;
+        final_argv = argv_table;
+    } else if (argv0_len > 0) {
+        const a0_ptr = writeStr(vm, &str_cursor, scratch_end, argv0_override[0..argv0_len]);
+        memWriteU64(vm, argv_table, a0_ptr);
+        memWriteU64(vm, argv_table + 8, 0);
+        final_argc = 1;
+        final_argv = argv_table;
+    }
+
+    return uk_meta_a64_enter(&vm.env, final_argc, final_argv, envp_table);
 }
 
 // ---- Fiber scheduler ----
@@ -1519,6 +1753,26 @@ fn detComputeStateHash(vm: *const KwW2cVm, det: *const DetState, exit_code: c_in
                 std.mem.writeInt(u64, &off_le, @intCast(off), .little);
                 hasher.update(&off_le);
                 hasher.update(page);
+            }
+        }
+        if (g_a64_arena_mapped and uk_meta_has_a64_app() != 0) {
+            const a_base = uk_meta_a64_arena_base();
+            const a_size = uk_meta_a64_arena_size();
+            if (a_base + a_size <= vm.mem_size) {
+                var aoff: usize = @intCast(a_base);
+                const aend: usize = @intCast(a_base + a_size);
+                while (aoff + 4096 <= aend) : (aoff += 4096) {
+                    const page = base[aoff .. aoff + 4096];
+                    const words: [*]const u64 = @ptrCast(@alignCast(page.ptr));
+                    var acc: u64 = 0;
+                    for (0..512) |wi| acc |= words[wi];
+                    if (acc != 0) {
+                        var off_le: [8]u8 = undefined;
+                        std.mem.writeInt(u64, &off_le, @intCast(aoff), .little);
+                        hasher.update(&off_le);
+                        hasher.update(page);
+                    }
+                }
             }
         }
     }
@@ -3903,6 +4157,32 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
                 @memcpy(vm.cmdline[0..copy_n], prefixed[0..copy_n]);
                 vm.cmdline[copy_n] = 0;
             }
+        }
+    }
+
+    if (uk_meta_has_a64_app() != 0) {
+        if (uk_meta_a64_configure_cow(vm.env.mem.?) != 0) {
+            writeStderr("rekernel-host: failed to map a64app COW arena before boot\n");
+            stopDisplay();
+            stopKwnetBroker();
+            stopExecBroker();
+            stopEgressBroker();
+            kw_w2c_destroy(vm);
+            return null;
+        }
+        vm.mem_data = uk_meta_mem_data(vm.env.mem.?);
+        vm.mem_size = uk_meta_mem_size(vm.env.mem.?);
+        g_a64_arena_mapped = true;
+
+        // Cap Linux guest RAM to vm.mem_mib so Linux keeps memory_end == ram_bytes
+        // while wasm_linear_end covers the a64app COW arena at >= 4 GiB.
+        const cur_cmd = cmdlineSlice(vm);
+        if (std.mem.indexOf(u8, cur_cmd, "mem=") == null) {
+            var new_cmd: [16384]u8 = @splat(0);
+            const prefixed = std.fmt.bufPrint(&new_cmd, "mem={d}M {s}", .{ vm.mem_mib, cur_cmd }) catch cur_cmd;
+            const copy_n = @min(prefixed.len, vm.cmdline.len - 1);
+            @memcpy(vm.cmdline[0..copy_n], prefixed[0..copy_n]);
+            vm.cmdline[copy_n] = 0;
         }
     }
 

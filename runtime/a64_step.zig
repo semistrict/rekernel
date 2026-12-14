@@ -449,6 +449,109 @@ fn execAdvSimd(r: *A64Regs, w: u32) bool {
         return true;
     }
 
+    // Scalar SCVTF / UCVTF (Sd, Sn / Dd, Dn): 01 U 11110 0 sz 100001110110 Rn Rd
+    if ((w & 0xdfbf_fc00) == 0x5e21_d800) {
+        const sz = ((w >> 22) & 1) != 0;
+        if (!sz) {
+            const raw: u32 = @truncate(r.v[rn][0]);
+            const f: f32 = if (u_bit) @floatFromInt(raw) else @floatFromInt(@as(i32, @bitCast(raw)));
+            r.v[rd][0] = @as(u32, @bitCast(f));
+        } else {
+            const raw: u64 = r.v[rn][0];
+            const d: f64 = if (u_bit) @floatFromInt(raw) else @floatFromInt(@as(i64, @bitCast(raw)));
+            r.v[rd][0] = @bitCast(d);
+        }
+        r.v[rd][1] = 0;
+        return true;
+    }
+
+    // Scalar FCVTZS / FCVTZU (Sd, Sn / Dd, Dn): 01 U 11110 1 sz 100001101110 Rn Rd
+    if ((w & 0xdfbf_fc00) == 0x5ea1_b800) {
+        const sz = ((w >> 22) & 1) != 0;
+        if (!sz) {
+            const f: f32 = @bitCast(@as(u32, @truncate(r.v[rn][0])));
+            const iv: u32 = if (u_bit) blk: {
+                if (std.math.isNan(f) or f <= 0.0) break :blk 0;
+                if (f >= 4294967296.0) break :blk std.math.maxInt(u32);
+                break :blk @intFromFloat(@trunc(f));
+            } else blk: {
+                if (std.math.isNan(f)) break :blk 0;
+                if (f >= 2147483648.0) break :blk @bitCast(@as(i32, std.math.maxInt(i32)));
+                if (f <= -2147483648.0) break :blk @bitCast(@as(i32, std.math.minInt(i32)));
+                break :blk @bitCast(@as(i32, @intFromFloat(@trunc(f))));
+            };
+            r.v[rd][0] = iv;
+        } else {
+            const d: f64 = @bitCast(r.v[rn][0]);
+            const iv: u64 = if (u_bit) blk: {
+                if (std.math.isNan(d) or d <= 0.0) break :blk 0;
+                if (d >= 18446744073709551616.0) break :blk std.math.maxInt(u64);
+                break :blk @intFromFloat(@trunc(d));
+            } else blk: {
+                if (std.math.isNan(d)) break :blk 0;
+                if (d >= 9223372036854775808.0) break :blk @bitCast(@as(i64, std.math.maxInt(i64)));
+                if (d <= -9223372036854775808.0) break :blk @bitCast(@as(i64, std.math.minInt(i64)));
+                break :blk @bitCast(@as(i64, @intFromFloat(@trunc(d))));
+            };
+            r.v[rd][0] = iv;
+        }
+        r.v[rd][1] = 0;
+        return true;
+    }
+
+    // Scalar FABD (Sd, Sn, Sm / Dd, Dn, Dm): 01111110 1 sz 1 Rm 110101 Rn Rd
+    if ((w & 0xffa0_fc00) == 0x7ea0_d400) {
+        const sz = ((w >> 22) & 1) != 0;
+        if (!sz) {
+            const a: f32 = @bitCast(@as(u32, @truncate(r.v[rn][0])));
+            const b: f32 = @bitCast(@as(u32, @truncate(r.v[rm][0])));
+            r.v[rd][0] = @as(u32, @bitCast(@abs(a - b)));
+        } else {
+            const a: f64 = @bitCast(r.v[rn][0]);
+            const b: f64 = @bitCast(r.v[rm][0]);
+            r.v[rd][0] = @bitCast(@abs(a - b));
+        }
+        r.v[rd][1] = 0;
+        return true;
+    }
+
+    // Scalar FADDP (Sd, Vn.2S / Dd, Vn.2D): 01111110 0 sz 110000110110 Rn Rd
+    if ((w & 0xffbf_fc00) == 0x7e30_d800) {
+        const sz = ((w >> 22) & 1) != 0;
+        if (!sz) {
+            const a: f32 = @bitCast(@as(u32, @truncate(r.v[rn][0])));
+            const b: f32 = @bitCast(@as(u32, @truncate(r.v[rn][0] >> 32)));
+            r.v[rd][0] = @as(u32, @bitCast(a + b));
+        } else {
+            const a: f64 = @bitCast(r.v[rn][0]);
+            const b: f64 = @bitCast(r.v[rn][1]);
+            r.v[rd][0] = @bitCast(a + b);
+        }
+        r.v[rd][1] = 0;
+        return true;
+    }
+
+    // Scalar CMGT / CMGE / CMHI / CMHS (Dd, Dn, Dm): 01 U 11110 11 1 Rm 0011 eq 1 Rn Rd
+    if ((w & 0xdfe0_f400) == 0x5ee0_3400) {
+        const is_ge = ((w >> 11) & 1) != 0;
+        const a = r.v[rn][0];
+        const b = r.v[rm][0];
+        const cond: bool = if (u_bit)
+            (if (is_ge) a >= b else a > b)
+        else
+            (if (is_ge) @as(i64, @bitCast(a)) >= @as(i64, @bitCast(b)) else @as(i64, @bitCast(a)) > @as(i64, @bitCast(b)));
+        r.v[rd][0] = if (cond) ~@as(u64, 0) else 0;
+        r.v[rd][1] = 0;
+        return true;
+    }
+
+    // Scalar CMEQ (Dd, Dn, Dm): 01111110 11 1 Rm 100011 Rn Rd
+    if ((w & 0xffe0_fc00) == 0x7ee0_8c00) {
+        r.v[rd][0] = if (r.v[rn][0] == r.v[rm][0]) ~@as(u64, 0) else 0;
+        r.v[rd][1] = 0;
+        return true;
+    }
+
     // 1. Modified immediate (MOVI/MVNI/ORR/BIC/FMOV)
     if ((w & 0x9ff8_0400) == 0x0f00_0400) {
         return execAdvSimdModImm(r, w);
@@ -1011,6 +1114,71 @@ fn execAdvSimd(r: *A64Regs, w: u32) bool {
             setVBytes(r, rd, dst);
             return true;
         }
+        if (opc == 0x02) { // SSRA / USRA (shift right and accumulate)
+            dst = getVBytes(r, rd);
+            if (!q) @memset(dst[8..16], 0);
+            for (0..elems) |i| {
+                const v = getElemU(r, rn, size, i);
+                const shifted: u64 = if (u_bit) (v >> sh_r) else @bitCast(signExtend(v, size) >> sh_r);
+                const acc = getElemU(r, rd, size, i);
+                setElemU(&dst, size, i, acc +% shifted);
+            }
+            setVBytes(r, rd, dst);
+            return true;
+        }
+    }
+
+    // 10. AdvSIMD Three Different: 0 Q U 01110 size 1 Rm opc(4) 00 Rn Rd
+    if ((w & 0x9f20_0c00) == 0x0e20_0000) {
+        const size: u2 = @truncate((w >> 22) & 3);
+        const opc: u4 = @truncate((w >> 12) & 0xf);
+        if (size < 3) {
+            const esize: usize = @as(usize, 1) << size;
+            const dst_elems = 8 / esize; // widening produces 128-bit result (8/esize lanes of 2*esize)
+            const src_off: usize = if (q) dst_elems else 0;
+            var dst: [16]u8 = @splat(0);
+            var handled = true;
+            for (0..dst_elems) |i| {
+                const a_raw = getElemU(r, rn, size, src_off + i);
+                const b_raw = getElemU(r, rm, size, src_off + i);
+                const a_ext: u64 = if (u_bit) a_raw else @bitCast(signExtend(a_raw, size));
+                const b_ext: u64 = if (u_bit) b_raw else @bitCast(signExtend(b_raw, size));
+                const a_wide = getElemU(r, rn, size + 1, i);
+                const acc_wide = getElemU(r, rd, size + 1, i);
+                const res: u64 = switch (opc) {
+                    0x0 => a_ext +% b_ext, // SADDL / UADDL
+                    0x1 => a_wide +% b_ext, // SADDW / UADDW
+                    0x2 => a_ext -% b_ext, // SSUBL / USUBL
+                    0x3 => a_wide -% b_ext, // SSUBW / USUBW
+                    0x8 => acc_wide +% (a_ext *% b_ext), // SMLAL / UMLAL
+                    0xA => acc_wide -% (a_ext *% b_ext), // SMLSL / UMLSL
+                    0xC => a_ext *% b_ext, // SMULL / UMULL
+                    else => blk: {
+                        handled = false;
+                        break :blk 0;
+                    },
+                };
+                if (!handled) break;
+                setElemU(&dst, size + 1, i, res);
+            }
+            if (handled) {
+                setVBytes(r, rd, dst);
+                return true;
+            }
+        }
+    }
+
+    // 11. AdvSIMD FCVTL / FCVTL2 (2S -> 2D): 0 Q 0 01110 0 1 10000 10111 10 Rn Rd
+    if ((w & 0xbfff_fc00) == 0x0e61_7800) {
+        var dst: [16]u8 = @splat(0);
+        const src_off: usize = if (q) 2 else 0;
+        for (0..2) |i| {
+            const f: f32 = @bitCast(@as(u32, @truncate(getElemU(r, rn, 2, src_off + i))));
+            const d: f64 = @floatCast(f);
+            setElemU(&dst, 3, i, @bitCast(d));
+        }
+        setVBytes(r, rd, dst);
+        return true;
     }
 
     return false;
@@ -1565,8 +1733,8 @@ fn execBasicIntBranchLdSt(r: *A64Regs, mem: Mem, w: u32) bool {
         }
     }
 
-    // Load/Store Pair (LDP / STP, GPR and FP/SIMD)
-    if ((w & 0x3800_0000) == 0x2800_0000) {
+    // Load/Store Pair (LDP / STP, GPR and FP/SIMD): bits[29:27]=101, bit[25]=0
+    if ((w & 0x3a00_0000) == 0x2800_0000) {
         const opc: u2 = @truncate((w >> 30) & 3);
         const is_v = ((w >> 26) & 1) != 0;
         const op2: u2 = @truncate((w >> 23) & 3);
@@ -1632,8 +1800,8 @@ fn execBasicIntBranchLdSt(r: *A64Regs, mem: Mem, w: u32) bool {
         return true;
     }
 
-    // Single-reg unsigned imm LDR/STR (GPR)
-    if ((w & 0x3b00_0000) == 0x3900_0000) {
+    // Single-reg unsigned imm LDR/STR (GPR): bits[29:24]=111001
+    if ((w & 0x3f00_0000) == 0x3900_0000) {
         const size: u2 = @truncate((w >> 30) & 3);
         const opc: u2 = @truncate((w >> 22) & 3);
         const imm12: u64 = (w >> 10) & 0xfff;

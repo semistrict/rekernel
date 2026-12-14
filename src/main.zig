@@ -672,6 +672,7 @@ pub fn main(init: std.process.Init) !void {
     var pgo_use: ?[]const u8 = null;
     var pgo_cmd: ?[]const u8 = null;
     var deterministic_fuel = false;
+    var arm64_app_path: ?[]const u8 = null;
     var jit_cache_dir: ?[]const u8 = null;
     var jit_cmd: ?[]const u8 = null;
     var jit_rounds: u32 = 2;
@@ -777,6 +778,9 @@ pub fn main(init: std.process.Init) !void {
             pgo_cmd = rest[i];
         } else if (std.mem.eql(u8, a, "--deterministic-fuel") or std.mem.eql(u8, a, "--deterministic")) {
             deterministic_fuel = true;
+        } else if (std.mem.eql(u8, a, "--arm64-app") and i + 1 < rest.len) {
+            i += 1;
+            arm64_app_path = rest[i];
         } else if (std.mem.eql(u8, a, "--jit-cache") and i + 1 < rest.len) {
             i += 1;
             jit_cache_dir = rest[i];
@@ -851,6 +855,7 @@ pub fn main(init: std.process.Init) !void {
         .pgo_use = pgo_use,
         .pgo_cmd = pgo_cmd,
         .deterministic_fuel = deterministic_fuel,
+        .arm64_app_path = arm64_app_path,
         .jit_cache = jit_cache_dir,
         .jit_cmd = jit_cmd,
         .jit_rounds = jit_rounds,
