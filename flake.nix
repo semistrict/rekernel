@@ -13,13 +13,9 @@
       url = "github:semistrict/unkernel/t3/build-wasm-unikernels";
       flake = false;
     };
-    picosha2 = {
-      url = "github:okdshin/PicoSHA2";
-      flake = false;
-    };
   };
 
-  outputs = { self, nixpkgs, wabt, unkernel, picosha2 }:
+  outputs = { self, nixpkgs, wabt, unkernel }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" "x86_64-darwin" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f system);
@@ -36,13 +32,10 @@
             version = "1.0.36-rekernel";
             src = wabt;
             nativeBuildInputs = [ pkgs.cmake pkgs.ninja pkgs.python3 ];
-            preConfigure = ''
-              mkdir -p third_party/picosha2
-              cp "${picosha2}/picosha2.h" third_party/picosha2/
-            '';
             cmakeFlags = [
               "-DBUILD_TESTS=OFF"
               "-DBUILD_LIBWASM=OFF"
+              "-DUSE_INTERNAL_SHA256=ON"
               "-DUSE_SYSTEM_GTEST=OFF"
             ];
             ninjaFlags = [ "wasm2c" ];
@@ -81,7 +74,7 @@
               cp -r runtime/* "$out/share/rekernel/runtime/"
               cp -r scripts/* "$out/share/rekernel/scripts/"
               cp -r "${wabt}/wasm2c/"* "$out/share/rekernel/wabt/wasm2c/"
-              cp -r "${pkgs.simde}/include" "$out/share/rekernel/wabt/third_party/simde"
+              cp -r "${wabt}/third_party/simde" "$out/share/rekernel/wabt/third_party/simde"
               cp -r "${unkernel}/kernel/patches/linux" "$out/share/rekernel/unkernel/kernel/patches/linux"
             '';
             meta = {

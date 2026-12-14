@@ -332,12 +332,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
 
     const cc = try findCompiler(a, io, opts.cc_override);
     const wasm2c_bin = try findWasm2c(a, io, opts.repo_root, opts.wasm2c_override);
-    const top_wabt_dir = try std.fmt.allocPrint(a, "{s}/wabt", .{opts.repo_root});
-    const top_wabt_rt = try std.fmt.allocPrint(a, "{s}/wasm2c/wasm-rt.h", .{top_wabt_dir});
-    const wabt_dir = if (fileExists(io, top_wabt_rt))
-        top_wabt_dir
-    else
-        try std.fmt.allocPrint(a, "{s}/unkernel/unikernel/wabt", .{opts.repo_root});
+    const wabt_dir = try std.fmt.allocPrint(a, "{s}/wabt", .{opts.repo_root});
     const runtime_dir = try std.fmt.allocPrint(a, "{s}/wasm2c", .{wabt_dir});
     const simde_dir = try std.fmt.allocPrint(a, "{s}/third_party/simde", .{wabt_dir});
     const include_dir = try std.fmt.allocPrint(a, "{s}/unkernel/unikernel/include", .{opts.repo_root});
