@@ -364,7 +364,7 @@ const SmpCtrl = extern struct {
     exit_code: i32 = 0,
     vsock_tx_lock: i32 = 0,
     egress_lock: i32 = 0,
-    // A failed barrier on one forked vCPU must halt writes on every vCPU.
+    // Share failed barriers across forked vCPUs. DAX stores bypass callbacks.
     disk_flush: [KW_W2C_MAX_DISKS]FlushState = @splat(.{}),
     dax_flush: [KW_W2C_MAX_DAX]FlushState = @splat(.{}),
 };
@@ -398,8 +398,12 @@ const FlushState = extern struct {
 
     fn syncFile(self: *FlushState, fd: c_int) i32 {
         // Darwin fsync alone does not drain the drive's volatile cache.
-        const rc = if (is_macos) c.fcntl(fd, c.F.FULLFSYNC, @as(c_int, 0)) else fsync(fd);
-        return if (rc == 0) self.check() else self.fail();
+        while (self.check() == 0) {
+            const rc = if (is_macos) c.fcntl(fd, c.F.FULLFSYNC, @as(c_int, 0)) else fsync(fd);
+            if (rc == 0) return self.check();
+            if (c._errno().* != @intFromEnum(c.E.INTR)) return self.fail();
+        }
+        return -KW_EIO;
     }
 };
 
@@ -1727,13 +1731,17 @@ export fn w2c_unkernel_wasm_driver_dax_commit(uk: *W2cUnkernel, idx: u32, tag: u
         // On Linux, fdatasync(fd) flushes all dirty pages of a MAP_SHARED file mapping
         // directly from the inode radix tree in O(dirty pages), avoiding a full-disk
         // msync(MS_SYNC) VMA page-table walk on every WAL commit.
-        if (d.fd >= 0 and fdatasync(d.fd) != 0) return state.fail();
+        while (d.fd >= 0 and fdatasync(d.fd) != 0) {
+            if (c._errno().* != @intFromEnum(c.E.INTR)) return state.fail();
+            if (state.check() != 0) return -KW_EIO;
+        }
         return state.check();
     }
     const base = vm.mem_data orelse return -KW_EIO;
     if (d.disk_size > 0) {
-        if (msync(@ptrCast(base + @as(usize, @intCast(d.phys_base))), @intCast(d.disk_size), MS_SYNC_FLAG) != 0) {
-            return state.fail();
+        while (msync(@ptrCast(base + @as(usize, @intCast(d.phys_base))), @intCast(d.disk_size), MS_SYNC_FLAG) != 0) {
+            if (c._errno().* != @intFromEnum(c.E.INTR)) return state.fail();
+            if (state.check() != 0) return -KW_EIO;
         }
     }
     return if (d.fd >= 0) state.syncFile(d.fd) else state.check();
@@ -1745,15 +1753,17 @@ export fn w2c_unkernel_wasm_driver_dax_unmap(uk: *W2cUnkernel, idx: u32, off: u6
     if (idx >= vm.num_dax or !vm.dax_devs[idx].active) return -KW_ENODEV;
     const d = &vm.dax_devs[idx];
     if ((d.flags & KWDAX_F_RO) != 0) return -KW_EROFS;
+    const state = if (vm.smp_ctrl) |sc| &sc.dax_flush[idx] else &d.local_flush;
+    if (state.check() != 0) return -KW_EIO;
     if (off > d.disk_size or len > d.disk_size - off) return -KW_EINVAL;
     if (comptime is_linux) {
         if (len > 0 and d.fd >= 0) {
             const FALLOC_FL_KEEP_SIZE: c_int = 0x01;
             const FALLOC_FL_PUNCH_HOLE: c_int = 0x02;
-            _ = fallocate(d.fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, @intCast(off), @intCast(len));
+            if (fallocate(d.fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, @intCast(off), @intCast(len)) != 0) return -KW_EIO;
         }
     }
-    return 0;
+    return state.check();
 }
 
 export fn w2c_unkernel_wasm_driver_dax_reap(_: *W2cUnkernel, _: u64) callconv(.c) i32 {
@@ -2344,7 +2354,6 @@ fn fdDiskFlush(ctx: ?*anyopaque) callconv(.c) c_int {
     const d: *FdDisk = @ptrCast(@alignCast(ctx.?));
     if (d.ro) return 0;
     const state = d.shared_flush orelse &d.local_flush;
-    if (state.check() != 0) return -KW_EIO;
     return state.syncFile(d.fd);
 }
 
