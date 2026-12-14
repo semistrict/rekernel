@@ -1760,7 +1760,14 @@ export fn w2c_unkernel_wasm_driver_dax_unmap(uk: *W2cUnkernel, idx: u32, off: u6
         if (len > 0 and d.fd >= 0) {
             const FALLOC_FL_KEEP_SIZE: c_int = 0x01;
             const FALLOC_FL_PUNCH_HOLE: c_int = 0x02;
-            if (fallocate(d.fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, @intCast(off), @intCast(len)) != 0) return -KW_EIO;
+            const mode = FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE;
+            while (fallocate(d.fd, mode, @intCast(off), @intCast(len)) != 0) {
+                const err = c._errno().*;
+                if (state.check() != 0) return -KW_EIO;
+                if (err == @intFromEnum(c.E.INTR)) continue;
+                if (err == @intFromEnum(c.E.OPNOTSUPP) or err == @intFromEnum(c.E.NOSYS)) return -KW_EOPNOTSUPP;
+                return -KW_EIO;
+            }
         }
     }
     return state.check();
