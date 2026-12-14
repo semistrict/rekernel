@@ -827,4 +827,8 @@ test "kwnet_broker checksum and DNS QNAME parser handle valid and malformed inpu
     const pol_bad = kwnet_broker.PolicyCtx.initWithResolve(&specs_bad, false);
     try std.testing.expect(!pol_bad.isDomainAllowed("example.com"));
     try std.testing.expect(!pol_bad.isIpPortAllowed(.{ 1, 1, 1, 1 }, 443, 0));
+
+    // Regression (#5876): malformed custom section with unterminated LEB128 name length must return null, not underflow
+    const bad_wasm = "\x00asm\x01\x00\x00\x00\x00\x01\x80\x00\x00";
+    try std.testing.expect(wasm.readCustomSection(bad_wasm, "unkernel.initrd") == null);
 }

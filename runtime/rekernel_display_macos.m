@@ -18,7 +18,6 @@
 #import <CoreGraphics/CoreGraphics.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <poll.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -29,30 +28,14 @@
 
 #include "display_wire.h"
 
-/* Write an atomic batch of 12-byte rk_input_event structs over a nonblocking
- * AF_UNIX SOCK_STREAM without ever leaving a partial event in the stream. */
+/* Send an atomic batch of 12-byte rk_input_event structs over a nonblocking
+ * AF_UNIX SOCK_DGRAM socketpair: every datagram is delivered whole or dropped
+ * whole on EAGAIN/ENOBUFS, so event framing can never desynchronize. */
 static void send_events_nb(int fd, const struct rk_input_event *evs, size_t count) {
     if (fd < 0 || count == 0) return;
-    const uint8_t *p = (const uint8_t *)evs;
     size_t total = count * sizeof(struct rk_input_event);
-    ssize_t first = write(fd, p, total);
-    if (first <= 0) return; /* EAGAIN/EPIPE before writing anything: safe to drop batch */
-    size_t off = (size_t)first;
-    while (off < total) {
-        struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
-        int pr = poll(&pfd, 1, 50);
-        if (pr <= 0) {
-            if (pr < 0 && errno == EINTR) continue;
-            break;
-        }
-        ssize_t n = write(fd, p + off, total - off);
-        if (n < 0) {
-            if (errno == EINTR || errno == EAGAIN) continue;
-            break;
-        }
-        if (n == 0) break;
-        off += (size_t)n;
-    }
+    ssize_t n = write(fd, evs, total);
+    (void)n;
 }
 
 @interface RKDisplayView : NSView {

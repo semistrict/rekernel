@@ -2784,10 +2784,11 @@ fn displayCopyFrameLocked(vm: *KwW2cVm, force: bool) bool {
     const n: usize = @intCast(total);
     if (!force and std.mem.eql(u8, dst[0..n], src[0..n])) return false;
     const hdr: *disp.DisplayShmHdr = @ptrCast(@alignCast(shm));
-    // Seqlock write: odd seq while updating header + pixels, even seq when complete.
+    // Seqlock write: acquire-release RMW prevents later pixel/header stores from
+    // reordering before odd_seq on ARM64; final release store publishes the even seq.
     const cur_seq = @atomicLoad(u32, &hdr.seq, .monotonic);
     const odd_seq = (cur_seq + 1) | 1;
-    @atomicStore(u32, &hdr.seq, odd_seq, .release);
+    _ = @atomicRmw(u32, &hdr.seq, .Xchg, odd_seq, .acq_rel);
     @memcpy(dst[0..n], src[0..n]);
     hdr.width = g_fb_w;
     hdr.height = g_fb_h;
@@ -2861,7 +2862,7 @@ fn displayPumpLoop(_: ?*anyopaque) callconv(.c) ?*anyopaque {
 }
 
 fn displayInputLoop(_: ?*anyopaque) callconv(.c) ?*anyopaque {
-    var ev: disp.KwInputEvent = undefined;
+    var ev_buf: [16]disp.KwInputEvent = undefined;
     while (@atomicLoad(i32, &g_display_stop, .acquire) == 0 and g_display_ev_fd >= 0) {
         var pfd = [_]c.pollfd{.{ .fd = g_display_ev_fd, .events = c.POLL.IN, .revents = 0 }};
         const pr = c.poll(&pfd, 1, 50);
@@ -2871,13 +2872,22 @@ fn displayInputLoop(_: ?*anyopaque) callconv(.c) ?*anyopaque {
             break;
         }
         if ((pfd[0].revents & (c.POLL.ERR | c.POLL.NVAL | c.POLL.HUP)) != 0 and (pfd[0].revents & c.POLL.IN) == 0) break;
-        if (!readAllFd(g_display_ev_fd, @ptrCast(&ev), @sizeOf(disp.KwInputEvent))) break;
+        const n = c.read(g_display_ev_fd, @ptrCast(&ev_buf), @sizeOf(@TypeOf(ev_buf)));
+        if (n <= 0) {
+            if (n < 0 and (c._errno().* == @intFromEnum(c.E.INTR) or c._errno().* == @intFromEnum(c.E.AGAIN))) continue;
+            break;
+        }
+        const nbytes: usize = @intCast(n);
+        if (nbytes % @sizeOf(disp.KwInputEvent) != 0) continue;
+        const count = nbytes / @sizeOf(disp.KwInputEvent);
 
         _ = pthread_mutex_lock(&g_display_mu);
-        if (g_input_count < INPUT_RING_CAP) {
-            g_input_ring[g_input_tail] = ev;
-            g_input_tail = (g_input_tail + 1) % INPUT_RING_CAP;
-            g_input_count += 1;
+        for (0..count) |ei| {
+            if (g_input_count < INPUT_RING_CAP) {
+                g_input_ring[g_input_tail] = ev_buf[ei];
+                g_input_tail = (g_input_tail + 1) % INPUT_RING_CAP;
+                g_input_count += 1;
+            }
         }
         _ = pthread_mutex_unlock(&g_display_mu);
         if (g_display_vm) |vm| kw_w2c_raise_irq(vm, KW_W2C_IRQ_INPUT);
@@ -6285,7 +6295,7 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         if (display_mode == .gui) {
             if (is_macos and !cfg.is_lib) {
                 var disp_pair: [2]c_int = .{ -1, -1 };
-                if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &disp_pair) != 0) {
+                if (c.socketpair(c.AF.UNIX, c.SOCK.DGRAM, 0, &disp_pair) != 0) {
                     perror("rekernel-host: display socketpair");
                     return 1;
                 }

@@ -209,11 +209,13 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
     const initrd_bytes: []const u8 = blk: {
         if (asset_overlay.count() > 0) {
             if (embedded_initrd) |ei| {
-                // Append overlay CPIO right after bundled initrd (Linux unpacks concatenated CPIOs!).
+                // Pad bundled initrd to a 4-byte boundary so Linux unpacks the concatenated CPIO archive.
                 const ov = try asset_overlay.toCpio(a);
-                var merged = try a.alloc(u8, ei.len + ov.len);
+                const pad_len = (4 - (ei.len % 4)) % 4;
+                var merged = try a.alloc(u8, ei.len + pad_len + ov.len);
                 @memcpy(merged[0..ei.len], ei);
-                @memcpy(merged[ei.len..], ov);
+                @memset(merged[ei.len .. ei.len + pad_len], 0);
+                @memcpy(merged[ei.len + pad_len ..], ov);
                 break :blk merged;
             }
             break :blk try asset_overlay.toCpio(a);

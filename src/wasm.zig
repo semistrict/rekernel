@@ -76,7 +76,7 @@ pub fn readCustomSection(buf: []const u8, target_name: []const u8) ?[]const u8 {
         const sec_end = pos + sec_len;
         if (sid == 0) {
             var p = pos;
-            const name_len = readUleb(buf, &p) catch return null;
+            const name_len = readUleb(buf[0..sec_end], &p) catch return null;
             if (name_len <= sec_end - p) {
                 const name = buf[p .. p + name_len];
                 if (std.mem.eql(u8, name, target_name)) {

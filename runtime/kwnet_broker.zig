@@ -846,7 +846,20 @@ fn handleTcp(
     }
 
     if ((flags & TCP_SYN) != 0 and (flags & TCP_ACK) == 0) {
-        if (found) |cn| cn.close();
+        if (found) |cn| {
+            // Retransmitted SYN for an existing handshake: preserve the pending connect()
+            // or re-send SYN-ACK instead of tearing down and restarting the socket.
+            if (cn.rcv_nxt == seq +% 1) {
+                cn.last_act_ms = now;
+                if (cn.state == .connecting) return;
+                if (cn.state == .established and !cn.syn_acked) {
+                    cn.last_tx_ms = now;
+                    cn.sendSegment(vm_fd, cn.snd_una, TCP_SYN | TCP_ACK, &.{}, true);
+                    return;
+                }
+            }
+            cn.close();
+        }
         if (!policy.isIpPortAllowed(dst_ip, dport, now)) {
             sendStandaloneRst(vm_fd, src_mac, src_ip, sport, dst_ip, dport, 0, seq +% 1);
             return;
@@ -1070,6 +1083,9 @@ fn handleGuestFrame(
     const total_len: usize = std.mem.readInt(u16, ip[2..4], .big);
     const ip_end: usize = if (total_len >= ihl and total_len <= ip.len) total_len else ip.len;
     if (ip_end <= ihl) return;
+    // Drop IPv4 fragments (MF bit or non-zero fragment offset) rather than misparsing payload headers.
+    const frag_field = std.mem.readInt(u16, ip[6..8], .big);
+    if ((frag_field & 0x3fff) != 0) return;
 
     const proto = ip[9];
     var src_mac: [6]u8 = undefined;
@@ -1179,7 +1195,7 @@ pub fn brokerLoop(vm_fd: c_int, allow_specs: []const [*:0]const u8) noreturn {
                 const slot = pfd_slot[pi];
                 if (pfd_kind[pi] == 1) {
                     const cn = &conns[slot];
-                    if (cn.state == .closed) continue;
+                    if (cn.state == .closed or cn.host_fd != pfds[pi].fd) continue;
                     if (cn.state == .connecting) {
                         var so_err: c_int = 0;
                         var slen: c.socklen_t = @sizeOf(c_int);
@@ -1249,10 +1265,10 @@ pub fn brokerLoop(vm_fd: c_int, allow_specs: []const [*:0]const u8) noreturn {
                     }
                 } else if (pfd_kind[pi] == 2) {
                     const fl = &flows[slot];
-                    if (!fl.active) continue;
-                    var ubuf: [1472]u8 = undefined;
+                    if (!fl.active or fl.host_fd != pfds[pi].fd) continue;
+                    var ubuf: [1473]u8 = undefined;
                     const n = c.recv(fl.host_fd, &ubuf, ubuf.len, 0);
-                    if (n > 0) {
+                    if (n > 0 and n <= 1472) {
                         fl.last_act_ms = now;
                         sendUdpFrame(vm_fd, fl.guest_mac, fl.remote_ip, fl.guest_ip, fl.remote_port, fl.guest_port, ubuf[0..@intCast(n)]);
                     }
