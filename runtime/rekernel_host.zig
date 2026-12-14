@@ -402,6 +402,7 @@ const DET_CPU_DEAD: u32 = 0;
 const DET_CPU_RUNNABLE: u32 = 1;
 const DET_CPU_SLEEPING: u32 = 2;
 const DET_CPU_ATOMIC_WAIT: u32 = 3;
+const DET_CPU_SOCK_WAIT: u32 = 4;
 
 /// Deterministic execution control state. Shared across parent + forked SMP
 /// host processes inside `SmpCtrl` (or stored locally on `KwW2cVm` in UP mode).
@@ -434,6 +435,8 @@ const DetState = extern struct {
     cpu_icount_depth: [KW_MAX_CPUS]u32 = @splat(0),
     cpu_icount_saved_fuel: [KW_MAX_CPUS]u64 = @splat(0),
     cpu_icount_start: [KW_MAX_CPUS]u64 = @splat(0),
+    cpu_wait_hfd: [KW_MAX_CPUS]i32 = @splat(-1),
+    cpu_wait_hev: [KW_MAX_CPUS]u32 = @splat(0),
 };
 
 const CSOCK_FREE: u8 = 0;
@@ -458,7 +461,7 @@ const ClusterSock = extern struct {
     peer_port: u16 = 0,
     peer_node: u32 = 0,
     so_error: i32 = 0,
-    _pad1: u32 = 0,
+    refcount: u32 = 0,
     conn_id: u64 = 0,
     backlog: [CLUSTER_BACKLOG_CAP]i32 = @splat(-1),
     backlog_head: u32 = 0,
@@ -484,6 +487,7 @@ const ClusterNetState = extern struct {
     next_ephemeral_port: u16 = 40000,
     _pad0: u16 = 0,
     tx_seq: u64 = 1,
+    rx_delivered_seq: u64 = 0,
     tx_len: u32 = 0,
     rx_len: u32 = 0,
     socks: [CLUSTER_MAX_SOCKS]ClusterSock = @splat(.{}),
@@ -492,6 +496,9 @@ const ClusterNetState = extern struct {
 };
 
 var g_cluster_fd: c_int = -1;
+/// Per-host-process open handle bitmask for MAP_SHARED ClusterNetState.socks[0..64].
+/// Inherited across fork() so close() in a child only frees the shared socket when refcount hits 0.
+var g_cluster_local_socks: u64 = 0;
 
 /// Host-private SMP control plane allocated via MAP_SHARED completely OUTSIDE
 /// Wasm linear memory (see SECURITY.md). Wasm code cannot read or forge PIDs.
@@ -860,6 +867,7 @@ fn clusterAllocSock(cl: *ClusterNetState) ?usize {
     for (0..CLUSTER_MAX_SOCKS) |i| {
         if (cl.socks[i].state == CSOCK_FREE) {
             cl.socks[i] = .{};
+            cl.socks[i].refcount = 1;
             return i;
         }
     }
@@ -966,6 +974,7 @@ fn clusterEnqueueTx(
 }
 
 fn clusterApplyRxEvent(vm: *KwW2cVm, det: *DetState, cl: *ClusterNetState, slot: *const ClusterEvSlot) void {
+    cl.rx_delivered_seq +%= 1;
     const ev = slot.hdr;
     switch (ev.kind) {
         wire.CLUSTER_EV_CONNECT => {
@@ -1170,36 +1179,23 @@ fn clusterWaitForSockReady(
     want_events: u32,
     deadline_ns: u64,
 ) u32 {
+    const cpu = vm.cpu_id;
     while (true) {
         checkExitRequested(vm);
-        _ = detChargePartialFuel(vm.cpu_id, det);
+        _ = detChargePartialFuel(cpu, det);
         clusterMaterializeDue(vm, det, cl);
         const rev = clusterSockPollRevents(&cl.socks[hfd], want_events);
         if (rev != 0 or det.vtime_ns >= deadline_ns) return rev;
+        if (cl.exited_notified != 0) return 0;
 
-        // If another local CPU inside this node is runnable, yield local baton first.
-        var other_runnable = false;
-        for (0..KW_MAX_CPUS) |ci| {
-            if (ci != vm.cpu_id and (det.active_mask & (@as(u64, 1) << @as(u6, @intCast(ci)))) != 0 and det.cpu_state[ci] == DET_CPU_RUNNABLE) {
-                other_runnable = true;
-                break;
-            }
-        }
-        if (other_runnable) {
-            detScheduleNext(vm, det, false);
-            continue;
-        }
-
-        const next_rx = clusterNextRxTime(cl);
-        if (next_rx <= cl.horizon_ns and next_rx <= deadline_ns) {
-            if (next_rx > det.vtime_ns) det.vtime_ns = next_rx;
-            continue;
-        }
-        if (deadline_ns <= cl.horizon_ns) {
-            if (deadline_ns > det.vtime_ns) det.vtime_ns = deadline_ns;
-            return 0;
-        }
-        clusterSync(vm, det, cl, true, deadline_ns, false, 0);
+        // Park this CPU in DET_CPU_SOCK_WAIT so other local vCPUs (and the
+        // coordinator CMB sync when all local vCPUs are parked) can make progress
+        // without two socket-waiting CPUs livelocking against each other.
+        det.cpu_state[cpu] = DET_CPU_SOCK_WAIT;
+        det.cpu_wait_hfd[cpu] = @intCast(hfd);
+        det.cpu_wait_hev[cpu] = want_events;
+        det.cpu_wake_ns[cpu] = deadline_ns;
+        detScheduleNext(vm, det, false);
     }
 }
 
@@ -1350,7 +1346,10 @@ fn detScheduleNext(vm: *KwW2cVm, det: *DetState, handoff_on_death: bool) void {
     // 1. Wake CPU 0 if an IPI / host IRQ is already pending in wasm_host_irqs.
     detWakeCpu0IfIrqPending(vm, det);
 
-    // 2. Wake any sleeping/waiting CPU whose virtual timer deadline has expired.
+    // 2. Wake any sleeping/waiting CPU whose virtual timer or cluster socket is ready.
+    if (clusterEnabled(vm)) |cl| {
+        clusterMaterializeDue(vm, det, cl);
+    }
     for (0..KW_MAX_CPUS) |ci| {
         if ((det.active_mask & (@as(u64, 1) << @as(u6, @intCast(ci)))) == 0) continue;
         const st = det.cpu_state[ci];
@@ -1358,6 +1357,23 @@ fn detScheduleNext(vm: *KwW2cVm, det: *DetState, handoff_on_death: bool) void {
             if (st == DET_CPU_ATOMIC_WAIT) det.cpu_wait_result[ci] = 2; // timed-out
             det.cpu_state[ci] = DET_CPU_RUNNABLE;
             det.cpu_wake_ns[ci] = std.math.maxInt(u64);
+        } else if (st == DET_CPU_SOCK_WAIT) {
+            var ready = det.cpu_wake_ns[ci] <= det.vtime_ns;
+            if (!ready) {
+                if (clusterEnabled(vm)) |cl| {
+                    const hfd = det.cpu_wait_hfd[ci];
+                    if (hfd == -2) {
+                        ready = @as(u32, @truncate(cl.rx_delivered_seq)) != det.cpu_wait_hev[ci];
+                    } else if (hfd >= 0 and hfd < @as(i32, CLUSTER_MAX_SOCKS)) {
+                        ready = clusterSockPollRevents(&cl.socks[@intCast(hfd)], det.cpu_wait_hev[ci]) != 0;
+                    }
+                }
+            }
+            if (ready) {
+                det.cpu_state[ci] = DET_CPU_RUNNABLE;
+                det.cpu_wake_ns[ci] = std.math.maxInt(u64);
+                det.cpu_wait_hfd[ci] = -1;
+            }
         }
     }
 
@@ -1376,33 +1392,56 @@ fn detScheduleNext(vm: *KwW2cVm, det: *DetState, handoff_on_death: bool) void {
     //    (in cluster mode, respecting the CMB safe horizon via clusterSync).
     while (n_runnable == 0) {
         var min_wake: u64 = std.math.maxInt(u64);
+        var any_sock_wait = false;
         for (0..KW_MAX_CPUS) |ci| {
             if ((det.active_mask & (@as(u64, 1) << @as(u6, @intCast(ci)))) == 0) continue;
             const st = det.cpu_state[ci];
-            if ((st == DET_CPU_SLEEPING or st == DET_CPU_ATOMIC_WAIT) and det.cpu_wake_ns[ci] < min_wake) {
+            if ((st == DET_CPU_SLEEPING or st == DET_CPU_ATOMIC_WAIT or st == DET_CPU_SOCK_WAIT) and det.cpu_wake_ns[ci] < min_wake) {
                 min_wake = det.cpu_wake_ns[ci];
             }
+            if (st == DET_CPU_SOCK_WAIT) any_sock_wait = true;
         }
         if (clusterEnabled(vm)) |cl| {
-            if (min_wake == std.math.maxInt(u64)) break;
-            if (min_wake > cl.horizon_ns) {
-                clusterSync(vm, det, cl, true, min_wake, false, 0);
-                // Re-check local timers after coordinator jump/horizon grant.
-                for (0..KW_MAX_CPUS) |ci| {
-                    if ((det.active_mask & (@as(u64, 1) << @as(u6, @intCast(ci)))) == 0) continue;
-                    const st = det.cpu_state[ci];
-                    if ((st == DET_CPU_SLEEPING or st == DET_CPU_ATOMIC_WAIT) and det.cpu_wake_ns[ci] <= det.vtime_ns) {
-                        if (st == DET_CPU_ATOMIC_WAIT) det.cpu_wait_result[ci] = 2;
+            const next_rx = clusterNextRxTime(cl);
+            const target = @min(min_wake, next_rx);
+            if (target == std.math.maxInt(u64) and !any_sock_wait) break;
+            if (target > cl.horizon_ns or (any_sock_wait and target == std.math.maxInt(u64))) {
+                clusterSync(vm, det, cl, true, target, false, 0);
+                if (cl.exited_notified != 0) break;
+                clusterMaterializeDue(vm, det, cl);
+            } else {
+                if (target > det.vtime_ns) det.vtime_ns = target;
+                clusterMaterializeDue(vm, det, cl);
+            }
+            for (0..KW_MAX_CPUS) |ci| {
+                if ((det.active_mask & (@as(u64, 1) << @as(u6, @intCast(ci)))) == 0) continue;
+                const st = det.cpu_state[ci];
+                if ((st == DET_CPU_SLEEPING or st == DET_CPU_ATOMIC_WAIT) and det.cpu_wake_ns[ci] <= det.vtime_ns) {
+                    if (st == DET_CPU_ATOMIC_WAIT) det.cpu_wait_result[ci] = 2;
+                    det.cpu_state[ci] = DET_CPU_RUNNABLE;
+                    det.cpu_wake_ns[ci] = std.math.maxInt(u64);
+                    runnable_buf[n_runnable] = @intCast(ci);
+                    n_runnable += 1;
+                } else if (st == DET_CPU_SOCK_WAIT) {
+                    var ready = det.cpu_wake_ns[ci] <= det.vtime_ns;
+                    if (!ready) {
+                        const hfd = det.cpu_wait_hfd[ci];
+                        if (hfd == -2) {
+                            ready = @as(u32, @truncate(cl.rx_delivered_seq)) != det.cpu_wait_hev[ci];
+                        } else if (hfd >= 0 and hfd < @as(i32, CLUSTER_MAX_SOCKS)) {
+                            ready = clusterSockPollRevents(&cl.socks[@intCast(hfd)], det.cpu_wait_hev[ci]) != 0;
+                        }
+                    }
+                    if (ready) {
                         det.cpu_state[ci] = DET_CPU_RUNNABLE;
                         det.cpu_wake_ns[ci] = std.math.maxInt(u64);
+                        det.cpu_wait_hfd[ci] = -1;
                         runnable_buf[n_runnable] = @intCast(ci);
                         n_runnable += 1;
                     }
                 }
-                continue;
             }
-            if (min_wake > det.vtime_ns) det.vtime_ns = min_wake;
-            clusterMaterializeDue(vm, det, cl);
+            continue;
         } else {
             if (min_wake == std.math.maxInt(u64)) break;
             if (min_wake > det.vtime_ns) det.vtime_ns = min_wake;
@@ -2619,6 +2658,17 @@ export fn w2c_unkernel_wasm_uk_fork(
         return @bitCast(@as(i64, -KW_EAGAIN));
     }
     if (pid > 0) {
+        // Parent & child both hold open references to every locally-open cluster socket.
+        if (clusterEnabled(vm)) |cl| {
+            var mask = g_cluster_local_socks;
+            while (mask != 0) {
+                const bit: u6 = @intCast(@ctz(mask));
+                mask &= mask - 1;
+                if (cl.socks[bit].state != CSOCK_FREE) {
+                    cl.socks[bit].refcount +|= 1;
+                }
+            }
+        }
         sc.cpu_pids[child_cpu] = pid;
         if (c.getenv("REKERNEL_FORK_TRACE") != null) {
             var b: [128]u8 = undefined;
@@ -4519,6 +4569,7 @@ export fn w2c_unkernel_wasm_hnet_claim_port(uk: *W2cUnkernel, guest_port: u32) c
             const idx = clusterAllocSock(cl) orelse return -KW_EMFILE;
             cl.socks[idx].state = CSOCK_LISTENING;
             cl.socks[idx].local_port = port;
+            g_cluster_local_socks |= (@as(u64, 1) << @as(u6, @intCast(idx)));
             return @intCast(idx);
         }
     }
@@ -4570,6 +4621,7 @@ export fn w2c_unkernel_wasm_hnet_accept(uk: *W2cUnkernel, listen_hfd: i32, peer_
             std.mem.writeInt(u16, peer[4..6], std.mem.nativeToBig(u16, cs.peer_port), .little);
             @memcpy(memPtr(vm, peer_out_ptr, 8)[0..8], &peer);
         }
+        g_cluster_local_socks |= (@as(u64, 1) << @as(u6, @intCast(child_idx)));
         return child_idx;
     }
     const lfd = hnetGetFd(listen_hfd) orelse return -KW_EBADF;
@@ -4695,30 +4747,19 @@ export fn w2c_unkernel_wasm_hnet_poll(
                 std.mem.writeInt(u32, rev_bytes[i * 4 ..][0..4], gr, .little);
                 if (gr != 0) ready += 1;
             }
-            if (ready > 0 or timeout_ms == 0 or det.vtime_ns >= deadline_ns) return ready;
+            if (ready > 0 or timeout_ms == 0 or det.vtime_ns >= deadline_ns or cl.exited_notified != 0) return ready;
 
-            var other_runnable = false;
-            for (0..KW_MAX_CPUS) |ci| {
-                if (ci != vm.cpu_id and (det.active_mask & (@as(u64, 1) << @as(u6, @intCast(ci)))) != 0 and det.cpu_state[ci] == DET_CPU_RUNNABLE) {
-                    other_runnable = true;
-                    break;
-                }
+            const cpu = vm.cpu_id;
+            det.cpu_state[cpu] = DET_CPU_SOCK_WAIT;
+            if (count == 1) {
+                det.cpu_wait_hfd[cpu] = std.mem.readInt(i32, hfds_bytes[0..4], .little);
+                det.cpu_wait_hev[cpu] = std.mem.readInt(u32, ev_bytes[0..4], .little);
+            } else {
+                det.cpu_wait_hfd[cpu] = -2;
+                det.cpu_wait_hev[cpu] = @truncate(cl.rx_delivered_seq);
             }
-            if (other_runnable) {
-                detScheduleNext(vm, det, false);
-                continue;
-            }
-
-            const next_rx = clusterNextRxTime(cl);
-            if (next_rx <= cl.horizon_ns and next_rx <= deadline_ns) {
-                if (next_rx > det.vtime_ns) det.vtime_ns = next_rx;
-                continue;
-            }
-            if (deadline_ns <= cl.horizon_ns) {
-                if (deadline_ns > det.vtime_ns) det.vtime_ns = deadline_ns;
-                return 0;
-            }
-            clusterSync(vm, det, cl, true, deadline_ns, false, 0);
+            det.cpu_wake_ns[cpu] = deadline_ns;
+            detScheduleNext(vm, det, false);
         }
     }
 
@@ -5167,8 +5208,16 @@ export fn w2c_unkernel_wasm_hnet_close(uk: *W2cUnkernel, hfd: i32) callconv(.c) 
         if (clusterEnabled(vm)) |cl| {
             const det = detEnabled(vm) orelse return -KW_EINVAL;
             if (hfd < 0 or hfd >= @as(i32, CLUSTER_MAX_SOCKS)) return -KW_EBADF;
+            const bit: u64 = @as(u64, 1) << @as(u6, @intCast(hfd));
+            if ((g_cluster_local_socks & bit) == 0) return -KW_EBADF;
+            g_cluster_local_socks &= ~bit;
             const s = &cl.socks[@intCast(hfd)];
             if (s.state == CSOCK_FREE) return -KW_EBADF;
+            if (s.refcount > 1) {
+                s.refcount -= 1;
+                return 0;
+            }
+            s.refcount = 0;
             if (s.state == CSOCK_CONNECTED and s.local_shut_wr == 0) {
                 const dir: u8 = if (s.is_client != 0) 0 else 1;
                 clusterEnqueueTx(vm, det, cl, wire.CLUSTER_EV_FIN, dir, s.peer_node, s.conn_id, s.local_port, s.peer_port, 0, &.{});
@@ -5586,13 +5635,16 @@ export fn w2c_unkernel_wasm_hnet_connect(
 
         clusterEnqueueTx(vm, det, cl, wire.CLUSTER_EV_CONNECT, 0, dst_node, conn_id, src_port, dst_port, 0, &.{});
         if (nonblock != 0) {
+            g_cluster_local_socks |= (@as(u64, 1) << @as(u6, @intCast(idx)));
             return @as(i32, @intCast(idx)) | 0x40000000; // EINPROGRESS
         }
         _ = clusterWaitForSockReady(vm, det, cl, idx, 0x0004, std.math.maxInt(u64));
         if (cl.socks[idx].state == CSOCK_CONNECTED) {
+            g_cluster_local_socks |= (@as(u64, 1) << @as(u6, @intCast(idx)));
             return @intCast(idx);
         }
         const err = if (cl.socks[idx].so_error != 0) cl.socks[idx].so_error else KW_ECONNREFUSED;
+        cl.socks[idx].refcount = 0;
         cl.socks[idx].state = CSOCK_FREE;
         return -err;
     }

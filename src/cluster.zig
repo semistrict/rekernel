@@ -16,6 +16,7 @@ const wire = @import("host_wire");
 
 extern "c" fn waitpid(pid: c.pid_t, status: ?*c_int, options: c_int) c.pid_t;
 extern "c" fn execv(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
+extern "c" fn setpgid(pid: c.pid_t, pgid: c.pid_t) c_int;
 
 pub const NodeEnvOverride = struct {
     node_id: u32,
@@ -389,6 +390,9 @@ pub fn runCluster(gpa: std.mem.Allocator, io: std.Io, opts: ClusterOptions) !i32
         const pid = c.fork();
         if (pid < 0) return error.ForkFailed;
         if (pid == 0) {
+            // Put each node (and any SMP forked children) in its own process group
+            // so --exit-on-node cleanly tears down the entire node tree.
+            _ = setpgid(0, 0);
             // Child process: wire stdout/stderr pipes, close parent FDs, keep sv[1] open.
             _ = c.dup2(out_p[1], 1);
             _ = c.dup2(err_p[1], 2);
@@ -532,7 +536,10 @@ pub fn runCluster(gpa: std.mem.Allocator, io: std.Io, opts: ClusterOptions) !i32
                                         _ = c.close(other.ctrl_fd);
                                         other.ctrl_fd = -1;
                                     }
-                                    if (other.pid > 0) _ = c.kill(other.pid, c.SIG.KILL);
+                                    if (other.pid > 0) {
+                                        _ = c.kill(-other.pid, c.SIG.KILL);
+                                        _ = c.kill(other.pid, c.SIG.KILL);
+                                    }
                                 }
                             }
                         }
