@@ -4174,7 +4174,7 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         return 255;
     };
     if (vm.smp_ctrl) |sc| {
-        for (fd_disks[0..num_disks], 0..) |*disk, i| disk.shared_flush = &sc.disk_flush[i];
+        for (fd_disks[0..num_disks], 0..) |*disk, disk_idx| disk.shared_flush = &sc.disk_flush[disk_idx];
     }
     g_signal_vm = vm;
     var term_sa: c.Sigaction = std.mem.zeroes(c.Sigaction);
