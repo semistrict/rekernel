@@ -23,6 +23,8 @@ const a64_step = @import("a64_step");
 const display_wire = @import("display_wire");
 const kwnet_broker = @import("kwnet_broker");
 const host_wire = kwnet_broker.wire;
+const jit_canon = @import("jit_canon");
+const jit_cache = @import("jit_cache.zig");
 
 fn seedSlice(comptime data: []const u8) []const u8 {
     return comptime blk: {
@@ -831,4 +833,38 @@ test "kwnet_broker checksum and DNS QNAME parser handle valid and malformed inpu
     // Regression (#5876): malformed custom section with unterminated LEB128 name length must return null, not underflow
     const bad_wasm = "\x00asm\x01\x00\x00\x00\x00\x01\x80\x00\x00";
     try std.testing.expect(wasm.readCustomSection(bad_wasm, "unkernel.initrd") == null);
+}
+
+// ---- 9. kwemu JIT Wasm canonicalizer & cache header validator ----
+
+fn fuzzJitCanonOne(_: void, smith: *std.testing.Smith) !void {
+    @disableInstrumentation();
+    var buf: [8192]u8 = undefined;
+    const input = buf[0..smith.slice(&buf)];
+
+    var out_buf: [16384]u8 = undefined;
+    const res = jit_canon.canonicalize(input, &out_buf);
+    try std.testing.expect(res.num_params <= jit_canon.MAX_JIT_PARAMS);
+    if (res.num_params > 0) {
+        try std.testing.expect(res.wasm.len >= 8);
+        try std.testing.expectEqualSlices(u8, "\x00asm\x01\x00\x00\x00", res.wasm[0..8]);
+        // Canonicalizer must be idempotent on its own output (0 new params).
+        var out_buf2: [16384]u8 = undefined;
+        const res2 = jit_canon.canonicalize(res.wasm, &out_buf2);
+        try std.testing.expectEqual(@as(u32, 0), res2.num_params);
+        try std.testing.expectEqualSlices(u8, res.wasm, res2.wasm);
+    }
+    _ = jit_cache.validateJitWasmHeader(input);
+    _ = jit_cache.validateWasm2cJitHeader(input, "jit_test", false);
+    _ = jit_cache.validateWasm2cJitHeader(input, "jit_test", true);
+}
+
+test "fuzz jit canonicalizer" {
+    try std.testing.fuzz({}, fuzzJitCanonOne, .{
+        .corpus = &.{
+            seedSlice("\x00asm\x01\x00\x00\x00"),
+            seedSlice("\x00asm\x01\x00\x00\x00\x0a\x04\x01\x02\x00\x0b"),
+            seedSlice(""),
+        },
+    });
 }

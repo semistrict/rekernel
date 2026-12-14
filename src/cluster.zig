@@ -43,6 +43,7 @@ pub const ClusterOptions = struct {
     guest_args: []const []const u8 = &.{},
     node_envs: []const NodeEnvOverride = &.{},
     node_bins: []const NodeBinOverride = &.{},
+    exit_on_node: ?u32 = null,
 };
 
 const QueuedEvent = struct {
@@ -521,6 +522,21 @@ pub fn runCluster(gpa: std.mem.Allocator, io: std.Io, opts: ClusterOptions) !i32
                     _ = sendSyncResp(gpa, nd, nd.vtime_ns, nd.vtime_ns, 0);
                     _ = c.close(nd.ctrl_fd);
                     nd.ctrl_fd = -1;
+                    if (opts.exit_on_node) |target_id| {
+                        if (nd.id == target_id) {
+                            for (nodes) |*other| {
+                                if (other.id != target_id and other.alive) {
+                                    other.alive = false;
+                                    other.in_sync = false;
+                                    if (other.ctrl_fd >= 0) {
+                                        _ = c.close(other.ctrl_fd);
+                                        other.ctrl_fd = -1;
+                                    }
+                                    if (other.pid > 0) _ = c.kill(other.pid, c.SIG.KILL);
+                                }
+                            }
+                        }
+                    }
                 } else {
                     nd.in_sync = true;
                 }
@@ -541,7 +557,8 @@ pub fn runCluster(gpa: std.mem.Allocator, io: std.Io, opts: ClusterOptions) !i32
             _ = waitpid(nd.pid, &st, 0);
             const rc: i32 = if ((st & 0x7f) == 0) (st >> 8) & 0xff else 128 + (st & 0x7f);
             nd.exit_code = rc;
-            if (rc != 0 and overall_rc == 0) overall_rc = rc;
+            const terminated_daemon = if (opts.exit_on_node) |tid| (nd.id != tid) else false;
+            if (!terminated_daemon and rc != 0 and overall_rc == 0) overall_rc = rc;
         }
         drainPipeNonBlock(gpa, &nd.stdout_fd, &nd.stdout_buf);
         drainPipeNonBlock(gpa, &nd.stderr_fd, &nd.stderr_buf);

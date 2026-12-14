@@ -59,6 +59,11 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    const jit_canon_mod = b.createModule(.{
+        .root_source_file = b.path("runtime/jit_canon.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
 
     const unit_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -74,6 +79,11 @@ pub fn build(b: *std.Build) void {
     });
     const run_unit_tests = b.addRunArtifact(unit_tests);
 
+    const jit_canon_tests = b.addTest(.{
+        .root_module = jit_canon_mod,
+    });
+    const run_jit_canon_tests = b.addRunArtifact(jit_canon_tests);
+
     const fuzz_mod = b.createModule(.{
         .root_source_file = b.path("src/fuzz_tests.zig"),
         .target = target,
@@ -85,6 +95,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "a64_step", .module = a64_step_mod },
             .{ .name = "display_wire", .module = display_wire_mod },
             .{ .name = "kwnet_broker", .module = kwnet_mod },
+            .{ .name = "jit_canon", .module = jit_canon_mod },
         },
     });
 
@@ -95,6 +106,7 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run rekernel unit tests and fuzz corpus replay");
     test_step.dependOn(&run_unit_tests.step);
+    test_step.dependOn(&run_jit_canon_tests.step);
     test_step.dependOn(&run_fuzz_tests.step);
 
     // Individual coverage-guided fuzz targets so `zig build fuzz --fuzz=50K`
@@ -110,6 +122,7 @@ pub fn build(b: *std.Build) void {
         "fuzz host wire",
         "fuzz XFS template",
         "fuzz a64 elf lifter",
+        "fuzz jit canonicalizer",
     };
     const fuzz_step = b.step("fuzz", "Run all coverage-guided Zig fuzz targets (pass --fuzz or --fuzz=50K)");
     var prev_fuzz: ?*std.Build.Step = null;

@@ -7,6 +7,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const c = std.c;
+const jit_cache = @import("jit_cache.zig");
 const wasm = @import("wasm.zig");
 
 pub const NativeBuildOptions = struct {
@@ -29,6 +30,7 @@ pub const NativeBuildOptions = struct {
     pgo_generate: ?[]const u8 = null,
     pgo_use: ?[]const u8 = null,
     deterministic_fuel: bool = false,
+    jit_cache: ?[]const u8 = null,
     wasm2c_override: ?[]const u8 = null,
     cc_override: ?[]const u8 = null,
 };
@@ -38,6 +40,9 @@ pub const NativeBuildResult = struct {
     header_path: ?[]u8 = null,
     binary_bytes: u64,
     shards: u32,
+    jit_baked: usize = 0,
+    jit_obj_hits: usize = 0,
+    jit_obj_compiled: usize = 0,
 };
 
 pub fn fileExists(io: std.Io, p: []const u8) bool {
@@ -373,6 +378,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
     const has_ret_from_fork = std.mem.indexOf(u8, uk_h_bytes, "void w2c_uk_ret_from_fork(w2c_uk*, u64, u64);") != null;
     const has_host_irqs = std.mem.indexOf(u8, uk_h_bytes, "w2c_uk_wasm_host_irqs(w2c_uk* instance);") != null;
     const has_env_mem = std.mem.indexOf(u8, uk_h_bytes, "wasm2c_uk_min_env_memory") != null;
+    const has_jit_table = std.mem.indexOf(u8, uk_h_bytes, "w2c_uk_0x5F_indirect_function_table(w2c_uk* instance);") != null;
 
     // Parse exact wasm2c_uk_instantiate(...) import parameter list from uk.h so
     // any valid Wasm64 module (importing any subset of env / unkernel / wasi_snapshot_preview1)
@@ -680,6 +686,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\void uk_meta_set_fuel(int64_t fuel) { wasm_rt_set_fuel(fuel); }
         \\int64_t uk_meta_get_fuel(void) { return wasm_rt_get_fuel(); }
         \\void uk_meta_set_fuel_handler(void (*handler)(void)) { wasm_rt_set_fuel_exhausted_handler(handler); }
+        \\void uk_meta_set_icount_handlers(void (*on_enter)(uint64_t), void (*on_exit)(uint64_t)) { wasm_rt_set_icount_handlers(on_enter, on_exit); }
         \\void uk_meta_set_det_atomic_hooks(
         \\    uint32_t (*w32)(void *, uint64_t, uint32_t, int64_t),
         \\    uint32_t (*w64)(void *, uint64_t, uint64_t, int64_t),
@@ -1115,9 +1122,34 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\#endif
         \\
     ;
+    var jit_prep: jit_cache.PrepareResult = .{
+        .modules = &.{},
+        .work_dir = "",
+        .cache_hits = 0,
+        .compiled_new = 0,
+        .skipped_invalid = 0,
+    };
+    const jit_use_obj_cache = (opts.pgo_generate == null and opts.pgo_use == null);
+    if (is_zig_host and has_jit_table) {
+        if (opts.jit_cache) |jc_dir| {
+            jit_prep = try jit_cache.prepareCache(
+                a,
+                io,
+                jc_dir,
+                tmp,
+                wasm2c_bin,
+                opts.opt,
+                is_smp,
+                opts.deterministic_fuel,
+                opts.lto,
+                jit_use_obj_cache,
+            );
+        }
+    }
     if (is_zig_host) {
         const existing = try std.Io.Dir.cwd().readFileAlloc(io, meta_c, a, .unlimited);
-        const combined = try std.fmt.allocPrint(a, "{s}\n#define REKERNEL_INST_ARGS {s}\n{s}", .{ existing, inst_call_args, zig_host_bridge });
+        const jit_glue = try jit_cache.generateMetaGlue(a, jit_prep.modules);
+        const combined = try std.fmt.allocPrint(a, "{s}\n#define REKERNEL_INST_ARGS {s}\n{s}\n{s}", .{ existing, inst_call_args, zig_host_bridge, jit_glue });
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = meta_c, .data = combined });
     }
 
@@ -1174,6 +1206,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
     if (has_ret_from_fork) try base_flags.append(a, "-DREKERNEL_HAS_RET_FROM_FORK=1");
     if (has_host_irqs) try base_flags.append(a, "-DREKERNEL_HAS_HOST_IRQS=1");
     if (has_env_mem) try base_flags.append(a, "-DREKERNEL_HAS_ENV_MEM=1");
+    if (has_jit_table) try base_flags.append(a, "-DREKERNEL_HAS_JIT_TABLE=1");
     if (opts.lib) {
         try base_flags.append(a, "-DKW_W2C_LIB=1");
         try base_flags.append(a, "-DWASM_RT_SKIP_SIGNAL_RECOVERY=1");
@@ -1347,6 +1380,37 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         try objs.append(a, obj);
     }
 
+    // Schedule compilation of any uncached kw_host_jit AOT modules into the
+    // persistent object cache (or temp PGO objects when PGO is active so baked
+    // JIT blocks are also profile-guided without polluting the clean cache).
+    if (jit_prep.modules.len > 0) {
+        const jit_inc_flag = try std.fmt.allocPrint(a, "-I{s}", .{jit_prep.work_dir});
+        for (jit_prep.modules) |mod| {
+            if (mod.c_path) |c_src| {
+                const tmp_obj = mod.tmp_obj_path.?;
+                var argv: std.ArrayList([]const u8) = .empty;
+                try argv.append(a, cc);
+                try argv.appendSlice(a, base_flags.items);
+                if (!jit_use_obj_cache) {
+                    try argv.appendSlice(a, c_only_flags.items);
+                } else if (opts.lto) {
+                    try argv.append(a, "-flto=thin");
+                }
+                if (!std.mem.eql(u8, opts.opt, "O0")) {
+                    try argv.append(a, "-fomit-frame-pointer");
+                    try argv.append(a, "-fno-math-errno");
+                }
+                try argv.append(a, "-w");
+                try argv.append(a, jit_inc_flag);
+                // Compile from cwd=jit_work with relative basename so Clang IR PGO
+                // keys match deterministically across temp directories.
+                const rel_c = std.fs.path.basename(c_src);
+                try argv.appendSlice(a, &.{ "-c", rel_c, "-o", tmp_obj });
+                try jobs.append(a, .{ .argv = try argv.toOwnedSlice(a), .cwd = jit_prep.work_dir });
+            }
+        }
+    }
+
     // 5. Compile all C/S files in parallel across CPU cores.
     const cpu_count = std.Thread.getCpuCount() catch 4;
     const worker_count = @min(cpu_count, jobs.items.len);
@@ -1364,6 +1428,28 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
     for (threads) |t| t.join();
     if (pool_ctx.failed.load(.acquire)) return error.CompileFailed;
 
+    if (jit_prep.modules.len > 0) {
+        try jit_cache.commitCompiledObjects(io, jit_prep.modules);
+        if (!opts.lib) {
+            // Bundle cached JIT objects into a static archive in bounded batches so
+            // linking scales to thousands of blocks without hitting ARG_MAX.
+            const jit_archive = try std.fmt.allocPrint(a, "{s}/libuk_jit_cache.a", .{tmp});
+            std.Io.Dir.cwd().deleteFile(io, jit_archive) catch {};
+            var idx: usize = 0;
+            const batch_size: usize = 256;
+            while (idx < jit_prep.modules.len) : (idx += batch_size) {
+                const end = @min(idx + batch_size, jit_prep.modules.len);
+                var ar_argv: std.ArrayList([]const u8) = .empty;
+                try ar_argv.appendSlice(a, &.{ "ar", "rcs", jit_archive });
+                for (jit_prep.modules[idx..end]) |mod| {
+                    try ar_argv.append(a, mod.obj_path);
+                }
+                try runChecked(a, io, ar_argv.items);
+            }
+            try objs.append(a, jit_archive);
+        }
+    }
+
     // 6. Link executable or archive static library (.a + unkernel_w2c.h).
     if (std.fs.path.dirname(opts.output_path)) |parent| {
         if (parent.len > 0) std.Io.Dir.cwd().createDirPath(io, parent) catch {};
@@ -1375,6 +1461,19 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         try ar_argv.appendSlice(a, &.{ "ar", "rcs", opts.output_path });
         try ar_argv.appendSlice(a, objs.items);
         try runChecked(a, io, ar_argv.items);
+        if (jit_prep.modules.len > 0) {
+            var idx: usize = 0;
+            const batch_size: usize = 256;
+            while (idx < jit_prep.modules.len) : (idx += batch_size) {
+                const end = @min(idx + batch_size, jit_prep.modules.len);
+                var jar_argv: std.ArrayList([]const u8) = .empty;
+                try jar_argv.appendSlice(a, &.{ "ar", "rcs", opts.output_path });
+                for (jit_prep.modules[idx..end]) |mod| {
+                    try jar_argv.append(a, mod.obj_path);
+                }
+                try runChecked(a, io, jar_argv.items);
+            }
+        }
 
         const pub_hdr = try std.fmt.allocPrint(a, "{s}/unkernel_w2c.h", .{include_dir});
         if (fileExists(io, pub_hdr)) {
@@ -1416,5 +1515,8 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         .header_path = header_out,
         .binary_bytes = out_stat.size,
         .shards = shards,
+        .jit_baked = jit_prep.modules.len,
+        .jit_obj_hits = jit_prep.cache_hits,
+        .jit_obj_compiled = jit_prep.compiled_new,
     };
 }
