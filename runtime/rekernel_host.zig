@@ -364,6 +364,9 @@ const SmpCtrl = extern struct {
     exit_code: i32 = 0,
     vsock_tx_lock: i32 = 0,
     egress_lock: i32 = 0,
+    // A failed barrier on one forked vCPU must halt writes on every vCPU.
+    disk_flush: [KW_W2C_MAX_DISKS]FlushState = @splat(.{}),
+    dax_flush: [KW_W2C_MAX_DAX]FlushState = @splat(.{}),
 };
 
 const W2cEnv = extern struct {
@@ -379,7 +382,29 @@ const W2cWasi = extern struct {
     vm: ?*KwW2cVm = null,
 };
 
+// A retry can succeed after writeback has discarded dirty pages. Keep
+// the failure until the disk is detached, even across guest CPU hotplug.
+const FlushState = extern struct {
+    failed: i32 = 0,
+
+    fn check(self: *FlushState) i32 {
+        return if (@atomicLoad(i32, &self.failed, .acquire) != 0) -KW_EIO else 0;
+    }
+
+    fn fail(self: *FlushState) i32 {
+        @atomicStore(i32, &self.failed, 1, .release);
+        return -KW_EIO;
+    }
+
+    fn syncFile(self: *FlushState, fd: c_int) i32 {
+        // Darwin fsync alone does not drain the drive's volatile cache.
+        const rc = if (is_macos) c.fcntl(fd, c.F.FULLFSYNC, @as(c_int, 0)) else fsync(fd);
+        return if (rc == 0) self.check() else self.fail();
+    }
+};
+
 const DaxDev = struct {
+    local_flush: FlushState = .{},
     fd: c_int = -1,
     phys_base: u64 = 0,
     window_len: u64 = 0,
@@ -1696,21 +1721,22 @@ export fn w2c_unkernel_wasm_driver_dax_commit(uk: *W2cUnkernel, idx: u32, tag: u
     if (idx >= vm.num_dax or !vm.dax_devs[idx].active) return -KW_ENODEV;
     const d = &vm.dax_devs[idx];
     if ((d.flags & KWDAX_F_RO) != 0) return 0;
+    const state = if (vm.smp_ctrl) |sc| &sc.dax_flush[idx] else &d.local_flush;
+    if (state.check() != 0) return -KW_EIO;
     if (comptime is_linux) {
         // On Linux, fdatasync(fd) flushes all dirty pages of a MAP_SHARED file mapping
         // directly from the inode radix tree in O(dirty pages), avoiding a full-disk
         // msync(MS_SYNC) VMA page-table walk on every WAL commit.
-        if (d.fd >= 0 and fdatasync(d.fd) != 0) return -KW_EIO;
-        return 0;
+        if (d.fd >= 0 and fdatasync(d.fd) != 0) return state.fail();
+        return state.check();
     }
     const base = vm.mem_data orelse return -KW_EIO;
     if (d.disk_size > 0) {
         if (msync(@ptrCast(base + @as(usize, @intCast(d.phys_base))), @intCast(d.disk_size), MS_SYNC_FLAG) != 0) {
-            return -KW_EIO;
+            return state.fail();
         }
     }
-    if (d.fd >= 0 and fsync(d.fd) != 0) return -KW_EIO;
-    return 0;
+    return if (d.fd >= 0) state.syncFile(d.fd) else state.check();
 }
 
 export fn w2c_unkernel_wasm_driver_dax_unmap(uk: *W2cUnkernel, idx: u32, off: u64, len: u64, tag: u64) callconv(.c) i32 {
@@ -2272,6 +2298,8 @@ export fn kw_w2c_apply_sandbox() callconv(.c) c_int {
 // ---- Standalone CLI executable wrapper (omitted when --lib) ----
 
 const FdDisk = struct {
+    local_flush: FlushState = .{},
+    shared_flush: ?*FlushState = null,
     fd: c_int = -1,
     close_on_exit: bool = false,
     ro: bool = false,
@@ -2298,6 +2326,8 @@ fn fdDiskRead(ctx: ?*anyopaque, offset: u64, buf: [*]u8, len: usize) callconv(.c
 fn fdDiskWrite(ctx: ?*anyopaque, offset: u64, buf: [*]const u8, len: usize) callconv(.c) c_int {
     const d: *FdDisk = @ptrCast(@alignCast(ctx.?));
     if (d.ro) return -KW_EROFS;
+    const state = d.shared_flush orelse &d.local_flush;
+    if (state.check() != 0) return -KW_EIO;
     var off: usize = 0;
     while (off < len) {
         const n = pwrite(d.fd, buf + off, len - off, @intCast(offset + off));
@@ -2307,13 +2337,15 @@ fn fdDiskWrite(ctx: ?*anyopaque, offset: u64, buf: [*]const u8, len: usize) call
         }
         off += @intCast(n);
     }
-    return 0;
+    return state.check();
 }
 
 fn fdDiskFlush(ctx: ?*anyopaque) callconv(.c) c_int {
     const d: *FdDisk = @ptrCast(@alignCast(ctx.?));
     if (d.ro) return 0;
-    return if (fsync(d.fd) == 0) 0 else -KW_EIO;
+    const state = d.shared_flush orelse &d.local_flush;
+    if (state.check() != 0) return -KW_EIO;
+    return state.syncFile(d.fd);
 }
 
 // Host-only FDs (TCP listeners & PortForwardMux host end) closed immediately in
@@ -4141,6 +4173,9 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         writeStderr("rekernel-host: failed to create VM\n");
         return 255;
     };
+    if (vm.smp_ctrl) |sc| {
+        for (fd_disks[0..num_disks], 0..) |*disk, i| disk.shared_flush = &sc.disk_flush[i];
+    }
     g_signal_vm = vm;
     var term_sa: c.Sigaction = std.mem.zeroes(c.Sigaction);
     term_sa.handler = .{ .handler = hostTermSignalHandler };
