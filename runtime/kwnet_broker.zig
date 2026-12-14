@@ -638,6 +638,7 @@ const TcpState = enum(u8) {
 const TcpConn = struct {
     state: TcpState = .closed,
     host_fd: c_int = -1,
+    gen: u64 = 0,
     guest_mac: [6]u8 = GUEST_MAC,
     guest_ip: [4]u8 = GUEST_IP,
     guest_port: u16 = 0,
@@ -676,6 +677,7 @@ const TcpConn = struct {
         self.tx_len = 0;
         self.unacked_len = 0;
         self.state = .closed;
+        self.gen +%= 1;
     }
 
     fn sendSegment(self: *const TcpConn, vm_fd: c_int, seq: u32, flags: u8, payload: []const u8, is_syn: bool) void {
@@ -772,6 +774,7 @@ fn parseSynWscale(tcp_hdr: []const u8) u4 {
 const UdpFlow = struct {
     active: bool = false,
     host_fd: c_int = -1,
+    gen: u64 = 0,
     guest_mac: [6]u8 = GUEST_MAC,
     guest_ip: [4]u8 = GUEST_IP,
     guest_port: u16 = 0,
@@ -785,6 +788,7 @@ const UdpFlow = struct {
             self.host_fd = -1;
         }
         self.active = false;
+        self.gen +%= 1;
     }
 };
 
@@ -906,9 +910,11 @@ fn handleTcp(
         }
 
         const iss: u32 = @truncate((now *% 2654435761) ^ (@as(u64, sport) << 16) ^ dport);
+        const next_gen = cn.gen +% 1;
         cn.* = .{
             .state = if (rc == 0) .established else .connecting,
             .host_fd = fd,
+            .gen = next_gen,
             .guest_mac = src_mac,
             .guest_ip = src_ip,
             .guest_port = sport,
@@ -1039,9 +1045,11 @@ fn handleUdpFlow(
                     _ = c.close(fd);
                     return;
                 }
+                const next_gen = fl.gen +% 1;
                 fl.* = .{
                     .active = true,
                     .host_fd = fd,
+                    .gen = next_gen,
                     .guest_mac = src_mac,
                     .guest_ip = src_ip,
                     .guest_port = sport,
@@ -1129,12 +1137,14 @@ pub fn brokerLoop(vm_fd: c_int, allow_specs: []const [*:0]const u8) noreturn {
     var pfds: [1 + MAX_TCP_CONNS + MAX_UDP_FLOWS]c.pollfd = undefined;
     var pfd_kind: [1 + MAX_TCP_CONNS + MAX_UDP_FLOWS]u8 = undefined; // 0=vm, 1=tcp, 2=udp
     var pfd_slot: [1 + MAX_TCP_CONNS + MAX_UDP_FLOWS]usize = undefined;
+    var pfd_gen: [1 + MAX_TCP_CONNS + MAX_UDP_FLOWS]u64 = undefined;
 
     while (true) {
         var nfds: usize = 0;
         pfds[nfds] = .{ .fd = vm_fd, .events = c.POLL.IN, .revents = 0 };
         pfd_kind[nfds] = 0;
         pfd_slot[nfds] = 0;
+        pfd_gen[nfds] = 0;
         nfds += 1;
 
         for (&conns, 0..) |*cn, idx| {
@@ -1153,6 +1163,7 @@ pub fn brokerLoop(vm_fd: c_int, allow_specs: []const [*:0]const u8) noreturn {
                 pfds[nfds] = .{ .fd = cn.host_fd, .events = ev, .revents = 0 };
                 pfd_kind[nfds] = 1;
                 pfd_slot[nfds] = idx;
+                pfd_gen[nfds] = cn.gen;
                 nfds += 1;
             }
         }
@@ -1161,6 +1172,7 @@ pub fn brokerLoop(vm_fd: c_int, allow_specs: []const [*:0]const u8) noreturn {
             pfds[nfds] = .{ .fd = fl.host_fd, .events = c.POLL.IN, .revents = 0 };
             pfd_kind[nfds] = 2;
             pfd_slot[nfds] = idx;
+            pfd_gen[nfds] = fl.gen;
             nfds += 1;
         }
 
@@ -1195,7 +1207,7 @@ pub fn brokerLoop(vm_fd: c_int, allow_specs: []const [*:0]const u8) noreturn {
                 const slot = pfd_slot[pi];
                 if (pfd_kind[pi] == 1) {
                     const cn = &conns[slot];
-                    if (cn.state == .closed or cn.host_fd != pfds[pi].fd) continue;
+                    if (cn.state == .closed or cn.gen != pfd_gen[pi]) continue;
                     if (cn.state == .connecting) {
                         var so_err: c_int = 0;
                         var slen: c.socklen_t = @sizeOf(c_int);
@@ -1265,7 +1277,7 @@ pub fn brokerLoop(vm_fd: c_int, allow_specs: []const [*:0]const u8) noreturn {
                     }
                 } else if (pfd_kind[pi] == 2) {
                     const fl = &flows[slot];
-                    if (!fl.active or fl.host_fd != pfds[pi].fd) continue;
+                    if (!fl.active or fl.gen != pfd_gen[pi]) continue;
                     var ubuf: [1473]u8 = undefined;
                     const n = c.recv(fl.host_fd, &ubuf, ubuf.len, 0);
                     if (n > 0 and n <= 1472) {
