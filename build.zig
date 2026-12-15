@@ -8,12 +8,21 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const tsan = b.option(bool, "tsan", "Enable ThreadSanitizer race detection") orelse false;
 
+    const host_wire_mod = b.createModule(.{
+        .root_source_file = b.path("runtime/host_wire.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .sanitize_thread = tsan,
+        .imports = &.{
+            .{ .name = "host_wire", .module = host_wire_mod },
+        },
     });
 
     const exe = b.addExecutable(.{
@@ -27,8 +36,31 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the rekernel CLI");
     run_step.dependOn(&run_cmd.step);
 
-    const host_wire_mod = b.createModule(.{
-        .root_source_file = b.path("runtime/host_wire.zig"),
+    const a64_aot_mod = b.createModule(.{
+        .root_source_file = b.path("runtime/a64_aot.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const a64_step_mod = b.createModule(.{
+        .root_source_file = b.path("runtime/a64_step.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const display_wire_mod = b.createModule(.{
+        .root_source_file = b.path("runtime/display_wire.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const kwnet_mod = b.createModule(.{
+        .root_source_file = b.path("runtime/kwnet_broker.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const jit_canon_mod = b.createModule(.{
+        .root_source_file = b.path("runtime/jit_canon.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -40,9 +72,17 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .link_libc = true,
             .sanitize_thread = tsan,
+            .imports = &.{
+                .{ .name = "host_wire", .module = host_wire_mod },
+            },
         }),
     });
     const run_unit_tests = b.addRunArtifact(unit_tests);
+
+    const jit_canon_tests = b.addTest(.{
+        .root_module = jit_canon_mod,
+    });
+    const run_jit_canon_tests = b.addRunArtifact(jit_canon_tests);
 
     const fuzz_mod = b.createModule(.{
         .root_source_file = b.path("src/fuzz_tests.zig"),
@@ -51,7 +91,11 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .sanitize_thread = tsan,
         .imports = &.{
-            .{ .name = "host_wire", .module = host_wire_mod },
+            .{ .name = "a64_aot", .module = a64_aot_mod },
+            .{ .name = "a64_step", .module = a64_step_mod },
+            .{ .name = "display_wire", .module = display_wire_mod },
+            .{ .name = "kwnet_broker", .module = kwnet_mod },
+            .{ .name = "jit_canon", .module = jit_canon_mod },
         },
     });
 
@@ -62,6 +106,7 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run rekernel unit tests and fuzz corpus replay");
     test_step.dependOn(&run_unit_tests.step);
+    test_step.dependOn(&run_jit_canon_tests.step);
     test_step.dependOn(&run_fuzz_tests.step);
 
     // Individual coverage-guided fuzz targets so `zig build fuzz --fuzz=50K`
@@ -76,6 +121,8 @@ pub fn build(b: *std.Build) void {
         "fuzz LZ4 differential",
         "fuzz host wire",
         "fuzz XFS template",
+        "fuzz a64 elf lifter",
+        "fuzz jit canonicalizer",
     };
     const fuzz_step = b.step("fuzz", "Run all coverage-guided Zig fuzz targets (pass --fuzz or --fuzz=50K)");
     var prev_fuzz: ?*std.Build.Step = null;
@@ -102,6 +149,9 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .link_libc = true,
             .sanitize_thread = true,
+            .imports = &.{
+                .{ .name = "host_wire", .module = host_wire_mod },
+            },
         }),
     });
     const run_tsan_tests = b.addRunArtifact(tsan_tests);

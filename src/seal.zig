@@ -28,6 +28,11 @@ pub const SealOptions = struct {
     snapshot_dax_mib: u32 = 0,
     pgo_generate: ?[]const u8 = null,
     pgo_use: ?[]const u8 = null,
+    pgo_cmd: ?[]const u8 = null,
+    deterministic_fuel: bool = false,
+    jit_cache: ?[]const u8 = null,
+    jit_cmd: ?[]const u8 = null,
+    jit_rounds: u32 = 2,
     opt: []const u8 = "O3",
     shards: ?u32 = null,
     wasm2c: ?[]const u8 = null,
@@ -43,6 +48,9 @@ pub const SealResult = struct {
     rootfs_entries: usize,
     apps_linked: usize,
     is_smp: bool,
+    jit_baked: usize = 0,
+    jit_obj_hits: usize = 0,
+    jit_obj_compiled: usize = 0,
     elapsed_ms: i64,
 };
 
@@ -61,6 +69,168 @@ fn formatPortsSpec(arena: std.mem.Allocator, ports: []const spec_mod.PortSpec) !
     return try out.toOwnedSlice(arena);
 }
 
+fn buildFinalOrAutoPgo(
+    gpa: std.mem.Allocator,
+    a: std.mem.Allocator,
+    io: std.Io,
+    base_opts_in: native.NativeBuildOptions,
+    pgo_cmd: ?[]const u8,
+    jit_cmd: ?[]const u8,
+    jit_rounds: u32,
+) !native.NativeBuildResult {
+    var base_opts = base_opts_in;
+    var temp_jit_dir: ?[]u8 = null;
+    defer if (temp_jit_dir) |d| std.Io.Dir.cwd().deleteTree(io, d) catch {};
+
+    // Optional automated JIT cache warmup loop (mirrors --pgo-cmd):
+    // builds with current cache, runs `jit_cmd` with $REKERNEL_JIT_BIN &
+    // $REKERNEL_JIT_CACHE for `jit_rounds` rounds (default 2 so round 2 captures
+    // grown multi-block regions), then proceeds to final build / PGO.
+    if (jit_cmd) |jcmd| {
+        if (!base_opts.lib) {
+            const cache_dir: []const u8 = if (base_opts.jit_cache) |jc| jc else blk: {
+                var rbuf: [6]u8 = undefined;
+                io.random(&rbuf);
+                const hex = std.fmt.bytesToHex(rbuf, .lower);
+                const td = try std.fmt.allocPrint(a, "{s}/rekernel-jitcache-{d}-{s}", .{ native.tempBase(), c.getpid(), hex });
+                try std.Io.Dir.cwd().createDirPath(io, td);
+                temp_jit_dir = td;
+                base_opts.jit_cache = td;
+                break :blk td;
+            };
+            try std.Io.Dir.cwd().createDirPath(io, cache_dir);
+
+            var rbuf: [6]u8 = undefined;
+            io.random(&rbuf);
+            const hex = std.fmt.bytesToHex(rbuf, .lower);
+            const jit_tmp = try std.fmt.allocPrint(a, "{s}/rekernel-jitwarm-{d}-{s}", .{ native.tempBase(), c.getpid(), hex });
+            try std.Io.Dir.cwd().createDirPath(io, jit_tmp);
+            defer std.Io.Dir.cwd().deleteTree(io, jit_tmp) catch {};
+
+            const rounds: u32 = @max(@as(u32, 1), jit_rounds);
+            var round: u32 = 0;
+            while (round < rounds) : (round += 1) {
+                const warm_bin = try std.fmt.allocPrint(a, "{s}/warm-r{d}", .{ jit_tmp, round });
+                var warm_opts = base_opts;
+                warm_opts.output_path = warm_bin;
+                warm_opts.pgo_generate = null;
+                warm_opts.pgo_use = null;
+                warm_opts.strip = false;
+                const wres = try native.buildNative(gpa, io, warm_opts);
+                gpa.free(wres.output_path);
+                if (wres.header_path) |h| gpa.free(h);
+
+                var wchild = try std.process.spawn(io, .{
+                    .argv = &.{
+                        "/bin/sh",
+                        "-c",
+                        "export REKERNEL_JIT_BIN=\"$1\" REKERNEL_JIT_CACHE=\"$2\"; eval \"$3\"",
+                        "--",
+                        warm_bin,
+                        cache_dir,
+                        jcmd,
+                    },
+                    .stdin = .inherit,
+                    .stdout = .inherit,
+                    .stderr = .inherit,
+                });
+                const wterm = try wchild.wait(io);
+                switch (wterm) {
+                    .exited => |code| if (code != 0) return error.JitWorkloadFailed,
+                    else => return error.JitWorkloadFailed,
+                }
+            }
+        }
+    }
+
+    const cmd = pgo_cmd orelse return native.buildNative(gpa, io, base_opts);
+    if (base_opts.pgo_generate != null or base_opts.pgo_use != null or base_opts.lib) {
+        return native.buildNative(gpa, io, base_opts);
+    }
+
+    const cc = try native.findCompiler(a, io, base_opts.cc_override);
+    const profdata_bin = native.findProfdata(a, io, cc) orelse return error.LlvmProfdataNotFound;
+
+    var rand_buf: [6]u8 = undefined;
+    io.random(&rand_buf);
+    const hex = std.fmt.bytesToHex(rand_buf, .lower);
+    const pgo_tmp = try std.fmt.allocPrint(a, "{s}/rekernel-pgo-{d}-{s}", .{ native.tempBase(), c.getpid(), hex });
+    const raw_dir = try std.fmt.allocPrint(a, "{s}/raw", .{pgo_tmp});
+    try std.Io.Dir.cwd().createDirPath(io, raw_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, pgo_tmp) catch {};
+
+    // Stage 1: build instrumented binary
+    const gen_bin = try std.fmt.allocPrint(a, "{s}/pgo-gen-bin", .{pgo_tmp});
+    var gen_opts = base_opts;
+    gen_opts.output_path = gen_bin;
+    gen_opts.pgo_generate = raw_dir;
+    gen_opts.pgo_use = null;
+    gen_opts.strip = false;
+    const gen_res = try native.buildNative(gpa, io, gen_opts);
+    gpa.free(gen_res.output_path);
+    if (gen_res.header_path) |h| gpa.free(h);
+
+    // Stage 2: run user-provided PGO training workload with REKERNEL_PGO_BIN & REKERNEL_PGO_DIR
+    var train_child = try std.process.spawn(io, .{
+        .argv = &.{
+            "/bin/sh",
+            "-c",
+            "export REKERNEL_PGO_BIN=\"$1\" REKERNEL_PGO_DIR=\"$2\"; eval \"$3\"",
+            "--",
+            gen_bin,
+            raw_dir,
+            cmd,
+        },
+        .stdin = .inherit,
+        .stdout = .inherit,
+        .stderr = .inherit,
+    });
+    const train_term = try train_child.wait(io);
+    switch (train_term) {
+        .exited => |code| if (code != 0) return error.PgoWorkloadFailed,
+        else => return error.PgoWorkloadFailed,
+    }
+
+    // Stage 3: filter valid non-empty .profraw files and merge into .profdata
+    const is_xcrun = std.mem.eql(u8, std.fs.path.basename(profdata_bin), "xcrun");
+    var valid_raws: std.ArrayList([]const u8) = .empty;
+    {
+        var dir = try std.Io.Dir.cwd().openDir(io, raw_dir, .{ .iterate = true });
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (try it.next(io)) |ent| {
+            if (!std.mem.endsWith(u8, ent.name, ".profraw")) continue;
+            const full = try std.fmt.allocPrint(a, "{s}/{s}", .{ raw_dir, ent.name });
+            const st = std.Io.Dir.cwd().statFile(io, full, .{}) catch continue;
+            if (st.size == 0) continue;
+            var show_argv: std.ArrayList([]const u8) = .empty;
+            try show_argv.append(a, profdata_bin);
+            if (is_xcrun) try show_argv.append(a, "llvm-profdata");
+            try show_argv.appendSlice(a, &.{ "show", full });
+            const check = std.process.run(a, io, .{ .argv = show_argv.items }) catch continue;
+            switch (check.term) {
+                .exited => |code| if (code == 0) try valid_raws.append(a, full),
+                else => {},
+            }
+        }
+    }
+    if (valid_raws.items.len == 0) return error.NoValidPgoProfiles;
+
+    const merged_path = try std.fmt.allocPrint(a, "{s}/merged.profdata", .{pgo_tmp});
+    var merge_argv: std.ArrayList([]const u8) = .empty;
+    try merge_argv.append(a, profdata_bin);
+    if (is_xcrun) try merge_argv.append(a, "llvm-profdata");
+    try merge_argv.appendSlice(a, &.{ "merge", "-o", merged_path });
+    try merge_argv.appendSlice(a, valid_raws.items);
+    try native.runChecked(a, io, merge_argv.items);
+
+    // Stage 4: build final PGO-optimized binary
+    var use_opts = base_opts;
+    use_opts.pgo_generate = null;
+    use_opts.pgo_use = merged_path;
+    return native.buildNative(gpa, io, use_opts);
+}
+
 pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !SealResult {
     const t0 = monotonicMs(io);
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -71,6 +241,28 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
     const output_abs = try std.fs.path.resolve(a, &.{opts.output});
     const ports_str = try formatPortsSpec(a, spec.ports.items);
     const binary_name = spec.name orelse std.fs.path.basename(output_abs);
+
+    var effective_cmdline: []const u8 = spec.cmdline;
+    var embedded_initrd: ?[]const u8 = null;
+
+    if (spec.apps.items.len == 0) {
+        if (spec.kernel_wasm) |kw| {
+            if (native.fileExists(io, kw)) {
+                const kw_bytes = try std.Io.Dir.cwd().readFileAlloc(io, kw, a, .unlimited);
+                if (spec.base_initrd == null) {
+                    if (wasm_mod.readCustomSection(kw_bytes, "unkernel.initrd")) |sec| {
+                        if (sec.len > 0) embedded_initrd = sec;
+                    }
+                }
+                if (std.mem.eql(u8, spec.cmdline, "console=hvc0 quiet")) {
+                    if (wasm_mod.readCustomSection(kw_bytes, "unkernel.cmdline")) |sec| {
+                        const trimmed = std.mem.trim(u8, sec, " \t\r\n\x00");
+                        if (trimmed.len > 0) effective_cmdline = trimmed;
+                    }
+                }
+            }
+        }
+    }
 
     // Pack optional base initrd + declarative assets + guest_path stubs into CPIO.
     var asset_overlay = cpio.RootfsOverlay.init(a);
@@ -87,10 +279,23 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
             try asset_overlay.addFile(app.guest_path, "#!rekernel-wasm64\n", 0o100755);
         }
     }
-    const initrd_bytes: []const u8 = if (asset_overlay.count() > 0)
-        try asset_overlay.toCpio(a)
-    else
-        &.{};
+    const initrd_bytes: []const u8 = blk: {
+        if (asset_overlay.count() > 0) {
+            if (embedded_initrd) |ei| {
+                // Pad bundled initrd to a 4-byte boundary so Linux unpacks the concatenated CPIO archive.
+                const ov = try asset_overlay.toCpio(a);
+                const pad_len = (4 - (ei.len % 4)) % 4;
+                var merged = try a.alloc(u8, ei.len + pad_len + ov.len);
+                @memcpy(merged[0..ei.len], ei);
+                @memset(merged[ei.len .. ei.len + pad_len], 0);
+                @memcpy(merged[ei.len + pad_len ..], ov);
+                break :blk merged;
+            }
+            break :blk try asset_overlay.toCpio(a);
+        }
+        if (embedded_initrd) |ei| break :blk ei;
+        break :blk &.{};
+    };
 
     var is_smp = false;
     var wasm_to_seal: []const u8 = "";
@@ -165,7 +370,7 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
 
         // 1. Build a fast -O1 capture binary to execute Linux boot + initrd + kwdax init.
         const cap_bin = try std.fmt.allocPrint(a, "{s}/capture-bin", .{snap_tmp});
-        const cap_cmdline = try std.fmt.allocPrint(a, "mem={d}M {s} kw.snap=1", .{ spec.memory_mib, spec.cmdline });
+        const cap_cmdline = try std.fmt.allocPrint(a, "mem={d}M {s} kw.snap=1", .{ spec.memory_mib, effective_cmdline });
         const cap_built = try native.buildNative(gpa, io, .{
             .wasm_path = wasm_to_seal,
             .output_path = cap_bin,
@@ -253,7 +458,7 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
         } else |_| {}
 
         // 5. Build final snapshot-baked native binary (enters kw_resume() directly!).
-        const built = try native.buildNative(gpa, io, .{
+        const built = try buildFinalOrAutoPgo(gpa, a, io, .{
             .wasm_path = final_wasm_path,
             .output_path = output_abs,
             .repo_root = opts.repo_root,
@@ -269,11 +474,13 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
             .lto = opts.lto,
             .pgo_generate = opts.pgo_generate,
             .pgo_use = opts.pgo_use,
+            .deterministic_fuel = opts.deterministic_fuel or spec.deterministic_fuel,
+            .jit_cache = opts.jit_cache,
             .lib = opts.lib,
             .strip = opts.strip,
             .wasm2c_override = opts.wasm2c,
             .cc_override = opts.cc,
-        });
+        }, opts.pgo_cmd, opts.jit_cmd, opts.jit_rounds);
 
         return .{
             .output_path = built.output_path,
@@ -284,17 +491,20 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
             .rootfs_entries = asset_overlay.count(),
             .apps_linked = spec.apps.items.len,
             .is_smp = is_smp,
+            .jit_baked = built.jit_baked,
+            .jit_obj_hits = built.jit_obj_hits,
+            .jit_obj_compiled = built.jit_obj_compiled,
             .elapsed_ms = monotonicMs(io) - t0,
         };
     }
 
-    const built = try native.buildNative(gpa, io, .{
+    const built = try buildFinalOrAutoPgo(gpa, a, io, .{
         .wasm_path = wasm_to_seal,
         .output_path = output_abs,
         .repo_root = opts.repo_root,
         .host_src = host_src,
         .initrd_bytes = if (initrd_bytes.len > 0) initrd_bytes else null,
-        .cmdline = spec.cmdline,
+        .cmdline = effective_cmdline,
         .ports = ports_str,
         .memory_mib = spec.memory_mib,
         .binary_name = binary_name,
@@ -303,11 +513,13 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
         .lto = opts.lto,
         .pgo_generate = opts.pgo_generate,
         .pgo_use = opts.pgo_use,
+        .deterministic_fuel = opts.deterministic_fuel or spec.deterministic_fuel,
+        .jit_cache = opts.jit_cache,
         .lib = opts.lib,
         .strip = opts.strip,
         .wasm2c_override = opts.wasm2c,
         .cc_override = opts.cc,
-    });
+    }, opts.pgo_cmd, opts.jit_cmd, opts.jit_rounds);
 
     return .{
         .output_path = built.output_path,
@@ -318,6 +530,9 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
         .rootfs_entries = asset_overlay.count(),
         .apps_linked = spec.apps.items.len,
         .is_smp = is_smp,
+        .jit_baked = built.jit_baked,
+        .jit_obj_hits = built.jit_obj_hits,
+        .jit_obj_compiled = built.jit_obj_compiled,
         .elapsed_ms = monotonicMs(io) - t0,
     };
 }

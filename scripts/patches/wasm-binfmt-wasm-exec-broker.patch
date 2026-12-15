@@ -1,0 +1,45 @@
+From: rekernel contributors
+Subject: [PATCH] arch/wasm: expose optional wasm_exec_* imports for opt-in binfmt_wasm exec broker
+
+Adds the 4 narrow `unkernel` host imports (`wasm_exec_caps`, `wasm_exec_spawn`,
+`wasm_exec_wait_state`, `wasm_exec_wake_state`) to `arch/wasm/include/asm/wasm.h`
+for downstream `mkKernelKit` builds that wish to call the opt-in pre-sandbox
+dynamic Wasm execution broker directly from kernel space (in addition to
+`rekernel`'s userspace `multicall` `execve()` dispatcher which works out of the
+box on all existing prebuilt kernel kits).
+
+---
+ arch/wasm/include/asm/wasm.h | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/arch/wasm/include/asm/wasm.h b/arch/wasm/include/asm/wasm.h
+index 000000000..111111111 100644
+--- a/arch/wasm/include/asm/wasm.h
++++ b/arch/wasm/include/asm/wasm.h
+@@ -215,6 +215,24 @@ void wasm_uk_cpu_dead(unsigned int cpu)
+ int wasm_uk_cpu_is_dead(unsigned int cpu)
+ 	__unkernel_import(wasm_uk_cpu_is_dead);
+ 
++/* Opt-in pre-sandbox dynamic Wasm compilation & execution broker (--enable-wasm-exec).
++ * Disabled by default (wasm_exec_caps() returns 0). */
++unsigned int wasm_exec_caps(void)
++	__unkernel_import(wasm_exec_caps);
++
++int wasm_exec_spawn(unsigned long wasm_ptr, unsigned int wasm_len,
++		    unsigned long shm_ptr, unsigned int shm_len,
++		    unsigned int flags)
++	__unkernel_import(wasm_exec_spawn);
++
++unsigned int wasm_exec_wait_state(unsigned long shm_ptr,
++				  unsigned int expected,
++				  long long timeout_ns)
++	__unkernel_import(wasm_exec_wait_state);
++
++unsigned int wasm_exec_wake_state(unsigned long shm_ptr)
++	__unkernel_import(wasm_exec_wake_state);
++
+ /* Host-backed AF_INET/AF_INET6 networking (pre-bound ports & outbound egress broker) */
+ int wasm_hnet_claim_port(unsigned int guest_port)
+ 	__unkernel_import(wasm_hnet_claim_port);
+-- 
+2.47.0

@@ -8,9 +8,13 @@ zero JIT, unconditional macOS Seatbelt / Linux `seccomp-bpf` sandbox).
 
 | Suite | Platforms | Storage | Summary | Results |
 |---|---|---|---|---|
-| **PostgreSQL 17.12 `pgbench`** | Linux `amd64` (AMD EPYC) | Host-file FS-DAX (`--dax`, XFS `-o dax=always`) | **Up to 113.7% of native** (`200k` TPS `-c 4 -S`, `508k` TPS `-c 8 -S -M prepared`, `0.155 ms` vs `0.155 ms` TPC-B `-c 1`, `0 B` guest PGDATA cache) | [postgres-17.12-xfs-dax.md](results/postgres-17.12-xfs-dax.md) / [JSON](results/postgres-17.12-xfs-dax.json) |
+| **Redis 8.12.1 (Latency, 50-client, Pipelined, `BGSAVE` COW `fork()`)** | Linux `amd64` & macOS `arm64` | Multi-FD persistent `epoll`/`kqueue` (`1..1024` FDs) | **Up to `2.11M req/s` on Linux `amd64` (`109.7%` native peak GET, `7 µs` p50, `0.64 ms` max)** and **`2.02M req/s` on Apple Silicon (`115.3%` native GET, `125%–229%` on `-c 1`/`-c 50`)**, `BGSAVE` COW `fork()` verified | [redis-8.12.md](results/redis-8.12.md) / [JSON](results/redis-8.12.json) |
+| **SQLite 3.54.0 (Memory, WAL, 4-proc SMP, XFS-DAX)** | Linux `amd64` & macOS `arm64` | Pure-Zig XFS v5 FS-DAX (`--dax`, `-o dax=always`) + `tmpfs` | **101%–562% of native**: up to **5.62× faster** on Linux `amd64` with Static Compact `CALL_INDIRECT` (`1.95M q/s` `:memory:` PK, `1.735M q/s` 4-proc SMP = `331%`, `15.38 MiB` binary) and **4.54× faster** on Apple Silicon (`2.75M q/s` `:memory:` PK, `1.98M q/s` 4-proc SMP) | [sqlite-3.54-xfs-dax.md](results/sqlite-3.54-xfs-dax.md) / [JSON](results/sqlite-3.54-xfs-dax.json) |
+| **PostgreSQL 17.12 `pgbench`** | Linux `amd64` (AMD EPYC) | Host-file FS-DAX (`--dax`, XFS `-o dax=always`) | **Up to 128.6% of native** (`46.7k` TPS `-c 1 -S`, `200k` TPS `-c 4 -S`, `405k–508k` TPS `-c 8 -S -M prepared`, `7,280` TPS TPC-B `-c 1` = `100.7%`, `IPC 1.65`, `30.08 MiB`, `0 B` guest PGDATA cache) | [postgres-17.12-xfs-dax.md](results/postgres-17.12-xfs-dax.md) / [JSON](results/postgres-17.12-xfs-dax.json) |
 | **16-Process FS-DAX Page-Cache Dedup** | Linux `amd64` & macOS `arm64` | Host-file FS-DAX (`--dax`, XFS `-o dax=always`) | **2,042 MiB saved** across 16 processes on Linux (`Sum(Pss) = 922.6 MiB` vs `Sum(Rss) = 2,965 MiB`), **`0 kB` guest `Cached`** on both Linux & macOS | [dax-page-cache-dedup.md](results/dax-page-cache-dedup.md) |
 | **Startup Latency & `RKSNAP01` Snapshots** | Linux `amd64` & macOS `arm64` | XFS / pure-Zig `ext4` (`-o dax=always`) | **13.9–20.5 ms** end-to-end startup (3.5× faster via `mincore()` sparse COW), **1.85 MiB** compressed `RKSNAP01` blob (-13% binary size with `wasm-opt` DCE), full SMP `fork()` + `--dax` restore | [snapshot-startup.md](results/snapshot-startup.md) |
+| **Parallel Deterministic Cluster (`rekernel cluster`)** | Linux `amd64` & macOS `arm64` | Virtual `hnet` TCP + CMB lookahead barriers | **12.10× speedup at 16 nodes (`75.6%` eff., 9.96B iters/s)** on Linux `amd64` and **9.41× at 12 nodes (`78.4%` eff.) / 3.86× at 4 nodes (`96.5%` eff.)** on Apple Silicon, with **bit-exact cross-ISA `REKERNEL_CLUSTER_HASH` (`amd64` == `arm64`)** | [deterministic-cluster.md](results/deterministic-cluster.md) |
+| **Deterministic ARM64 JIT Cache (Java C2 & PG 17 vs Pure-Wasm64)** | macOS `arm64` | `ext4` / `initrd` + `kw_host_jit` AOT cache (`zero PROT_EXEC`) | **Java C2 `5.83×` end-to-end (`~10×` steady-state)**; **ARM64 PG17 `100.0%` hit rate (`misses=0`, `98.5%` on unseen seeds, nanosecond-exact `vtime_ns` match vs `--no-jit`)**; **Pure-Wasm64 PG17 `0.62 s` (`11.8×–14.1×` faster than cached ARM64, `21.1×` vs interp)** | [arm64-jit-cache-deterministic.md](results/arm64-jit-cache-deterministic.md) |
 
 ## Reproducing
 
@@ -18,6 +22,6 @@ All PostgreSQL benchmarks use:
 - PostgreSQL **17.12** (`shared_buffers=16MB`, `max_connections=32`,
   `max_parallel_workers_per_gather=0`, `max_parallel_maintenance_workers=0`)
 - `pgbench` scale `-s 1`, 5-second runs (`-T 5`), TCP loopback (`127.0.0.1`)
-- `rekernel` sealed with `--opt O3 --lto` + two-stage LLVM PGO (`--pgo-gen` ->
-  `--pgo-use`, see the [PGO Guide](../README.md#profile-guided-optimization-pgo))
+- `rekernel` sealed in one command with `--opt O3 --lto --pgo-cmd <workload>`
+  (see the [PGO Guide](../README.md#profile-guided-optimization-pgo))
   and booted with `--cpus 16 --mem 512 --dax <image.xfs>`.

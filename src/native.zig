@@ -7,6 +7,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const c = std.c;
+const jit_cache = @import("jit_cache.zig");
 const wasm = @import("wasm.zig");
 
 pub const NativeBuildOptions = struct {
@@ -28,6 +29,8 @@ pub const NativeBuildOptions = struct {
     strip: bool = false,
     pgo_generate: ?[]const u8 = null,
     pgo_use: ?[]const u8 = null,
+    deterministic_fuel: bool = false,
+    jit_cache: ?[]const u8 = null,
     wasm2c_override: ?[]const u8 = null,
     cc_override: ?[]const u8 = null,
 };
@@ -37,6 +40,9 @@ pub const NativeBuildResult = struct {
     header_path: ?[]u8 = null,
     binary_bytes: u64,
     shards: u32,
+    jit_baked: usize = 0,
+    jit_obj_hits: usize = 0,
+    jit_obj_compiled: usize = 0,
 };
 
 pub fn fileExists(io: std.Io, p: []const u8) bool {
@@ -75,6 +81,47 @@ pub fn findCompiler(gpa: std.mem.Allocator, io: std.Io, override: ?[]const u8) !
         if (findInPath(gpa, io, cand)) |found| return found;
     }
     return error.NoCompilerFound;
+}
+
+pub fn findLld(gpa: std.mem.Allocator, io: std.Io, cc: []const u8) ?[]u8 {
+    if (c.getenv("REKERNEL_LLD")) |env_c| {
+        const s = std.mem.span(env_c);
+        if (s.len > 0 and fileExists(io, s)) return gpa.dupe(u8, s) catch null;
+    }
+    if (std.fs.path.dirname(cc)) |cc_dir| {
+        const sibling = std.fmt.allocPrint(gpa, "{s}/ld.lld", .{cc_dir}) catch null;
+        if (sibling) |p| {
+            if (fileExists(io, p)) return p;
+            gpa.free(p);
+        }
+    }
+    const cands = [_][]const u8{ "ld.lld", "/usr/lib/llvm-22/bin/ld.lld" };
+    for (cands) |cand| {
+        if (findInPath(gpa, io, cand)) |found| return found;
+    }
+    return null;
+}
+
+pub fn findProfdata(gpa: std.mem.Allocator, io: std.Io, cc: []const u8) ?[]u8 {
+    if (c.getenv("REKERNEL_LLVM_PROFDATA")) |env_c| {
+        const s = std.mem.span(env_c);
+        if (s.len > 0 and fileExists(io, s)) return gpa.dupe(u8, s) catch null;
+    }
+    if (builtin.os.tag == .macos) {
+        if (findInPath(gpa, io, "xcrun")) |found| return found;
+    }
+    if (std.fs.path.dirname(cc)) |cc_dir| {
+        const sibling = std.fmt.allocPrint(gpa, "{s}/llvm-profdata", .{cc_dir}) catch null;
+        if (sibling) |p| {
+            if (fileExists(io, p)) return p;
+            gpa.free(p);
+        }
+    }
+    const cands = [_][]const u8{ "/usr/lib/llvm-22/bin/llvm-profdata", "llvm-profdata-22", "llvm-profdata" };
+    for (cands) |cand| {
+        if (findInPath(gpa, io, cand)) |found| return found;
+    }
+    return null;
 }
 
 pub fn findZig(gpa: std.mem.Allocator, io: std.Io) ![]u8 {
@@ -285,12 +332,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
 
     const cc = try findCompiler(a, io, opts.cc_override);
     const wasm2c_bin = try findWasm2c(a, io, opts.repo_root, opts.wasm2c_override);
-    const top_wabt_dir = try std.fmt.allocPrint(a, "{s}/wabt", .{opts.repo_root});
-    const top_wabt_rt = try std.fmt.allocPrint(a, "{s}/wasm2c/wasm-rt.h", .{top_wabt_dir});
-    const wabt_dir = if (fileExists(io, top_wabt_rt))
-        top_wabt_dir
-    else
-        try std.fmt.allocPrint(a, "{s}/unkernel/unikernel/wabt", .{opts.repo_root});
+    const wabt_dir = try std.fmt.allocPrint(a, "{s}/wabt", .{opts.repo_root});
     const runtime_dir = try std.fmt.allocPrint(a, "{s}/wasm2c", .{wabt_dir});
     const simde_dir = try std.fmt.allocPrint(a, "{s}/third_party/simde", .{wabt_dir});
     const include_dir = try std.fmt.allocPrint(a, "{s}/unkernel/unikernel/include", .{opts.repo_root});
@@ -307,16 +349,20 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
     const uk_c = try std.fmt.allocPrint(a, "{s}/uk.c", .{tmp});
     const uk_h = try std.fmt.allocPrint(a, "{s}/uk.h", .{tmp});
     const num_outputs_arg = try std.fmt.allocPrint(a, "--num-outputs={d}", .{shards});
-    try runChecked(a, io, &.{
+    var wasm2c_argv: std.ArrayList([]const u8) = .empty;
+    try wasm2c_argv.appendSlice(a, &.{
         wasm2c_bin,
         opts.wasm_path,
         "--enable-threads",
         "--no-debug-names",
         "--module-name=uk",
         num_outputs_arg,
-        "-o",
-        uk_c,
     });
+    if (opts.deterministic_fuel) {
+        try wasm2c_argv.append(a, "--deterministic-fuel");
+    }
+    try wasm2c_argv.appendSlice(a, &.{ "-o", uk_c });
+    try runChecked(a, io, wasm2c_argv.items);
     const uk_h_bytes = try std.Io.Dir.cwd().readFileAlloc(io, uk_h, a, .unlimited);
     const is_smp = std.mem.indexOf(u8, uk_h_bytes, "wasm_rt_shared_memory_t") != null;
     const has_start = std.mem.indexOf(u8, uk_h_bytes, "void w2c_uk_0x5Fstart(w2c_uk*);") != null;
@@ -327,6 +373,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
     const has_ret_from_fork = std.mem.indexOf(u8, uk_h_bytes, "void w2c_uk_ret_from_fork(w2c_uk*, u64, u64);") != null;
     const has_host_irqs = std.mem.indexOf(u8, uk_h_bytes, "w2c_uk_wasm_host_irqs(w2c_uk* instance);") != null;
     const has_env_mem = std.mem.indexOf(u8, uk_h_bytes, "wasm2c_uk_min_env_memory") != null;
+    const has_jit_table = std.mem.indexOf(u8, uk_h_bytes, "w2c_uk_0x5F_indirect_function_table(w2c_uk* instance);") != null;
 
     // Parse exact wasm2c_uk_instantiate(...) import parameter list from uk.h so
     // any valid Wasm64 module (importing any subset of env / unkernel / wasi_snapshot_preview1)
@@ -446,6 +493,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
     const zig_host_bridge =
         \\
         \\#include <setjmp.h>
+        \\#include <stdio.h>
         \\#include <stdlib.h>
         \\#include <string.h>
         \\#include <errno.h>
@@ -454,9 +502,25 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\#include <unistd.h>
         \\#include <sys/mman.h>
         \\#include <sys/socket.h>
+        \\#include <sys/stat.h>
+        \\#include <sys/resource.h>
         \\#include <netinet/in.h>
         \\#include <netinet/tcp.h>
         \\#include <netdb.h>
+        \\#include <stdatomic.h>
+        \\#include <time.h>
+        \\#if defined(__APPLE__)
+        \\#include <os/os_sync_wait_on_address.h>
+        \\#include <mach/mach_time.h>
+        \\extern int sandbox_init(const char *profile, uint64_t flags, char **errorbuf);
+        \\extern void sandbox_free_error(char *errorbuf);
+        \\#elif defined(__linux__)
+        \\#include <linux/futex.h>
+        \\#include <linux/filter.h>
+        \\#include <linux/seccomp.h>
+        \\#include <sys/prctl.h>
+        \\#include <sys/syscall.h>
+        \\#endif
         \\#if defined(__APPLE__) || defined(__GLIBC__)
         \\#include <execinfo.h>
         \\#endif
@@ -477,27 +541,98 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\extern const unsigned char uk_embedded_initrd[];
         \\extern const unsigned char uk_embedded_snapshot[];
         \\size_t uk_meta_sizeof_inst(void) { return sizeof(w2c_uk); }
-        \\void *uk_meta_alloc_mem(uint64_t pages, uint64_t max_pages) {
+        \\static int uk_meta_shared_mem_fd = -1;
+        \\static int uk_meta_up_mmap_active = 0;
+        \\int uk_meta_create_shared_mem_fd(uint64_t size) {
+        \\  int fd = -1;
+        \\#if defined(__linux__) && defined(SYS_memfd_create)
+        \\  fd = (int)syscall(SYS_memfd_create, "rekernel-mem", 0);
+        \\  if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
+        \\#endif
+        \\  if (fd < 0) {
+        \\    const char *tmp = getenv("TMPDIR");
+        \\    if (!tmp || !tmp[0]) tmp = "/tmp";
+        \\    char path[512];
+        \\    int n = snprintf(path, sizeof(path), "%s/rekernel-mem-XXXXXX", tmp);
+        \\    if (n <= 0 || n >= (int)sizeof(path)) return -1;
+        \\    fd = mkstemp(path);
+        \\    if (fd >= 0) {
+        \\      unlink(path);
+        \\      fcntl(fd, F_SETFD, FD_CLOEXEC);
+        \\    }
+        \\  }
+        \\  if (fd < 0) return -1;
+        \\  if (size > 0 && ftruncate(fd, (off_t)size) != 0) {
+        \\    close(fd);
+        \\    return -1;
+        \\  }
+        \\  return fd;
+        \\}
+        \\void *uk_meta_alloc_mem_fd(uint64_t pages, uint64_t max_pages, int mem_fd) {
+        \\  uk_meta_shared_mem_fd = -1;
+        \\  uk_meta_up_mmap_active = 0;
         \\#ifdef WASM_SMP
         \\  wasm_rt_shared_memory_t *m = (wasm_rt_shared_memory_t *)calloc(1, sizeof(*m));
         \\  if (!m) return NULL;
         \\  wasm_rt_allocate_memory_shared(m, pages, max_pages, true, 65536);
+        \\  if (mem_fd >= 0) {
+        \\    if (ftruncate(mem_fd, (off_t)m->size) != 0) {
+        \\      wasm_rt_free_memory_shared(m);
+        \\      free(m);
+        \\      return NULL;
+        \\    }
+        \\    void *mapped = mmap((void *)m->data, (size_t)m->size, PROT_READ | PROT_WRITE,
+        \\                        MAP_SHARED | MAP_FIXED, mem_fd, 0);
+        \\    if (mapped != (void *)m->data) {
+        \\      wasm_rt_free_memory_shared(m);
+        \\      free(m);
+        \\      return NULL;
+        \\    }
+        \\    uk_meta_shared_mem_fd = mem_fd;
+        \\  }
         \\#else
         \\  wasm_rt_memory_t *m = (wasm_rt_memory_t *)calloc(1, sizeof(*m));
         \\  if (!m) return NULL;
         \\  wasm_rt_allocate_memory(m, pages, max_pages, true, 65536);
+        \\  if (mem_fd >= 0) {
+        \\    if (ftruncate(mem_fd, (off_t)m->size) != 0) {
+        \\      wasm_rt_free_memory(m);
+        \\      free(m);
+        \\      return NULL;
+        \\    }
+        \\    void *mapped = mmap(NULL, (size_t)m->size, PROT_READ | PROT_WRITE,
+        \\                        MAP_SHARED, mem_fd, 0);
+        \\    if (mapped == MAP_FAILED) {
+        \\      wasm_rt_free_memory(m);
+        \\      free(m);
+        \\      return NULL;
+        \\    }
+        \\    free(m->data);
+        \\    m->data = (uint8_t *)mapped;
+        \\    uk_meta_shared_mem_fd = mem_fd;
+        \\    uk_meta_up_mmap_active = 1;
+        \\  }
         \\#endif
         \\#if defined(__linux__) && defined(MADV_HUGEPAGE)
-        \\  madvise((void *)m->data, m->size, MADV_HUGEPAGE);
+        \\  if (mem_fd < 0) madvise((void *)m->data, m->size, MADV_HUGEPAGE);
         \\#endif
         \\  return m;
+        \\}
+        \\void *uk_meta_alloc_mem(uint64_t pages, uint64_t max_pages) {
+        \\  return uk_meta_alloc_mem_fd(pages, max_pages, -1);
         \\}
         \\void uk_meta_free_mem(void *mem) {
         \\  if (!mem) return;
         \\#ifdef WASM_SMP
         \\  wasm_rt_free_memory_shared((wasm_rt_shared_memory_t *)mem);
         \\#else
-        \\  wasm_rt_free_memory((wasm_rt_memory_t *)mem);
+        \\  if (uk_meta_up_mmap_active) {
+        \\    wasm_rt_memory_t *m = (wasm_rt_memory_t *)mem;
+        \\    if (m->data && m->size) munmap(m->data, (size_t)m->size);
+        \\    uk_meta_up_mmap_active = 0;
+        \\  } else {
+        \\    wasm_rt_free_memory((wasm_rt_memory_t *)mem);
+        \\  }
         \\#endif
         \\  free(mem);
         \\}
@@ -543,11 +678,162 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\  (void)mem; (void)addr; (void)count; return 0;
         \\#endif
         \\}
+        \\void uk_meta_set_fuel(int64_t fuel) { wasm_rt_set_fuel(fuel); }
+        \\int64_t uk_meta_get_fuel(void) { return wasm_rt_get_fuel(); }
+        \\void uk_meta_set_fuel_handler(void (*handler)(void)) { wasm_rt_set_fuel_exhausted_handler(handler); }
+        \\void uk_meta_set_icount_handlers(void (*on_enter)(uint64_t), void (*on_exit)(uint64_t)) { wasm_rt_set_icount_handlers(on_enter, on_exit); }
+        \\void uk_meta_set_det_atomic_hooks(
+        \\    uint32_t (*w32)(void *, uint64_t, uint32_t, int64_t),
+        \\    uint32_t (*w64)(void *, uint64_t, uint64_t, int64_t),
+        \\    uint32_t (*notify)(void *, uint64_t, uint32_t)) {
+        \\#ifdef WASM_SMP
+        \\  wasm_rt_set_det_atomic_hooks(
+        \\      (wasm_rt_det_atomic_wait32_fn)w32,
+        \\      (wasm_rt_det_atomic_wait64_fn)w64,
+        \\      (wasm_rt_det_atomic_notify_fn)notify);
+        \\#else
+        \\  (void)w32; (void)w64; (void)notify;
+        \\#endif
+        \\}
+        \\uint32_t uk_meta_futex_wait32(void *addr, uint32_t expected, int64_t timeout_ns) {
+        \\  _Atomic uint32_t *p = (_Atomic uint32_t *)addr;
+        \\  if (atomic_load_explicit(p, memory_order_acquire) != expected) return 1;
+        \\  if (timeout_ns == 0) return 2;
+        \\#if defined(__APPLE__)
+        \\  int rc;
+        \\  if (timeout_ns < 0) {
+        \\    rc = os_sync_wait_on_address(addr, expected, sizeof(uint32_t), OS_SYNC_WAIT_ON_ADDRESS_SHARED);
+        \\  } else {
+        \\    rc = os_sync_wait_on_address_with_timeout(addr, expected, sizeof(uint32_t),
+        \\      OS_SYNC_WAIT_ON_ADDRESS_SHARED, OS_CLOCK_MACH_ABSOLUTE_TIME, (uint64_t)timeout_ns);
+        \\  }
+        \\  if (rc >= 0) return 0;
+        \\  if (errno == ETIMEDOUT) return 2;
+        \\  return (atomic_load_explicit(p, memory_order_acquire) != expected) ? 1 : 0;
+        \\#elif defined(__linux__)
+        \\  struct timespec ts;
+        \\  struct timespec *tsp = NULL;
+        \\  if (timeout_ns > 0) {
+        \\    ts.tv_sec = (time_t)(timeout_ns / 1000000000LL);
+        \\    ts.tv_nsec = (long)(timeout_ns % 1000000000LL);
+        \\    tsp = &ts;
+        \\  }
+        \\  long rc = syscall(SYS_futex, (uint32_t *)addr, FUTEX_WAIT, expected, tsp, NULL, 0);
+        \\  if (rc == 0) return 0;
+        \\  if (errno == EAGAIN) return 1;
+        \\  if (errno == ETIMEDOUT) return 2;
+        \\  return 0;
+        \\#else
+        \\  (void)timeout_ns; return 2;
+        \\#endif
+        \\}
+        \\uint32_t uk_meta_futex_wake32(void *addr, uint32_t count) {
+        \\  if (count == 0) return 0;
+        \\#if defined(__APPLE__)
+        \\  int rc = os_sync_wake_by_address_all(addr, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+        \\  return (rc == 0) ? count : 0;
+        \\#elif defined(__linux__)
+        \\  long rc = syscall(SYS_futex, (uint32_t *)addr, FUTEX_WAKE, (int)count, NULL, NULL, 0);
+        \\  return (rc > 0) ? (uint32_t)rc : 0;
+        \\#else
+        \\  (void)addr; (void)count; return 0;
+        \\#endif
+        \\}
         \\int uk_meta_configure_cow(void *mem, uint64_t cow_offset, uint64_t cow_size) {
         \\#ifdef WASM_SMP
-        \\  return wasm_rt_configure_cow_region_shared((wasm_rt_shared_memory_t *)mem, cow_offset, cow_size);
+        \\  if (uk_meta_shared_mem_fd < 0) {
+        \\    return wasm_rt_configure_cow_region_shared((wasm_rt_shared_memory_t *)mem, cow_offset, cow_size);
+        \\  }
+        \\  wasm_rt_shared_memory_t *m = (wasm_rt_shared_memory_t *)mem;
+        \\  if (!m || !m->data || cow_size == 0) return -1;
+        \\  uint64_t ram_bytes = (m->ram_size != 0 && m->ram_size <= m->size) ? m->ram_size : m->size;
+        \\  if (cow_offset > ram_bytes || cow_size > ram_bytes - cow_offset) return -1;
+        \\  long ps = sysconf(_SC_PAGESIZE);
+        \\  if (ps <= 0 || (cow_offset % (uint64_t)ps) != 0 || (cow_size % (uint64_t)ps) != 0) return -1;
+        \\  uint8_t *base = (uint8_t *)m->data;
+        \\  uint8_t *saved = (uint8_t *)mmap(NULL, (size_t)cow_size, PROT_READ | PROT_WRITE,
+        \\                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        \\  if (saved == MAP_FAILED) return -1;
+        \\  memcpy(saved, base + cow_offset, (size_t)cow_size);
+        \\  if (mmap(base + cow_offset, (size_t)cow_size, PROT_READ | PROT_WRITE,
+        \\           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != (void *)(base + cow_offset)) {
+        \\    munmap(saved, (size_t)cow_size);
+        \\    return -1;
+        \\  }
+        \\  memcpy(base + cow_offset, saved, (size_t)cow_size);
+        \\  munmap(saved, (size_t)cow_size);
+        \\#if defined(__APPLE__)
+        \\  /* Keep prefix/suffix backed by uk_meta_shared_mem_fd so both forked SMP children
+        \\   * and freshly exec'd dynamic AOT children share the identical VM object. */
+        \\  if (cow_offset > 0) {
+        \\    if (mmap(base, (size_t)cow_offset, PROT_READ | PROT_WRITE,
+        \\             MAP_SHARED | MAP_FIXED, uk_meta_shared_mem_fd, 0) != (void *)base) return -1;
+        \\  }
+        \\  uint64_t tail_off = cow_offset + cow_size;
+        \\  if (tail_off < ram_bytes) {
+        \\    if (mmap(base + tail_off, (size_t)(ram_bytes - tail_off), PROT_READ | PROT_WRITE,
+        \\             MAP_SHARED | MAP_FIXED, uk_meta_shared_mem_fd, (off_t)tail_off) != (void *)(base + tail_off)) return -1;
+        \\  }
+        \\  close(uk_meta_shared_mem_fd);
+        \\  uk_meta_shared_mem_fd = -1;
+        \\#endif
+        \\  return 0;
         \\#else
         \\  (void)mem; (void)cow_offset; (void)cow_size; return -1;
+        \\#endif
+        \\}
+        \\int uk_meta_apply_cc_sandbox(const char *job_dir) {
+        \\  struct rlimit rl;
+        \\  rl.rlim_cur = 120; rl.rlim_max = 120;
+        \\  setrlimit(RLIMIT_CPU, &rl);
+        \\  rl.rlim_cur = 512ULL * 1024 * 1024; rl.rlim_max = 512ULL * 1024 * 1024;
+        \\  setrlimit(RLIMIT_FSIZE, &rl);
+        \\#if defined(__APPLE__)
+        \\  char resolved[1024];
+        \\  const char *wdir = job_dir ? job_dir : "/tmp";
+        \\  if (realpath(wdir, resolved) != NULL) wdir = resolved;
+        \\  char prof[2048];
+        \\  /* Deny all network and all host writes outside the single ephemeral job_dir. */
+        \\  int n = snprintf(prof, sizeof(prof),
+        \\    "(version 1)\n"
+        \\    "(allow default)\n"
+        \\    "(deny network*)\n"
+        \\    "(deny file-write*)\n"
+        \\    "(allow file-write* (subpath \"%s\"))\n"
+        \\    "(allow file-write* (literal \"/dev/null\"))\n",
+        \\    wdir);
+        \\  if (n <= 0 || n >= (int)sizeof(prof)) return -1;
+        \\  char *err = NULL;
+        \\  int rc = sandbox_init(prof, 0, &err);
+        \\  if (err) sandbox_free_error(err);
+        \\  return rc;
+        \\#elif defined(__linux__)
+        \\  (void)job_dir;
+        \\  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return -1;
+        \\  /* Block network socket creation (socket/connect/bind/listen/accept/accept4) via seccomp-bpf. */
+        \\#if defined(__x86_64__)
+        \\  const uint32_t nr_socket = 41, nr_connect = 42, nr_accept = 43, nr_bind = 49, nr_listen = 50, nr_accept4 = 288;
+        \\#elif defined(__aarch64__)
+        \\  const uint32_t nr_socket = 198, nr_connect = 203, nr_accept = 202, nr_bind = 200, nr_listen = 201, nr_accept4 = 242;
+        \\#else
+        \\  return 0;
+        \\#endif
+        \\  struct sock_filter filter[] = {
+        \\    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, nr)),
+        \\    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr_socket, 5, 0),
+        \\    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr_connect, 4, 0),
+        \\    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr_accept, 3, 0),
+        \\    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr_bind, 2, 0),
+        \\    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr_listen, 1, 0),
+        \\    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr_accept4, 0, 1),
+        \\    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES),
+        \\    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        \\  };
+        \\  struct sock_fprog prog = { (unsigned short)(sizeof(filter) / sizeof(filter[0])), filter };
+        \\  return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog, 0, 0);
+        \\#else
+        \\  (void)job_dir;
+        \\  return 0;
         \\#endif
         \\}
         \\int uk_meta_map_dax(void *mem, uint64_t phys_base, uint64_t map_len, uint64_t window_len, int fd, int ro) {
@@ -831,9 +1117,34 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\#endif
         \\
     ;
+    var jit_prep: jit_cache.PrepareResult = .{
+        .modules = &.{},
+        .work_dir = "",
+        .cache_hits = 0,
+        .compiled_new = 0,
+        .skipped_invalid = 0,
+    };
+    const jit_use_obj_cache = (opts.pgo_generate == null and opts.pgo_use == null);
+    if (is_zig_host and has_jit_table) {
+        if (opts.jit_cache) |jc_dir| {
+            jit_prep = try jit_cache.prepareCache(
+                a,
+                io,
+                jc_dir,
+                tmp,
+                wasm2c_bin,
+                opts.opt,
+                is_smp,
+                opts.deterministic_fuel,
+                opts.lto,
+                jit_use_obj_cache,
+            );
+        }
+    }
     if (is_zig_host) {
         const existing = try std.Io.Dir.cwd().readFileAlloc(io, meta_c, a, .unlimited);
-        const combined = try std.fmt.allocPrint(a, "{s}\n#define REKERNEL_INST_ARGS {s}\n{s}", .{ existing, inst_call_args, zig_host_bridge });
+        const jit_glue = try jit_cache.generateMetaGlue(a, jit_prep.modules);
+        const combined = try std.fmt.allocPrint(a, "{s}\n#define REKERNEL_INST_ARGS {s}\n{s}\n{s}", .{ existing, inst_call_args, zig_host_bridge, jit_glue });
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = meta_c, .data = combined });
     }
 
@@ -890,6 +1201,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
     if (has_ret_from_fork) try base_flags.append(a, "-DREKERNEL_HAS_RET_FROM_FORK=1");
     if (has_host_irqs) try base_flags.append(a, "-DREKERNEL_HAS_HOST_IRQS=1");
     if (has_env_mem) try base_flags.append(a, "-DREKERNEL_HAS_ENV_MEM=1");
+    if (has_jit_table) try base_flags.append(a, "-DREKERNEL_HAS_JIT_TABLE=1");
     if (opts.lib) {
         try base_flags.append(a, "-DKW_W2C_LIB=1");
         try base_flags.append(a, "-DWASM_RT_SKIP_SIGNAL_RECOVERY=1");
@@ -917,9 +1229,23 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
 
     var c_only_flags: std.ArrayList([]const u8) = .empty;
     var link_flags: std.ArrayList([]const u8) = .empty;
+    const is_clang = std.mem.indexOf(u8, cc, "clang") != null;
     if (opts.lto) {
         try c_only_flags.append(a, "-flto=thin");
         try link_flags.append(a, "-flto=thin");
+    }
+    if (builtin.os.tag == .linux and is_clang and !std.mem.eql(u8, opts.opt, "O0")) {
+        // Use ld.lld on Linux when available so LLVM PGO `.llvm.call-graph-profile`
+        // (hot-function contiguous layout), `--icf=safe`, and `-z keep-text-section-prefix`
+        // all take effect (GNU ld ignores `.llvm.call-graph-profile`).
+        if (findLld(a, io, cc)) |lld_path| {
+            try link_flags.append(a, try std.fmt.allocPrint(a, "--ld-path={s}", .{lld_path}));
+            try link_flags.append(a, "-Wl,--icf=safe");
+            try link_flags.append(a, "-Wl,-z,keep-text-section-prefix");
+            if (opts.lto and std.mem.eql(u8, opts.opt, "O3")) {
+                try link_flags.append(a, "-Wl,--lto-O3");
+            }
+        }
     }
     if (opts.pgo_generate) |pg| {
         try std.Io.Dir.cwd().createDirPath(io, pg);
@@ -997,6 +1323,17 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         try zargv.appendSlice(a, &.{ zopt, "--dep", "uk_cfg", mroot, zopt, mcfg, "-lc", femit });
         try jobs.append(a, .{ .argv = try zargv.toOwnedSlice(a) });
         try objs.append(a, host_obj);
+        if (builtin.os.tag == .macos and !opts.lib) {
+            const disp_m = try std.fmt.allocPrint(a, "{s}/runtime/rekernel_display_macos.m", .{opts.repo_root});
+            if (fileExists(io, disp_m)) {
+                const disp_o = try std.fmt.allocPrint(a, "{s}/display_macos.o", .{tmp});
+                const rt_inc = try std.fmt.allocPrint(a, "-I{s}/runtime", .{opts.repo_root});
+                try jobs.append(a, .{ .argv = try a.dupe([]const u8, &.{
+                    cc, "-O2", "-fobjc-arc", "-fstack-protector-strong", "-Wno-deprecated-declarations", rt_inc, "-c", disp_m, "-o", disp_o,
+                }) });
+                try objs.append(a, disp_o);
+            }
+        }
     } else {
         var extra: std.ArrayList([]const u8) = .empty;
         try extra.appendSlice(a, c_only_flags.items);
@@ -1017,6 +1354,12 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         try extra.appendSlice(a, c_only_flags.items);
         if (!std.mem.eql(u8, opts.opt, "O0")) {
             try extra.append(a, "-fomit-frame-pointer");
+            try extra.append(a, "-fno-math-errno");
+            // With PGO profiles on x86_64 Linux, split cold TRAP(OOB)/error blocks
+            // into `.text.split` so hot functions stay compact in L1i & iTLB.
+            if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64 and is_clang and opts.pgo_use != null) {
+                try extra.append(a, "-fsplit-machine-functions");
+            }
         }
         try extra.append(a, "-w");
         // Compile shards from `cwd = tmp` with relative basename (`uk_0.c`) so Clang IR PGO
@@ -1030,6 +1373,37 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         try argv.appendSlice(a, &.{ "-c", rel_src, "-o", obj });
         try jobs.append(a, .{ .argv = try argv.toOwnedSlice(a), .cwd = tmp });
         try objs.append(a, obj);
+    }
+
+    // Schedule compilation of any uncached kw_host_jit AOT modules into the
+    // persistent object cache (or temp PGO objects when PGO is active so baked
+    // JIT blocks are also profile-guided without polluting the clean cache).
+    if (jit_prep.modules.len > 0) {
+        const jit_inc_flag = try std.fmt.allocPrint(a, "-I{s}", .{jit_prep.work_dir});
+        for (jit_prep.modules) |mod| {
+            if (mod.c_path) |c_src| {
+                const tmp_obj = mod.tmp_obj_path.?;
+                var argv: std.ArrayList([]const u8) = .empty;
+                try argv.append(a, cc);
+                try argv.appendSlice(a, base_flags.items);
+                if (!jit_use_obj_cache) {
+                    try argv.appendSlice(a, c_only_flags.items);
+                } else if (opts.lto) {
+                    try argv.append(a, "-flto=thin");
+                }
+                if (!std.mem.eql(u8, opts.opt, "O0")) {
+                    try argv.append(a, "-fomit-frame-pointer");
+                    try argv.append(a, "-fno-math-errno");
+                }
+                try argv.append(a, "-w");
+                try argv.append(a, jit_inc_flag);
+                // Compile from cwd=jit_work with relative basename so Clang IR PGO
+                // keys match deterministically across temp directories.
+                const rel_c = std.fs.path.basename(c_src);
+                try argv.appendSlice(a, &.{ "-c", rel_c, "-o", tmp_obj });
+                try jobs.append(a, .{ .argv = try argv.toOwnedSlice(a), .cwd = jit_prep.work_dir });
+            }
+        }
     }
 
     // 5. Compile all C/S files in parallel across CPU cores.
@@ -1049,6 +1423,28 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
     for (threads) |t| t.join();
     if (pool_ctx.failed.load(.acquire)) return error.CompileFailed;
 
+    if (jit_prep.modules.len > 0) {
+        try jit_cache.commitCompiledObjects(io, jit_prep.modules);
+        if (!opts.lib) {
+            // Bundle cached JIT objects into a static archive in bounded batches so
+            // linking scales to thousands of blocks without hitting ARG_MAX.
+            const jit_archive = try std.fmt.allocPrint(a, "{s}/libuk_jit_cache.a", .{tmp});
+            std.Io.Dir.cwd().deleteFile(io, jit_archive) catch {};
+            var idx: usize = 0;
+            const batch_size: usize = 256;
+            while (idx < jit_prep.modules.len) : (idx += batch_size) {
+                const end = @min(idx + batch_size, jit_prep.modules.len);
+                var ar_argv: std.ArrayList([]const u8) = .empty;
+                try ar_argv.appendSlice(a, &.{ "ar", "rcs", jit_archive });
+                for (jit_prep.modules[idx..end]) |mod| {
+                    try ar_argv.append(a, mod.obj_path);
+                }
+                try runChecked(a, io, ar_argv.items);
+            }
+            try objs.append(a, jit_archive);
+        }
+    }
+
     // 6. Link executable or archive static library (.a + unkernel_w2c.h).
     if (std.fs.path.dirname(opts.output_path)) |parent| {
         if (parent.len > 0) std.Io.Dir.cwd().createDirPath(io, parent) catch {};
@@ -1060,6 +1456,19 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         try ar_argv.appendSlice(a, &.{ "ar", "rcs", opts.output_path });
         try ar_argv.appendSlice(a, objs.items);
         try runChecked(a, io, ar_argv.items);
+        if (jit_prep.modules.len > 0) {
+            var idx: usize = 0;
+            const batch_size: usize = 256;
+            while (idx < jit_prep.modules.len) : (idx += batch_size) {
+                const end = @min(idx + batch_size, jit_prep.modules.len);
+                var jar_argv: std.ArrayList([]const u8) = .empty;
+                try jar_argv.appendSlice(a, &.{ "ar", "rcs", opts.output_path });
+                for (jit_prep.modules[idx..end]) |mod| {
+                    try jar_argv.append(a, mod.obj_path);
+                }
+                try runChecked(a, io, jar_argv.items);
+            }
+        }
 
         const pub_hdr = try std.fmt.allocPrint(a, "{s}/unkernel_w2c.h", .{include_dir});
         if (fileExists(io, pub_hdr)) {
@@ -1075,6 +1484,12 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         try link_argv.append(a, try std.fmt.allocPrint(a, "-{s}", .{opts.opt}));
         try link_argv.appendSlice(a, link_flags.items);
         try link_argv.appendSlice(a, objs.items);
+        if (builtin.os.tag == .macos and is_zig_host) {
+            const disp_m = try std.fmt.allocPrint(a, "{s}/runtime/rekernel_display_macos.m", .{opts.repo_root});
+            if (fileExists(io, disp_m)) {
+                try link_argv.appendSlice(a, &.{ "-framework", "Cocoa", "-framework", "CoreGraphics", "-framework", "QuartzCore" });
+            }
+        }
         try link_argv.appendSlice(a, &.{ "-lm", "-lpthread", "-o", opts.output_path });
         try runChecked(a, io, link_argv.items);
 
@@ -1095,5 +1510,8 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         .header_path = header_out,
         .binary_bytes = out_stat.size,
         .shards = shards,
+        .jit_baked = jit_prep.modules.len,
+        .jit_obj_hits = jit_prep.cache_hits,
+        .jit_obj_compiled = jit_prep.compiled_new,
     };
 }

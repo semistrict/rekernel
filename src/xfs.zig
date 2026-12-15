@@ -385,7 +385,8 @@ test "embedded XFS v5 template decompresses cleanly and passes CRC checks" {
 test "mkfsXfs enforces size bounds" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const tmp_path = "/tmp/rekernel-test-xfs-bounds.img";
+    var tmp_buf: [128]u8 = undefined;
+    const tmp_path = try std.fmt.bufPrint(&tmp_buf, "/tmp/rekernel-test-xfs-bounds-{d}.img", .{std.c.getpid()});
     defer std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
 
     try std.testing.expectError(error.ImageTooSmall, mkfsXfs(gpa, io, tmp_path, 0, "small"));
@@ -397,8 +398,15 @@ test "mkfsXfs enforces size bounds" {
 test "mkfsXfs stamps unique UUIDs, label truncation, META_UUID, log UUID, and valid CRCs" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const p1 = "/tmp/rekernel-test-xfs-1.img";
-    const p2 = "/tmp/rekernel-test-xfs-2.img";
+    var p1_buf: [128]u8 = undefined;
+    var p2_buf: [128]u8 = undefined;
+    const pid = std.c.getpid();
+    const p1_s = try std.fmt.bufPrint(p1_buf[0 .. p1_buf.len - 1], "/tmp/rekernel-test-xfs-1-{d}.img", .{pid});
+    p1_buf[p1_s.len] = 0;
+    const p1: [:0]const u8 = p1_buf[0..p1_s.len :0];
+    const p2_s = try std.fmt.bufPrint(p2_buf[0 .. p2_buf.len - 1], "/tmp/rekernel-test-xfs-2-{d}.img", .{pid});
+    p2_buf[p2_s.len] = 0;
+    const p2: [:0]const u8 = p2_buf[0..p2_s.len :0];
     defer std.Io.Dir.cwd().deleteFile(io, p1) catch {};
     defer std.Io.Dir.cwd().deleteFile(io, p2) catch {};
 

@@ -197,6 +197,50 @@ rekernel.lib.${system}.mkUnikernel {
 }
 ```
 
+## Deterministic Execution & Cross-ISA Replay (`--deterministic-fuel`)
+
+Seal any unikernel with `--deterministic-fuel` (or `deterministicFuel = true` in
+`mkUnikernel`) to emit an exact Wasm64 instruction-fuel counter at every
+function entry and loop header in `wasm2c`. At runtime, `--deterministic`
+replaces host clocks, entropy, timers, `memory.atomic.wait`/`notify`, and
+multi-process `fork()` scheduling with a virtual clock, SplitMix64 PRNG, instant
+sleep fast-forwarding, and a single-CPU execution baton:
+
+```sh
+# Seal with exact wasm2c fuel instrumentation
+rekernel seal --kit "$KIT" --app myapp=myapp.o --deterministic-fuel -o build/myapp
+
+# Bit-exact replay with whole-machine SHA-256 verification (128 MiB guest RAM + clock + PRNG + exit)
+./build/myapp --deterministic --seed 42 --epoch 1704067200 --verify-hash
+
+# Explore alternative deterministic multi-process / SMP interleavings
+./build/myapp --deterministic --seed 42 --schedule 1 --keyframe-every 5 --verify-hash
+```
+
+Because execution fuel, virtual time, PRNG, and 4 KiB memory hashing are
+100% independent of host CPU silicon, host page size, and OS timers, sealing the
+same `.wasm` binary on **macOS Apple Silicon (`arm64`)** and **Linux (`amd64`)**
+produces the **exact same 256-bit `REKERNEL_DET_HASH`**, virtual timestamp,
+random bytes, and `fork()` interleaving trace.
+
+### Parallel Deterministic Multi-Node Clusters (`rekernel cluster`)
+
+Run `N` sandboxed unikernel nodes in **true parallel** across host OS processes
+and CPU cores with Chandy–Misra–Bryant (CMB) bounded-lookahead barriers over
+virtual `hnet` TCP sockets (`10.0.0.1` .. `10.0.0.N`):
+
+```sh
+# Run an 8-node parallel deterministic cluster with 1 ms virtual link latency
+rekernel cluster --nodes 8 --seed 42 --epoch 1704067200 --lookahead-ns 1000000 --verify-hash ./build/myapp
+```
+
+Each node receives `REKERNEL_NODE_ID`, `REKERNEL_CLUSTER_NODES`, and
+`REKERNEL_NODE_IP` automatically, uses standard POSIX TCP sockets
+(`bind`/`listen`/`accept`/`connect`/`send`/`recv`/`poll`), runs concurrently up
+to the safe horizon `GVT + lookahead_ns`, and produces identical per-node
+`REKERNEL_DET_HASH` and combined `REKERNEL_CLUSTER_HASH` digests across runs,
+core counts, and host ISAs (**macOS `arm64` ↔ Linux `amd64`**).
+
 ## Custom Guest Kernel Patches (`mkKernelKit` / `patch-kernel`)
 
 Downstream projects can apply custom guest Linux 7.3 patches and Kconfig
@@ -271,7 +315,21 @@ packages.${system}.default = rekernel.lib.${system}.mkUnikernel {
 
 Or pass a pre-merged profile offline with `pgoProfile = ./my-app.profdata;`.
 
-### Manual PGO via CLI (`rekernel seal`)
+### 1-Step PGO via CLI (`rekernel seal --pgo-cmd`)
+
+```sh
+rekernel seal --kit "$KIT" --app postgres=postgres_smp.o --lto --opt O3 \
+  --pgo-cmd './scripts/train-pg.sh' \
+  -o build/app
+```
+
+`--pgo-cmd` automatically seals an instrumented binary, exports `$REKERNEL_PGO_BIN`
+and `$REKERNEL_PGO_DIR`, executes your training command, merges all valid
+`.profraw` profiles via `llvm-profdata`, and seals the final PGO + ThinLTO
+binary (with `ld.lld` call-graph hot-function layout and `-fsplit-machine-functions`
+hot/cold block splitting on Linux `x86_64`).
+
+### Manual Multi-Step PGO via CLI (`rekernel seal`)
 
 ```sh
 # 1. Seal an instrumented training binary

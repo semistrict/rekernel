@@ -61,6 +61,7 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\#include <stdlib.h>
         \\#include <string.h>
         \\#include <sys/ioctl.h>
+        \\#include <sys/mman.h>
         \\#include <sys/mount.h>
         \\#include <sys/socket.h>
         \\#include <sys/stat.h>
@@ -72,6 +73,19 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\extern void __init_libc(char **envp, char *pn);
         \\extern char **environ;
         \\extern void __uk_run_user_ctors(void);
+        \\extern void __wasm_init_tls(void *memory) __attribute__((weak));
+        \\
+        \\/* Satisfy musl pthread_cancel.o references on wasm64 (no signal ucontext PC jump). */
+        \\__attribute__((weak)) const char __cp_begin[1];
+        \\__attribute__((weak)) const char __cp_end[1];
+        \\__attribute__((weak)) const char __cp_cancel[1];
+        \\
+        \\/* Main-process Wasm TLS block (lives in .uk.user.bss -> COW-private per fork). */
+        \\static unsigned char __uk_main_tls[65536] __attribute__((aligned(64)));
+        \\
+        \\static void rk_init_wasm_tls(void) {
+        \\    if (__wasm_init_tls) __wasm_init_tls(__uk_main_tls);
+        \\}
         \\
         \\int __uk_argc;
         \\char **__uk_argv;
@@ -415,9 +429,291 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\    }
         \\}
         \\
+        \\/* ---- Opt-in dynamic Wasm execve() via pre-sandbox Exec Broker (--enable-wasm-exec) ---- */
+        \\__attribute__((import_module("unkernel"), import_name("wasm_exec_caps")))
+        \\extern uint32_t rk_wasm_exec_caps(void);
+        \\__attribute__((import_module("unkernel"), import_name("wasm_exec_spawn")))
+        \\extern int32_t rk_wasm_exec_spawn(uint64_t wasm_ptr, uint32_t wasm_len, uint64_t shm_ptr, uint32_t shm_len, uint32_t flags);
+        \\__attribute__((import_module("unkernel"), import_name("wasm_exec_wait_state")))
+        \\extern uint32_t rk_wasm_exec_wait_state(uint64_t shm_ptr, uint32_t expected, int64_t timeout_ns);
+        \\__attribute__((import_module("unkernel"), import_name("wasm_exec_wake_state")))
+        \\extern uint32_t rk_wasm_exec_wake_state(uint64_t shm_ptr);
+        \\
+        \\#define RK_DYN_SHM_MAGIC         0x524B4459u
+        \\#define RK_DYN_SHM_VERSION       1u
+        \\#define RK_DYN_STATE_IDLE        0u
+        \\#define RK_DYN_STATE_SYSCALL_REQ 1u
+        \\#define RK_DYN_STATE_SYSCALL_DONE 2u
+        \\#define RK_DYN_STATE_CHILD_EXITED 3u
+        \\#define RK_DYN_STATE_CHILD_TRAPPED 4u
+        \\#define RK_DYN_SHM_SIZE          (2u * 1024u * 1024u)
+        \\#define RK_DYN_MAX_WASM_BYTES    (32u * 1024u * 1024u)
+        \\#define RK_EXEC_CAP_WASM         (1u << 0)
+        \\#define RK_EXEC_CAP_ARM64        (1u << 1)
+        \\#define RK_EXEC_F_ALLOW_ARM64    (1u << 0)
+        \\
+        \\struct rk_dyn_shm_hdr {
+        \\    uint32_t magic;
+        \\    uint32_t version;
+        \\    uint32_t state;
+        \\    int32_t  exit_code;
+        \\    int32_t  trap_code;
+        \\    uint32_t abi_kind;
+        \\    uint32_t flags;
+        \\    uint32_t bounce_off;
+        \\    uint32_t bounce_cap;
+        \\    uint32_t bounce_len;
+        \\    uint32_t argc;
+        \\    uint32_t envc;
+        \\    uint32_t argv_off;
+        \\    uint32_t argv_len;
+        \\    uint32_t envp_off;
+        \\    uint32_t envp_len;
+        \\    int64_t  sys_nr;
+        \\    int64_t  sys_a0;
+        \\    int64_t  sys_a1;
+        \\    int64_t  sys_a2;
+        \\    int64_t  sys_a3;
+        \\    int64_t  sys_a4;
+        \\    int64_t  sys_a5;
+        \\    int64_t  sys_ret;
+        \\};
+        \\
+        \\static int rk_execve_dynamic_wasm(const char *path, char *const argv[], char *const envp[]) {
+        \\    int fd = open(path, O_RDONLY);
+        \\    if (fd < 0) return -1;
+        \\    struct stat st;
+        \\    if (fstat(fd, &st) != 0) {
+        \\        int e = errno;
+        \\        close(fd);
+        \\        errno = e;
+        \\        return -1;
+        \\    }
+        \\    if (!S_ISREG(st.st_mode)) {
+        \\        close(fd);
+        \\        errno = EACCES;
+        \\        return -1;
+        \\    }
+        \\    if (st.st_size < 8 || (uint64_t)st.st_size > RK_DYN_MAX_WASM_BYTES) {
+        \\        close(fd);
+        \\        errno = ENOEXEC;
+        \\        return -1;
+        \\    }
+        \\    size_t wasm_len = (size_t)st.st_size;
+        \\    unsigned char magic[20];
+        \\    memset(magic, 0, sizeof(magic));
+        \\    size_t magic_want = wasm_len < sizeof(magic) ? wasm_len : sizeof(magic);
+        \\    size_t mr = 0;
+        \\    while (mr < magic_want) {
+        \\        ssize_t n = read(fd, magic + mr, magic_want - mr);
+        \\        if (n < 0) {
+        \\            if (errno == EINTR) continue;
+        \\            int e = errno;
+        \\            close(fd);
+        \\            errno = e;
+        \\            return -1;
+        \\        }
+        \\        if (n == 0) break;
+        \\        mr += (size_t)n;
+        \\    }
+        \\    int is_wasm = (mr >= 8 && magic[0] == 0x00 && magic[1] == 'a' && magic[2] == 's' && magic[3] == 'm');
+        \\    int is_arm64_elf = (mr >= 20 && wasm_len >= 64 &&
+        \\                        magic[0] == 0x7f && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F' &&
+        \\                        magic[4] == 2 && magic[5] == 1 &&
+        \\                        magic[18] == 183 && magic[19] == 0);
+        \\    if (!is_wasm && !is_arm64_elf) {
+        \\        close(fd);
+        \\        errno = ENOEXEC;
+        \\        return -1;
+        \\    }
+        \\    uint32_t caps = rk_wasm_exec_caps();
+        \\    if ((is_wasm && (caps & RK_EXEC_CAP_WASM) == 0) ||
+        \\        (is_arm64_elf && (caps & RK_EXEC_CAP_ARM64) == 0)) {
+        \\        close(fd);
+        \\        errno = EACCES;
+        \\        return -1;
+        \\    }
+        \\    uint32_t spawn_flags = is_arm64_elf ? RK_EXEC_F_ALLOW_ARM64 : 0u;
+        \\    uint8_t *wasm_buf = (uint8_t *)malloc(wasm_len);
+        \\    if (!wasm_buf) {
+        \\        close(fd);
+        \\        errno = ENOMEM;
+        \\        return -1;
+        \\    }
+        \\    size_t got = mr;
+        \\    if (got > wasm_len) got = wasm_len;
+        \\    memcpy(wasm_buf, magic, got);
+        \\    while (got < wasm_len) {
+        \\        ssize_t n = read(fd, wasm_buf + got, wasm_len - got);
+        \\        if (n < 0) {
+        \\            if (errno == EINTR) continue;
+        \\            int e = errno;
+        \\            free(wasm_buf);
+        \\            close(fd);
+        \\            errno = e;
+        \\            return -1;
+        \\        }
+        \\        if (n == 0) break;
+        \\        got += (size_t)n;
+        \\    }
+        \\    close(fd);
+        \\    if (got != wasm_len) {
+        \\        free(wasm_buf);
+        \\        errno = EIO;
+        \\        return -1;
+        \\    }
+        \\
+        \\    /* Allocate RkDynShm via MAP_SHARED so the dynamically spawned AOT child
+        \\     * shares the exact same physical pages via mem_fd, aligned to 64 KiB for
+        \\     * macOS arm64 (16 KiB pages) and Linux (4/16/64 KiB pages). */
+        \\    size_t raw_sz = RK_DYN_SHM_SIZE + 65536u;
+        \\    void *shm_raw = mmap(NULL, raw_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        \\    if (shm_raw == MAP_FAILED) {
+        \\        free(wasm_buf);
+        \\        errno = ENOMEM;
+        \\        return -1;
+        \\    }
+        \\    uintptr_t aligned_addr = ((uintptr_t)shm_raw + 65535u) & ~(uintptr_t)65535u;
+        \\    uint8_t *shm = (uint8_t *)aligned_addr;
+        \\    struct rk_dyn_shm_hdr *hdr = (struct rk_dyn_shm_hdr *)shm;
+        \\    memset(hdr, 0, sizeof(*hdr));
+        \\    hdr->magic = RK_DYN_SHM_MAGIC;
+        \\    hdr->version = RK_DYN_SHM_VERSION;
+        \\    hdr->state = RK_DYN_STATE_IDLE;
+        \\
+        \\    /* Pack argv and envp right after the 128-byte header. */
+        \\    uint32_t pos = (uint32_t)sizeof(*hdr);
+        \\    uint32_t max_meta = 65536u;
+        \\    hdr->argv_off = pos;
+        \\    uint32_t argc = 0;
+        \\    if (argv && argv[0]) {
+        \\        for (size_t i = 0; argv[i]; i++) {
+        \\            size_t sl = strlen(argv[i]) + 1;
+        \\            if (pos + sl > max_meta) break;
+        \\            memcpy(shm + pos, argv[i], sl);
+        \\            pos += (uint32_t)sl;
+        \\            argc++;
+        \\        }
+        \\    } else {
+        \\        size_t sl = strlen(path) + 1;
+        \\        if (pos + sl <= max_meta) {
+        \\            memcpy(shm + pos, path, sl);
+        \\            pos += (uint32_t)sl;
+        \\            argc = 1;
+        \\        }
+        \\    }
+        \\    hdr->argc = argc;
+        \\    hdr->argv_len = pos - hdr->argv_off;
+        \\
+        \\    hdr->envp_off = pos;
+        \\    uint32_t envc = 0;
+        \\    char *const *ev = envp ? envp : (char *const *)environ;
+        \\    if (ev) {
+        \\        for (size_t i = 0; ev[i]; i++) {
+        \\            size_t sl = strlen(ev[i]) + 1;
+        \\            if (pos + sl > max_meta) break;
+        \\            memcpy(shm + pos, ev[i], sl);
+        \\            pos += (uint32_t)sl;
+        \\            envc++;
+        \\        }
+        \\    }
+        \\    hdr->envc = envc;
+        \\    hdr->envp_len = pos - hdr->envp_off;
+        \\
+        \\    uint32_t bounce_off = (pos + 4095u) & ~4095u;
+        \\    hdr->bounce_off = bounce_off;
+        \\    hdr->bounce_cap = RK_DYN_SHM_SIZE - bounce_off;
+        \\
+        \\    fflush(NULL);
+        \\    int32_t spawn_rc = rk_wasm_exec_spawn(
+        \\        (uint64_t)(uintptr_t)wasm_buf,
+        \\        (uint32_t)wasm_len,
+        \\        (uint64_t)aligned_addr,
+        \\        RK_DYN_SHM_SIZE,
+        \\        spawn_flags
+        \\    );
+        \\    free(wasm_buf);
+        \\    if (spawn_rc < 0) {
+        \\        munmap(shm_raw, raw_sz);
+        \\        errno = -spawn_rc;
+        \\        return -1;
+        \\    }
+        \\
+        \\    /* Close FD_CLOEXEC descriptors now that the dynamic image has been spawned. */
+        \\    for (int cfd = 3; cfd < 256; cfd++) {
+        \\        int fl = fcntl(cfd, F_GETFD);
+        \\        if (fl > 0 && (fl & FD_CLOEXEC)) close(cfd);
+        \\    }
+        \\
+        \\    /* Drive the RkDynShm syscall RPC loop until the dynamic AOT child exits or traps. */
+        \\    for (;;) {
+        \\        uint32_t st = __atomic_load_n(&hdr->state, __ATOMIC_ACQUIRE);
+        \\        if (st == RK_DYN_STATE_SYSCALL_REQ) {
+        \\            long ret = kw_uk_syscall(
+        \\                (long)hdr->sys_nr,
+        \\                (long)hdr->sys_a0,
+        \\                (long)hdr->sys_a1,
+        \\                (long)hdr->sys_a2,
+        \\                (long)hdr->sys_a3,
+        \\                (long)hdr->sys_a4,
+        \\                (long)hdr->sys_a5
+        \\            );
+        \\            hdr->sys_ret = (int64_t)ret;
+        \\            __atomic_store_n(&hdr->state, RK_DYN_STATE_SYSCALL_DONE, __ATOMIC_RELEASE);
+        \\            rk_wasm_exec_wake_state((uint64_t)aligned_addr);
+        \\            continue;
+        \\        }
+        \\        if (st == RK_DYN_STATE_CHILD_EXITED) {
+        \\            int rc = hdr->exit_code;
+        \\            munmap(shm_raw, raw_sz);
+        \\            _exit(rc);
+        \\        }
+        \\        if (st == RK_DYN_STATE_CHILD_TRAPPED) {
+        \\            int rc = hdr->exit_code ? hdr->exit_code : 139;
+        \\            munmap(shm_raw, raw_sz);
+        \\            _exit(rc);
+        \\        }
+        \\        rk_wasm_exec_wait_state((uint64_t)aligned_addr, st, 50000000LL);
+        \\    }
+        \\}
+        \\
+        \\static const kw_prog_entry_t *kw_multicall_lookup_exact(const char *arg) {
+        \\    if (!arg || !arg[0]) return NULL;
+        \\    for (size_t i = 0; i < KW_PROG_COUNT; i++) {
+        \\        if (strcmp(arg, kw_prog_table[i].path) == 0) return &kw_prog_table[i];
+        \\    }
+        \\    return NULL;
+        \\}
+        \\
         \\int execve(const char *path, char *const argv[], char *const envp[]) {
-        \\    const kw_prog_entry_t *entry = kw_multicall_lookup(path);
-        \\    if (!entry) { errno = ENOENT; return -1; }
+        \\    const kw_prog_entry_t *entry = kw_multicall_lookup_exact(path);
+        \\    if (!entry) {
+        \\        /* If opt-in dynamic exec is enabled and path points to an enabled Wasm or
+        \\         * aarch64 ELF binary on disk, dispatch it via the broker before falling back
+        \\         * to basename lookup. When disabled, preserve default basename lookup. */
+        \\        uint32_t caps = rk_wasm_exec_caps();
+        \\        if (caps != 0 && path && path[0]) {
+        \\            int probe_fd = open(path, O_RDONLY);
+        \\            if (probe_fd >= 0) {
+        \\                unsigned char m[20];
+        \\                memset(m, 0, sizeof(m));
+        \\                ssize_t nr = read(probe_fd, m, sizeof(m));
+        \\                close(probe_fd);
+        \\                int match_wasm = ((caps & RK_EXEC_CAP_WASM) != 0) &&
+        \\                    nr >= 4 && m[0] == 0x00 && m[1] == 'a' && m[2] == 's' && m[3] == 'm';
+        \\                int match_arm64 = ((caps & RK_EXEC_CAP_ARM64) != 0) &&
+        \\                    nr >= 20 && m[0] == 0x7f && m[1] == 'E' && m[2] == 'L' && m[3] == 'F' &&
+        \\                    m[4] == 2 && m[5] == 1 && m[18] == 183 && m[19] == 0;
+        \\                if (match_wasm || match_arm64) {
+        \\                    return rk_execve_dynamic_wasm(path, argv, envp);
+        \\                }
+        \\            }
+        \\        }
+        \\        entry = kw_multicall_lookup(path);
+        \\        if (!entry) {
+        \\            return rk_execve_dynamic_wasm(path, argv, envp);
+        \\        }
+        \\    }
         \\    int argc = 0;
         \\    if (argv) while (argv[argc] != NULL) argc++;
         \\    char *fallback_argv[2] = { (char *)entry->name, NULL };
@@ -616,6 +912,7 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\
         \\    char *prog = (argc > 0 && argv && argv[0]) ? argv[0] : (char *)kw_binary_name;
         \\    __init_libc((char **)block, prog);
+        \\    rk_init_wasm_tls();
         \\    __uk_argc = argc;
         \\    __uk_argv = argv;
         \\    __uk_envp = environ;

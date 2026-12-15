@@ -1,0 +1,53 @@
+{
+  "suite": "redis-8.12",
+  "redis_version": "8.12.1",
+  "platforms": {
+    "linux_amd64": {
+      "host": "vultr-cdg-9cd1 (AMD EPYC)",
+      "sandbox": "seccomp-bpf",
+      "binary_mib": 16.97,
+      "bgsave_cow_fork": "ok",
+      "c1_p1": {
+        "set": { "native_median_rps": 52083.34, "rekernel_median_rps": 75872.54, "rekernel_peak_rps": 83752.09, "pct_of_native_median": 145.7 },
+        "get": { "native_median_rps": 78616.35, "rekernel_median_rps": 86956.52, "rekernel_peak_rps": 95238.10, "pct_of_native_median": 110.6 },
+        "incr": { "native_median_rps": 77160.49, "rekernel_median_rps": 86355.79, "rekernel_peak_rps": 112866.82, "pct_of_native_median": 111.9 }
+      },
+      "c50_p1": {
+        "set": { "native_median_rps": 191021.95, "rekernel_median_rps": 203665.98, "rekernel_peak_rps": 268456.38, "pct_of_native_median": 106.6 },
+        "get": { "native_median_rps": 243309.00, "rekernel_median_rps": 246305.42, "rekernel_peak_rps": 273224.03, "pct_of_native_median": 101.2 },
+        "incr": { "native_median_rps": 282087.44, "rekernel_median_rps": 230149.59, "rekernel_peak_rps": 249687.89, "pct_of_native_median": 81.6 },
+        "lpush": { "native_median_rps": 199401.80, "rekernel_median_rps": 219780.22, "rekernel_peak_rps": 234466.59, "pct_of_native_median": 110.2 }
+      },
+      "c50_p16": {
+        "set": { "native_median_rps": 1240694.75, "native_peak_rps": 1552795.00, "rekernel_peak_rps": 1457726.00, "rekernel_max_ms": 0.903 },
+        "get": { "native_median_rps": 1845018.50, "native_peak_rps": 1923077.00, "rekernel_peak_rps": 2109704.50, "rekernel_max_ms": 0.639 },
+        "incr": { "native_median_rps": 1792114.62, "native_peak_rps": 1824817.62, "rekernel_peak_rps": 1953124.88, "rekernel_max_ms": 0.591 },
+        "lpush": { "native_median_rps": 1479290.00, "native_peak_rps": 1557632.38, "rekernel_peak_rps": 1428571.50, "rekernel_max_ms": 1.127 }
+      }
+    },
+    "macos_arm64": {
+      "host": "Apple Silicon",
+      "native_baseline": "Homebrew Valkey 9.2.0",
+      "sandbox": "Seatbelt",
+      "binary_mib": 15.68,
+      "bgsave_cow_fork": "ok",
+      "c1_p1": {
+        "set": { "native_rps": 21052.63, "rekernel_rps": 48123.20, "pct_of_native": 228.6 },
+        "get": { "native_rps": 30084.24, "rekernel_rps": 49652.43, "pct_of_native": 165.0 },
+        "incr": { "native_rps": 19120.46, "rekernel_rps": 41390.73, "pct_of_native": 216.5 }
+      },
+      "c50_p1": {
+        "set": { "native_rps": 122549.02, "rekernel_rps": 153964.58, "pct_of_native": 125.6 },
+        "get": { "native_rps": 123992.55, "rekernel_rps": 155400.16, "pct_of_native": 125.3 },
+        "incr": { "native_rps": 121951.22, "rekernel_rps": 153374.23, "pct_of_native": 125.8 },
+        "lpush": { "native_rps": 141143.25, "rekernel_rps": 121212.12, "pct_of_native": 85.9 }
+      },
+      "c50_p16": {
+        "set": { "native_rps": 1524390.25, "rekernel_rps": 1302083.38, "pct_of_native": 85.4 },
+        "get": { "native_rps": 1748251.62, "rekernel_rps": 2016129.12, "pct_of_native": 115.3 },
+        "incr": { "native_rps": 1724138.00, "rekernel_rps": 1960784.38, "pct_of_native": 113.7 },
+        "lpush": { "native_rps": 1524390.25, "rekernel_rps": 1404494.38, "pct_of_native": 92.1 }
+      }
+    }
+  }
+}

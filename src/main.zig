@@ -20,19 +20,23 @@ pub const native = @import("native.zig");
 pub const vsock = @import("vsock.zig");
 pub const container = @import("container.zig");
 pub const seal = @import("seal.zig");
+pub const wasm_builder = @import("wasm_builder.zig");
+pub const cluster = @import("cluster.zig");
 
 const USAGE =
     \\Usage:
     \\  rekernel build [flake-ref] [nix-build-args...]
     \\  rekernel seal -o <out> [--spec manifest.json] [--kit DIR] [--app NAME=PATH]... [options]
+    \\  rekernel build-builder --kit DIR [-o DIR] [--opt O2] [--snapshot] [tool-options]
     \\  rekernel patch-kernel <linux-src> [--extra-patch PATH]... [--extra-config K=V|FILE]...
-    \\  rekernel run [-d] --name <name> [--cpus N] [-p [HOST:]GUEST] [--no-net] [--allow-host HOST[:PORT]] [--root-size MiB] [--root-mode dax|blk] [--disk PATH[:ro]] [--dax PATH[:ro]] <binary>
+    \\  rekernel run [-d] --name <name> [--cpus N] [-p [HOST:]GUEST] [--no-net] [--allow-host HOST[:PORT]] [--enable-wasm-exec] [--enable-arm64-exec] [--wasm-exec-cache DIR] [--wasm-exec-builder PATH] [--root-size MiB] [--root-mode dax|blk] [--disk PATH[:ro]] [--dax PATH[:ro]] <binary>
     \\  rekernel exec [-e K=V] [-w DIR] <name> <cmd> [args...]
     \\  rekernel ps
     \\  rekernel stop <name>
     \\  rekernel start <name>
     \\  rekernel rm [-f] <name>
     \\  rekernel mkdisk <out.img> [--size MiB] [--label NAME] [--fs xfs|ext4|ext2]
+    \\  rekernel cluster [--nodes N] [--seed U64] [--epoch U64] [--lookahead-ns U64] [--schedule U64] [--verify-hash] <binary> [-- <guest-args>...]
     \\
     \\Seal options:
     \\  -o, --output PATH       Output executable (.wasm, native binary, or .a with --lib)
@@ -55,7 +59,12 @@ const USAGE =
     \\  --snapshot-dax-mib N    Pre-register N MiB FS-DAX slot in snapshot (implies --snapshot)
     \\  --pgo-gen DIR           Instrument sealed binary to emit LLVM PGO profiles into DIR
     \\  --pgo-use PATH          Optimize sealed binary with merged LLVM PGO profile (.profdata)
-    \\  --opt O0|O1|O2|O3       C compiler optimization level (default: O3)
+    \\  --pgo-cmd CMD           1-step auto PGO: instrument, run CMD ($REKERNEL_PGO_BIN), merge, reseal
+    \\  --deterministic-fuel    Insert wasm2c fuel checks for exact deterministic replay
+    \\  --jit-cache DIR         Content-addressed kw_host_jit AOT cache dir (bakes cached ARM64/JIT modules)
+    \\  --jit-cmd CMD           Auto-warmup kw_host_jit cache: run CMD ($REKERNEL_JIT_BIN, $REKERNEL_JIT_CACHE)
+    \\  --jit-rounds N          Warmup passes for --jit-cmd (default: 2)
+    \\  --opt O0|O1|O2|O3       C compiler optimization level (default: O3; also accepts -O0..-O3/-Os/-Oz)
     \\  --shards N              Number of wasm2c C shards
     \\  --wasm2c PATH           Path to wasm2c binary [REKERNEL_WASM2C]
     \\  --wasm-ld PATH          Path to wasm-ld [REKERNEL_WASM_LD]
@@ -197,6 +206,98 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (std.mem.eql(u8, sub, "cluster")) {
+        var opts: cluster.ClusterOptions = .{ .binary = "" };
+        var guest_args: std.ArrayList([]const u8) = .empty;
+        var node_envs: std.ArrayList(cluster.NodeEnvOverride) = .empty;
+        var node_bins: std.ArrayList(cluster.NodeBinOverride) = .empty;
+        var passthrough = false;
+
+        var i: usize = 0;
+        while (i < rest.len) : (i += 1) {
+            const a = rest[i];
+            if (!passthrough and std.mem.eql(u8, a, "--")) {
+                passthrough = true;
+                continue;
+            }
+            if (passthrough) {
+                try guest_args.append(arena, a);
+                continue;
+            }
+            if ((std.mem.eql(u8, a, "-n") or std.mem.eql(u8, a, "--nodes")) and i + 1 < rest.len) {
+                i += 1;
+                opts.num_nodes = try std.fmt.parseInt(u32, rest[i], 10);
+            } else if (std.mem.eql(u8, a, "--seed") and i + 1 < rest.len) {
+                i += 1;
+                opts.seed = try std.fmt.parseInt(u64, rest[i], 0);
+            } else if (std.mem.eql(u8, a, "--epoch") and i + 1 < rest.len) {
+                i += 1;
+                opts.epoch_sec = try std.fmt.parseInt(u64, rest[i], 0);
+            } else if (std.mem.eql(u8, a, "--lookahead-ns") and i + 1 < rest.len) {
+                i += 1;
+                opts.lookahead_ns = try std.fmt.parseInt(u64, rest[i], 0);
+            } else if (std.mem.eql(u8, a, "--schedule") and i + 1 < rest.len) {
+                i += 1;
+                opts.schedule = try std.fmt.parseInt(u64, rest[i], 0);
+            } else if (std.mem.eql(u8, a, "--fuel-quantum") and i + 1 < rest.len) {
+                i += 1;
+                opts.fuel_quantum = try std.fmt.parseInt(u64, rest[i], 0);
+            } else if (std.mem.eql(u8, a, "--fuel-ns") and i + 1 < rest.len) {
+                i += 1;
+                opts.fuel_ns_per_unit = try std.fmt.parseInt(u64, rest[i], 0);
+            } else if (std.mem.eql(u8, a, "--cpus") and i + 1 < rest.len) {
+                i += 1;
+                opts.cpus = try std.fmt.parseInt(u32, rest[i], 10);
+            } else if (std.mem.eql(u8, a, "--mem") and i + 1 < rest.len) {
+                i += 1;
+                opts.mem_mib = try std.fmt.parseInt(u32, rest[i], 10);
+            } else if (std.mem.eql(u8, a, "--verify-hash")) {
+                opts.verify_hash = true;
+            } else if (std.mem.eql(u8, a, "--quiet") or std.mem.eql(u8, a, "-q")) {
+                opts.quiet = true;
+            } else if (std.mem.eql(u8, a, "--node-env") and i + 1 < rest.len) {
+                i += 1;
+                const spec = rest[i];
+                const colon = std.mem.indexOfScalar(u8, spec, ':') orelse std.mem.indexOfScalar(u8, spec, '=') orelse {
+                    try std.Io.File.stderr().writeStreamingAll(io, "rekernel cluster: --node-env expects ID:KEY=VAL\n");
+                    c._exit(1);
+                };
+                const nid = try std.fmt.parseInt(u32, spec[0..colon], 10);
+                try node_envs.append(arena, .{ .node_id = nid, .kv = spec[colon + 1 ..] });
+            } else if (std.mem.eql(u8, a, "--node-bin") and i + 1 < rest.len) {
+                i += 1;
+                const spec = rest[i];
+                const eq = std.mem.indexOfScalar(u8, spec, '=') orelse {
+                    try std.Io.File.stderr().writeStreamingAll(io, "rekernel cluster: --node-bin expects ID=PATH\n");
+                    c._exit(1);
+                };
+                const nid = try std.fmt.parseInt(u32, spec[0..eq], 10);
+                try node_bins.append(arena, .{ .node_id = nid, .path = spec[eq + 1 ..] });
+            } else if (std.mem.eql(u8, a, "--exit-on-node") and i + 1 < rest.len) {
+                i += 1;
+                opts.exit_on_node = try std.fmt.parseInt(u32, rest[i], 10);
+            } else if (std.mem.startsWith(u8, a, "-")) {
+                const emsg = try std.fmt.allocPrint(arena, "rekernel cluster: unknown option {s}\n", .{a});
+                try std.Io.File.stderr().writeStreamingAll(io, emsg);
+                c._exit(1);
+            } else if (opts.binary.len == 0) {
+                opts.binary = a;
+            } else {
+                try guest_args.append(arena, a);
+            }
+        }
+        if (opts.binary.len == 0) {
+            try std.Io.File.stderr().writeStreamingAll(io, "usage: rekernel cluster [--nodes N] [--seed U64] [--lookahead-ns U64] [--verify-hash] <binary> [-- <guest-args>...]\n");
+            c._exit(1);
+        }
+        opts.guest_args = guest_args.items;
+        opts.node_envs = node_envs.items;
+        opts.node_bins = node_bins.items;
+        const rc = try cluster.runCluster(gpa, io, opts);
+        if (rc != 0) c._exit(@intCast(rc));
+        return;
+    }
+
     if (std.mem.eql(u8, sub, "_supervise")) {
         var home: []const u8 = "";
         var name: []const u8 = "";
@@ -210,6 +311,93 @@ pub fn main(init: std.process.Init) !void {
             }
         }
         try container.runSuperviseEntry(gpa, io, home, name);
+        return;
+    }
+
+    if (std.mem.eql(u8, sub, "build-builder")) {
+        var kit_dir: ?[]const u8 = env_map.get("REKERNEL_KIT");
+        var kernel_wasm: ?[]const u8 = null;
+        var emit_wasm: ?[]const u8 = null;
+        var out_dir: ?[]const u8 = null;
+        var opt: []const u8 = "O2";
+        var snapshot = false;
+        var wasm2c_path: ?[]const u8 = env_map.get("REKERNEL_WASM2C");
+        var wasm_ld: ?[]const u8 = env_map.get("REKERNEL_WASM_LD");
+        var wasm_clang: ?[]const u8 = env_map.get("REKERNEL_WASM_CLANG");
+        var cc_path: ?[]const u8 = env_map.get("REKERNEL_CC");
+
+        var i: usize = 0;
+        while (i < rest.len) : (i += 1) {
+            const a = rest[i];
+            if (std.mem.eql(u8, a, "--kit") and i + 1 < rest.len) {
+                i += 1;
+                kit_dir = rest[i];
+            } else if (std.mem.eql(u8, a, "--kernel") and i + 1 < rest.len) {
+                i += 1;
+                kernel_wasm = rest[i];
+            } else if (std.mem.eql(u8, a, "--emit-wasm") and i + 1 < rest.len) {
+                i += 1;
+                emit_wasm = rest[i];
+            } else if ((std.mem.eql(u8, a, "-o") or std.mem.eql(u8, a, "--out-dir")) and i + 1 < rest.len) {
+                i += 1;
+                out_dir = rest[i];
+            } else if (std.mem.eql(u8, a, "--opt") and i + 1 < rest.len) {
+                i += 1;
+                opt = spec_mod.normalizeOptLevel(rest[i]) orelse {
+                    const msg = try std.fmt.allocPrint(arena, "rekernel build-builder: invalid --opt level '{s}'\n", .{rest[i]});
+                    try std.Io.File.stderr().writeStreamingAll(io, msg);
+                    c._exit(1);
+                };
+            } else if (spec_mod.parseDashOFlag(a)) |dash_o| {
+                opt = dash_o;
+            } else if (std.mem.eql(u8, a, "--snapshot")) {
+                snapshot = true;
+            } else if (std.mem.eql(u8, a, "--wasm2c") and i + 1 < rest.len) {
+                i += 1;
+                wasm2c_path = rest[i];
+            } else if (std.mem.eql(u8, a, "--wasm-ld") and i + 1 < rest.len) {
+                i += 1;
+                wasm_ld = rest[i];
+            } else if (std.mem.eql(u8, a, "--wasm-clang") and i + 1 < rest.len) {
+                i += 1;
+                wasm_clang = rest[i];
+            } else if (std.mem.eql(u8, a, "--cc") and i + 1 < rest.len) {
+                i += 1;
+                cc_path = rest[i];
+            } else {
+                const msg = try std.fmt.allocPrint(arena, "rekernel build-builder: unknown option {s}\n", .{a});
+                try std.Io.File.stderr().writeStreamingAll(io, msg);
+                c._exit(1);
+            }
+        }
+        if (kit_dir == null and kernel_wasm == null) {
+            try std.Io.File.stderr().writeStreamingAll(io, "usage: rekernel build-builder --kit DIR|--kernel WASM [-o DIR] [--emit-wasm PATH] [--opt O2] [--snapshot]\n");
+            c._exit(1);
+        }
+        const home = env_map.get("HOME") orelse "/tmp";
+        const resolved_out = out_dir orelse try std.fmt.allocPrint(arena, "{s}/.rekernel/wasm-exec-builder", .{home});
+        const repo_root = try findRepoRoot(arena, io, env_map, self_exe);
+        const res = try wasm_builder.buildWasmBuilder(gpa, io, .{
+            .kit_dir = kit_dir,
+            .kernel_wasm = kernel_wasm,
+            .emit_wasm = emit_wasm,
+            .repo_root = repo_root,
+            .out_dir = resolved_out,
+            .opt = opt,
+            .snapshot = snapshot,
+            .wasm2c = wasm2c_path,
+            .wasm_ld = wasm_ld,
+            .wasm_clang = wasm_clang,
+            .cc = cc_path,
+        });
+        defer gpa.free(res.builder_path);
+        defer gpa.free(res.dynhost_lib_path);
+        const summary = try std.fmt.allocPrint(
+            arena,
+            "rekernel: built sandboxed wasm-exec builder:\n  builder: {s} ({d} KiB)\n  runtime: {s} ({d} KiB)\n",
+            .{ res.builder_path, res.builder_bytes / 1024, res.dynhost_lib_path, res.dynhost_bytes / 1024 },
+        );
+        try std.Io.File.stdout().writeStreamingAll(io, summary);
         return;
     }
 
@@ -249,6 +437,10 @@ pub fn main(init: std.process.Init) !void {
         var run_ports: std.ArrayList([]const u8) = .empty;
         var no_net = false;
         var allow_hosts: std.ArrayList([]const u8) = .empty;
+        var enable_wasm_exec = false;
+        var enable_arm64_exec = false;
+        var wasm_exec_cache: ?[]const u8 = null;
+        var wasm_exec_builder: ?[]const u8 = null;
 
         var i: usize = 0;
         while (i < rest.len) : (i += 1) {
@@ -260,6 +452,16 @@ pub fn main(init: std.process.Init) !void {
             } else if (std.mem.eql(u8, a, "--allow-host") and i + 1 < rest.len) {
                 i += 1;
                 try allow_hosts.append(arena, rest[i]);
+            } else if (std.mem.eql(u8, a, "--enable-wasm-exec")) {
+                enable_wasm_exec = true;
+            } else if (std.mem.eql(u8, a, "--enable-arm64-exec")) {
+                enable_arm64_exec = true;
+            } else if (std.mem.eql(u8, a, "--wasm-exec-cache") and i + 1 < rest.len) {
+                i += 1;
+                wasm_exec_cache = rest[i];
+            } else if (std.mem.eql(u8, a, "--wasm-exec-builder") and i + 1 < rest.len) {
+                i += 1;
+                wasm_exec_builder = rest[i];
             } else if (std.mem.eql(u8, a, "--cpus") and i + 1 < rest.len) {
                 i += 1;
                 cpus = try std.fmt.parseInt(u32, rest[i], 10);
@@ -310,6 +512,10 @@ pub fn main(init: std.process.Init) !void {
             .ports = run_ports.items,
             .no_net = no_net,
             .allow_hosts = allow_hosts.items,
+            .enable_wasm_exec = enable_wasm_exec,
+            .enable_arm64_exec = enable_arm64_exec,
+            .wasm_exec_cache = wasm_exec_cache,
+            .wasm_exec_builder = wasm_exec_builder,
             .cpus = cpus,
             .detach = detach,
             .memory_mib = memory_mib,
@@ -464,6 +670,11 @@ pub fn main(init: std.process.Init) !void {
     var snapshot_dax_mib: u32 = 0;
     var pgo_generate: ?[]const u8 = null;
     var pgo_use: ?[]const u8 = null;
+    var pgo_cmd: ?[]const u8 = null;
+    var deterministic_fuel = false;
+    var jit_cache_dir: ?[]const u8 = null;
+    var jit_cmd: ?[]const u8 = null;
+    var jit_rounds: u32 = 2;
     var opt: []const u8 = "O3";
     var shards: ?u32 = null;
     var wasm2c: ?[]const u8 = env_map.get("REKERNEL_WASM2C");
@@ -561,9 +772,29 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, a, "--pgo-use") and i + 1 < rest.len) {
             i += 1;
             pgo_use = rest[i];
+        } else if (std.mem.eql(u8, a, "--pgo-cmd") and i + 1 < rest.len) {
+            i += 1;
+            pgo_cmd = rest[i];
+        } else if (std.mem.eql(u8, a, "--deterministic-fuel") or std.mem.eql(u8, a, "--deterministic")) {
+            deterministic_fuel = true;
+        } else if (std.mem.eql(u8, a, "--jit-cache") and i + 1 < rest.len) {
+            i += 1;
+            jit_cache_dir = rest[i];
+        } else if (std.mem.eql(u8, a, "--jit-cmd") and i + 1 < rest.len) {
+            i += 1;
+            jit_cmd = rest[i];
+        } else if (std.mem.eql(u8, a, "--jit-rounds") and i + 1 < rest.len) {
+            i += 1;
+            jit_rounds = try std.fmt.parseInt(u32, rest[i], 10);
         } else if (std.mem.eql(u8, a, "--opt") and i + 1 < rest.len) {
             i += 1;
-            opt = rest[i];
+            opt = spec_mod.normalizeOptLevel(rest[i]) orelse {
+                const msg = try std.fmt.allocPrint(arena, "rekernel seal: invalid --opt level '{s}'\n", .{rest[i]});
+                try std.Io.File.stderr().writeStreamingAll(io, msg);
+                c._exit(1);
+            };
+        } else if (spec_mod.parseDashOFlag(a)) |dash_o| {
+            opt = dash_o;
         } else if (std.mem.eql(u8, a, "--shards") and i + 1 < rest.len) {
             i += 1;
             shards = try std.fmt.parseInt(u32, rest[i], 10);
@@ -618,6 +849,11 @@ pub fn main(init: std.process.Init) !void {
         .snapshot_dax_mib = snapshot_dax_mib,
         .pgo_generate = pgo_generate,
         .pgo_use = pgo_use,
+        .pgo_cmd = pgo_cmd,
+        .deterministic_fuel = deterministic_fuel,
+        .jit_cache = jit_cache_dir,
+        .jit_cmd = jit_cmd,
+        .jit_rounds = jit_rounds,
         .opt = opt,
         .shards = shards,
         .wasm2c = wasm2c,
@@ -632,15 +868,20 @@ pub fn main(init: std.process.Init) !void {
         try std.fmt.allocPrint(arena, ", RKSNAP01 {d:.2} MiB", .{@as(f64, @floatFromInt(res.snapshot_bytes)) / 1048576.0})
     else
         "";
+    const jit_str = if (res.jit_baked > 0)
+        try std.fmt.allocPrint(arena, ", JIT cache {d} blocks ({d} obj-hits / {d} compiled)", .{ res.jit_baked, res.jit_obj_hits, res.jit_obj_compiled })
+    else
+        "";
     const summary = try std.fmt.allocPrint(
         arena,
-        "rekernel: sealed {s} ({d:.2} MiB, {d} app(s){s}{s}, initrd {d:.2} MiB / {d} entries, {d} ms)\n",
+        "rekernel: sealed {s} ({d:.2} MiB, {d} app(s){s}{s}{s}, initrd {d:.2} MiB / {d} entries, {d} ms)\n",
         .{
             res.output_path,
             bin_mib,
             res.apps_linked,
             if (res.is_smp) " SMP" else "",
             snap_str,
+            jit_str,
             initrd_mib,
             res.rootfs_entries,
             res.elapsed_ms,
@@ -654,5 +895,6 @@ pub fn main(init: std.process.Init) !void {
 }
 
 test {
+    _ = @import("jit_cache.zig");
     std.testing.refAllDecls(@This());
 }

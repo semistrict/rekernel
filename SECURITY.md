@@ -153,25 +153,144 @@ failure to apply the sandbox aborts startup):
 - **Control / Exec (`kwvsock`):** `rekernel exec` talks to the container over a
   pre-connected Unix domain socket (`~/.rekernel/run/<name>.sock`) bridged
   through `--vsock-fd`.
-- **Outbound Networking (Pre-Sandbox `SCM_RIGHTS` Egress Broker):**
+- **Outbound Networking (Pre-Sandbox `SCM_RIGHTS` Egress & `kwnet` Ethernet Brokers):**
   - Unless `--no-net` is passed (or during Wizer `--snapshot` capture, where
-    egress is unconditionally disabled), the host spawns a minimal pre-sandbox
-    egress broker process connected over a private `AF_UNIX` `socketpair`
-    before entering Seatbelt / `seccomp-bpf`.
+    egress is unconditionally disabled), the host spawns two minimal pre-sandbox
+    broker processes connected over private `AF_UNIX` `socketpair`s before
+    entering Seatbelt / `seccomp-bpf`:
+    - **Direct-socket Egress Broker (`wasm_hnet_*`):** receives outbound
+      TCP/UDP/DNS requests over its pre-opened `socketpair`, enforces policy
+      (default: allow outbound; `--no-net`: deny all; `--allow-host HOST[:PORT]`
+      repeatable IP/CIDR/hostname allowlist, fail-closed), and passes connected
+      FDs back via `SCM_RIGHTS` (`sendmsg`/`recvmsg` on pre-opened FDs only).
+    - **Virtual Ethernet NAT Broker (`kwnet`, `10.0.2.0/24`):** exchanges raw
+      length-prefixed Ethernet frames with guest Linux `eth0` (`kw_net`),
+      providing ARP/DHCP/ICMP/DNS/TCP/UDP NAT while enforcing the exact same
+      `--allow-host` policy (preserving port restrictions on resolved domains)
+      and unconditionally blocking `10.0.2.0/24`, `127.0.0.0/8`, and `0.0.0.0/8`.
   - The sandboxed Wasm host process itself still holds **zero** `socket()`,
-    `bind()`, or `connect()` syscall authority: outbound TCP/UDP/DNS requests
-    go over the pre-opened `socketpair` to the broker, which enforces policy
-    (default: allow outbound; `--no-net`: deny all; `--allow-host HOST[:PORT]`
-    repeatable IP/CIDR/hostname allowlist) and passes connected FDs back via
-    `SCM_RIGHTS` (`sendmsg`/`recvmsg` on pre-opened FDs only).
-  - Subsequent `send`/`recv`/`kqueue`/`epoll` operations execute directly on
-    those capability FDs at 1-hop native speed.
+    `bind()`, or `connect()` syscall authority.
+- **Display & Input (`--display` / `--display-headless` — `kwfb` & `kwinput`):**
+  - Disabled by default (guests receive `-ENODEV` for `kwfb`/`kwinput` unless
+    explicitly enabled).
+  - On macOS `--display [WxH]`, the native Cocoa/CoreGraphics display window
+    runs in the **pre-sandbox parent process**, while the guest VM runs in a
+    forked child under the exact same strict Seatbelt profile (zero AppKit,
+    WindowServer, Mach, or IOKit permissions inside the VM!).
+  - The two processes share only a bounded 4 MiB `MAP_SHARED` seqlock
+    framebuffer region (with integer-overflow-checked header bounds on the
+    parent side) and a pre-opened `AF_UNIX` input socket carrying fixed 12-byte
+    `kwinput` evdev events. The parent closes all guest disk/DAX file
+    descriptors immediately after `fork()`.
 - **Snapshots (`--snapshot`):** Post-boot snapshots (`RKSNAP01`) are captured at
   build time with outbound networking and interactive stdin strictly disabled
   (blocking any non-deterministic external I/O boundary while allowing
   deterministic clock reads), and restored into bounds-checked Wasm linear
   memory before OS sandbox activation and before any secondary CPU / forked
   process starts.
+
+### Layer 5 — Opt-In Dynamic Wasm & Static ARM64 Execution Broker (`--enable-wasm-exec` / `--enable-arm64-exec`, Disabled by Default)
+
+By default, `rekernel` executes **only** ahead-of-time sealed code baked into
+`kw_prog_table[]`. Attempting to `execve()` a newly compiled `.wasm` binary or
+a static `aarch64` ELF binary on disk fails with `EACCES`, and no compilation
+broker or shared memory file descriptor is created.
+
+Two independent opt-in flags (both disabled by default) expose the pre-sandbox
+Exec Broker without relaxing the container's OS sandbox or introducing runtime
+JIT/`PROT_EXEC`:
+
+- `--enable-wasm-exec`: allows guest-compiled `.wasm` binaries (e.g., from
+  in-guest **Zig**, **Go** `GOOS=wasip1 GOARCH=wasm`, **C/Clang**, or **Rust**
+  `wasm32-wasip1`).
+- `--enable-arm64-exec`: allows unmodified static `aarch64-linux-musl` ELF64
+  binaries (e.g., **C**, **Zig**, **Rust**, or cross-compiled toolchains) on
+  both `arm64` and `x86_64` hosts by lifting them ahead-of-time into flat-memory
+  Wasm64 inside the sealed builder sandbox and running them through the exact
+  same `wabt::ValidateModule` + `wasm2c` + OS-sandboxed `cc` + dynamic child
+  sandbox pipeline. Enabling `--enable-wasm-exec` alone still rejects `aarch64`
+  ELFs with `EACCES`, and vice versa.
+
+#### What enabling `--enable-wasm-exec` / `--enable-arm64-exec` allows
+
+1. **In-guest dynamic `.wasm` execution (`--enable-wasm-exec`):** Guest
+   processes can write valid `wasm64` (`env.memory` + `env.kw_uk_*`) or
+   `wasm32-wasip1` (`wasi_snapshot_preview1.*` + exported `memory`) binaries to
+   guest storage and execute them via POSIX `execve()`.
+2. **In-guest static `aarch64` ELF execution (`--enable-arm64-exec`):** Guest
+   processes can execute static / static-PIE `EM_AARCH64` Linux ELF64 binaries
+   via POSIX `execve()`. Non-`aarch64` ELFs (e.g. `x86_64`) and dynamically
+   linked (`PT_INTERP`) ELFs are rejected with `ENOEXEC`.
+3. **Host CPU & cache disk usage:** On a content-addressed cache miss
+   (`SHA-256(binary_bytes)`), the pre-sandbox Exec Broker runs bounded lifting /
+   compilation work on the host and writes the resulting native AOT executable
+   under `~/.rekernel/wasm-exec-cache` (overridable via `--wasm-exec-cache`).
+   Repeated runs of identical binaries hit the cache immediately with zero
+   recompilation.
+4. **Unconditionally disabled for snapshots:** Both `--enable-wasm-exec` and
+   `--enable-arm64-exec` are always forced off during `--snapshot-out` to
+   preserve deterministic snapshot boundaries.
+
+#### How the Exec Broker preserves zero sandbox relaxation
+
+```text
+Guest process inside container (Seatbelt / seccomp-bpf, NO PROT_EXEC / NO execve / NO FS)
+  execve("/tmp/app.wasm" or "/tmp/app.elf")
+    │  wasm_exec_spawn(bytes, shm_off, shm_len, flags)  [bounds-checked against guest RAM]
+    ▼  private AF_UNIX socketpair (pre-opened before sandbox)
+Pre-sandbox Exec Broker (host sibling process, content-addressed SHA-256 cache)
+  ├─ Policy check: `.wasm` requires --enable-wasm-exec; `\x7fELF` requires --enable-arm64-exec
+  ├─ Cache HIT  ──► spawn cached AOT binary directly
+  └─ Cache MISS ──►
+       1. Sealed `rekernel-wasm-builder` sandbox (Wasm SFI + Seatbelt/seccomp + --no-net)
+            - For `\x7fELF` (when --enable-arm64-exec): parses untrusted ELF64 inside the
+              sandbox and lifts it to flat-memory Wasm64 (`runtime/a64_aot.zig`)
+            - Validates the resulting Wasm via `wabt::ValidateModule`, enforces the narrow
+              import allowlist (`env.memory`, `env.kw_uk_*`, `env.kw_a64_step`, or
+              `wasi_snapshot_preview1.*`), and streams `dyn.h` + `dyn.c` to `/dev/wda`
+              (the host NEVER parses untrusted `.wasm` or `.elf` bytes!)
+       2. Host defense-in-depth validation of dyn.h (strictly rejects `unkernel.*` or any
+            module outside the allowlist)
+       3. OS-sandboxed host `cc` (macOS Seatbelt denying net + writes outside ephemeral job dir;
+            Linux seccomp-bpf denying network + RLIMIT_CPU/RLIMIT_FSIZE) compiles dyn.c +
+            trusted dyn_glue.c and links against pre-built `libdynhost.a`
+       4. Ad-hoc `codesign --force --sign -` on macOS, atomic rename into cache
+    │
+    ▼  spawn cached AOT binary with ONLY FD 3 (`mem_fd`)
+Dynamic AOT Child (`libdynhost.a` + compiled `.wasm` / lifted `aarch64` ELF)
+  1. Maps ONLY the 2 MiB `RkDynShm` mailbox window from `mem_fd` (NEVER maps Linux kernel RAM)
+  2. Immediately closes `mem_fd`
+  3. Unconditionally installs stricter default-deny Seatbelt / seccomp-bpf
+     (NO fork, NO execve, NO open/openat, NO socket, BPF-enforced NO PROT_EXEC)
+  4. Executes Wasm64/Wasm32 code in a private linear memory (with flat-memory AOT loads/stores
+     and bounds-checked `env.kw_a64_step` fallback for rare AdvSIMD/FP encodings); proxies
+     narrow syscalls via `RkDynShm`
+```
+
+#### Security trade-offs to understand before enabling
+
+- **Container OS sandbox (Layer 3) is unchanged:** Running container processes
+  never gain `PROT_EXEC`, `MAP_JIT`, `dlopen`, `execve`, host filesystem access,
+  or host network access.
+- **Dynamic child OS sandbox (Layer 3) is stricter than the container:** Every
+  spawned dynamic child runs under default-deny Seatbelt / `seccomp-bpf` with no
+  `fork`, no `exec`, no `open`, no `socket`, explicit `PROT_EXEC` denial, and no
+  access to the container's Linux kernel linear memory.
+- **Layer 1 SFI preserved for lifted ARM64 ELFs:** Even if `a64_aot.zig` had a
+  code-generation bug, its output is still validated by `wabt::ValidateModule`
+  and compiled through `wasm2c` before execution, and every memory access in the
+  cold `env.kw_a64_step` fallback is explicitly bounds-checked against
+  `dyn_glue_mem_size()`.
+- **Layer 1 SFI caveat for untrusted compiler bugs:** Because `dyn.c` emitted by
+  the sandboxed builder is compiled by the host C compiler into native machine
+  code, a 0-day miscompilation or code-execution vulnerability in `wasm2c` or the
+  host C compiler triggered by crafted `.wasm` / `.elf` input could theoretically
+  violate Layer 1 (Wasm SFI) inside that dynamic child process. Even in that
+  worst case, the dynamic child remains trapped by Layer 3
+  (Seatbelt/`seccomp-bpf`), holds no host filesystem/network capabilities, and
+  can only access its own 2 MiB `RkDynShm` mailbox window. Leave both
+  `--enable-wasm-exec` and `--enable-arm64-exec` off (the default) when running
+  sealed workloads that do not need dynamic execution.
 
 ---
 

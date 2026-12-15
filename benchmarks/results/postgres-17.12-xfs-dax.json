@@ -122,5 +122,25 @@
       "rekernel_pgo_h2h": 9468.7,
       "rekernel_pgo_peak": 10904.7
     }
-  ]
+  ],
+  "pgo_v2_lld_mfs_pmu": {
+    "flags": ["--opt", "O3", "--lto", "--pgo-cmd", "ld.lld", "-fsplit-machine-functions", "-Wl,--icf=safe", "-Wl,-z,keep-text-section-prefix", "-fno-math-errno"],
+    "wait_spin_ns": 2000,
+    "pmu_tpcb_c4_3s": {
+      "ipc": { "v1": 1.19, "v2": 1.65 },
+      "cycles": { "v1": 11736461748, "v2": 9155181085 },
+      "branch_miss_pct": { "v1": 0.76, "v2": 0.58 },
+      "l1i_mpki": { "v1": 11.05, "v2": 8.40 },
+      "itlb_load_misses": { "v1": 560817, "v2": 289124 }
+    },
+    "h2h_async": {
+      "init_s": { "native": 0.09, "rekernel_pgo_v2": 0.07 },
+      "select_c1_tps": { "native": 43092.5, "rekernel_pgo_v2": 43510.4, "rekernel_pgo_v2_peak": 46686.0 },
+      "select_c4_tps": { "native": 193126.5, "rekernel_pgo_v2": 189951.7 },
+      "select_prepared_c4_tps": { "native": 197379.4, "rekernel_pgo_v2": 200524.7 },
+      "select_prepared_c8_tps": { "native": 456601.5, "rekernel_pgo_v2": 444160.4, "rekernel_pgo_v2_peak": 487589.3 },
+      "tpcb_c1_tps": { "native": 6172.6, "rekernel_pgo_v2": 6100.5 },
+      "tpcb_c4_tps": { "native": 18187.0, "rekernel_pgo_v2": 17195.0 }
+    }
+  }
 }

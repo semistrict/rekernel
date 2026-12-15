@@ -327,10 +327,41 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
     if (std.fs.path.dirname(opts.output_wasm)) |parent| {
         if (parent.len > 0) std.Io.Dir.cwd().createDirPath(io, parent) catch {};
     }
-    const lds_path = if (std.fs.path.isAbsolute(kit.lds))
+    const raw_lds_path = if (std.fs.path.isAbsolute(kit.lds))
         kit.lds
     else
         try std.fmt.allocPrint(a, "{s}/{s}", .{ kernel_dir, kit.lds });
+
+    // In SMP (--shared-memory) builds, wasm-ld requires TLS input sections
+    // (.tdata/.tbss with WASM_SEG_FLAG_TLS) to land in its native .tdata TLS
+    // template section rather than being swallowed into .uk.user.data/.bss.
+    const lds_path = blk: {
+        if (!is_smp) break :blk raw_lds_path;
+        const lds_text = std.Io.Dir.cwd().readFileAlloc(io, raw_lds_path, a, .unlimited) catch break :blk raw_lds_path;
+        if (std.mem.indexOf(u8, lds_text, ".uk.user.data") == null or
+            (std.mem.indexOf(u8, lds_text, " .tdata .tdata.*") == null and
+            std.mem.indexOf(u8, lds_text, " .tbss  .tbss.*") == null and
+            std.mem.indexOf(u8, lds_text, " .tbss .tbss.*") == null))
+        {
+            break :blk raw_lds_path;
+        }
+        const s1 = try std.mem.replaceOwned(u8, a, lds_text, " .tdata .tdata.*", "");
+        const s2 = try std.mem.replaceOwned(u8, a, s1, " .tbss  .tbss.*", "");
+        const s3 = try std.mem.replaceOwned(u8, a, s2, " .tbss .tbss.*", "");
+        const s4 = if (std.mem.indexOf(u8, s3, ".tdata :") == null)
+            try std.mem.replaceOwned(
+                u8,
+                a,
+                s3,
+                "__uk_cow_start = .;",
+                ".tdata : { *(.tdata .tdata.* .tbss .tbss.*) }\n __uk_cow_start = .;",
+            )
+        else
+            s3;
+        const patched_lds = try std.fmt.allocPrint(a, "{s}/vmlinux.smp.lds", .{tmp});
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = patched_lds, .data = s4 });
+        break :blk patched_lds;
+    };
 
     var f_argv: std.ArrayList([]const u8) = .empty;
     try f_argv.appendSlice(a, &.{
@@ -339,7 +370,13 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
         try std.fmt.allocPrint(a, "--script={s}", .{lds_path}),
     });
     if (is_smp) try f_argv.append(a, "--no-check-features");
-    try f_argv.appendSlice(a, kit.flags);
+    for (kit.flags) |flag| {
+        // rekernel_host never accesses an exported indirect function table;
+        // omitting --export-table lets wasm2c prove the table is statically
+        // immutable and emit a compact L1d-resident direct CALL_INDIRECT table.
+        if (std.mem.eql(u8, flag, "--export-table")) continue;
+        try f_argv.append(a, flag);
+    }
     for (kit.inputs) |inp| {
         if (std.mem.startsWith(u8, inp, "-") or std.fs.path.isAbsolute(inp)) {
             try f_argv.append(a, inp);

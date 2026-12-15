@@ -64,6 +64,31 @@ fn assertWasmMagic(buf: []const u8) !void {
     }
 }
 
+/// Read the payload of the first Wasm custom section named `target_name`, or null if absent.
+pub fn readCustomSection(buf: []const u8, target_name: []const u8) ?[]const u8 {
+    assertWasmMagic(buf) catch return null;
+    var pos: usize = 8;
+    while (pos < buf.len) {
+        const sid = buf[pos];
+        pos += 1;
+        const sec_len = readUleb(buf, &pos) catch return null;
+        if (sec_len > buf.len - pos) return null;
+        const sec_end = pos + sec_len;
+        if (sid == 0) {
+            var p = pos;
+            const name_len = readUleb(buf[0..sec_end], &p) catch return null;
+            if (name_len <= sec_end - p) {
+                const name = buf[p .. p + name_len];
+                if (std.mem.eql(u8, name, target_name)) {
+                    return buf[p + name_len .. sec_end];
+                }
+            }
+        }
+        pos = sec_end;
+    }
+    return null;
+}
+
 fn appendCustomSection(gpa: std.mem.Allocator, out: *std.ArrayList(u8), name: []const u8, payload: []const u8) !void {
     var name_len_buf: std.ArrayList(u8) = .empty;
     defer name_len_buf.deinit(gpa);
