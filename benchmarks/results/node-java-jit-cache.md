@@ -80,6 +80,21 @@ unchanged kernel with a new JIT cache, initrd, or cmdline only recompiles the
 Zig host and the changed inputs. Under PGO it also serves the instrumented
 stage's kernel shards and JIT blocks.
 
+Full `--opt O3 --lto --pgo-cmd` seal of the same cache, run twice:
+
+| Stage | Run 1 (cold) | Run 2 (object cache warm) |
+|---|---:|---:|
+| Instrumented build: compile / ThinLTO link | 24.4 s / 16.5 s | **3.5 s** (1431/1431 hits) / 27.6 s |
+| PGO training run + `llvm-profdata merge` | 10.9 s | 9.9 s |
+| Final PGO build: compile / ThinLTO link | 45.3 s / 20.2 s | 50.7 s (0 hits) / 15.9 s |
+| **Total** | **128.0 s** | **118.0 s** |
+
+The final stage misses because the merged profile differs byte-wise between
+training runs even though the guest run is deterministic (host-side counters
+vary), and the key covers the whole profile. Making the training profile
+reproducible would turn run 2's final compile into hits too, leaving the
+~16–28 s ThinLTO links as the remaining cost.
+
 Shard count barely matters (16 → 64 shards: 15.9 s → 14.3 s cold) because the
 compile is CPU-bound (~160 CPU-s on 15 cores). Calling the real `clang`
 instead of macOS's `/usr/bin/clang` xcrun shim saves only ~3.5% per JIT block.
