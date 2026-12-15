@@ -410,8 +410,11 @@ fn runJob(ctx: *PoolCtx, a: std.mem.Allocator, job: CompileJob) !void {
     const cache = if (job.cacheable) ctx.cache else null;
     const out = job.output();
     if (cache == null or out == null) return runCheckedInDir(ctx.gpa, ctx.io, job.argv, job.cwd);
-    const key = try cache.?.key(a, ctx.io, job.argv, job.cwd, ctx.tmp_dir);
-    if (try cache.?.fetch(a, ctx.io, key, out.?)) return;
+    // The cache only ever saves work: any failure to key or fetch falls back
+    // to compiling.
+    const key = cache.?.key(a, ctx.io, job.argv, job.cwd, ctx.tmp_dir) catch
+        return runCheckedInDir(ctx.gpa, ctx.io, job.argv, job.cwd);
+    if (cache.?.fetch(a, ctx.io, key, out.?) catch false) return;
     try runCheckedInDir(ctx.gpa, ctx.io, job.argv, job.cwd);
     // A failed publish only costs a future recompile.
     cache.?.store(a, ctx.io, key, out.?) catch {};
@@ -1643,7 +1646,15 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
     @memset(durations_ns, 0);
     var cache_state: ?obj_cache.ObjCache = null;
     if (opts.obj_cache_dir) |dir| {
-        cache_state = obj_cache.ObjCache.init(a, io, dir, cc, &.{ runtime_dir, simde_dir, include_dir }) catch |err| blk: {
+        var target_flags: std.ArrayList([]const u8) = .empty;
+        for (base_flags.items) |f| if (std.mem.startsWith(u8, f, "-m")) try target_flags.append(a, f);
+        cache_state = obj_cache.ObjCache.init(a, io, dir, .{
+            .cc = cc,
+            .target_flags = target_flags.items,
+            .include_dirs = &.{ runtime_dir, simde_dir, include_dir },
+            .tool_files = &.{wasm2c_bin},
+            .profile = opts.pgo_use,
+        }) catch |err| blk: {
             const msg = try std.fmt.allocPrint(a, "rekernel: object cache disabled ({s}: {t})\n", .{ dir, err });
             _ = std.Io.File.stderr().writeStreamingAll(io, msg) catch {};
             break :blk null;
