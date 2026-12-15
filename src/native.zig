@@ -1627,7 +1627,10 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
                 // keys match deterministically across temp directories.
                 const rel_c = std.fs.path.basename(c_src);
                 try argv.appendSlice(a, &.{ "-c", rel_c, "-o", tmp_obj });
-                try jobs.append(a, .{ .argv = try argv.toOwnedSlice(a), .cwd = jit_prep.work_dir });
+                // PGO builds keep JIT objects out of the per-ABI JIT object cache
+                // (they depend on the profile), so let the general object cache
+                // serve them instead: its key includes the profile's content.
+                try jobs.append(a, .{ .argv = try argv.toOwnedSlice(a), .cwd = jit_prep.work_dir, .cacheable = !jit_use_obj_cache });
             }
         }
     }
