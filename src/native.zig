@@ -9,6 +9,7 @@ const builtin = @import("builtin");
 const c = std.c;
 const a64_aot = @import("a64_aot");
 const jit_cache = @import("jit_cache.zig");
+const obj_cache = @import("obj_cache.zig");
 const wasm = @import("wasm.zig");
 
 pub const NativeBuildOptions = struct {
@@ -37,6 +38,11 @@ pub const NativeBuildOptions = struct {
     jit_cache: ?[]const u8 = null,
     wasm2c_override: ?[]const u8 = null,
     cc_override: ?[]const u8 = null,
+    /// Print a per-phase wall-clock breakdown to stderr.
+    timings: bool = false,
+    /// Content-addressed object cache for kernel shard + runtime compiles
+    /// (see `obj_cache.zig`); null disables it.
+    obj_cache_dir: ?[]const u8 = null,
 };
 
 pub const NativeBuildResult = struct {
@@ -307,32 +313,115 @@ fn buildIncbinAsm(gpa: std.mem.Allocator, sym: []const u8, bin_path: []const u8)
 const CompileJob = struct {
     argv: []const []const u8,
     cwd: ?[]const u8 = null,
+    /// Whether the output may be served from / published to the object cache.
+    /// Only set for C compiles whose inputs `ObjCache.key` fully captures.
+    cacheable: bool = false,
+
+    fn output(self: CompileJob) ?[]const u8 {
+        for (self.argv, 0..) |arg, i| {
+            if (std.mem.eql(u8, arg, "-o") and i + 1 < self.argv.len) return self.argv[i + 1];
+            if (std.mem.startsWith(u8, arg, "-femit-bin=")) return arg["-femit-bin=".len..];
+        }
+        return null;
+    }
+
+    /// Basename of the job's output object, for timing reports.
+    fn label(self: CompileJob) []const u8 {
+        return std.fs.path.basename(self.output() orelse "?");
+    }
+};
+
+pub fn nowNs(io: std.Io) i96 {
+    return std.Io.Clock.awake.now(io).nanoseconds;
+}
+
+fn nsToMs(ns: i96) i64 {
+    return @intCast(@divTrunc(ns, 1_000_000));
+}
+
+/// Wall-clock phase breakdown of one `buildNative` call, printed to stderr when
+/// `NativeBuildOptions.timings` is set so seal-pipeline regressions are visible.
+const PhaseTimer = struct {
+    io: std.Io,
+    enabled: bool,
+    start_ns: i96,
+    last_ns: i96,
+    line: std.ArrayList(u8) = .empty,
+
+    fn init(io: std.Io, enabled: bool) PhaseTimer {
+        const t = nowNs(io);
+        return .{ .io = io, .enabled = enabled, .start_ns = t, .last_ns = t };
+    }
+
+    fn lap(self: *PhaseTimer, a: std.mem.Allocator, name: []const u8) void {
+        if (!self.enabled) return;
+        const t = nowNs(self.io);
+        const s = std.fmt.allocPrint(a, " {s}={d}ms", .{ name, nsToMs(t - self.last_ns) }) catch return;
+        self.line.appendSlice(a, s) catch {};
+        self.last_ns = t;
+    }
+
+    fn note(self: *PhaseTimer, a: std.mem.Allocator, comptime fmt: []const u8, args: anytype) void {
+        if (!self.enabled) return;
+        const s = std.fmt.allocPrint(a, " " ++ fmt, args) catch return;
+        self.line.appendSlice(a, s) catch {};
+    }
+
+    fn emit(self: *PhaseTimer, a: std.mem.Allocator, output_path: []const u8) void {
+        if (!self.enabled) return;
+        const s = std.fmt.allocPrint(a, "rekernel: timings {s}:{s} total={d}ms\n", .{
+            std.fs.path.basename(output_path), self.line.items, nsToMs(nowNs(self.io) - self.start_ns),
+        }) catch return;
+        _ = std.Io.File.stderr().writeStreamingAll(self.io, s) catch {};
+    }
 };
 
 const PoolCtx = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     jobs: []const CompileJob,
+    /// Per-job wall time in ns (filled by workers; 0 for jobs never run).
+    durations_ns: []i96,
+    cache: ?*obj_cache.ObjCache,
+    /// Build temp dir, normalized out of cache keys.
+    tmp_dir: []const u8,
     next_idx: std.atomic.Value(usize),
     failed: std.atomic.Value(bool),
 };
 
 fn workerFn(ctx: *PoolCtx) void {
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena_state.deinit();
     while (true) {
         if (ctx.failed.load(.acquire)) return;
         const idx = ctx.next_idx.fetchAdd(1, .acq_rel);
         if (idx >= ctx.jobs.len) return;
-        runCheckedInDir(ctx.gpa, ctx.io, ctx.jobs[idx].argv, ctx.jobs[idx].cwd) catch {
+        _ = arena_state.reset(.retain_capacity);
+        const t0 = nowNs(ctx.io);
+        runJob(ctx, arena_state.allocator(), ctx.jobs[idx]) catch {
             ctx.failed.store(true, .release);
             return;
         };
+        ctx.durations_ns[idx] = nowNs(ctx.io) - t0;
     }
+}
+
+fn runJob(ctx: *PoolCtx, a: std.mem.Allocator, job: CompileJob) !void {
+    const cache = if (job.cacheable) ctx.cache else null;
+    const out = job.output();
+    if (cache == null or out == null) return runCheckedInDir(ctx.gpa, ctx.io, job.argv, job.cwd);
+    const key = try cache.?.key(a, ctx.io, job.argv, job.cwd, ctx.tmp_dir);
+    if (try cache.?.fetch(a, ctx.io, key, out.?)) return;
+    try runCheckedInDir(ctx.gpa, ctx.io, job.argv, job.cwd);
+    // A failed publish only costs a future recompile.
+    cache.?.store(a, ctx.io, key, out.?) catch {};
 }
 
 pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions) !NativeBuildResult {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
+    var timer = PhaseTimer.init(io, opts.timings);
 
     const cc = try findCompiler(a, io, opts.cc_override);
     const wasm2c_bin = try findWasm2c(a, io, opts.repo_root, opts.wasm2c_override);
@@ -370,6 +459,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
     }
     try wasm2c_argv.appendSlice(a, &.{ "-o", uk_c });
     try runChecked(a, io, wasm2c_argv.items);
+    timer.lap(a, "wasm2c");
     const uk_h_bytes = try std.Io.Dir.cwd().readFileAlloc(io, uk_h, a, .unlimited);
     const is_smp = std.mem.indexOf(u8, uk_h_bytes, "wasm_rt_shared_memory_t") != null;
 
@@ -410,6 +500,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         try a64_w2c.appendSlice(a, &.{ "-o", a64_c });
         try runChecked(a, io, a64_w2c.items);
         has_a64_app = true;
+        timer.lap(a, "a64-lift");
     }
     const has_start = std.mem.indexOf(u8, uk_h_bytes, "void w2c_uk_0x5Fstart(w2c_uk*);") != null;
     const has_resume = std.mem.indexOf(u8, uk_h_bytes, "void w2c_uk_kw_resume(w2c_uk*);") != null;
@@ -1185,6 +1276,8 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
                 opts.lto,
                 jit_use_obj_cache,
             );
+            timer.lap(a, "jit-prep");
+            timer.note(a, "(jit {d} hits/{d} new)", .{ jit_prep.cache_hits, jit_prep.compiled_new });
         }
     }
     if (is_zig_host) {
@@ -1393,13 +1486,14 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
             extra: []const []const u8,
             src: []const u8,
             obj: []const u8,
+            cacheable: bool,
         ) !void {
             var argv: std.ArrayList([]const u8) = .empty;
             try argv.append(alloc, compiler);
             try argv.appendSlice(alloc, bflags);
             try argv.appendSlice(alloc, extra);
             try argv.appendSlice(alloc, &.{ "-c", src, "-o", obj });
-            try jlist.append(alloc, .{ .argv = try argv.toOwnedSlice(alloc) });
+            try jlist.append(alloc, .{ .argv = try argv.toOwnedSlice(alloc), .cacheable = cacheable });
             try olist.append(alloc, obj);
         }
     }.add;
@@ -1416,7 +1510,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         try extra.appendSlice(a, c_only_flags.items);
         try extra.appendSlice(a, host_harden_flags.items);
         try extra.appendSlice(a, darwin_warn);
-        try addJob(a, &jobs, &objs, cc, base_flags.items, extra.items, src, try std.fmt.allocPrint(a, "{s}/rt_{d}.o", .{ tmp, i }));
+        try addJob(a, &jobs, &objs, cc, base_flags.items, extra.items, src, try std.fmt.allocPrint(a, "{s}/rt_{d}.o", .{ tmp, i }), true);
     }
     if (is_zig_host) {
         const zig_bin = try findZig(a, io);
@@ -1471,7 +1565,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         try extra.appendSlice(a, c_only_flags.items);
         try extra.appendSlice(a, host_harden_flags.items);
         try extra.appendSlice(a, darwin_warn);
-        try addJob(a, &jobs, &objs, cc, base_flags.items, extra.items, opts.host_src, try std.fmt.allocPrint(a, "{s}/host.o", .{tmp}));
+        try addJob(a, &jobs, &objs, cc, base_flags.items, extra.items, opts.host_src, try std.fmt.allocPrint(a, "{s}/host.o", .{tmp}), false);
     }
     for (extra_sources.items, 0..) |src, i| {
         var extra: std.ArrayList([]const u8) = .empty;
@@ -1479,7 +1573,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
             try extra.appendSlice(a, c_only_flags.items);
             try extra.appendSlice(a, host_harden_flags.items);
         }
-        try addJob(a, &jobs, &objs, cc, base_flags.items, extra.items, src, try std.fmt.allocPrint(a, "{s}/emb_{d}.o", .{ tmp, i }));
+        try addJob(a, &jobs, &objs, cc, base_flags.items, extra.items, src, try std.fmt.allocPrint(a, "{s}/emb_{d}.o", .{ tmp, i }), false);
     }
     for (shard_files.items, 0..) |src, i| {
         var extra: std.ArrayList([]const u8) = .empty;
@@ -1503,7 +1597,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         try argv.appendSlice(a, base_flags.items);
         try argv.appendSlice(a, extra.items);
         try argv.appendSlice(a, &.{ "-c", rel_src, "-o", obj });
-        try jobs.append(a, .{ .argv = try argv.toOwnedSlice(a), .cwd = tmp });
+        try jobs.append(a, .{ .argv = try argv.toOwnedSlice(a), .cwd = tmp, .cacheable = true });
         try objs.append(a, obj);
     }
 
@@ -1539,12 +1633,27 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
     }
 
     // 5. Compile all C/S files in parallel across CPU cores.
+    timer.lap(a, "prep");
     const cpu_count = std.Thread.getCpuCount() catch 4;
     const worker_count = @min(cpu_count, jobs.items.len);
+    const durations_ns = try a.alloc(i96, jobs.items.len);
+    @memset(durations_ns, 0);
+    var cache_state: ?obj_cache.ObjCache = null;
+    if (opts.obj_cache_dir) |dir| {
+        cache_state = obj_cache.ObjCache.init(a, io, dir, cc, &.{ runtime_dir, simde_dir, include_dir }) catch |err| blk: {
+            const msg = try std.fmt.allocPrint(a, "rekernel: object cache disabled ({s}: {t})\n", .{ dir, err });
+            _ = std.Io.File.stderr().writeStreamingAll(io, msg) catch {};
+            break :blk null;
+        };
+        timer.lap(a, "obj-cache-init");
+    }
     var pool_ctx: PoolCtx = .{
         .gpa = gpa,
         .io = io,
         .jobs = jobs.items,
+        .durations_ns = durations_ns,
+        .cache = if (cache_state) |*cs| cs else null,
+        .tmp_dir = tmp,
         .next_idx = std.atomic.Value(usize).init(0),
         .failed = std.atomic.Value(bool).init(false),
     };
@@ -1554,6 +1663,22 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
     }
     for (threads) |t| t.join();
     if (pool_ctx.failed.load(.acquire)) return error.CompileFailed;
+    timer.lap(a, "compile");
+    if (opts.timings and jobs.items.len > 0) {
+        var sum_ns: i96 = 0;
+        var slowest: usize = 0;
+        for (durations_ns, 0..) |d, i| {
+            sum_ns += d;
+            if (d > durations_ns[slowest]) slowest = i;
+        }
+        timer.note(a, "(jobs={d} workers={d} cpu={d}ms slowest={s}:{d}ms)", .{
+            jobs.items.len, worker_count, nsToMs(sum_ns), jobs.items[slowest].label(), nsToMs(durations_ns[slowest]),
+        });
+    }
+    if (cache_state) |*cs| {
+        timer.note(a, "(obj-cache {d} hits/{d} misses)", .{ cs.hits.load(.monotonic), cs.misses.load(.monotonic) });
+        cs.prune(a, io, obj_cache.default_max_bytes) catch {};
+    }
 
     if (jit_prep.modules.len > 0) {
         try jit_cache.commitCompiledObjects(io, jit_prep.modules);
@@ -1575,6 +1700,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
             }
             try objs.append(a, jit_archive);
         }
+        timer.lap(a, "jit-archive");
     }
 
     // 6. Link executable or archive static library (.a + unkernel_w2c.h).
@@ -1624,6 +1750,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         }
         try link_argv.appendSlice(a, &.{ "-lm", "-lpthread", "-o", opts.output_path });
         try runChecked(a, io, link_argv.items);
+        timer.lap(a, "link");
 
         if (opts.strip) {
             if (findInPath(a, io, "strip")) |strip_bin| {
@@ -1637,6 +1764,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
     }
 
     const out_stat = try std.Io.Dir.cwd().statFile(io, opts.output_path, .{});
+    timer.emit(a, opts.output_path);
     return .{
         .output_path = try gpa.dupe(u8, opts.output_path),
         .header_path = header_out,

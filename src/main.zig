@@ -70,6 +70,9 @@ const USAGE =
     \\  --wasm-ld PATH          Path to wasm-ld [REKERNEL_WASM_LD]
     \\  --wasm-clang PATH       Path to wasm64 clang [REKERNEL_WASM_CLANG]
     \\  --cc PATH               Host C compiler [REKERNEL_CC]
+    \\  --timings               Print per-phase seal timings (wasm2c, compile, link, PGO stages)
+    \\  --obj-cache DIR         Content-addressed C object cache [REKERNEL_OBJ_CACHE] (default: $REKERNEL_HOME/cache/obj)
+    \\  --no-obj-cache          Always recompile every kernel shard
     \\
 ;
 
@@ -664,6 +667,9 @@ pub fn main(init: std.process.Init) !void {
     var wasm_ld: ?[]const u8 = env_map.get("REKERNEL_WASM_LD");
     var wasm_clang: ?[]const u8 = env_map.get("REKERNEL_WASM_CLANG");
     var strip = false;
+    var timings = false;
+    var no_obj_cache = false;
+    var obj_cache_dir: ?[]const u8 = env_map.get("REKERNEL_OBJ_CACHE");
     var lib = false;
     var lto = false;
     var snapshot = false;
@@ -759,6 +765,13 @@ pub fn main(init: std.process.Init) !void {
             lib = true;
         } else if (std.mem.eql(u8, a, "--lto")) {
             lto = true;
+        } else if (std.mem.eql(u8, a, "--timings")) {
+            timings = true;
+        } else if (std.mem.eql(u8, a, "--no-obj-cache")) {
+            no_obj_cache = true;
+        } else if (std.mem.eql(u8, a, "--obj-cache") and i + 1 < rest.len) {
+            i += 1;
+            obj_cache_dir = rest[i];
         } else if (std.mem.eql(u8, a, "--no-lto")) {
             lto = false;
         } else if (std.mem.eql(u8, a, "--snapshot")) {
@@ -838,6 +851,13 @@ pub fn main(init: std.process.Init) !void {
     if (cli_entrypoint.items.len > 0) spec.entrypoint = cli_entrypoint.items;
     if (cli_cmd.items.len > 0) spec.cmd = cli_cmd.items;
 
+    // Nix sandbox builds are one-shot and must not write outside $out.
+    const resolved_obj_cache: ?[]const u8 = if (no_obj_cache or env_map.get("NIX_BUILD_TOP") != null)
+        null
+    else if (obj_cache_dir) |d|
+        d
+    else
+        try std.fmt.allocPrint(arena, "{s}/cache/obj", .{try container.resolveRekernelHome(arena, env_map, null)});
     const repo_root = try findRepoRoot(arena, io, env_map, self_exe);
     const res = try seal.sealUnikernel(gpa, io, .{
         .spec = spec,
@@ -847,6 +867,8 @@ pub fn main(init: std.process.Init) !void {
         .wasm_ld = wasm_ld,
         .wasm_clang = wasm_clang,
         .strip = strip,
+        .timings = timings,
+        .obj_cache_dir = resolved_obj_cache,
         .lib = lib,
         .lto = lto,
         .snapshot = snapshot,
@@ -901,5 +923,6 @@ pub fn main(init: std.process.Init) !void {
 
 test {
     _ = @import("jit_cache.zig");
+    _ = @import("obj_cache.zig");
     std.testing.refAllDecls(@This());
 }

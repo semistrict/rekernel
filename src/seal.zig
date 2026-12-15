@@ -38,6 +38,8 @@ pub const SealOptions = struct {
     shards: ?u32 = null,
     wasm2c: ?[]const u8 = null,
     cc: ?[]const u8 = null,
+    timings: bool = false,
+    obj_cache_dir: ?[]const u8 = null,
 };
 
 pub const SealResult = struct {
@@ -186,6 +188,7 @@ fn buildFinalOrAutoPgo(
         .stdout = .inherit,
         .stderr = .inherit,
     });
+    const train_t0 = native.nowNs(io);
     const train_term = try train_child.wait(io);
     switch (train_term) {
         .exited => |code| if (code != 0) return error.PgoWorkloadFailed,
@@ -224,6 +227,12 @@ fn buildFinalOrAutoPgo(
     try merge_argv.appendSlice(a, &.{ "merge", "-o", merged_path });
     try merge_argv.appendSlice(a, valid_raws.items);
     try native.runChecked(a, io, merge_argv.items);
+    if (base_opts.timings) {
+        const msg = try std.fmt.allocPrint(a, "rekernel: timings pgo-train+merge={d}ms ({d} profraw)\n", .{
+            @divTrunc(native.nowNs(io) - train_t0, 1_000_000), valid_raws.items.len,
+        });
+        _ = std.Io.File.stderr().writeStreamingAll(io, msg) catch {};
+    }
 
     // Stage 4: build final PGO-optimized binary
     var use_opts = base_opts;
@@ -389,6 +398,8 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
             .strip = false,
             .wasm2c_override = opts.wasm2c,
             .cc_override = opts.cc,
+            .timings = opts.timings,
+            .obj_cache_dir = opts.obj_cache_dir,
         });
         gpa.free(cap_built.output_path);
         if (cap_built.header_path) |h| gpa.free(h);
@@ -482,6 +493,8 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
             .strip = opts.strip,
             .wasm2c_override = opts.wasm2c,
             .cc_override = opts.cc,
+            .timings = opts.timings,
+            .obj_cache_dir = opts.obj_cache_dir,
         }, opts.pgo_cmd, opts.jit_cmd, opts.jit_rounds);
 
         return .{
@@ -522,6 +535,8 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
         .strip = opts.strip,
         .wasm2c_override = opts.wasm2c,
         .cc_override = opts.cc,
+        .timings = opts.timings,
+        .obj_cache_dir = opts.obj_cache_dir,
     }, opts.pgo_cmd, opts.jit_cmd, opts.jit_rounds);
 
     return .{
