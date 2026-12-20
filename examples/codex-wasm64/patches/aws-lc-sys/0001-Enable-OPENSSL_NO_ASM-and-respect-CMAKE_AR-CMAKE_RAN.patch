@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rekernel <rekernel@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:41:13 +0200
+Subject: [PATCH] Enable OPENSSL_NO_ASM and respect CMAKE_AR/CMAKE_RANLIB on
+ wasm64
+
+
+diff --git a/builder/cmake_builder.rs b/builder/cmake_builder.rs
+index f6de6ae..d38b696 100644
+--- a/builder/cmake_builder.rs
++++ b/builder/cmake_builder.rs
+@@ -202,9 +202,18 @@ impl CmakeBuilder {
+             }
+         }
+ 
++        if target_arch() == "wasm64" {
++            if let Ok(ar) = std::env::var("CMAKE_AR").or_else(|_| std::env::var("AR_wasm64_unknown_linux_musl")) {
++                cmake_cfg.define("CMAKE_AR", ar);
++            }
++            if let Ok(rl) = std::env::var("CMAKE_RANLIB").or_else(|_| std::env::var("RANLIB_wasm64_unknown_linux_musl")) {
++                cmake_cfg.define("CMAKE_RANLIB", rl);
++            }
++            cmake_cfg.define("OPENSSL_NO_ASM", "1");
++        }
+         if is_no_asm() {
+             let opt_level = cargo_env("OPT_LEVEL");
+-            if opt_level == "0" {
++            if opt_level == "0" || target_arch() == "wasm64" {
+                 cmake_cfg.define("OPENSSL_NO_ASM", "1");
+             } else {
+                 panic!("AWS_LC_SYS_NO_ASM only allowed for debug builds!")

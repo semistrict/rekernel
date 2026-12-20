@@ -1,0 +1,20 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rekernel <rekernel@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:54:04 +0200
+Subject: [PATCH] Set codex-rs workspace version to 0.166.0 for release
+ compatibility
+
+
+diff --git a/codex-rs/Cargo.toml b/codex-rs/Cargo.toml
+index b0467b2..65f482c 100644
+--- a/codex-rs/Cargo.toml
++++ b/codex-rs/Cargo.toml
+@@ -178,7 +178,7 @@ members = [
+ resolver = "2"
+ 
+ [workspace.package]
+-version = "0.0.0"
++version = "0.166.0"
+ # Track the edition for all workspace crates in one place. Individual
+ # crates can still override this value, but keeping it here means new
+ # crates created with `cargo new -w ...` automatically inherit the 2024

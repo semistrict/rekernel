@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rekernel <rekernel@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:28:39 +0200
+Subject: [PATCH] Fix linux-sandbox statfs and statx types for wasm64 musl
+
+Cast statfs f_type/magic constants to i64 and pass STATX_DONT_SYNC via AtFlags::from_bits_retain(0x4000) for wasm64 musl compatibility.
+
+diff --git a/codex-rs/linux-sandbox/src/daemon_mounts.rs b/codex-rs/linux-sandbox/src/daemon_mounts.rs
+index ea0abbc..aca8bc5 100644
+--- a/codex-rs/linux-sandbox/src/daemon_mounts.rs
++++ b/codex-rs/linux-sandbox/src/daemon_mounts.rs
+@@ -75,7 +75,7 @@ pub(crate) fn credential_file_mount_paths(
+ impl MountInputs {
+     fn read(file: &fs::File, path: PathBuf, masked_root: Option<&Path>) -> io::Result<Self> {
+         let device = file.metadata()?.dev();
+-        let filesystem = if fstatfs(file).is_ok_and(|stat| stat.f_type == libc::BTRFS_SUPER_MAGIC) {
++        let filesystem = if fstatfs(file).is_ok_and(|stat| stat.f_type as i64 == libc::BTRFS_SUPER_MAGIC as i64) {
+             SocketFilesystem::Btrfs
+         } else {
+             SocketFilesystem::Other
+diff --git a/codex-rs/linux-sandbox/src/helper_mounts.rs b/codex-rs/linux-sandbox/src/helper_mounts.rs
+index a0185bb..66774a4 100644
+--- a/codex-rs/linux-sandbox/src/helper_mounts.rs
++++ b/codex-rs/linux-sandbox/src/helper_mounts.rs
+@@ -297,11 +297,11 @@ impl VerifiedMounts {
+                     permissions,
+                     read_only: required,
+                 } => {
+-                    fstatfs(&fd)?.f_type == libc::TMPFS_MAGIC
++                    fstatfs(&fd)?.f_type as i64 == libc::TMPFS_MAGIC as i64
+                         && permissions.is_none_or(|mode| stat.stx_mode & 0o777 == mode)
+                         && (!required || read_only()?)
+                 }
+-                ExpectedMount::Proc => fstatfs(&fd)?.f_type == libc::PROC_SUPER_MAGIC,
++                ExpectedMount::Proc => fstatfs(&fd)?.f_type as i64 == libc::PROC_SUPER_MAGIC as i64,
+             };
+             if !matches {
+                 return Err(io::Error::other("unexpected filesystem helper mount"));
+@@ -317,7 +317,7 @@ impl VerifiedMounts {
+             let stat = statx(
+                 rustix::fs::CWD,
+                 path,
+-                AtFlags::STATX_DONT_SYNC,
++                AtFlags::from_bits_retain(0x4000),
+                 StatxFlags::MNT_ID,
+             )?;
+             if mount_id(&stat)? != *expected {

@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rekernel <rekernel@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:29:13 +0200
+Subject: [PATCH] Add wasm64-unknown-linux-musl target definitions
+ (aarch64-compatible ABI)
+
+
+diff --git a/src/unix/linux_like/linux/mod.rs b/src/unix/linux_like/linux/mod.rs
+index 2c93147..8dc58bc 100644
+--- a/src/unix/linux_like/linux/mod.rs
++++ b/src/unix/linux_like/linux/mod.rs
+@@ -544,6 +544,7 @@ s! {
+             target_arch = "s390x",
+             target_arch = "sparc64",
+             target_arch = "aarch64",
++            target_arch = "wasm64",
+             target_arch = "riscv64",
+             target_arch = "riscv32",
+             target_arch = "loongarch64"
+@@ -560,6 +561,7 @@ s! {
+             target_arch = "s390x",
+             target_arch = "sparc64",
+             target_arch = "aarch64",
++            target_arch = "wasm64",
+             target_arch = "riscv64",
+             target_arch = "riscv32",
+             target_arch = "loongarch64"
+diff --git a/src/unix/linux_like/linux/musl/b64/mod.rs b/src/unix/linux_like/linux/musl/b64/mod.rs
+index 6365dbe..1475631 100644
+--- a/src/unix/linux_like/linux/musl/b64/mod.rs
++++ b/src/unix/linux_like/linux/musl/b64/mod.rs
+@@ -58,7 +58,7 @@ pub const __SIZEOF_PTHREAD_MUTEX_T: usize = 40;
+ pub const __SIZEOF_PTHREAD_BARRIER_T: usize = 32;
+ 
+ cfg_if! {
+-    if #[cfg(target_arch = "aarch64")] {
++    if #[cfg(any(target_arch = "aarch64", target_arch = "wasm64"))] {
+         mod aarch64;
+         pub use self::aarch64::*;
+     } else if #[cfg(target_arch = "mips64")] {
+diff --git a/src/unix/linux_like/linux/musl/mod.rs b/src/unix/linux_like/linux/musl/mod.rs
+index d57fabb..95f0c2c 100644
+--- a/src/unix/linux_like/linux/musl/mod.rs
++++ b/src/unix/linux_like/linux/musl/mod.rs
+@@ -831,6 +831,7 @@ cfg_if! {
+     if #[cfg(any(
+         target_arch = "x86_64",
+         target_arch = "aarch64",
++        target_arch = "wasm64",
+         target_arch = "mips64",
+         target_arch = "powerpc64",
+         target_arch = "s390x",

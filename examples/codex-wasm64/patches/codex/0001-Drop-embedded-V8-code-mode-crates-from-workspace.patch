@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rekernel <rekernel@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:28:38 +0200
+Subject: [PATCH] Drop embedded V8 code-mode crates from workspace
+
+Remove rusty_v8 and code-mode-{host,runtime}/v8-poc workspace members so codex-rs builds cleanly on pure wasm64 without embedding V8.
+
+diff --git a/codex-rs/Cargo.toml b/codex-rs/Cargo.toml
+index 44f6c5d..3a69469 100644
+--- a/codex-rs/Cargo.toml
++++ b/codex-rs/Cargo.toml
+@@ -29,9 +29,7 @@ members = [
+     "install-context",
+     "codex-backend-openapi-models",
+     "code-mode",
+-    "code-mode-host",
+     "code-mode-protocol",
+-    "code-mode-runtime",
+     "plugin-host",
+     "codex-home",
+     "cloud-config",
+@@ -122,7 +120,6 @@ members = [
+     "user-verification",
+     "tool-call-id",
+     "tools",
+-    "v8-poc",
+     "websocket-auth",
+     "websocket-client",
+     "windows-sandbox-rs/tests/support",
+@@ -220,7 +217,6 @@ codex-collaboration-mode-templates = { path = "collaboration-mode-templates" }
+ codex-cloud-config = { path = "cloud-config" }
+ codex-code-mode = { path = "code-mode" }
+ codex-code-mode-protocol = { path = "code-mode-protocol" }
+-codex-code-mode-runtime = { path = "code-mode-runtime" }
+ codex-plugin-host = { path = "plugin-host" }
+ codex-home = { path = "codex-home" }
+ codex-http-client = { path = "http-client" }
+@@ -593,7 +589,6 @@ unicode-width = "0.2"
+ url = "2"
+ urlencoding = "2.1"
+ uuid = "1"
+-v8 = "=152.2.0"
+ vt100 = "0.16.2"
+ vtparse = "0.6.2"
+ walkdir = "2.5.0"
+@@ -710,7 +705,6 @@ opt-level = 0
+ crossterm = { git = "https://github.com/openai-oss-forks/crossterm", rev = "dba8a0c326f197ff20ad2653cbecd736eb8374d0" }
+ tokio-tungstenite = { git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "7a920470d62138955446b64220c7609e46ad770e" }
+ tungstenite = { git = "https://github.com/openai-oss-forks/tungstenite-rs", rev = "e19950ef7828cb311e6d51a6bedcebf0192e055c" }
+-v8 = { git = "https://github.com/openai-oss-forks/rusty_v8.git", rev = "90a65f887a0c0f048f3784afbcb320b373c8a2e0" }
+ 
+ # Uncomment to debug local changes.
+ # rmcp = { path = "../../rust-sdk/crates/rmcp" }

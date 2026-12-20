@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rekernel <rekernel@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:29:17 +0200
+Subject: [PATCH] Use noop backtrace backend on wasm64
+
+
+diff --git a/src/backtrace/mod.rs b/src/backtrace/mod.rs
+index 2a36214..5ff7b8e 100644
+--- a/src/backtrace/mod.rs
++++ b/src/backtrace/mod.rs
+@@ -166,7 +166,11 @@ pub use sgx_image_base::imp::set_image_base;
+ cfg_if::cfg_if! {
+     // This needs to come first, to ensure that
+     // Miri takes priority over the host platform
+-    if #[cfg(miri)] {
++    if #[cfg(target_arch = "wasm64")] {
++        pub(crate) mod noop;
++        use self::noop::trace as trace_imp;
++        pub(crate) use self::noop::Frame as FrameImp;
++    } else if #[cfg(miri)] {
+         pub(crate) mod miri;
+         use self::miri::trace as trace_imp;
+         pub(crate) use self::miri::Frame as FrameImp;

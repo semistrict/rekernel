@@ -436,10 +436,19 @@ pub fn localizeWasmObject(arena: std.mem.Allocator, input: []const u8, opts: Loc
 
                             var name_opt: ?[]const u8 = null;
                             var sym_item_idx: u64 = 0;
+                            var effectively_undef = is_undef;
 
                             if (kind == SYMTAB_FUNCTION or kind == SYMTAB_GLOBAL or kind == SYMTAB_EVENT or kind == SYMTAB_TABLE) {
                                 sym_item_idx = try readUleb(sub_slice, &r);
-                                if (!is_undef or is_explicit) {
+                                const imp_count: usize = switch (kind) {
+                                    SYMTAB_FUNCTION => imports.func_names.items.len,
+                                    SYMTAB_GLOBAL => imports.global_names.items.len,
+                                    SYMTAB_TABLE => imports.table_names.items.len,
+                                    SYMTAB_EVENT => imports.event_names.items.len,
+                                    else => 0,
+                                };
+                                if (sym_item_idx < imp_count) effectively_undef = true;
+                                if (!effectively_undef or is_explicit) {
                                     name_opt = try readStr(sub_slice, &r);
                                 }
                             } else if (kind == SYMTAB_DATA) {
@@ -455,7 +464,7 @@ pub fn localizeWasmObject(arena: std.mem.Allocator, input: []const u8, opts: Loc
                                 return error.UnknownWasmSymbolKind;
                             }
 
-                            if (!is_undef and kind == SYMTAB_FUNCTION) {
+                            if (!effectively_undef and kind == SYMTAB_FUNCTION) {
                                 if (sym_to_ctor.get(@intCast(i))) |ctor_name| {
                                     try sym_body.append(arena, kind);
                                     try appendUleb(arena, &sym_body, 0);
@@ -493,7 +502,12 @@ pub fn localizeWasmObject(arena: std.mem.Allocator, input: []const u8, opts: Loc
                             }
 
                             var new_flags = flags;
-                            if (!is_undef and kind != SYMTAB_SECTION) {
+                            if (effectively_undef and !is_undef) {
+                                // Repair LLD -r bug where a weak undefined import loses WASM_SYM_UNDEFINED
+                                // when merged against an unextracted archive member.
+                                new_flags |= WASM_SYM_UNDEFINED;
+                            }
+                            if (!effectively_undef and kind != SYMTAB_SECTION) {
                                 const kept = if (name_opt) |nm| isKept(opts.keep, nm) else false;
                                 if (!kept) {
                                     new_flags = (flags & ~WASM_SYM_BINDING_WEAK) |
@@ -600,9 +614,18 @@ pub fn inspectRelocatableObject(arena: std.mem.Allocator, input: []const u8) !Re
                             const is_explicit = (flags & WASM_SYM_EXPLICIT_NAME) != 0;
 
                             var name_opt: ?[]const u8 = null;
+                            var effectively_undef = is_undef;
                             if (kind == SYMTAB_FUNCTION or kind == SYMTAB_GLOBAL or kind == SYMTAB_EVENT or kind == SYMTAB_TABLE) {
                                 const idx = try readUlebUsize(sub_slice, &r);
-                                if (!is_undef or is_explicit) {
+                                const imp_count: usize = switch (kind) {
+                                    SYMTAB_FUNCTION => imports.func_names.items.len,
+                                    SYMTAB_GLOBAL => imports.global_names.items.len,
+                                    SYMTAB_TABLE => imports.table_names.items.len,
+                                    SYMTAB_EVENT => imports.event_names.items.len,
+                                    else => 0,
+                                };
+                                if (idx < imp_count) effectively_undef = true;
+                                if (!effectively_undef or is_explicit) {
                                     name_opt = try readStr(sub_slice, &r);
                                 } else {
                                     name_opt = switch (kind) {
@@ -626,7 +649,7 @@ pub fn inspectRelocatableObject(arena: std.mem.Allocator, input: []const u8) !Re
                                 return error.UnknownWasmSymbolKind;
                             }
 
-                            if (!is_undef and kind == SYMTAB_FUNCTION) {
+                            if (!effectively_undef and kind == SYMTAB_FUNCTION) {
                                 if (name_opt) |nm| {
                                     if (std.mem.eql(u8, nm, "main") or
                                         std.mem.eql(u8, nm, "__main_argc_argv") or
@@ -636,7 +659,7 @@ pub fn inspectRelocatableObject(arena: std.mem.Allocator, input: []const u8) !Re
                                     }
                                 }
                             }
-                            if (is_undef and !is_weak) {
+                            if (effectively_undef and !is_weak) {
                                 if (name_opt) |nm| {
                                     try strong_undefs.append(arena, nm);
                                 }

@@ -316,11 +316,30 @@ fn linkRelocatableOutput(
     //    `rekernel seal` can fuse multiple Nix packages into one multicall unikernel.
     var out_argv: std.ArrayList([]const u8) = .empty;
     try out_argv.appendSlice(arena, &.{ tc.wasm_ld, "-mwasm64", "-r", "--no-check-features" });
-    for (ld_args) |arg| {
-        if (!relocatable and !nostdlib and std.mem.eql(u8, arg, "-lc")) continue;
+    var li: usize = 0;
+    while (li < ld_args.len) : (li += 1) {
+        const arg = ld_args[li];
+        // Skip -l c / -lc / -lgcc_s / -lgcc / -lunwind (provided by unikernel musl + compiler_rt).
+        if (std.mem.eql(u8, arg, "-l") and li + 1 < ld_args.len) {
+            const lib = ld_args[li + 1];
+            if ((!relocatable and !nostdlib and std.mem.eql(u8, lib, "c")) or
+                std.mem.eql(u8, lib, "gcc_s") or std.mem.eql(u8, lib, "gcc") or std.mem.eql(u8, lib, "unwind"))
+            {
+                li += 1;
+                continue;
+            }
+            try out_argv.appendSlice(arena, &.{ arg, lib });
+            li += 1;
+            continue;
+        }
+        if ((!relocatable and !nostdlib and std.mem.eql(u8, arg, "-lc")) or
+            std.mem.eql(u8, arg, "-lgcc_s") or std.mem.eql(u8, arg, "-lgcc") or std.mem.eql(u8, arg, "-lunwind"))
+        {
+            continue;
+        }
         try out_argv.append(arena, arg);
     }
-    if (!nostdlib and !nodefaultlibs) try out_argv.append(arena, sysroot_lib_flag);
+    if (!nostdlib) try out_argv.append(arena, sysroot_lib_flag);
     try out_argv.appendSlice(arena, &.{ "-o", out_path });
 
     const rc1 = try runPassthrough(io, out_argv.items, null);
@@ -330,6 +349,8 @@ fn linkRelocatableOutput(
     // 2. Validate that all strong undefined symbols resolve against sysroot libc.a +
     //    libcompiler_rt.a + ALLOWED_KERNEL_UNDEFS so autoconf/CMake link probes
     //    (`AC_CHECK_FUNCS`, `AC_SEARCH_LIBS`, etc.) fail accurately on missing symbols!
+    //    (Also run when `-nodefaultlibs` is passed by rustc, since step 1 omits `-lc`.)
+    _ = nodefaultlibs;
     const libc_a = try std.fmt.allocPrint(arena, "{s}/lib/libc.a", .{tc.sysroot_dir});
     const rt_a = try std.fmt.allocPrint(arena, "{s}/lib/libcompiler_rt.a", .{tc.sysroot_dir});
 
@@ -341,11 +362,9 @@ fn linkRelocatableOutput(
 
     var chk_argv: std.ArrayList([]const u8) = .empty;
     try chk_argv.appendSlice(arena, &.{ tc.wasm_ld, "-mwasm64", "-r", "--no-check-features", out_path });
-    if (!nodefaultlibs) {
-        try chk_argv.append(arena, sysroot_lib_flag);
-        if (native.fileExists(io, libc_a)) try chk_argv.append(arena, libc_a);
-        if (native.fileExists(io, rt_a)) try chk_argv.append(arena, rt_a);
-    }
+    try chk_argv.append(arena, sysroot_lib_flag);
+    if (native.fileExists(io, libc_a)) try chk_argv.append(arena, libc_a);
+    if (native.fileExists(io, rt_a)) try chk_argv.append(arena, rt_a);
     try chk_argv.appendSlice(arena, &.{ "-o", check_path });
 
     const rc2 = try runPassthrough(io, chk_argv.items, null);
@@ -559,6 +578,7 @@ fn handleCc(
         if (std.mem.eql(u8, a, "-") or !std.mem.startsWith(u8, a, "-")) {
             if (!std.mem.eql(u8, a, "-") and
                 (std.mem.endsWith(u8, a, ".o") or std.mem.endsWith(u8, a, ".a") or
+                std.mem.endsWith(u8, a, ".rlib") or
                 std.mem.endsWith(u8, a, ".lo") or std.mem.endsWith(u8, a, ".obj")))
             {
                 try inputs.append(arena, .{ .obj = a });

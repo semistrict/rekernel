@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rekernel <rekernel@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:29:13 +0200
+Subject: [PATCH] Add wasm64-unknown-linux-musl support to std, unwind,
+ backtrace, and core_arch
+
+
+diff --git a/backtrace/src/backtrace/mod.rs b/backtrace/src/backtrace/mod.rs
+index 2a36214..5ff7b8e 100644
+--- a/backtrace/src/backtrace/mod.rs
++++ b/backtrace/src/backtrace/mod.rs
+@@ -166,7 +166,11 @@ pub use sgx_image_base::imp::set_image_base;
+ cfg_if::cfg_if! {
+     // This needs to come first, to ensure that
+     // Miri takes priority over the host platform
+-    if #[cfg(miri)] {
++    if #[cfg(target_arch = "wasm64")] {
++        pub(crate) mod noop;
++        use self::noop::trace as trace_imp;
++        pub(crate) use self::noop::Frame as FrameImp;
++    } else if #[cfg(miri)] {
+         pub(crate) mod miri;
+         use self::miri::trace as trace_imp;
+         pub(crate) use self::miri::Frame as FrameImp;
+diff --git a/std/src/os/linux/raw.rs b/std/src/os/linux/raw.rs
+index 6f2da15..44fc0ce 100644
+--- a/std/src/os/linux/raw.rs
++++ b/std/src/os/linux/raw.rs
+@@ -246,6 +246,7 @@ mod arch {
+ 
+ #[cfg(any(
+     target_arch = "aarch64",
++    target_arch = "wasm64",
+     // Arm64EC is Windows-only, but docs are always build as Linux, so re-use AArch64 for Arm64EC.
+     all(doc, target_arch = "arm64ec")
+ ))]
+diff --git a/std/src/sys/personality/mod.rs b/std/src/sys/personality/mod.rs
+index 31bd457..95f982e 100644
+--- a/std/src/sys/personality/mod.rs
++++ b/std/src/sys/personality/mod.rs
+@@ -14,7 +14,7 @@ mod dwarf;
+ 
+ #[cfg(not(any(test, doctest)))]
+ cfg_select! {
+-    any(target_env = "msvc", target_family = "wasm") => {
++    any(target_env = "msvc", any(target_family = "wasm", target_arch = "wasm64")) => {
+         // This is required by the compiler to exist (e.g., it's a lang item),
+         // but it's never actually called by the compiler because
+         // __CxxFrameHandler3 (msvc) / __gxx_wasm_personality_v0 (wasm) is the
+diff --git a/stdarch/crates/core_arch/src/mod.rs b/stdarch/crates/core_arch/src/mod.rs
+index 2483d07..2dd9d6a 100644
+--- a/stdarch/crates/core_arch/src/mod.rs
++++ b/stdarch/crates/core_arch/src/mod.rs
+@@ -221,7 +221,7 @@ pub mod arch {
+     /// Platform-specific intrinsics for the `wasm` target family.
+     ///
+     /// See the [module documentation](../index.html) for more details.
+-    #[cfg(any(target_family = "wasm", doc))]
++    #[cfg(any(target_family = "wasm", target_arch = "wasm64", doc))]
+     #[doc(cfg(target_family = "wasm"))]
+     #[unstable(feature = "simd_wasm64", issue = "90599")]
+     pub mod wasm {
+@@ -357,7 +357,7 @@ mod riscv32;
+ #[doc(cfg(any(target_arch = "riscv64")))]
+ mod riscv64;
+ 
+-#[cfg(any(target_family = "wasm", doc))]
++#[cfg(any(target_family = "wasm", target_arch = "wasm64", doc))]
+ #[doc(cfg(target_family = "wasm"))]
+ mod wasm32;
+ 
+diff --git a/unwind/src/types.rs b/unwind/src/types.rs
+index 7634052..6dbc5c3 100644
+--- a/unwind/src/types.rs
++++ b/unwind/src/types.rs
+@@ -38,7 +38,7 @@ pub const unwinder_private_data_size: usize = cfg_select! {
+     any(target_arch = "riscv64", target_arch = "riscv32") => 2,
+     target_family = "wasm" => 2,
+     target_arch = "hexagon" => 5,
+-    any(target_arch = "loongarch32", target_arch = "loongarch64") => 2,
++    any(target_arch = "loongarch32", target_arch = "loongarch64", target_arch = "wasm64") => 2,
+ };
+ 
+ #[repr(C)]

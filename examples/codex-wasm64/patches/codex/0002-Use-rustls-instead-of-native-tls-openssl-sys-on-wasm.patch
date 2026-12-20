@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rekernel <rekernel@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:28:38 +0200
+Subject: [PATCH] Use rustls instead of native-tls/openssl-sys on wasm64
+
+Switch reqwest to rustls-tls, gate native-tls under cfg(not(target_arch = "wasm64")), and scope Windows-only mxc-sdk under cfg(windows).
+
+diff --git a/codex-rs/Cargo.toml b/codex-rs/Cargo.toml
+index 3a69469..b0467b2 100644
+--- a/codex-rs/Cargo.toml
++++ b/codex-rs/Cargo.toml
+@@ -491,7 +491,7 @@ regex = "1.12.3"
+ regex-automata = { version = "0.4.13", default-features = false, features = ["std", "syntax", "unicode", "nfa-pikevm"] }
+ regex-lite = "0.1.8"
+ regex-syntax = "0.8.8"
+-reqwest = { version = "0.12", features = ["cookies"] }
++reqwest = { version = "0.12", default-features = false, features = ["cookies", "charset", "http2", "rustls-tls", "rustls-tls-native-roots"] }
+ rmcp = { git = "https://github.com/modelcontextprotocol/rust-sdk", rev = "3a03a8418e431cea9329c0956e4f680c99e6047b", version = "=3.14.0", default-features = false }
+ runfiles = { git = "https://github.com/dzbarsky/rules_rust", rev = "b56cbaa8465e74127f1ea216f813cd377295ad81" }
+ rustix = { version = "1.1.4", features = ["net"] }
+diff --git a/codex-rs/http-client/Cargo.toml b/codex-rs/http-client/Cargo.toml
+index a6fbecf..20accd0 100644
+--- a/codex-rs/http-client/Cargo.toml
++++ b/codex-rs/http-client/Cargo.toml
+@@ -11,7 +11,6 @@ futures = { workspace = true }
+ http = { workspace = true }
+ http-body = "1.0.1"
+ httpdate = { workspace = true }
+-native-tls = "0.2"
+ opentelemetry = { workspace = true }
+ ref-cast = "1.0.25"
+ reqwest = { workspace = true, features = ["gzip", "json", "rustls-tls", "rustls-tls-native-roots", "stream", "zstd"] }
+@@ -29,6 +28,9 @@ tracing-opentelemetry = { workspace = true }
+ url = { workspace = true }
+ zstd = { workspace = true }
+ 
++[target.'cfg(not(target_arch = "wasm64"))'.dependencies]
++native-tls = "0.2"
++
+ [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+ rustls-platform-verifier = "0.7.0"
+ 
+diff --git a/codex-rs/http-client/src/route_aware_client_pool.rs b/codex-rs/http-client/src/route_aware_client_pool.rs
+index 92ed29a..d7b6e38 100644
+--- a/codex-rs/http-client/src/route_aware_client_pool.rs
++++ b/codex-rs/http-client/src/route_aware_client_pool.rs
+@@ -121,7 +121,7 @@ impl RouteAwareRequestError {
+         let mut source: Option<&(dyn std::error::Error + 'static)> = Some(self);
+         while let Some(error) = source {
+             if error.downcast_ref::<rustls::Error>().is_some()
+-                || error.downcast_ref::<native_tls::Error>().is_some()
++                || { #[cfg(not(target_arch = "wasm64"))] { error.downcast_ref::<native_tls::Error>().is_some() } #[cfg(target_arch = "wasm64")] { false } }
+             {
+                 return Some(RouteFailureClass::TlsError);
+             }
+diff --git a/codex-rs/mxc-sandbox/Cargo.toml b/codex-rs/mxc-sandbox/Cargo.toml
+index 40515af..dac6c6b 100644
+--- a/codex-rs/mxc-sandbox/Cargo.toml
++++ b/codex-rs/mxc-sandbox/Cargo.toml
+@@ -21,12 +21,12 @@ codex-protocol = { workspace = true }
+ codex-utils-absolute-path = { workspace = true }
+ codex-utils-path-uri = { workspace = true }
+ codex-windows-sandbox = { workspace = true }
+-mxc-sdk = { workspace = true }
+ serde = { workspace = true, features = ["derive"] }
+ serde_json = { workspace = true }
+ thiserror = { workspace = true }
+ 
+ [target.'cfg(windows)'.dependencies]
++mxc-sdk = { workspace = true }
+ # 1.2.4 imports OneCore_apiset, which the GNU Windows toolchain does not ship.
+ tracelogging = "=1.2.3"
+ windows-sys = { workspace = true, features = [

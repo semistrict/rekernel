@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rekernel <rekernel@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:29:15 +0200
+Subject: [PATCH] Support wasm64 Linux ioctl layout and musl statx_flags
+
+
+diff --git a/src/backend/libc/c.rs b/src/backend/libc/c.rs
+index 5eeff95..a039d27 100644
+--- a/src/backend/libc/c.rs
++++ b/src/backend/libc/c.rs
+@@ -485,6 +485,7 @@ pub(super) use readwrite_pv64v2::{preadv64v2 as preadv2, pwritev64v2 as pwritev2
+         all(target_arch = "loongarch64", target_env = "musl")
+     ))
+ ))]
++#[cfg(not(target_arch = "wasm64"))]
+ mod statx_flags {
+     pub(crate) use linux_raw_sys::general::{
+         STATX_ALL, STATX_ATIME, STATX_BASIC_STATS, STATX_BLOCKS, STATX_BTIME, STATX_CTIME,
+@@ -509,6 +510,7 @@ mod statx_flags {
+         all(target_arch = "loongarch64", target_env = "musl")
+     ))
+ ))]
++#[cfg(not(target_arch = "wasm64"))]
+ pub(crate) use statx_flags::*;
+ 
+ #[cfg(feature = "fs")]
+diff --git a/src/ioctl/linux.rs b/src/ioctl/linux.rs
+index 8d96a1b..9596f7d 100644
+--- a/src/ioctl/linux.rs
++++ b/src/ioctl/linux.rs
+@@ -48,6 +48,7 @@ const DIR_MASK: Opcode = (1 << DIR_BITS) - 1;
+     target_arch = "s390x",
+     target_arch = "x86_64",
+     target_arch = "aarch64",
++    target_arch = "wasm64",
+     target_arch = "riscv32",
+     target_arch = "riscv64",
+     target_arch = "loongarch64",

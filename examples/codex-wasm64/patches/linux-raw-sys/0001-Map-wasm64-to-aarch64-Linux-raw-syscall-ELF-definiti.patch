@@ -1,0 +1,159 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rekernel <rekernel@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:29:14 +0200
+Subject: [PATCH] Map wasm64 to aarch64 Linux raw syscall/ELF definitions
+
+
+diff --git a/src/elf.rs b/src/elf.rs
+index 19d7559..f7d03a7 100644
+--- a/src/elf.rs
++++ b/src/elf.rs
+@@ -83,7 +83,7 @@ pub const EM_CURRENT: u16 = 22; // EM_S390
+ pub const EM_CURRENT: u16 = 8; // EM_MIPS
+ #[cfg(target_arch = "x86_64")]
+ pub const EM_CURRENT: u16 = 62; // EM_X86_64
+-#[cfg(target_arch = "aarch64")]
++#[cfg(any(target_arch = "aarch64", target_arch = "wasm64"))]
+ pub const EM_CURRENT: u16 = 183; // EM_AARCH64
+ #[cfg(target_arch = "riscv64")]
+ pub const EM_CURRENT: u16 = 243; // EM_RISCV
+@@ -280,7 +280,7 @@ impl Elf_Rel {
+ pub const R_RELATIVE: u32 = 8; // `R_X86_64_RELATIVE`
+ #[cfg(target_arch = "x86")]
+ pub const R_RELATIVE: u32 = 8; // `R_386_RELATIVE`
+-#[cfg(target_arch = "aarch64")]
++#[cfg(any(target_arch = "aarch64", target_arch = "wasm64"))]
+ pub const R_RELATIVE: u32 = 1027; // `R_AARCH64_RELATIVE`
+ #[cfg(target_arch = "riscv64")]
+ pub const R_RELATIVE: u32 = 3; // `R_RISCV_RELATIVE`
+diff --git a/src/lib.rs b/src/lib.rs
+index e08e09b..cca9862 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -16,6 +16,7 @@ pub mod ctypes {
+     // what Rust's `CStr` uses.
+     #[cfg(any(
+         target_arch = "aarch64",
++        target_arch = "wasm64",
+         target_arch = "arm",
+         target_arch = "msp430",
+         target_arch = "powerpc",
+@@ -311,95 +312,95 @@ pub mod vm_sockets;
+ #[path = "arm/xdp.rs"]
+ pub mod xdp;
+ #[cfg(feature = "auxvec")]
+-#[cfg(target_arch = "aarch64")]
++#[cfg(any(target_arch = "aarch64", target_arch = "wasm64"))]
+ #[path = "aarch64/auxvec.rs"]
+ pub mod auxvec;
+ #[cfg(feature = "bootparam")]
+-#[cfg(target_arch = "aarch64")]
++#[cfg(any(target_arch = "aarch64", target_arch = "wasm64"))]
+ #[path = "aarch64/bootparam.rs"]
+ pub mod bootparam;
+ #[cfg(feature = "btrfs")]
+-#[cfg(target_arch = "aarch64")]
++#[cfg(any(target_arch = "aarch64", target_arch = "wasm64"))]
+ #[path = "aarch64/btrfs.rs"]
+ pub mod btrfs;
+ #[cfg(feature = "elf_uapi")]
+-#[cfg(target_arch = "aarch64")]
++#[cfg(any(target_arch = "aarch64", target_arch = "wasm64"))]
+ #[path = "aarch64/elf_uapi.rs"]
+ pub mod elf_uapi;
+ #[cfg(feature = "errno")]
+-#[cfg(target_arch = "aarch64")]
++#[cfg(any(target_arch = "aarch64", target_arch = "wasm64"))]
+ #[path = "aarch64/errno.rs"]
+ pub mod errno;
+ #[cfg(feature = "general")]
+-#[cfg(target_arch = "aarch64")]
++#[cfg(any(target_arch = "aarch64", target_arch = "wasm64"))]
+ #[path = "aarch64/general.rs"]
+ pub mod general;
+ #[cfg(feature = "if_arp")]
+-#[cfg(target_arch = "aarch64")]
++#[cfg(any(target_arch = "aarch64", target_arch = "wasm64"))]
+ #[path = "aarch64/if_arp.rs"]
+ pub mod if_arp;
+ #[cfg(feature = "if_ether")]
+-#[cfg(target_arch = "aarch64")]
++#[cfg(any(target_arch = "aarch64", target_arch = "wasm64"))]
+ #[path = "aarch64/if_ether.rs"]
+ pub mod if_ether;
+ #[cfg(feature = "if_packet")]
+-#[cfg(target_arch = "aarch64")]
++#[cfg(any(target_arch = "aarch64", target_arch = "wasm64"))]
+ #[path = "aarch64/if_packet.rs"]
+ pub mod if_packet;
+ #[cfg(feature = "if_tun")]
+-#[cfg(target_arch = "aarch64")]
++#[cfg(any(target_arch = "aarch64", target_arch = "wasm64"))]
+ #[path = "aarch64/if_tun.rs"]
+ pub mod if_tun;
+ #[cfg(feature = "image")]
+-#[cfg(target_arch = "aarch64")]
++#[cfg(any(target_arch = "aarch64", target_arch = "wasm64"))]
+ #[path = "aarch64/image.rs"]
+ pub mod image;
+ #[cfg(feature = "io_uring")]
+-#[cfg(target_arch = "aarch64")]
++#[cfg(any(target_arch = "aarch64", target_arch = "wasm64"))]
+ #[path = "aarch64/io_uring.rs"]
+ pub mod io_uring;
+ #[cfg(feature = "ioctl")]
+-#[cfg(target_arch = "aarch64")]
++#[cfg(any(target_arch = "aarch64", target_arch = "wasm64"))]
+ #[path = "aarch64/ioctl.rs"]
+ pub mod ioctl;
+ #[cfg(feature = "landlock")]
+-#[cfg(target_arch = "aarch64")]
++#[cfg(any(target_arch = "aarch64", target_arch = "wasm64"))]
+ #[path = "aarch64/landlock.rs"]
+ pub mod landlock;
+ #[cfg(feature = "loop_device")]
+-#[cfg(target_arch = "aarch64")]
++#[cfg(any(target_arch = "aarch64", target_arch = "wasm64"))]
+ #[path = "aarch64/loop_device.rs"]
+ pub mod loop_device;
+ #[cfg(feature = "mempolicy")]
+-#[cfg(target_arch = "aarch64")]
++#[cfg(any(target_arch = "aarch64", target_arch = "wasm64"))]
+ #[path = "aarch64/mempolicy.rs"]
+ pub mod mempolicy;
+ #[cfg(feature = "net")]
+-#[cfg(target_arch = "aarch64")]
++#[cfg(any(target_arch = "aarch64", target_arch = "wasm64"))]
+ #[path = "aarch64/net.rs"]
+ pub mod net;
+ #[cfg(feature = "netlink")]
+-#[cfg(target_arch = "aarch64")]
++#[cfg(any(target_arch = "aarch64", target_arch = "wasm64"))]
+ #[path = "aarch64/netlink.rs"]
+ pub mod netlink;
+ #[cfg(feature = "prctl")]
+-#[cfg(target_arch = "aarch64")]
++#[cfg(any(target_arch = "aarch64", target_arch = "wasm64"))]
+ #[path = "aarch64/prctl.rs"]
+ pub mod prctl;
+ #[cfg(feature = "ptrace")]
+-#[cfg(target_arch = "aarch64")]
++#[cfg(any(target_arch = "aarch64", target_arch = "wasm64"))]
+ #[path = "aarch64/ptrace.rs"]
+ pub mod ptrace;
+ #[cfg(feature = "system")]
+-#[cfg(target_arch = "aarch64")]
++#[cfg(any(target_arch = "aarch64", target_arch = "wasm64"))]
+ #[path = "aarch64/system.rs"]
+ pub mod system;
+ #[cfg(feature = "vm_sockets")]
+-#[cfg(target_arch = "aarch64")]
++#[cfg(any(target_arch = "aarch64", target_arch = "wasm64"))]
+ #[path = "aarch64/vm_sockets.rs"]
+ pub mod vm_sockets;
+ #[cfg(feature = "xdp")]
+-#[cfg(target_arch = "aarch64")]
++#[cfg(any(target_arch = "aarch64", target_arch = "wasm64"))]
+ #[path = "aarch64/xdp.rs"]
+ pub mod xdp;
+ #[cfg(feature = "auxvec")]
