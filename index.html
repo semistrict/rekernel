@@ -1,190 +1,480 @@
 <!doctype html>
 <html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>rekernel — Linux 7.3 Wasm + OPFS + Host-JS Node 22+ + node-pty + Python 3.14</title>
-<style>
-  :root { color-scheme: light dark; }
-  body {
-    margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    background: Canvas; color: CanvasText; padding: 24px; line-height: 1.5;
-  }
-  .wrap { max-width: 960px; margin: 0 auto; }
-  h1 { font-size: 1.2rem; margin: 0 0 8px; }
-  .meta { opacity: 0.78; font-size: 0.85rem; margin-bottom: 12px; }
-  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
-  .chip {
-    font: inherit; font-size: 0.8rem; padding: 4px 10px; border-radius: 6px; cursor: pointer;
-    background: color-mix(in srgb, CanvasText 10%, Canvas); color: CanvasText;
-    border: 1px solid color-mix(in srgb, CanvasText 20%, Canvas);
-  }
-  .chip:hover:not(:disabled) { background: color-mix(in srgb, CanvasText 18%, Canvas); }
-  .chip:disabled { opacity: 0.45; cursor: default; }
-  pre {
-    background: color-mix(in srgb, CanvasText 6%, Canvas);
-    border: 1px solid color-mix(in srgb, CanvasText 16%, Canvas);
-    border-radius: 8px; padding: 14px; overflow: auto; min-height: 260px; max-height: 60vh;
-    white-space: pre-wrap; word-break: break-word;
-  }
-  .row { display: flex; gap: 8px; margin-top: 12px; }
-  input {
-    flex: 1; font: inherit; padding: 10px 12px; border-radius: 8px;
-    background: Canvas; color: CanvasText;
-    border: 1px solid color-mix(in srgb, CanvasText 24%, Canvas);
-  }
-  button[type="submit"] {
-    font: inherit; padding: 10px 16px; border-radius: 8px; cursor: pointer;
-    background: CanvasText; color: Canvas; border: none; font-weight: 600;
-  }
-  button[type="submit"]:disabled { opacity: 0.5; cursor: default; }
-</style>
-</head>
-<body>
-<div class="wrap">
-  <h1>rekernel — Browser Wasm Linux 7.3 + OPFS + Host-JS Node 22+ + node-pty + Python 3.14</h1>
-  <div class="meta" id="status">Initializing cross-origin isolation...</div>
-  <div class="chips" id="chips">
-    <button class="chip" data-preset="python" disabled>Run Python 3.14</button>
-    <button class="chip" data-preset="pty" disabled>Test node-pty</button>
-    <button class="chip" data-preset="versions" disabled>Tool versions</button>
-  </div>
-  <pre id="out"></pre>
-  <form class="row" id="cmdForm">
-    <input id="cmd" placeholder="Run a command in Bash 5.3 (e.g. python3 --version, git --version, node -v)" disabled />
-    <button id="runBtn" type="submit" disabled>Run</button>
-  </form>
-</div>
-<script type="module">
-const out = document.getElementById("out");
-const statusEl = document.getElementById("status");
-const cmdInput = document.getElementById("cmd");
-const runBtn = document.getElementById("runBtn");
-const chips = [...document.querySelectorAll(".chip")];
-const log = (s) => { out.textContent += s + "\n"; out.scrollTop = out.scrollHeight; };
+  <head>
+    <meta charset="UTF-8" />
+    <base href="/rekernel/" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content"
+    />
+    <meta name="theme-color" content="#0c1220" />
+    <link rel="icon" type="image/svg+xml" href="./dockyard/favicon.svg" />
+    <link rel="apple-touch-icon" href="./dockyard/logo-main.svg" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <script>
+      (() => {
+        const LIGHT_BACKGROUND = "#ffffff";
+        const DARK_BACKGROUND = "#000000";
+        const CUSTOM_THEMES_STORAGE_KEY = "t3code:themes:v1";
+        const ENVIRONMENT_THEMES_STORAGE_KEY = "t3code:environment-themes:v1";
+        const THEME_FOLLOW_SYSTEM_STORAGE_KEY = "t3code:theme-follow-system";
+        const THEME_APPEARANCE_MODE_STORAGE_KEY = "t3code:theme-appearance-mode";
+        const THEME_HALVES_STORAGE_KEY = "t3code:theme-halves:v1";
+        const SPLASH_COLORS = {
+          light: {
+            background: "#ffffff",
+            foreground: "#262626",
+            accent: "#4f46e5",
+          },
+          dark: {
+            background: "#000000",
+            foreground: "#f5f5f5",
+            accent: "#818cf8",
+          },
+        };
+        // These are the runtime defaults used to complete a custom palette
+        // when a stored theme omits a role. Keep them separate from the
+        // unselected splash so a partial custom theme does not flash generic
+        // app colors before React mounts.
+        const DEFAULT_THEME_PALETTES = {
+          light: {
+            background: "oklch(0.982446 0.010114 325.653)",
+            foreground: "oklch(0.325698 0.116116 325.037)",
+            accent: "oklch(0.591646 0.217985 0.584)",
+            chrome: "oklch(0.982446 0.010114 325.653)",
+          },
+          dark: {
+            background: "oklch(0.22813 0.020366 307.469)",
+            foreground: "oklch(0.980735 0.004092 301.426)",
+            accent: "oklch(0.460685 0.185347 4.099)",
+            chrome: "oklch(0.22813 0.020366 307.469)",
+          },
+        };
+        // Keep this small boot-time copy in sync with the built-in palettes so
+        // the selected theme is visible before the app has mounted.
+        const BUILT_IN_THEME_PALETTES = {
+          "t3-chat": {
+            light: {
+              background: "oklch(0.982446 0.010114 325.653)",
+              foreground: "oklch(0.325698 0.116116 325.037)",
+              accent: "oklch(0.591646 0.217985 0.584)",
+              chrome: "oklch(0.982446 0.010114 325.653)",
+            },
+            dark: {
+              background: "oklch(0.22813 0.020366 307.469)",
+              foreground: "oklch(0.980735 0.004092 301.426)",
+              accent: "oklch(0.460685 0.185347 4.099)",
+              chrome: "oklch(0.22813 0.020366 307.469)",
+            },
+          },
+          grove: {
+            light: {
+              background: "oklch(0.972369 0.005497 157.15)",
+              foreground: "oklch(0.222003 0.03479 328.979)",
+              accent: "oklch(0.523295 0.112292 158.089)",
+              chrome: "oklch(0.972369 0.005497 157.15)",
+            },
+            dark: {
+              background: "oklch(0.260865 0.02152 162.75)",
+              foreground: "oklch(0.990339 0.008411 325.64)",
+              accent: "oklch(0.796228 0.133058 157.319)",
+              chrome: "oklch(0.260865 0.02152 162.75)",
+            },
+          },
+          ocean: {
+            light: {
+              background: "oklch(0.974199 0.002856 241.597)",
+              foreground: "oklch(0.222003 0.03479 328.979)",
+              accent: "oklch(0.536684 0.120219 247.01)",
+              chrome: "oklch(0.974199 0.002856 241.597)",
+            },
+            dark: {
+              background: "oklch(0.242641 0.024125 250.573)",
+              foreground: "oklch(0.990339 0.008411 325.64)",
+              accent: "oklch(0.758933 0.105833 241.548)",
+              chrome: "oklch(0.242641 0.024125 250.573)",
+            },
+          },
+          ember: {
+            light: {
+              background: "oklch(0.976527 0.002685 60.725)",
+              foreground: "oklch(0.222003 0.03479 328.979)",
+              accent: "oklch(0.552831 0.129438 44.656)",
+              chrome: "oklch(0.976527 0.002685 60.725)",
+            },
+            dark: {
+              background: "oklch(0.245899 0.019144 42.044)",
+              foreground: "oklch(0.990339 0.008411 325.64)",
+              accent: "oklch(0.762174 0.124117 52.082)",
+              chrome: "oklch(0.245899 0.019144 42.044)",
+            },
+          },
+          iris: {
+            light: {
+              background: "oklch(0.976531 0.003855 303.226)",
+              foreground: "oklch(0.222003 0.03479 328.979)",
+              accent: "oklch(0.525348 0.15373 294.176)",
+              chrome: "oklch(0.976531 0.003855 303.226)",
+            },
+            dark: {
+              background: "oklch(0.225975 0.031062 293.741)",
+              foreground: "oklch(0.990339 0.008411 325.64)",
+              accent: "oklch(0.671712 0.169136 293.929)",
+              chrome: "oklch(0.225975 0.031062 293.741)",
+            },
+          },
+        };
+        const BUILT_IN_THEME_MODES = Object.fromEntries(
+          Object.entries(BUILT_IN_THEME_PALETTES).map(([id, palettes]) => [
+            id,
+            Object.keys(palettes),
+          ]),
+        );
+        const RESERVED_THEME_IDS = [
+          "system",
+          "light",
+          "dark",
+          "t3-chat",
+          "grove",
+          "ocean",
+          "ember",
+          "iris",
+          "t3-chat-dark",
+          "t3-grove",
+          "t3-ocean",
+          "t3-ember",
+          "t3-iris",
+        ];
+        const setThemeColor = (color) => {
+          for (const meta of document.querySelectorAll('meta[name="theme-color"]')) {
+            meta.setAttribute("content", color);
+          }
+        };
 
-if (!window.crossOriginIsolated) {
-  if ("serviceWorker" in navigator) {
-    statusEl.textContent = "Registering COOP/COEP Service Worker for SharedArrayBuffer...";
-    await navigator.serviceWorker.register("./coi-serviceworker.js");
-    await navigator.serviceWorker.ready;
-    if (!navigator.serviceWorker.controller) {
-      await new Promise((resolve) => {
-        navigator.serviceWorker.addEventListener("controllerchange", resolve, { once: true });
-        setTimeout(resolve, 4000);
-      });
-    }
-    const n = Number(sessionStorage.getItem("rekernel-coi-reloaded") || "0");
-    if (n < 2) {
-      sessionStorage.setItem("rekernel-coi-reloaded", String(n + 1));
-      location.reload();
-      await new Promise(() => {});
-    }
-  }
-  statusEl.textContent = "SharedArrayBuffer requires crossOriginIsolated (reload once if SW just activated).";
-} else {
-  sessionStorage.removeItem("rekernel-coi-reloaded");
-  try {
-    const { createKernel, serveJsPrograms, opfsAvailable } = await import("./web.mjs");
-    const hasOpfs = await opfsAvailable();
-    statusEl.textContent = "Fetching kwjs & booting Linux 7.3 Wasm kernel (" + (hasOpfs ? "OPFS" : "RAM") + " + Python 3.14 + Git + Bash)...";
-    const kwjsBytes = new Uint8Array(await (await fetch("./kwjs")).arrayBuffer());
-    const disks = [];
-    if (hasOpfs) disks.push({ kind: "data", backend: "opfs", name: "rekernel-gh-pages", template: "bundled" });
-    disks.push({ kind: "http", url: new URL("./tools.img", location.href).href, readOnly: true });
+        // The runtime decodes the same literal CSS formats into OKLCH. Keep
+        // contextual colors out: they cannot be resolved from stored data.
+        const SYSTEM_COLOR_KEYWORD =
+          /^(?:accentcolor(?:text)?|active(?:border|caption|text)|appworkspace|background|button(?:border|face|highlight|shadow|text)|canvas(?:text)?|captiontext|field(?:text)?|graytext|highlight(?:text)?|inactive(?:border|caption(?:text)?)|info(?:background|text)|linktext|mark(?:text)?|menu(?:text)?|scrollbar|selecteditem(?:text)?|threed(?:darkshadow|face|highlight|lightshadow|shadow)|visitedtext|window(?:frame|text)?)$/i;
+        const isThemeColor = (value) => {
+          if (typeof value !== "string" || typeof CSS === "undefined") return false;
+          const color = value.trim();
+          if (
+            /^(?:currentcolor|inherit|initial|revert|revert-layer|unset)$/i.test(color) ||
+            SYSTEM_COLOR_KEYWORD.test(color) ||
+            /\bfrom\b|(?:var|env|attr|calc|min|max|clamp)\(/i.test(color)
+          ) {
+            return false;
+          }
+          const isLiteralColor =
+            /^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(color) ||
+            /^[a-z]+$/i.test(color) ||
+            /^(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\(/i.test(color);
+          return isLiteralColor && CSS.supports("color", color);
+        };
+        const isRecord = (value) =>
+          typeof value === "object" && value !== null && !Array.isArray(value);
+        const isThemeId = (value) =>
+          typeof value === "string" && /^[a-z0-9](?:[a-z0-9-]{0,47})$/.test(value);
+        const isThemeLabel = (value) =>
+          typeof value === "string" && value.trim().length > 0 && value.trim().length <= 48;
+        const isThemePreferenceMode = (value) =>
+          value === "light" || value === "dark" || value === "system";
+        const isThemeAppearance = (value) => value === "light" || value === "dark";
+        const isStoredCustomTheme = (value) => {
+          if (
+            !isRecord(value) ||
+            !isThemeId(value.id) ||
+            RESERVED_THEME_IDS.includes(value.id) ||
+            !isThemeLabel(value.label) ||
+            !isThemeAppearance(value.appearance) ||
+            !isRecord(value.colors)
+          ) {
+            return false;
+          }
+          if (value.variants === undefined) return true;
+          if (!isRecord(value.variants)) return false;
+          return Object.entries(value.variants).every(
+            ([appearance, colors]) =>
+              isThemeAppearance(appearance) &&
+              (appearance === value.appearance || isRecord(colors)),
+          );
+        };
+        const findStoredTheme = (storageKey, themeId) => {
+          try {
+            const parsed = JSON.parse(window.localStorage.getItem(storageKey) ?? "null");
+            if (!Array.isArray(parsed)) return null;
+            return (
+              parsed.find((value) => isStoredCustomTheme(value) && value.id === themeId) ?? null
+            );
+          } catch {
+            return null;
+          }
+        };
+        // Same precedence as getThemeDefinition: saved custom themes, then published ones.
+        const findCustomTheme = (themeId) => {
+          if (RESERVED_THEME_IDS.includes(themeId)) return null;
+          return (
+            findStoredTheme(CUSTOM_THEMES_STORAGE_KEY, themeId) ??
+            findStoredTheme(ENVIRONMENT_THEMES_STORAGE_KEY, themeId)
+          );
+        };
 
-    const t0 = performance.now();
-    const vm = await createKernel({
-      kernel: new URL("./unkernel.wasm", location.href),
-      distro: new URL("./alpine.erofs", location.href),
-      memory: 512,
-      cpus: 2,
-      worker: true,
-      disks,
-      mounts: { "/mnt/kwjs": { kwjs: kwjsBytes } },
-    });
-    const bootMs = Math.round(performance.now() - t0);
-    serveJsPrograms(vm.vsock);
-
-    const toolsDev = hasOpfs ? "/dev/wdc" : "/dev/wdb";
-    await vm.exec("sh", ["-c",
-      "chmod 755 /mnt/kwjs/kwjs && cp /mnt/kwjs/kwjs /usr/bin/node && chmod 755 /usr/bin/node && " +
-      "mkdir -p /data/workspace /mnt/tools /usr/libexec && " +
-      "mount -t ext2 -o ro " + toolsDev + " /mnt/tools && " +
-      "ln -sf /mnt/tools/bin/bash /bin/bash && " +
-      "for f in /mnt/tools/usr/bin/*; do ln -sf \"$f\" \"/usr/bin/$(basename \"$f\")\"; done && " +
-      "ln -sf /usr/bin/python3 /usr/bin/python && " +
-      "for f in /mnt/tools/usr/lib/*; do [ -e \"/usr/lib/$(basename \"$f\")\" ] || ln -sf \"$f\" \"/usr/lib/$(basename \"$f\")\"; done && " +
-      "ln -sfn /mnt/tools/usr/libexec/git-core /usr/libexec/git-core && " +
-      "for d in /mnt/tools/usr/share/*; do [ -e \"/usr/share/$(basename \"$d\")\" ] || ln -sf \"$d\" \"/usr/share/$(basename \"$d\")\"; done"
-    ], { user: "root" });
-
-    statusEl.textContent = `Ready — Linux 7.3 booted in ${bootMs} ms | OPFS=${hasOpfs} | Host-JS Node 22+ + node-pty + Python 3.14 + Git + Bash 5.3`;
-
-    const check = await vm.exec("bash", ["-c", `
-      uname -a
-      bash --version | head -n 1
-      git --version
-      python3 -c 'import sys, sqlite3, ssl; print("Python", sys.version.split()[0], "| stdlib sqlite3", sqlite3.sqlite_version, "|", ssl.OPENSSL_VERSION)'
-      node -e '
-        const { DatabaseSync } = require("node:sqlite");
-        const pty = require("node-pty");
-        const db = new DatabaseSync("/data/workspace/demo.sqlite");
-        db.exec("CREATE TABLE IF NOT EXISTS visits(id INTEGER PRIMARY KEY, ts TEXT)");
-        db.prepare("INSERT INTO visits(ts) VALUES (?)").run(new Date().toISOString());
-        const n = db.prepare("SELECT count(*) as count FROM visits").get();
-        db.close();
-        console.log("Node", process.version, "| SQLite 3.51.3 OPFS visits:", n.count);
-        const term = pty.spawn("/bin/bash", ["-i"], { cols: 90, rows: 24, env: { PATH: "/usr/bin:/bin", TERM: "xterm-256color" } });
-        let buf = "";
-        term.onData((d) => { buf += d; });
-        term.onExit((e) => {
-          const ok = buf.includes("PTY_OK") && buf.includes("/dev/pts/");
-          console.log("node-pty", term.ptsName, "| resize+bash+exit=" + e.exitCode, "| ok=" + ok);
-        });
-        setTimeout(() => { term.resize(120, 40); term.write("tty && echo PTY_OK && exit 0\\n"); }, 120);
-      '
-    `], { user: "root", env: { PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", TERM: "xterm-256color", TERMINFO: "/usr/share/terminfo" } });
-    log(check.stdout.trim());
-    if (check.stderr.trim()) log(check.stderr.trim());
-
-    window.__rekernel = { vm, bootMs, hasOpfs, checkStdout: check.stdout, checkStderr: check.stderr, checkCode: check.exitCode };
-    cmdInput.disabled = false;
-    runBtn.disabled = false;
-    for (const b of chips) b.disabled = false;
-    cmdInput.focus();
-
-    const runCommand = async (c) => {
-      if (!c) return;
-      log("$ " + c);
-      const r = await vm.exec("bash", ["-c", c], {
-        user: "root",
-        env: { PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", TERM: "xterm-256color", TERMINFO: "/usr/share/terminfo" },
-      });
-      if (r.stdout) log(r.stdout.replace(/\n$/, ""));
-      if (r.stderr) log(r.stderr.replace(/\n$/, ""));
-    };
-
-    const PRESETS = {
-      python: `python3 -c 'import sys, sqlite3, ssl, json; print(json.dumps({"python": sys.version.split()[0], "sqlite3": sqlite3.sqlite_version, "ssl": ssl.OPENSSL_VERSION}))'`,
-      pty: `node -e 'const pty = require("node-pty"); const t = pty.spawn("/bin/bash", ["-i"], { cols: 100, rows: 30 }); let o = ""; t.onData(d => o += d); t.onExit(e => { console.log("PTY ptsName=" + t.ptsName + " exit=" + e.exitCode + " output=" + JSON.stringify(o.trim())); }); setTimeout(() => t.write("tty && echo $BASH_VERSION && exit 0\\n"), 120);'`,
-      versions: `git --version && bash --version | head -n 1 && python3 --version`,
-    };
-    for (const b of chips) {
-      b.addEventListener("click", () => void runCommand(PRESETS[b.dataset.preset] || ""));
-    }
-    document.getElementById("cmdForm").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const c = cmdInput.value.trim();
-      cmdInput.value = "";
-      await runCommand(c);
-    });
-  } catch (err) {
-    statusEl.textContent = "Boot failed: " + (err?.message || err);
-    log(String(err?.stack || err));
-    window.__rekernel = { error: String(err?.stack || err) };
-  }
-}
-</script>
-</body>
+        try {
+          const storedTheme = window.localStorage.getItem("t3code:theme");
+          const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+          const LEGACY_THEME_IDS = {
+            "t3-chat-dark": "t3-chat",
+            "t3-grove": "grove",
+            "t3-ocean": "ocean",
+            "t3-ember": "ember",
+            "t3-iris": "iris",
+          };
+          const isLegacyT3ChatDark = storedTheme === "t3-chat-dark";
+          const themeId =
+            storedTheme === null ? "" : (LEGACY_THEME_IDS[storedTheme] ?? storedTheme);
+          const legacyMode = isLegacyT3ChatDark ? "dark" : null;
+          const builtInModes = BUILT_IN_THEME_MODES[themeId] ?? null;
+          const customTheme = builtInModes ? null : findCustomTheme(themeId);
+          const themeModes =
+            builtInModes ??
+            (customTheme
+              ? ["light", "dark"].filter(
+                  (mode) => mode === customTheme.appearance || customTheme.variants?.[mode],
+                )
+              : null);
+          const isKnownTheme =
+            storedTheme === "light" ||
+            storedTheme === "dark" ||
+            storedTheme === "system" ||
+            themeModes !== null;
+          const theme = isKnownTheme && storedTheme ? storedTheme : "system";
+          const isThemed = isKnownTheme && themeModes !== null;
+          const baseAppearance = customTheme ? customTheme.appearance : "light";
+          const systemMode = prefersDark ? "dark" : "light";
+          const storedAppearanceMode = window.localStorage.getItem(
+            THEME_APPEARANCE_MODE_STORAGE_KEY,
+          );
+          const storedFollowSystem = window.localStorage.getItem(THEME_FOLLOW_SYSTEM_STORAGE_KEY);
+          const preferenceMode =
+            theme === "light" || theme === "dark" ? theme : (legacyMode ?? baseAppearance);
+          const appearanceMode = isThemePreferenceMode(storedAppearanceMode)
+            ? storedAppearanceMode
+            : storedFollowSystem === "true"
+              ? "system"
+              : storedFollowSystem === "false"
+                ? preferenceMode
+                : theme === "system"
+                  ? "system"
+                  : preferenceMode;
+          // A valid mix half for the wanted appearance takes over: it decides
+          // light vs dark even when the base theme cannot render that mode.
+          // Mirrors the runtime's halves-aware resolveThemeAppearance.
+          const wantedMode = appearanceMode === "system" ? systemMode : appearanceMode;
+          let halfThemeId = null;
+          let halfCustomTheme = null;
+          try {
+            const halvesRaw = JSON.parse(
+              window.localStorage.getItem(THEME_HALVES_STORAGE_KEY) ?? "null",
+            );
+            const candidate = isRecord(halvesRaw) ? halvesRaw[wantedMode] : null;
+            if (typeof candidate === "string") {
+              const halfId = LEGACY_THEME_IDS[candidate] ?? candidate;
+              const halfBuiltIn = BUILT_IN_THEME_MODES[halfId] ?? null;
+              const halfCustom = halfBuiltIn ? null : findCustomTheme(halfId);
+              const halfModes =
+                halfBuiltIn ??
+                (halfCustom
+                  ? ["light", "dark"].filter(
+                      (mode) => mode === halfCustom.appearance || halfCustom.variants?.[mode],
+                    )
+                  : null);
+              if (halfModes && halfModes.includes(wantedMode)) {
+                halfThemeId = halfId;
+                halfCustomTheme = halfCustom;
+              }
+            }
+          } catch {}
+          const themeMode = !isThemed
+            ? null
+            : appearanceMode === "system"
+              ? themeModes.includes(systemMode)
+                ? systemMode
+                : baseAppearance
+              : themeModes.includes(appearanceMode)
+                ? appearanceMode
+                : baseAppearance;
+          const isDark =
+            halfThemeId !== null
+              ? wantedMode === "dark"
+              : isThemed
+                ? themeMode === "dark"
+                : appearanceMode === "system"
+                  ? prefersDark
+                  : appearanceMode === "dark";
+          const effectiveIsThemed = halfThemeId !== null || isThemed;
+          const effectiveThemeId = halfThemeId ?? themeId;
+          const effectiveCustomTheme = halfThemeId !== null ? halfCustomTheme : customTheme;
+          const effectiveThemeMode = halfThemeId !== null ? wantedMode : themeMode;
+          const customColors =
+            effectiveIsThemed && effectiveCustomTheme
+              ? effectiveThemeMode === effectiveCustomTheme.appearance
+                ? effectiveCustomTheme.colors
+                : (effectiveCustomTheme.variants?.[effectiveThemeMode] ??
+                  effectiveCustomTheme.colors)
+              : null;
+          const customDefaults =
+            effectiveCustomTheme && effectiveThemeMode
+              ? DEFAULT_THEME_PALETTES[effectiveThemeMode]
+              : null;
+          // The runtime tolerates individual malformed colors, so fall back
+          // per role rather than dropping the theme.
+          const builtInSplash =
+            effectiveIsThemed && !effectiveCustomTheme && effectiveThemeMode
+              ? (BUILT_IN_THEME_PALETTES[effectiveThemeId]?.[effectiveThemeMode] ?? null)
+              : null;
+          const fallbackSplash = isDark ? SPLASH_COLORS.dark : SPLASH_COLORS.light;
+          const customSplash = customColors
+            ? {
+                background: isThemeColor(customColors.canvas)
+                  ? customColors.canvas
+                  : (customDefaults?.background ?? fallbackSplash.background),
+                foreground: isThemeColor(customColors.text)
+                  ? customColors.text
+                  : (customDefaults?.foreground ?? fallbackSplash.foreground),
+                accent: isThemeColor(customColors.accent)
+                  ? customColors.accent
+                  : (customDefaults?.accent ?? fallbackSplash.accent),
+              }
+            : null;
+          if (effectiveIsThemed) {
+            document.documentElement.dataset.themeId = effectiveCustomTheme
+              ? effectiveCustomTheme.id
+              : effectiveThemeId;
+          } else {
+            delete document.documentElement.dataset.themeId;
+          }
+          // A resolved half is a selection even when the base theme is gone
+          // (deleting the base leaves the mix pointing at a real theme).
+          const hasSelection = halfThemeId !== null || (isKnownTheme && storedTheme !== null);
+          if (hasSelection) {
+            document.documentElement.dataset.themeSelected = "true";
+          } else {
+            delete document.documentElement.dataset.themeSelected;
+          }
+          document.documentElement.classList.toggle("dark", isDark);
+          const chromeColor = customColors
+            ? isThemeColor(customColors.chrome)
+              ? customColors.chrome
+              : (customDefaults?.chrome ?? fallbackSplash.background)
+            : builtInSplash
+              ? builtInSplash.chrome
+              : isDark
+                ? DARK_BACKGROUND
+                : LIGHT_BACKGROUND;
+          document.documentElement.style.backgroundColor = chromeColor;
+          if (hasSelection) {
+            const splashColors = customSplash ?? builtInSplash ?? fallbackSplash;
+            for (const [name, value] of Object.entries(splashColors)) {
+              document.documentElement.style.setProperty(`--boot-${name}`, value);
+            }
+          }
+          setThemeColor(chromeColor);
+        } catch {
+          let prefersDark = true;
+          try {
+            prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+          } catch {}
+          delete document.documentElement.dataset.themeId;
+          delete document.documentElement.dataset.themeSelected;
+          document.documentElement.classList.toggle("dark", prefersDark);
+          const fallbackColor = prefersDark ? DARK_BACKGROUND : LIGHT_BACKGROUND;
+          document.documentElement.style.backgroundColor = fallbackColor;
+          setThemeColor(fallbackColor);
+        }
+      })();
+    </script>
+    <style>html,body,#root{width:100%;height:100%;margin:0}body{color:#262626;background:#fff;font-family:-apple-system,BlinkMacSystemFont,Inter Variable,Segoe UI,system-ui,sans-serif}html.dark body{color:#f5f5f5;background:#000}#boot-shell{background:inherit;min-height:100%;color:inherit;justify-content:center;align-items:center;display:flex;position:relative;overflow:hidden}html[data-theme-selected=true] #boot-shell{background:var(--boot-background);color:var(--boot-foreground)}#boot-shell-card{z-index:1;justify-content:center;align-items:center;width:96px;height:96px;display:flex;position:relative}#boot-shell-logo{object-fit:contain;width:64px;height:64px}#boot-shell-progress{text-align:center;flex-direction:column;align-items:center;gap:8px;width:min(280px,80vw);font:13px system-ui;display:flex;position:absolute;top:calc(100% + 8px)}#boot-shell-progress[hidden]{display:none}#boot-shell-progress-title{margin:0;font-weight:500}#boot-shell-progress-track{background:color-mix(in srgb, currentColor 12%, transparent);border-radius:999px;width:100%;height:4px;position:relative;overflow:hidden}#boot-shell-progress-track>div{border-radius:inherit;background:currentColor;transition:width .4s ease-out;position:absolute;inset:0 auto 0 0}#boot-shell-progress-step{opacity:.3}#boot-shell-progress-meta,#boot-shell-progress-hint{opacity:.6;font-variant-numeric:tabular-nums;margin:0}#boot-shell-progress-hint{font-size:12px;line-height:1.4}#boot-shell:has(>#boot-error){height:100%;overflow:hidden auto}#boot-error{--boot-error-fg:#262626;--boot-error-bg:#fff;--boot-error-line:color-mix(in srgb, currentColor 12%, transparent);flex-direction:column;align-self:flex-start;align-items:flex-start;width:min(400px,100% - 48px);padding:clamp(24px,22vh,220px) 0 24px;font-size:13px;line-height:20px;display:flex}html.dark #boot-error{--boot-error-fg:#f5f5f5;--boot-error-bg:#000}html[data-theme-selected=true] #boot-error{--boot-error-fg:var(--boot-foreground);--boot-error-bg:var(--boot-background)}#boot-error h1{margin:0;font-size:15px;font-weight:600;line-height:22px}#boot-error p{opacity:.7;overflow-wrap:anywhere;text-wrap:pretty;margin:4px 0 0}#boot-error code,#boot-error pre{overflow-wrap:anywhere;font-family:ui-monospace,SF Mono,Menlo,Consolas,monospace;font-size:12px}#boot-error a{color:inherit;text-decoration-line:underline;-webkit-text-decoration-color:color-mix(in srgb, currentColor 40%, transparent);text-decoration-color:color-mix(in srgb, currentColor 40%, transparent);text-underline-offset:3px}#boot-error a:hover{text-decoration-color:currentColor}#boot-error button{border:1px solid var(--boot-error-line);height:32px;color:inherit;font:inherit;cursor:pointer;background:0 0;border-radius:6px;padding:0 14px;font-weight:500}#boot-error button[aria-disabled=true]{opacity:.6;cursor:default}#boot-error :is(button,a,summary,pre):focus-visible{outline:2px solid var(--boot-error-fg);outline-offset:2px}#boot-error-actions{flex-wrap:wrap;gap:8px;margin-top:16px;display:flex}#boot-error #boot-error-reload{border-color:var(--boot-error-fg);background:var(--boot-error-fg);color:var(--boot-error-bg)}#boot-error-reload:hover{opacity:.9}#boot-error #boot-error-update-note{margin-top:8px;font-size:12px;line-height:18px}#boot-error details{width:100%;margin-top:32px}#boot-error summary{opacity:.7;cursor:pointer;border-radius:4px;align-items:center;gap:8px;list-style:none;display:inline-flex}#boot-error summary::-webkit-details-marker{display:none}#boot-error summary:before{content:"";border-bottom:1.5px solid;border-right:1.5px solid;width:5px;height:5px;transform:rotate(-45deg)}#boot-error details[open] summary:before{transform:rotate(45deg)}#boot-error summary:hover,#boot-error details[open] summary{opacity:1}#boot-error details>:not(summary){gap:8px;margin-top:20px;display:grid}#boot-error details>a{width:fit-content;display:block}#boot-error details p{margin:0;font-size:12px;line-height:18px}#boot-error-command{border:1px solid var(--boot-error-line);border-radius:6px;align-items:center;gap:8px;padding:4px 4px 4px 10px;display:flex}#boot-error-command code{opacity:.8;flex:1;min-width:0}#boot-error .boot-error-icon{opacity:.7;border:0;border-radius:4px;flex:none;place-items:center;min-width:24px;height:24px;padding:0 4px;font-size:12px;font-weight:400;display:grid}#boot-error .boot-error-icon:hover{opacity:1;background:color-mix(in srgb, currentColor 8%, transparent)}#boot-error-details{border:1px solid var(--boot-error-line);white-space:pre-wrap;opacity:.8;border-radius:6px;max-height:200px;margin:0;padding:10px 12px;font-size:11px;line-height:16px;overflow:auto}#boot-error-report{align-items:center;gap:16px;display:flex}#boot-error-report button{height:28px;padding:0 10px}.boot-error-sr{clip-path:inset(50%);white-space:nowrap;width:1px;height:1px;position:absolute;overflow:hidden}</style>
+    <script>
+      // Desktop's preload injects branding before page scripts. Titling before the <title> below
+      // parses keeps Electron from reporting the web build's channel to the window first.
+      const desktopDisplayName = window.desktopBridge?.getAppBranding?.()?.displayName;
+      if (desktopDisplayName) document.title = desktopDisplayName;
+    </script>
+    <!-- vite.config.ts stamps the web build's channel into this title. -->
+    <title>Dockyard 7 (Beta)</title>
+    <script type="module" src="./rekernel_boot.mjs"></script>
+    <link rel="modulepreload" crossorigin href="./assets/preload-helper-DIxM0FR6.js">
+  </head>
+  <body>
+    <div id="root">
+      <div id="boot-shell">
+        <div id="boot-shell-card" aria-label="Dockyard 7 splash screen">
+          <img id="boot-shell-logo" src="./dockyard/logo-main.svg" alt="Dockyard 7" />
+          <div id="boot-shell-progress" hidden>
+            <p id="boot-shell-progress-title">Finishing update</p>
+            <div id="boot-shell-progress-track" aria-hidden="true">
+              <div id="boot-shell-progress-step"></div>
+              <div id="boot-shell-progress-done"></div>
+            </div>
+            <p id="boot-shell-progress-meta">
+              <span id="boot-shell-progress-count" role="status"></span
+              ><span id="boot-shell-progress-elapsed" aria-hidden="true"></span>
+            </p>
+            <p id="boot-shell-progress-hint" hidden>
+              This step can take a while with a lot of chat history. Dockyard 7 opens when it's
+              done.
+            </p>
+          </div>
+        </div>
+      </div>
+    </div>
+    <script>
+      const migrationPanel = document.getElementById("boot-shell-progress");
+      const readMigrationProgress = window.desktopBridge?.getDatabaseMigrationProgress;
+      if (readMigrationProgress && migrationPanel) {
+        const byId = (id) => document.getElementById(`boot-shell-progress-${id}`);
+        const [done, step, count, elapsedLabel, hint] = [
+          "done",
+          "step",
+          "count",
+          "elapsed",
+          "hint",
+        ].map(byId);
+        // The step clock shows a long migration is still working, not stuck.
+        let stepKey = "";
+        let stepStartedAt = 0;
+        const formatElapsed = (ms) => {
+          const seconds = Math.floor(ms / 1000);
+          return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+        };
+        const render = (progress) => {
+          migrationPanel.hidden = !progress;
+          if (!progress) return;
+          const key = `${progress.current}/${progress.total}`;
+          if (key !== stepKey) {
+            stepKey = key;
+            stepStartedAt = Date.now();
+          }
+          const elapsed = Date.now() - stepStartedAt;
+          done.style.width = `${((progress.current - 1) / progress.total) * 100}%`;
+          step.style.width = `${(progress.current / progress.total) * 100}%`;
+          // Only the step count is live; announcing the clock would interrupt every second.
+          const countText = `Step ${progress.current} of ${progress.total}`;
+          if (count.textContent !== countText) count.textContent = countText;
+          elapsedLabel.textContent = elapsed >= 3000 ? ` · ${formatElapsed(elapsed)}` : "";
+          hint.hidden = !progress.long && elapsed < 15000;
+        };
+        const updateMigrationProgress = async () => {
+          if (!migrationPanel.isConnected) return;
+          try {
+            render(await readMigrationProgress());
+          } catch {
+            render(null);
+          }
+          if (migrationPanel.isConnected) setTimeout(updateMigrationProgress, 1000);
+        };
+        void updateMigrationProgress();
+      }
+    </script>
+  </body>
 </html>

@@ -1,0 +1,23 @@
+{
+  "id": "/rekernel/",
+  "name": "Dockyard 7",
+  "short_name": "Dockyard 7",
+  "start_url": "/rekernel/",
+  "scope": "/rekernel/",
+  "display": "standalone",
+  "background_color": "#0c1220",
+  "theme_color": "#1e44c8",
+  "icons": [
+    {
+      "src": "/rekernel/dockyard/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    },
+    {
+      "src": "/rekernel/dockyard/logo-main.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

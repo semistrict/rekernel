@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>rekernel — Linux 7.3 Wasm + OPFS + Host-JS Node 22+ + node-pty + Python 3.14</title>
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    background: Canvas; color: CanvasText; padding: 24px; line-height: 1.5;
+  }
+  .wrap { max-width: 960px; margin: 0 auto; }
+  h1 { font-size: 1.2rem; margin: 0 0 8px; }
+  .meta { opacity: 0.78; font-size: 0.85rem; margin-bottom: 12px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+  .chip {
+    font: inherit; font-size: 0.8rem; padding: 4px 10px; border-radius: 6px; cursor: pointer;
+    background: color-mix(in srgb, CanvasText 10%, Canvas); color: CanvasText;
+    border: 1px solid color-mix(in srgb, CanvasText 20%, Canvas);
+  }
+  .chip:hover:not(:disabled) { background: color-mix(in srgb, CanvasText 18%, Canvas); }
+  .chip:disabled { opacity: 0.45; cursor: default; }
+  pre {
+    background: color-mix(in srgb, CanvasText 6%, Canvas);
+    border: 1px solid color-mix(in srgb, CanvasText 16%, Canvas);
+    border-radius: 8px; padding: 14px; overflow: auto; min-height: 260px; max-height: 60vh;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .row { display: flex; gap: 8px; margin-top: 12px; }
+  input {
+    flex: 1; font: inherit; padding: 10px 12px; border-radius: 8px;
+    background: Canvas; color: CanvasText;
+    border: 1px solid color-mix(in srgb, CanvasText 24%, Canvas);
+  }
+  button[type="submit"] {
+    font: inherit; padding: 10px 16px; border-radius: 8px; cursor: pointer;
+    background: CanvasText; color: Canvas; border: none; font-weight: 600;
+  }
+  button[type="submit"]:disabled { opacity: 0.5; cursor: default; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>rekernel — Browser Wasm Linux 7.3 + OPFS + Host-JS Node 22+ + node-pty + Python 3.14</h1>
+  <div class="meta" id="status">Initializing cross-origin isolation...</div>
+  <div class="chips" id="chips">
+    <button class="chip" data-preset="python" disabled>Run Python 3.14</button>
+    <button class="chip" data-preset="pty" disabled>Test node-pty</button>
+    <button class="chip" data-preset="versions" disabled>Tool versions</button>
+  </div>
+  <pre id="out"></pre>
+  <form class="row" id="cmdForm">
+    <input id="cmd" placeholder="Run a command in Bash 5.3 (e.g. python3 --version, git --version, node -v)" disabled />
+    <button id="runBtn" type="submit" disabled>Run</button>
+  </form>
+</div>
+<script type="module">
+const out = document.getElementById("out");
+const statusEl = document.getElementById("status");
+const cmdInput = document.getElementById("cmd");
+const runBtn = document.getElementById("runBtn");
+const chips = [...document.querySelectorAll(".chip")];
+const log = (s) => { out.textContent += s + "\n"; out.scrollTop = out.scrollHeight; };
+
+if (!window.crossOriginIsolated) {
+  if ("serviceWorker" in navigator) {
+    statusEl.textContent = "Registering COOP/COEP Service Worker for SharedArrayBuffer...";
+    await navigator.serviceWorker.register("./coi-serviceworker.js");
+    await navigator.serviceWorker.ready;
+    if (!navigator.serviceWorker.controller) {
+      await new Promise((resolve) => {
+        navigator.serviceWorker.addEventListener("controllerchange", resolve, { once: true });
+        setTimeout(resolve, 4000);
+      });
+    }
+    const n = Number(sessionStorage.getItem("rekernel-coi-reloaded") || "0");
+    if (n < 2) {
+      sessionStorage.setItem("rekernel-coi-reloaded", String(n + 1));
+      location.reload();
+      await new Promise(() => {});
+    }
+  }
+  statusEl.textContent = "SharedArrayBuffer requires crossOriginIsolated (reload once if SW just activated).";
+} else {
+  sessionStorage.removeItem("rekernel-coi-reloaded");
+  try {
+    const { createKernel, serveJsPrograms, opfsAvailable } = await import("./web.mjs");
+    const hasOpfs = await opfsAvailable();
+    statusEl.textContent = "Fetching kwjs & booting Linux 7.3 Wasm kernel (" + (hasOpfs ? "OPFS" : "RAM") + " + Python 3.14 + Git + Bash)...";
+    const kwjsBytes = new Uint8Array(await (await fetch("./kwjs")).arrayBuffer());
+    const disks = [];
+    if (hasOpfs) disks.push({ kind: "data", backend: "opfs", name: "rekernel-gh-pages", template: "bundled" });
+    disks.push({ kind: "http", url: new URL("./tools.img", location.href).href, readOnly: true });
+
+    const t0 = performance.now();
+    const vm = await createKernel({
+      kernel: new URL("./unkernel.wasm", location.href),
+      distro: new URL("./alpine.erofs", location.href),
+      memory: 512,
+      cpus: 2,
+      worker: true,
+      disks,
+      mounts: { "/mnt/kwjs": { kwjs: kwjsBytes } },
+    });
+    const bootMs = Math.round(performance.now() - t0);
+    serveJsPrograms(vm.vsock);
+
+    const toolsDev = hasOpfs ? "/dev/wdc" : "/dev/wdb";
+    await vm.exec("sh", ["-c",
+      "chmod 755 /mnt/kwjs/kwjs && cp /mnt/kwjs/kwjs /usr/bin/node && chmod 755 /usr/bin/node && " +
+      "mkdir -p /data/workspace /mnt/tools /usr/libexec && " +
+      "mount -t ext2 -o ro " + toolsDev + " /mnt/tools && " +
+      "ln -sf /mnt/tools/bin/bash /bin/bash && " +
+      "for f in /mnt/tools/usr/bin/*; do ln -sf \"$f\" \"/usr/bin/$(basename \"$f\")\"; done && " +
+      "ln -sf /usr/bin/python3 /usr/bin/python && " +
+      "for f in /mnt/tools/usr/lib/*; do [ -e \"/usr/lib/$(basename \"$f\")\" ] || ln -sf \"$f\" \"/usr/lib/$(basename \"$f\")\"; done && " +
+      "ln -sfn /mnt/tools/usr/libexec/git-core /usr/libexec/git-core && " +
+      "for d in /mnt/tools/usr/share/*; do [ -e \"/usr/share/$(basename \"$d\")\" ] || ln -sf \"$d\" \"/usr/share/$(basename \"$d\")\"; done"
+    ], { user: "root" });
+
+    statusEl.textContent = `Ready — Linux 7.3 booted in ${bootMs} ms | OPFS=${hasOpfs} | Host-JS Node 22+ + node-pty + Python 3.14 + Git + Bash 5.3`;
+
+    const check = await vm.exec("bash", ["-c", `
+      uname -a
+      bash --version | head -n 1
+      git --version
+      python3 -c 'import sys, sqlite3, ssl; print("Python", sys.version.split()[0], "| stdlib sqlite3", sqlite3.sqlite_version, "|", ssl.OPENSSL_VERSION)'
+      node -e '
+        const { DatabaseSync } = require("node:sqlite");
+        const pty = require("node-pty");
+        const db = new DatabaseSync("/data/workspace/demo.sqlite");
+        db.exec("CREATE TABLE IF NOT EXISTS visits(id INTEGER PRIMARY KEY, ts TEXT)");
+        db.prepare("INSERT INTO visits(ts) VALUES (?)").run(new Date().toISOString());
+        const n = db.prepare("SELECT count(*) as count FROM visits").get();
+        db.close();
+        console.log("Node", process.version, "| SQLite 3.51.3 OPFS visits:", n.count);
+        const term = pty.spawn("/bin/bash", ["-i"], { cols: 90, rows: 24, env: { PATH: "/usr/bin:/bin", TERM: "xterm-256color" } });
+        let buf = "";
+        term.onData((d) => { buf += d; });
+        term.onExit((e) => {
+          const ok = buf.includes("PTY_OK") && buf.includes("/dev/pts/");
+          console.log("node-pty", term.ptsName, "| resize+bash+exit=" + e.exitCode, "| ok=" + ok);
+        });
+        setTimeout(() => { term.resize(120, 40); term.write("tty && echo PTY_OK && exit 0\\n"); }, 120);
+      '
+    `], { user: "root", env: { PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", TERM: "xterm-256color", TERMINFO: "/usr/share/terminfo" } });
+    log(check.stdout.trim());
+    if (check.stderr.trim()) log(check.stderr.trim());
+
+    window.__rekernel = { vm, bootMs, hasOpfs, checkStdout: check.stdout, checkStderr: check.stderr, checkCode: check.exitCode };
+    cmdInput.disabled = false;
+    runBtn.disabled = false;
+    for (const b of chips) b.disabled = false;
+    cmdInput.focus();
+
+    const runCommand = async (c) => {
+      if (!c) return;
+      log("$ " + c);
+      const r = await vm.exec("bash", ["-c", c], {
+        user: "root",
+        env: { PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", TERM: "xterm-256color", TERMINFO: "/usr/share/terminfo" },
+      });
+      if (r.stdout) log(r.stdout.replace(/\n$/, ""));
+      if (r.stderr) log(r.stderr.replace(/\n$/, ""));
+    };
+
+    const PRESETS = {
+      python: `python3 -c 'import sys, sqlite3, ssl, json; print(json.dumps({"python": sys.version.split()[0], "sqlite3": sqlite3.sqlite_version, "ssl": ssl.OPENSSL_VERSION}))'`,
+      pty: `node -e 'const pty = require("node-pty"); const t = pty.spawn("/bin/bash", ["-i"], { cols: 100, rows: 30 }); let o = ""; t.onData(d => o += d); t.onExit(e => { console.log("PTY ptsName=" + t.ptsName + " exit=" + e.exitCode + " output=" + JSON.stringify(o.trim())); }); setTimeout(() => t.write("tty && echo $BASH_VERSION && exit 0\\n"), 120);'`,
+      versions: `git --version && bash --version | head -n 1 && python3 --version`,
+    };
+    for (const b of chips) {
+      b.addEventListener("click", () => void runCommand(PRESETS[b.dataset.preset] || ""));
+    }
+    document.getElementById("cmdForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const c = cmdInput.value.trim();
+      cmdInput.value = "";
+      await runCommand(c);
+    });
+  } catch (err) {
+    statusEl.textContent = "Boot failed: " + (err?.message || err);
+    log(String(err?.stack || err));
+    window.__rekernel = { error: String(err?.stack || err) };
+  }
+}
+</script>
+</body>
+</html>
