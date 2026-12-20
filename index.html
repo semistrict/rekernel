@@ -45,9 +45,9 @@
   <h1>rekernel — Browser Wasm Linux 7.3 + OPFS + Host-JS Node 22+ + node-pty + Python 3.14</h1>
   <div class="meta" id="status">Initializing cross-origin isolation...</div>
   <div class="chips" id="chips">
-    <button class="chip" data-cmd="python3 -c 'import sys, sqlite3, ssl, json; print(json.dumps({\"python\": sys.version.split()[0], \"sqlite3\": sqlite3.sqlite_version, \"ssl\": ssl.OPENSSL_VERSION}))'" disabled>Run Python 3.14</button>
-    <button class="chip" data-cmd="node -e 'const pty = require(\"node-pty\"); const t = pty.spawn(\"/bin/bash\", [\"-i\"], { cols: 100, rows: 30 }); let o = \"\"; t.onData(d => o += d); t.onExit(e => { console.log(\"PTY ptsName=\" + t.ptsName + \" exit=\" + e.exitCode + \" output=\" + JSON.stringify(o.trim())); }); setTimeout(() => t.write(\"tty && echo $BASH_VERSION && exit 0\\n\"), 120);'" disabled>Test node-pty</button>
-    <button class="chip" data-cmd="git --version && bash --version | head -n 1 && python3 --version" disabled>Tool versions</button>
+    <button class="chip" data-preset="python" disabled>Run Python 3.14</button>
+    <button class="chip" data-preset="pty" disabled>Test node-pty</button>
+    <button class="chip" data-preset="versions" disabled>Tool versions</button>
   </div>
   <pre id="out"></pre>
   <form class="row" id="cmdForm">
@@ -165,8 +165,13 @@ if (!window.crossOriginIsolated) {
       if (r.stderr) log(r.stderr.replace(/\n$/, ""));
     };
 
+    const PRESETS = {
+      python: `python3 -c 'import sys, sqlite3, ssl, json; print(json.dumps({"python": sys.version.split()[0], "sqlite3": sqlite3.sqlite_version, "ssl": ssl.OPENSSL_VERSION}))'`,
+      pty: `node -e 'const pty = require("node-pty"); const t = pty.spawn("/bin/bash", ["-i"], { cols: 100, rows: 30 }); let o = ""; t.onData(d => o += d); t.onExit(e => { console.log("PTY ptsName=" + t.ptsName + " exit=" + e.exitCode + " output=" + JSON.stringify(o.trim())); }); setTimeout(() => t.write("tty && echo $BASH_VERSION && exit 0\\n"), 120);'`,
+      versions: `git --version && bash --version | head -n 1 && python3 --version`,
+    };
     for (const b of chips) {
-      b.addEventListener("click", () => void runCommand(b.dataset.cmd || ""));
+      b.addEventListener("click", () => void runCommand(PRESETS[b.dataset.preset] || ""));
     }
     document.getElementById("cmdForm").addEventListener("submit", async (e) => {
       e.preventDefault();
