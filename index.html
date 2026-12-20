@@ -67,8 +67,16 @@ if (!window.crossOriginIsolated) {
   if ("serviceWorker" in navigator) {
     statusEl.textContent = "Registering COOP/COEP Service Worker for SharedArrayBuffer...";
     await navigator.serviceWorker.register("./coi-serviceworker.js");
-    if (!sessionStorage.getItem("rekernel-coi-reloaded")) {
-      sessionStorage.setItem("rekernel-coi-reloaded", "1");
+    await navigator.serviceWorker.ready;
+    if (!navigator.serviceWorker.controller) {
+      await new Promise((resolve) => {
+        navigator.serviceWorker.addEventListener("controllerchange", resolve, { once: true });
+        setTimeout(resolve, 4000);
+      });
+    }
+    const n = Number(sessionStorage.getItem("rekernel-coi-reloaded") || "0");
+    if (n < 2) {
+      sessionStorage.setItem("rekernel-coi-reloaded", String(n + 1));
       location.reload();
       await new Promise(() => {});
     }
