@@ -432,11 +432,14 @@ pub fn buildDynHostLib(
     try jobs.append(a, .{ .argv = try a64_argv.toOwnedSlice(a) });
     try objs.append(a, a64_step_o);
 
-    // 2. Compile wabt wasm-rt-*.c (compiled with WASM_RT_TRAP_HANDLER=dyn_glue_trap_handler).
+    // 2. Compile wabt wasm-rt-*.c (compiled with WASM_RT_TRAP_HANDLER=dyn_glue_trap_handler)
+    //    and runtime/dyn_sys_shims.c (env.kw_sys_* -> env.kw_uk_syscall forwarders).
+    const dyn_shims_c = try std.fmt.allocPrint(a, "{s}/runtime/dyn_sys_shims.c", .{repo_root});
     const rt_files = [_][]const u8{
         try std.fmt.allocPrint(a, "{s}/wasm-rt-impl.c", .{runtime_dir}),
         try std.fmt.allocPrint(a, "{s}/wasm-rt-mem-impl.c", .{runtime_dir}),
         try std.fmt.allocPrint(a, "{s}/wasm-rt-exceptions-impl.c", .{runtime_dir}),
+        dyn_shims_c,
     };
     for (rt_files, 0..) |src, i| {
         const obj = try std.fmt.allocPrint(a, "{s}/rt_{d}.o", .{ tmp, i });

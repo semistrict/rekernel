@@ -429,6 +429,15 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\    }
         \\}
         \\
+        \\const kw_prog_entry_t *kw_multicall_lookup_exact(const char *arg) {
+        \\    if (!arg || !arg[0]) return NULL;
+        \\    for (size_t i = 0; i < KW_PROG_COUNT; i++) {
+        \\        if (strcmp(arg, kw_prog_table[i].path) == 0) return &kw_prog_table[i];
+        \\    }
+        \\    return NULL;
+        \\}
+        \\
+        \\#ifndef RK_MULTICALL_NO_EXEC
         \\/* ---- Opt-in dynamic Wasm execve() via pre-sandbox Exec Broker (--enable-wasm-exec) ---- */
         \\__attribute__((import_module("unkernel"), import_name("wasm_exec_caps")))
         \\extern uint32_t rk_wasm_exec_caps(void);
@@ -677,14 +686,6 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\    }
         \\}
         \\
-        \\static const kw_prog_entry_t *kw_multicall_lookup_exact(const char *arg) {
-        \\    if (!arg || !arg[0]) return NULL;
-        \\    for (size_t i = 0; i < KW_PROG_COUNT; i++) {
-        \\        if (strcmp(arg, kw_prog_table[i].path) == 0) return &kw_prog_table[i];
-        \\    }
-        \\    return NULL;
-        \\}
-        \\
         \\int execve(const char *path, char *const argv[], char *const envp[]) {
         \\    const kw_prog_entry_t *entry = kw_multicall_lookup_exact(path);
         \\    if (!entry) {
@@ -724,6 +725,7 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\    int rc = entry->tramp(call_argc, call_argv, environ);
         \\    exit(rc);
         \\}
+        \\#endif /* !RK_MULTICALL_NO_EXEC */
         \\
         \\int kw_unikernel_main(int argc, char **argv, char **envp) {
         \\    const char *argv0 = (argc > 0 && argv && argv[0]) ? argv[0] : kw_binary_name;
@@ -878,12 +880,21 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\    }
         \\}
         \\
+        \\#ifdef RK_HAS_DIRECT_SYS
+        \\extern long kw_sys_getrandom(long buf, long buflen, long flags);
+        \\#endif
+        \\
         \\__attribute__((visibility("default")))
         \\int kw_unikernel_entry(int argc, char **argv, char **envp) {
         \\    size_t block[MAX_ENV + 1 + 16];
         \\    unsigned char rand_bytes[16];
         \\    size_t n_env = 0;
-        \\    if (kw_uk_syscall(SYS_getrandom, (long)rand_bytes, sizeof(rand_bytes), 0, 0, 0, 0) != (long)sizeof(rand_bytes)) {
+        \\#ifdef RK_HAS_DIRECT_SYS
+        \\    long gr_rc = kw_sys_getrandom((long)rand_bytes, sizeof(rand_bytes), 0);
+        \\#else
+        \\    long gr_rc = kw_uk_syscall(SYS_getrandom, (long)rand_bytes, sizeof(rand_bytes), 0, 0, 0, 0);
+        \\#endif
+        \\    if (gr_rc != (long)sizeof(rand_bytes)) {
         \\        for (size_t k = 0; k < sizeof(rand_bytes); k++) rand_bytes[k] = (unsigned char)(0xa5 ^ (k * 37));
         \\    }
         \\    for (size_t j = 0; kw_baked_env[j] && n_env < MAX_ENV; j++) block[n_env++] = (size_t)kw_baked_env[j];

@@ -978,6 +978,9 @@ u32 w2c_unkernel_wasm_driver_console_size(struct w2c_unkernel *uk) {
 	return (24u << 16) | 80u;
 }
 
+void w2c_unkernel_wasm_sync_begin(struct w2c_unkernel *uk) { (void)uk; }
+void w2c_unkernel_wasm_sync_end(struct w2c_unkernel *uk) { (void)uk; }
+
 static int snap_hex_val(char c) {
 	if (c >= '0' && c <= '9') return c - '0';
 	if (c >= 'A' && c <= 'F') return c - 'A' + 10;

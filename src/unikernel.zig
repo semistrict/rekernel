@@ -131,6 +131,8 @@ fn compileWasmC(
         "-ffreestanding",
         "-fno-builtin",
         "-fno-stack-protector",
+        "-ffunction-sections",
+        "-fdata-sections",
         "-D__linux__",
         "-D__unix__",
         "-isystem",
@@ -139,9 +141,7 @@ fn compileWasmC(
     if (is_smp) {
         try argv.appendSlice(arena, &.{ "-matomics", "-pthread" });
     }
-    if (lto) {
-        try argv.append(arena, "-flto");
-    }
+    _ = lto;
     if (pgo_use) |prof| {
         try argv.append(arena, try std.fmt.allocPrint(arena, "-fprofile-instr-use={s}", .{prof}));
     }
@@ -290,8 +290,12 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
     }
 
     // Generate & compile multicall dispatcher (includes native wasm64 netd thread).
+    // Split execve()/rk_execve_dynamic_wasm() into a lazy --start-lib object so
+    // unikernels that never call execve() don't pull kw_uk_syscall/sys_call_table.
     const disp_c = try std.fmt.allocPrint(a, "{s}/multicall_dispatch.c", .{tmp});
     const disp_o = try std.fmt.allocPrint(a, "{s}/multicall_dispatch.o", .{tmp});
+    const exec_c = try std.fmt.allocPrint(a, "{s}/multicall_exec.c", .{tmp});
+    const exec_o = try std.fmt.allocPrint(a, "{s}/multicall_exec.o", .{tmp});
     const disp_src = try multicall.generateMulticallDispatchC(a, .{
         .programs = prog_specs.items,
         .binary_name = opts.binary_name,
@@ -299,10 +303,53 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
         .env = opts.env,
         .ports = opts.ports,
     });
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = disp_c, .data = disp_src });
+    var has_direct_sys = false;
+    for (kit.inputs) |inp| {
+        if (std.mem.endsWith(u8, inp, "libuk_dynsys.a")) {
+            has_direct_sys = true;
+            break;
+        }
+    }
+    const disp_noexec_src = try std.fmt.allocPrint(a, "{s}#define RK_MULTICALL_NO_EXEC 1\n{s}", .{
+        if (has_direct_sys) "#define RK_HAS_DIRECT_SYS 1\n" else "",
+        disp_src,
+    });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = disp_c, .data = disp_noexec_src });
     try compileWasmC(a, io, clang, sysroot_inc, disp_c, disp_o, opts.opt, is_smp, opts.lto, opts.pgo_use);
 
-    // Relocatable-link user bundle (dispatcher + localized apps + musl libc.a + compiler_rt.a).
+    const exec_marker = "#ifndef RK_MULTICALL_NO_EXEC\n";
+    const exec_end_marker = "#endif /* !RK_MULTICALL_NO_EXEC */";
+    var has_exec_obj = false;
+    if (std.mem.indexOf(u8, disp_src, exec_marker)) |sidx| {
+        if (std.mem.indexOf(u8, disp_src[sidx..], exec_end_marker)) |rel_eidx| {
+            const exec_body = disp_src[sidx + exec_marker.len .. sidx + rel_eidx];
+            const exec_src = try std.fmt.allocPrint(a,
+                \\#define _GNU_SOURCE
+                \\#include <errno.h>
+                \\#include <fcntl.h>
+                \\#include <stdint.h>
+                \\#include <stdio.h>
+                \\#include <stdlib.h>
+                \\#include <string.h>
+                \\#include <sys/mman.h>
+                \\#include <sys/stat.h>
+                \\#include <unistd.h>
+                \\#include "kw_unikernel.h"
+                \\extern char **environ;
+                \\typedef int (*kw_prog_tramp_t)(int, char **, char **);
+                \\typedef struct {{ const char *path; const char *name; kw_prog_tramp_t tramp; }} kw_prog_entry_t;
+                \\extern const kw_prog_entry_t *kw_multicall_lookup(const char *arg);
+                \\extern const kw_prog_entry_t *kw_multicall_lookup_exact(const char *arg);
+                \\{s}
+                \\
+            , .{exec_body});
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = exec_c, .data = exec_src });
+            try compileWasmC(a, io, clang, sysroot_inc, exec_c, exec_o, opts.opt, is_smp, opts.lto, opts.pgo_use);
+            has_exec_obj = true;
+        }
+    }
+
+    // Relocatable-link user bundle (dispatcher + localized apps + lazy execve + musl libc.a + compiler_rt.a).
     const user_reloc = try std.fmt.allocPrint(a, "{s}/user_bundle.o", .{tmp});
     var r_argv: std.ArrayList([]const u8) = .empty;
     try r_argv.appendSlice(a, &.{ wasm_ld, "-mwasm64", "-r" });
@@ -310,6 +357,7 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
     if (is_smp) try r_argv.append(a, "--no-check-features");
     try r_argv.append(a, disp_o);
     try r_argv.appendSlice(a, app_local_objs.items);
+    if (has_exec_obj) try r_argv.appendSlice(a, &.{ "--start-lib", exec_o, "--end-lib" });
     try r_argv.append(a, libc_a);
     if (native.fileExists(io, compiler_rt_a)) try r_argv.append(a, compiler_rt_a);
     try r_argv.appendSlice(a, &.{ "-o", user_reloc });
@@ -355,6 +403,24 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
         const lds_text = std.Io.Dir.cwd().readFileAlloc(io, raw_lds_path, a, .unlimited) catch break :blk raw_lds_path;
         var cur: []const u8 = lds_text;
         var modified = false;
+
+        if (kit.cow_fork and std.mem.indexOf(u8, cur, "__uk_cow_start") == null) {
+            if (std.mem.indexOf(u8, cur, ".bss..uk_user")) |uk_pos| {
+                if (std.mem.indexOfPos(u8, cur, uk_pos, "}")) |close_pos| {
+                    cur = try std.fmt.allocPrint(a, "{s}{s}", .{ cur[0..uk_pos], cur[close_pos + 1 ..] });
+                    modified = true;
+                }
+            }
+            if (std.mem.indexOf(u8, cur, "\n _end = .;")) |end_pos| {
+                const needle = "\n _end = .;";
+                cur = try std.fmt.allocPrint(
+                    a,
+                    "{s}\n .tdata : {{ *(.tdata .tdata.* .tbss .tbss.*) }}\n . = ALIGN(65536);\n __uk_cow_start = .;\n .uk.user.data : AT(ADDR(.uk.user.data) - 0) {{ *(.uk.user.data .uk.user.data.* .data.uk_*) }}\n .uk.user.bss  : AT(ADDR(.uk.user.bss)  - 0) {{ *(.uk.user.bss  .uk.user.bss.*) }}\n . = ALIGN(65536);\n _end = .;{s}",
+                    .{ cur[0..end_pos], cur[end_pos + needle.len ..] },
+                );
+                modified = true;
+            }
+        }
 
         if (std.mem.indexOf(u8, cur, "__uk_cow_start") != null and
             std.mem.indexOf(u8, cur, ".uk.user.bss") != null)
@@ -413,14 +479,21 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
         if (std.mem.eql(u8, flag, "--export-table")) continue;
         try f_argv.append(a, flag);
     }
+    var kit_archives: std.ArrayList([]const u8) = .empty;
     for (kit.inputs) |inp| {
-        if (std.mem.startsWith(u8, inp, "-") or std.fs.path.isAbsolute(inp)) {
-            try f_argv.append(a, inp);
+        const resolved = if (std.mem.startsWith(u8, inp, "-") or std.fs.path.isAbsolute(inp))
+            inp
+        else
+            try std.fmt.allocPrint(a, "{s}/{s}", .{ kernel_dir, inp });
+        if (std.mem.endsWith(u8, resolved, ".a")) {
+            try kit_archives.append(a, resolved);
         } else {
-            try f_argv.append(a, try std.fmt.allocPrint(a, "{s}/{s}", .{ kernel_dir, inp }));
+            try f_argv.append(a, resolved);
         }
     }
-    try f_argv.appendSlice(a, &.{ bundle_local, uctors_o, "-o", opts.output_wasm });
+    try f_argv.appendSlice(a, &.{ bundle_local, uctors_o });
+    try f_argv.appendSlice(a, kit_archives.items);
+    try f_argv.appendSlice(a, &.{ "-o", opts.output_wasm });
     try native.runChecked(a, io, f_argv.items);
 
     const st = try std.Io.Dir.cwd().statFile(io, opts.output_wasm, .{});

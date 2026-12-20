@@ -27,6 +27,7 @@ BASE_UNIKERNEL_PATCHES = [
     "wasm-unikernel-harden-syscall-pointer-length-bounds-.patch",
     "wasm-unikernel-publish-clone-tid-before-wake-and-unm.patch",
     "wasm-unikernel-pin-threads-under-cow-fork.patch",
+    "wasm-unikernel-direct-per-syscall-abi.patch",
     "wasm-unikernel-smp-cow-fork-hnet-dax.patch",
 ]
 

@@ -449,6 +449,13 @@ pub const DynHeaderInfo = struct {
 };
 
 fn isAllowedEnvImport(name: []const u8, allow_a64_step: bool) bool {
+    if (std.mem.startsWith(u8, name, "kw_sys_") and name.len > 7 and name.len <= 48) {
+        for (name[7..]) |ch| {
+            const ok = (ch >= 'a' and ch <= 'z') or (ch >= '0' and ch <= '9') or ch == '_';
+            if (!ok) return false;
+        }
+        return true;
+    }
     const allowed = [_][]const u8{
         "memory",
         "kw_uk_syscall",

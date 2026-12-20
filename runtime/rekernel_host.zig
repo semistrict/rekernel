@@ -3146,6 +3146,10 @@ export fn w2c_unkernel_wasm_driver_dax_changed(_: *W2cUnkernel) callconv(.c) u32
     return 0;
 }
 
+export fn w2c_unkernel_wasm_sync_begin(_: *W2cUnkernel) callconv(.c) void {}
+
+export fn w2c_unkernel_wasm_sync_end(_: *W2cUnkernel) callconv(.c) void {}
+
 // ---- kw_host_jit AOT cache & pre-sandbox recorder ----
 
 const KW_JIT_CAP_AVAILABLE: u32 = 1 << 0;

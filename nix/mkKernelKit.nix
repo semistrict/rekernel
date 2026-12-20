@@ -138,6 +138,11 @@ pkgs.stdenv.mkDerivation {
     mkdir -p "$out/kernel"
     cp "$TMPDIR/kbuild/vmlinux.o" "$out/kernel/vmlinux.o"
     cp "$TMPDIR/kbuild/.config" "$out/kernel/vmlinux.config"
+    if [ -f "$TMPDIR/kbuild/arch/wasm/kernel/uk_dyn_syscall.o" ] && [ -f "$TMPDIR/kbuild/arch/wasm/kernel/syscall_table.o" ]; then
+      "${realLlvmPrefix}llvm-ar" rcs "$out/kernel/libuk_dynsys.a" \
+        "$TMPDIR/kbuild/arch/wasm/kernel/uk_dyn_syscall.o" \
+        "$TMPDIR/kbuild/arch/wasm/kernel/syscall_table.o"
+    fi
 
     ${lib.optionalString (baseKitDir != null) ''
       for entry in sysroot uctors.o uapi-headers bin; do

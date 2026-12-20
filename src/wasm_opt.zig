@@ -155,6 +155,40 @@ pub fn buildWasmOptArgs(
     };
 }
 
+fn stripWasmNameSection(arena: std.mem.Allocator, io: std.Io, in_path: []const u8, out_path: []const u8) !bool {
+    const data = try std.Io.Dir.cwd().readFileAlloc(io, in_path, arena, .unlimited);
+    if (data.len < 8 or !std.mem.eql(u8, data[0..4], "\x00asm")) return false;
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, data[0..8]);
+    var i: usize = 8;
+    var stripped = false;
+    while (i < data.len) {
+        const sec_start = i;
+        const sec_id = data[i];
+        i += 1;
+        var size: usize = 0;
+        var shift: u6 = 0;
+        while (i < data.len) {
+            const b = data[i];
+            i += 1;
+            size |= @as(usize, b & 0x7f) << shift;
+            if ((b & 0x80) == 0) break;
+            shift += 7;
+        }
+        if (i + size > data.len) return false;
+        const payload = data[i .. i + size];
+        i += size;
+        if (sec_id == 0 and payload.len >= 5 and payload[0] == 4 and std.mem.eql(u8, payload[1..5], "name")) {
+            stripped = true;
+            continue;
+        }
+        try out.appendSlice(arena, data[sec_start..i]);
+    }
+    if (!stripped) return false;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = out.items });
+    return true;
+}
+
 /// Optimize `opts.input_wasm` in-place (into `opts.output_wasm`) at the Wasm IR
 /// level using Binaryen `wasm-opt` BEFORE lowering to C or emitting for browsers.
 /// Gracefully passes through if `wasm-opt` is unavailable or `--opt O0`.
@@ -189,7 +223,24 @@ pub fn optimizeWasmModule(
     };
 
     const plan = try buildWasmOptArgs(arena, wasm_opt_bin, opts);
+    var ran = true;
     native.runChecked(arena, io, plan.argv) catch {
+        ran = false;
+    };
+    if (!ran) {
+        const noname_path = try std.fmt.allocPrint(arena, "{s}.noname.wasm", .{opts.output_wasm});
+        defer std.Io.Dir.cwd().deleteFile(io, noname_path) catch {};
+        if (stripWasmNameSection(arena, io, opts.input_wasm, noname_path) catch false) {
+            var retry_opts = opts;
+            retry_opts.input_wasm = noname_path;
+            const retry_plan = try buildWasmOptArgs(arena, wasm_opt_bin, retry_opts);
+            ran = true;
+            native.runChecked(arena, io, retry_plan.argv) catch {
+                ran = false;
+            };
+        }
+    }
+    if (!ran) {
         // Fallback cleanly to unoptimized wasm if a bleeding-edge wasm-opt pass rejects a module feature
         return .{
             .output_path = opts.input_wasm,
@@ -199,7 +250,7 @@ pub fn optimizeWasmModule(
             .passes_summary = "fallback(wasm-opt-failed)",
             .elapsed_ms = @intCast(@divTrunc(native.nowNs(io) - t0, 1_000_000)),
         };
-    };
+    }
 
     const out_stat = try std.Io.Dir.cwd().statFile(io, opts.output_wasm, .{});
     const elapsed_ms: i64 = @intCast(@divTrunc(native.nowNs(io) - t0, 1_000_000));

@@ -52,6 +52,7 @@ const ALLOWED_KERNEL_UNDEFS = [_][]const u8{
 };
 
 fn isAllowedKernelUndef(sym: []const u8) bool {
+    if (std.mem.startsWith(u8, sym, "kw_sys_")) return true;
     for (ALLOWED_KERNEL_UNDEFS) |allowed| {
         if (std.mem.eql(u8, sym, allowed)) return true;
     }

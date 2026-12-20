@@ -74,6 +74,14 @@ bool write_all_at(int fd, uint64_t off, const void* buf, size_t len) {
 }
 
 bool is_allowed_env_import(std::string_view name, bool allow_a64_step) {
+  if (name.size() > 7 && name.size() <= 48 && name.substr(0, 7) == "kw_sys_") {
+    for (size_t i = 7; i < name.size(); ++i) {
+      char ch = name[i];
+      bool ok = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_';
+      if (!ok) return false;
+    }
+    return true;
+  }
   static constexpr std::string_view kAllowed[] = {
       "memory",
       "kw_uk_syscall",
