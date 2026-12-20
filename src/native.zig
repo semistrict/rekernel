@@ -561,6 +561,9 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         const esc_ports = try cEscapeString(a, opts.ports);
         const esc_bin = try cEscapeString(a, opts.binary_name);
         const meta_src = try std.fmt.allocPrint(a,
+            \\#if defined(__linux__) && !defined(_GNU_SOURCE)
+            \\#define _GNU_SOURCE
+            \\#endif
             \\#include <stddef.h>
             \\const unsigned char uk_embedded_initrd[1] = {{0}};
             \\const size_t uk_embedded_initrd_len = 0ULL;
@@ -586,6 +589,9 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
             const esc_cmd = try cEscapeString(a, opts.cmdline);
             const esc_ports = try cEscapeString(a, opts.ports);
             const meta_src = try std.fmt.allocPrint(a,
+                \\#if defined(__linux__) && !defined(_GNU_SOURCE)
+                \\#define _GNU_SOURCE
+                \\#endif
                 \\#include <stddef.h>
                 \\const size_t uk_embedded_initrd_len = {d}ULL;
                 \\const unsigned char uk_embedded_snapshot[1] = {{0}};
@@ -600,6 +606,9 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
             const esc_cmd = try cEscapeString(a, opts.cmdline);
             const esc_ports = try cEscapeString(a, opts.ports);
             const meta_src = try std.fmt.allocPrint(a,
+                \\#if defined(__linux__) && !defined(_GNU_SOURCE)
+                \\#define _GNU_SOURCE
+                \\#endif
                 \\#include <stddef.h>
                 \\const unsigned char uk_embedded_initrd[1] = {{0}};
                 \\const size_t uk_embedded_initrd_len = 0ULL;
@@ -616,6 +625,9 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         const esc_cmd = try cEscapeString(a, opts.cmdline);
         const esc_ports = try cEscapeString(a, opts.ports);
         const meta_src = try std.fmt.allocPrint(a,
+            \\#if defined(__linux__) && !defined(_GNU_SOURCE)
+            \\#define _GNU_SOURCE
+            \\#endif
             \\#include <stddef.h>
             \\const unsigned char uk_embedded_initrd[1] = {{0}};
             \\const size_t uk_embedded_initrd_len = 0ULL;
@@ -661,20 +673,113 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\#include <sys/prctl.h>
         \\#include <sys/syscall.h>
         \\#endif
+        \\#if defined(__APPLE__) || defined(__linux__)
+        \\#include <dlfcn.h>
+        \\#include <stdarg.h>
+        \\#endif
         \\#if defined(__APPLE__) || defined(__GLIBC__)
         \\#include <execinfo.h>
         \\#endif
         \\#include "uk.h"
         \\#include "wasm-rt-exceptions.h"
         \\#include "wasm-rt-impl.h"
+        \\static int uk_meta_hex_val(char c) {
+        \\  if (c >= '0' && c <= '9') return c - '0';
+        \\  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        \\  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        \\  return -1;
+        \\}
+        \\static void uk_meta_decode_wasm_sym(const char *sym, char *out, size_t cap) {
+        \\  if (cap == 0) return;
+        \\  if (strncmp(sym, "w2c_uk_", 7) == 0) sym += 7;
+        \\  size_t j = 0;
+        \\  for (size_t i = 0; sym[i] != '\0' && j + 1 < cap;) {
+        \\    if (sym[i] == '0' && sym[i + 1] == 'x') {
+        \\      int hi = uk_meta_hex_val(sym[i + 2]);
+        \\      int lo = hi >= 0 ? uk_meta_hex_val(sym[i + 3]) : -1;
+        \\      if (hi >= 0 && lo >= 0) {
+        \\        unsigned ch = (unsigned)((hi << 4) | lo);
+        \\        if (ch >= 0x20u && ch <= 0x7eu) {
+        \\          out[j++] = (char)ch;
+        \\          i += 4;
+        \\          continue;
+        \\        }
+        \\      }
+        \\    }
+        \\    out[j++] = sym[i++];
+        \\  }
+        \\  out[j] = '\0';
+        \\}
+        \\static size_t uk_meta_append_fmt(char *buf, size_t cap, size_t off, const char *fmt, ...) {
+        \\  if (off >= cap) return cap ? cap - 1 : 0;
+        \\  va_list ap;
+        \\  va_start(ap, fmt);
+        \\  int n = vsnprintf(buf + off, cap - off, fmt, ap);
+        \\  va_end(ap);
+        \\  if (n < 0) return off;
+        \\  size_t next = off + (size_t)n;
+        \\  return next >= cap ? cap - 1 : next;
+        \\}
+        \\size_t uk_meta_format_backtrace(char *buf, size_t cap, uintptr_t stack_lo, uintptr_t stack_hi) {
+        \\  if (!buf || cap == 0) return 0;
+        \\  buf[0] = '\0';
+        \\  uintptr_t pcs[48];
+        \\  size_t n = 0;
+        \\  if (stack_lo < stack_hi) {
+        \\    uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
+        \\    while (n < 48) {
+        \\      if (fp == 0 || (fp & (sizeof(uintptr_t) - 1u)) != 0) break;
+        \\      if (fp < stack_lo || fp + 2u * sizeof(uintptr_t) > stack_hi) break;
+        \\      const uintptr_t *frame = (const uintptr_t *)fp;
+        \\      uintptr_t next_fp = frame[0];
+        \\      uintptr_t ret_pc = frame[1];
+        \\      if (ret_pc == 0) break;
+        \\      pcs[n++] = ret_pc;
+        \\      if (next_fp <= fp || (next_fp - fp) > (2u << 20)) break;
+        \\      fp = next_fp;
+        \\    }
+        \\  }
+        \\#if defined(__APPLE__) || defined(__GLIBC__)
+        \\  if (n == 0) {
+        \\    void *raw[48];
+        \\    int cnt = backtrace(raw, 48);
+        \\    for (int i = 0; i < cnt && n < 48; i++) pcs[n++] = (uintptr_t)raw[i];
+        \\  }
+        \\#endif
+        \\  size_t off = 0;
+        \\  if (n == 0) return uk_meta_append_fmt(buf, cap, 0, "  (no frames captured)\n");
+        \\  for (size_t i = 0; i < n && off + 1 < cap; i++) {
+        \\    uintptr_t pc = pcs[i];
+        \\#if defined(__APPLE__) || defined(__linux__)
+        \\    Dl_info info;
+        \\    memset(&info, 0, sizeof(info));
+        \\    if (dladdr((const void *)pc, &info) != 0 && info.dli_sname) {
+        \\      char clean[256];
+        \\      uk_meta_decode_wasm_sym(info.dli_sname, clean, sizeof(clean));
+        \\      uintptr_t delta = pc >= (uintptr_t)info.dli_saddr ? pc - (uintptr_t)info.dli_saddr : 0;
+        \\      off = uk_meta_append_fmt(buf, cap, off, "  #%02zu  0x%016lx  %s + 0x%lx\n",
+        \\                               i, (unsigned long)pc, clean, (unsigned long)delta);
+        \\    } else if (info.dli_fname && info.dli_fbase) {
+        \\      const char *base = strrchr(info.dli_fname, '/');
+        \\      base = base ? base + 1 : info.dli_fname;
+        \\      uintptr_t delta = pc >= (uintptr_t)info.dli_fbase ? pc - (uintptr_t)info.dli_fbase : 0;
+        \\      off = uk_meta_append_fmt(buf, cap, off, "  #%02zu  0x%016lx  %s (+0x%lx)\n",
+        \\                               i, (unsigned long)pc, base, (unsigned long)delta);
+        \\    } else {
+        \\      off = uk_meta_append_fmt(buf, cap, off, "  #%02zu  0x%016lx\n", i, (unsigned long)pc);
+        \\    }
+        \\#else
+        \\    off = uk_meta_append_fmt(buf, cap, off, "  #%02zu  0x%016lx\n", i, (unsigned long)pc);
+        \\#endif
+        \\  }
+        \\  return off;
+        \\}
         \\static _Thread_local wasm_rt_jmp_buf uk_meta_trap_jmp;
         \\void uk_meta_trap_handler(wasm_rt_trap_t code) {
         \\  if (getenv("REKERNEL_TRAP_BT")) {
-        \\#if defined(__APPLE__) || defined(__GLIBC__)
-        \\    void *bt[24];
-        \\    int n = backtrace(bt, 24);
-        \\    backtrace_symbols_fd(bt, n, STDERR_FILENO);
-        \\#endif
+        \\    char msg[4096];
+        \\    size_t n = uk_meta_format_backtrace(msg, sizeof(msg), 0, 0);
+        \\    if (n > 0) (void)write(STDERR_FILENO, msg, n);
         \\  }
         \\  WASM_RT_LONGJMP(uk_meta_trap_jmp, code);
         \\}
@@ -844,8 +949,12 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\  if (timeout_ns < 0) {
         \\    rc = os_sync_wait_on_address(addr, expected, sizeof(uint32_t), OS_SYNC_WAIT_ON_ADDRESS_SHARED);
         \\  } else {
+        \\    mach_timebase_info_data_t tb;
+        \\    (void)mach_timebase_info(&tb);
+        \\    uint64_t ns = (uint64_t)timeout_ns;
+        \\    uint64_t ticks = ns / tb.numer * tb.denom + (ns % tb.numer) * tb.denom / tb.numer;
         \\    rc = os_sync_wait_on_address_with_timeout(addr, expected, sizeof(uint32_t),
-        \\      OS_SYNC_WAIT_ON_ADDRESS_SHARED, OS_CLOCK_MACH_ABSOLUTE_TIME, (uint64_t)timeout_ns);
+        \\      OS_SYNC_WAIT_ON_ADDRESS_SHARED, OS_CLOCK_MACH_ABSOLUTE_TIME, ticks ? ticks : 1);
         \\  }
         \\  if (rc >= 0) return 0;
         \\  if (errno == ETIMEDOUT) return 2;
@@ -1761,6 +1870,9 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
             if (fileExists(io, disp_m)) {
                 try link_argv.appendSlice(a, &.{ "-framework", "Cocoa", "-framework", "CoreGraphics", "-framework", "QuartzCore" });
             }
+        }
+        if (builtin.os.tag == .linux) {
+            try link_argv.append(a, "-ldl");
         }
         try link_argv.appendSlice(a, &.{ "-lm", "-lpthread", "-o", opts.output_path });
         try runChecked(a, io, link_argv.items);

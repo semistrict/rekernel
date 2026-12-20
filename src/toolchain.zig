@@ -31,6 +31,7 @@ const ALLOWED_KERNEL_UNDEFS = [_][]const u8{
     "kw_uk_clone",
     "kw_uk_tls_set",
     "kw_uk_tls_get",
+    "kw_uk_tls",
     "kw_uk_current_tls",
     "kw_uk_poll",
     "kw_uk_exit_on_kstack",

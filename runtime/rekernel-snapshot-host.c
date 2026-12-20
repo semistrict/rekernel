@@ -14,11 +14,13 @@
 #define _GNU_SOURCE
 #endif
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <setjmp.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -976,8 +978,95 @@ u32 w2c_unkernel_wasm_driver_console_size(struct w2c_unkernel *uk) {
 	return (24u << 16) | 80u;
 }
 
+static int snap_hex_val(char c) {
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+	return -1;
+}
+
+static void snap_decode_wasm_sym(const char *sym, char *out, size_t cap) {
+	if (cap == 0) return;
+	if (strncmp(sym, "w2c_uk_", 7) == 0) sym += 7;
+	size_t j = 0;
+	for (size_t i = 0; sym[i] != '\0' && j + 1 < cap;) {
+		if (sym[i] == '0' && sym[i + 1] == 'x') {
+			int hi = snap_hex_val(sym[i + 2]);
+			int lo = hi >= 0 ? snap_hex_val(sym[i + 3]) : -1;
+			if (hi >= 0 && lo >= 0) {
+				unsigned ch = (unsigned)((hi << 4) | lo);
+				if (ch >= 0x20u && ch <= 0x7eu) {
+					out[j++] = (char)ch;
+					i += 4;
+					continue;
+				}
+			}
+		}
+		out[j++] = sym[i++];
+	}
+	out[j] = '\0';
+}
+
+static size_t snap_append_fmt(char *buf, size_t cap, size_t off, const char *fmt, ...) {
+	if (off >= cap) return cap ? cap - 1 : 0;
+	va_list ap;
+	va_start(ap, fmt);
+	int n = vsnprintf(buf + off, cap - off, fmt, ap);
+	va_end(ap);
+	if (n < 0) return off;
+	size_t next = off + (size_t)n;
+	return next >= cap ? cap - 1 : next;
+}
+
 void w2c_unkernel_wasm_dump_stacktrace(struct w2c_unkernel *uk, u64 buf, u64 max_size) {
-	(void)uk; (void)buf; (void)max_size;
+	if (!uk || !uk->vm || buf == 0 || max_size == 0)
+		return;
+	struct kw_w2c_vm *vm = uk->vm;
+	size_t cap = max_size > 65536u ? 65536u : (size_t)max_size;
+	char *dst = (char *)mem_ptr(vm, buf, cap);
+	dst[0] = '\0';
+
+	uintptr_t lo = 0, hi = 0;
+	int cur = vm->cur_fiber;
+	if (cur >= 0 && cur < MAX_FIBERS && vm->fibers[cur].used && vm->fibers[cur].stack) {
+		lo = (uintptr_t)vm->fibers[cur].stack + vm->page_size;
+		hi = (uintptr_t)vm->fibers[cur].stack + vm->fibers[cur].stack_len;
+	}
+	uintptr_t pcs[48];
+	size_t n = 0;
+	if (lo < hi) {
+		uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
+		while (n < 48) {
+			if (fp == 0 || (fp & (sizeof(uintptr_t) - 1u)) != 0) break;
+			if (fp < lo || fp + 2u * sizeof(uintptr_t) > hi) break;
+			const uintptr_t *frame = (const uintptr_t *)fp;
+			uintptr_t next_fp = frame[0];
+			uintptr_t ret_pc = frame[1];
+			if (ret_pc == 0) break;
+			pcs[n++] = ret_pc;
+			if (next_fp <= fp || (next_fp - fp) > (2u << 20)) break;
+			fp = next_fp;
+		}
+	}
+	if (n == 0) {
+		(void)snap_append_fmt(dst, cap, 0, "  (no frames captured)\n");
+		return;
+	}
+	size_t off = 0;
+	for (size_t i = 0; i < n && off + 1 < cap; i++) {
+		uintptr_t pc = pcs[i];
+		Dl_info info;
+		memset(&info, 0, sizeof(info));
+		if (dladdr((const void *)pc, &info) != 0 && info.dli_sname) {
+			char clean[256];
+			snap_decode_wasm_sym(info.dli_sname, clean, sizeof(clean));
+			uintptr_t delta = pc >= (uintptr_t)info.dli_saddr ? pc - (uintptr_t)info.dli_saddr : 0;
+			off = snap_append_fmt(dst, cap, off, "  #%02zu  0x%016lx  %s + 0x%lx\n",
+			                      i, (unsigned long)pc, clean, (unsigned long)delta);
+		} else {
+			off = snap_append_fmt(dst, cap, off, "  #%02zu  0x%016lx\n", i, (unsigned long)pc);
+		}
+	}
 }
 
 u32 w2c_unkernel_wasm_snapshot_point(struct w2c_unkernel *uk,
@@ -1551,6 +1640,7 @@ struct fd_disk {
 	int fd;
 	int close_on_exit;
 	int ro;
+	int flush_failed;
 };
 
 static int fd_disk_read(void *ctx, uint64_t offset, uint8_t *buf, size_t len) {
@@ -1575,6 +1665,8 @@ static int fd_disk_write(void *ctx, uint64_t offset, const uint8_t *buf, size_t 
 	struct fd_disk *d = (struct fd_disk *)ctx;
 	if (d->ro)
 		return -KW_EROFS;
+	if (d->flush_failed)
+		return -KW_EIO;
 	size_t off = 0;
 	while (off < len) {
 		ssize_t n = pwrite(d->fd, buf + off, len - off, (off_t)(offset + off));
@@ -1591,7 +1683,21 @@ static int fd_disk_flush(void *ctx) {
 	struct fd_disk *d = (struct fd_disk *)ctx;
 	if (d->ro)
 		return 0;
-	return fsync(d->fd) == 0 ? 0 : -KW_EIO;
+	if (d->flush_failed)
+		return -KW_EIO;
+	int rc;
+	do {
+#if defined(__APPLE__)
+		/* Darwin fsync alone does not drain the drive's volatile cache. */
+		rc = fcntl(d->fd, F_FULLFSYNC);
+#else
+		rc = fsync(d->fd);
+#endif
+	} while (rc < 0 && errno == EINTR);
+	if (rc == 0)
+		return 0;
+	d->flush_failed = 1;
+	return -KW_EIO;
 }
 
 struct vsock_fd_bridge {
@@ -1688,6 +1794,7 @@ static int add_fd_disk(struct fd_disk *fd_disks, kw_w2c_blk_ops_t *blk_ops,
 	fd_disks[idx].fd = fd;
 	fd_disks[idx].ro = ro;
 	fd_disks[idx].close_on_exit = close_on_exit;
+	fd_disks[idx].flush_failed = 0;
 
 	memset(&blk_ops[idx], 0, sizeof(blk_ops[idx]));
 	blk_ops[idx].ctx = &fd_disks[idx];

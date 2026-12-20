@@ -12,12 +12,87 @@ overrides onto `arch/wasm/configs/kw_unikernel_smp_defconfig`.
 import argparse
 import glob
 import os
+import re
 import subprocess
 import sys
 
 BASE_UNIKERNEL_PATCHES = [
+    "wasm-unikernel-SMP-COW-fork-HOTPLUG_CPU-hnet-FS-DAX-.patch",
+    "wasm-unikernel-a-program-s-threads-on-every-CPU-each.patch",
+    "wasm-unikernel-place-.uk.user.bss-in-the-image.patch",
+    "wasm-unikernel-run-the-task-s-work-as-its-system-cal.patch",
+    "wasm-unikernel-a-writable-shared-DAX-mapping-unshare.patch",
+    "wasm-unikernel-fix-MAP_SHARED-writeback-MAP_FIXED-fi.patch",
+    "wasm-unikernel-fix-futex-hash-bucket-collision-deadl.patch",
+    "wasm-unikernel-harden-syscall-pointer-length-bounds-.patch",
+    "wasm-unikernel-publish-clone-tid-before-wake-and-unm.patch",
+    "wasm-unikernel-pin-threads-under-cow-fork.patch",
     "wasm-unikernel-smp-cow-fork-hnet-dax.patch",
 ]
+
+
+def discover_base_unikernel_patches(patches_dir: str) -> list[str]:
+    series_path = os.path.join(patches_dir, "series")
+    if os.path.isfile(series_path):
+        found: list[str] = []
+        for raw in open(series_path, encoding="utf-8").read().splitlines():
+            name = raw.split("#", 1)[0].strip()
+            if name and name.startswith("wasm-unikernel-") and name.endswith(".patch"):
+                p = os.path.join(patches_dir, name)
+                if os.path.isfile(p):
+                    found.append(p)
+        if found:
+            return found
+    return [
+        os.path.join(patches_dir, name)
+        for name in BASE_UNIKERNEL_PATCHES
+        if os.path.isfile(os.path.join(patches_dir, name))
+    ]
+
+
+def validate_patch_hunks(patch_file: str) -> None:
+    """Validate unified-diff hunk line counts before invoking GNU patch.
+
+    GNU patch silently stops reading a patch file without returning an error if
+    a hunk header undercounts its lines, which would drop subsequent hunks.
+    """
+    lines = open(patch_file, "r", encoding="utf-8", errors="replace").read().splitlines()
+    i = 0
+    hunks = 0
+    while i < len(lines):
+        m = re.match(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", lines[i])
+        if not m:
+            i += 1
+            continue
+        hunks += 1
+        want_old = int(m.group(2)) if m.group(2) is not None else 1
+        want_new = int(m.group(4)) if m.group(4) is not None else 1
+        got_old = 0
+        got_new = 0
+        i += 1
+        while i < len(lines) and not lines[i].startswith(("@@ ", "diff --git ", "--- ", "-- ")):
+            line = lines[i]
+            if line.startswith("+"):
+                got_new += 1
+            elif line.startswith("-"):
+                got_old += 1
+            elif line.startswith(" ") or line == "":
+                got_old += 1
+                got_new += 1
+            elif line.startswith("\\ No newline"):
+                pass
+            else:
+                raise SystemExit(
+                    f"apply-kernel-patches: {patch_file}:{i + 1}: unexpected hunk line: {line!r}"
+                )
+            i += 1
+        if (got_old, got_new) != (want_old, want_new):
+            raise SystemExit(
+                f"apply-kernel-patches: {patch_file}: hunk #{hunks} line count mismatch: "
+                f"header (-{want_old}, +{want_new}) != body (-{got_old}, +{got_new})"
+            )
+    if hunks == 0:
+        raise SystemExit(f"apply-kernel-patches: {patch_file}: no unified diff hunks found")
 
 
 def parse_args() -> argparse.Namespace:
@@ -84,10 +159,12 @@ def expand_patch_paths(specs: list[str]) -> list[str]:
     return result
 
 
-def apply_patch_idempotent(linux_dir: str, patch_file: str) -> None:
+def apply_patch_idempotent(linux_dir: str, patch_file: str, strict_fuzz: bool = True) -> None:
+    validate_patch_hunks(patch_file)
     base = os.path.basename(patch_file)
+    fuzz_args = ["--fuzz=0"] if strict_fuzz else []
     rev = subprocess.run(
-        ["patch", "-p1", "--dry-run", "-R", "--batch", "--silent", "-i", patch_file],
+        ["patch", "-p1", "--dry-run", "-R", "--batch", "--silent", "--no-backup-if-mismatch", *fuzz_args, "-i", patch_file],
         cwd=linux_dir,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -96,7 +173,7 @@ def apply_patch_idempotent(linux_dir: str, patch_file: str) -> None:
         print(f"apply-kernel-patches: already applied: {base}")
         return
     res = subprocess.run(
-        ["patch", "-p1", "--forward", "--batch", "-i", patch_file],
+        ["patch", "-p1", "--forward", "--batch", "--no-backup-if-mismatch", *fuzz_args, "-i", patch_file],
         cwd=linux_dir,
     )
     if res.returncode != 0:
@@ -148,10 +225,8 @@ def main() -> None:
         raise SystemExit(f"apply-kernel-patches: linux_dir not found: {linux_dir}")
 
     patches_dir = find_unkernel_patches_dir(args.unkernel_patches)
-    for name in BASE_UNIKERNEL_PATCHES:
-        p = os.path.join(patches_dir, name)
-        if os.path.isfile(p):
-            apply_patch_idempotent(linux_dir, p)
+    for p in discover_base_unikernel_patches(patches_dir):
+        apply_patch_idempotent(linux_dir, p)
 
     for extra in expand_patch_paths(args.extra_patch):
         apply_patch_idempotent(linux_dir, extra)

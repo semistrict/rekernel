@@ -183,6 +183,7 @@ extern "c" fn uk_meta_futex_wait32(addr: *anyopaque, expected: u32, timeout_ns: 
 extern "c" fn uk_meta_futex_wake32(addr: *anyopaque, count: u32) u32;
 extern "c" fn uk_meta_configure_cow(mem: *anyopaque, cow_offset: u64, cow_size: u64) c_int;
 extern "c" fn uk_meta_map_dax(mem: *anyopaque, phys_base: u64, map_len: u64, window_len: u64, fd: c_int, ro: c_int) c_int;
+extern "c" fn uk_meta_format_backtrace(buf: [*]u8, cap: usize, stack_lo: usize, stack_hi: usize) usize;
 extern "c" fn uk_meta_instantiate(inst: *anyopaque, env: *anyopaque, uk: *anyopaque, wasi: *anyopaque) void;
 extern "c" fn uk_meta_free_inst(inst: *anyopaque) void;
 extern "c" fn uk_meta_start(inst: *anyopaque) void;
@@ -550,6 +551,7 @@ const DaxDev = struct {
     page_size: u32 = 4096,
     flags: u32 = 0,
     active: bool = false,
+    flush_failed: bool = false,
 };
 
 pub const KwW2cVm = struct {
@@ -2407,7 +2409,22 @@ export fn w2c_unkernel_wasm_driver_console_size(uk: *W2cUnkernel) callconv(.c) u
     return (24 << 16) | 80;
 }
 
-export fn w2c_unkernel_wasm_dump_stacktrace(_: *W2cUnkernel, _: u64, _: u64) callconv(.c) void {}
+export fn w2c_unkernel_wasm_dump_stacktrace(uk: *W2cUnkernel, buf_ptr: u64, max_size: u64) callconv(.c) void {
+    const vm = uk.vm orelse return;
+    if (buf_ptr == 0 or max_size == 0) return;
+    const cap: usize = @intCast(@min(max_size, 65536));
+    const dst = memPtr(vm, buf_ptr, cap);
+    var stack_lo: usize = 0;
+    var stack_hi: usize = 0;
+    if (vm.cur_fiber >= 0 and vm.cur_fiber < MAX_FIBERS) {
+        const f = &vm.fibers[@intCast(vm.cur_fiber)];
+        if (f.used and f.stack != null and f.stack_len > vm.page_size) {
+            stack_lo = @intFromPtr(f.stack.?) + vm.page_size;
+            stack_hi = @intFromPtr(f.stack.?) + f.stack_len;
+        }
+    }
+    _ = uk_meta_format_backtrace(dst, cap, stack_lo, stack_hi);
+}
 
 fn snapWriteAll(fd: c_int, data: []const u8) bool {
     var off: usize = 0;
@@ -3053,26 +3070,54 @@ export fn w2c_unkernel_wasm_driver_dax_info(uk: *W2cUnkernel, idx: u32, info_ptr
     return 0;
 }
 
+fn fullFsyncFd(fd: c_int) bool {
+    // Darwin fsync alone does not drain the drive's volatile cache.
+    const F_FULLFSYNC: c_int = 51;
+    while (true) {
+        const rc: c_int = if (comptime is_macos)
+            c.fcntl(fd, F_FULLFSYNC, @as(c_int, 0))
+        else
+            fsync(fd);
+        if (rc == 0) return true;
+        if (c._errno().* == @intFromEnum(c.E.INTR)) continue;
+        return false;
+    }
+}
+
 export fn w2c_unkernel_wasm_driver_dax_commit(uk: *W2cUnkernel, idx: u32, tag: u64) callconv(.c) i32 {
     _ = tag;
     const vm = uk.vm.?;
     if (idx >= vm.num_dax or !vm.dax_devs[idx].active) return -KW_ENODEV;
     const d = &vm.dax_devs[idx];
     if ((d.flags & KWDAX_F_RO) != 0) return 0;
+    if (d.flush_failed) return -KW_EIO;
     if (comptime is_linux) {
         // On Linux, fdatasync(fd) flushes all dirty pages of a MAP_SHARED file mapping
         // directly from the inode radix tree in O(dirty pages), avoiding a full-disk
         // msync(MS_SYNC) VMA page-table walk on every WAL commit.
-        if (d.fd >= 0 and fdatasync(d.fd) != 0) return -KW_EIO;
+        if (d.fd >= 0) {
+            while (true) {
+                if (fdatasync(d.fd) == 0) break;
+                if (c._errno().* == @intFromEnum(c.E.INTR)) continue;
+                d.flush_failed = true;
+                return -KW_EIO;
+            }
+        }
         return 0;
     }
     const base = vm.mem_data orelse return -KW_EIO;
     if (d.disk_size > 0) {
-        if (msync(@ptrCast(base + @as(usize, @intCast(d.phys_base))), @intCast(d.disk_size), MS_SYNC_FLAG) != 0) {
+        while (true) {
+            if (msync(@ptrCast(base + @as(usize, @intCast(d.phys_base))), @intCast(d.disk_size), MS_SYNC_FLAG) == 0) break;
+            if (c._errno().* == @intFromEnum(c.E.INTR)) continue;
+            d.flush_failed = true;
             return -KW_EIO;
         }
     }
-    if (d.fd >= 0 and fsync(d.fd) != 0) return -KW_EIO;
+    if (d.fd >= 0 and !fullFsyncFd(d.fd)) {
+        d.flush_failed = true;
+        return -KW_EIO;
+    }
     return 0;
 }
 
@@ -4448,6 +4493,9 @@ const FdDisk = struct {
     fd: c_int = -1,
     close_on_exit: bool = false,
     ro: bool = false,
+    // Writeback may have discarded dirty pages after a failed barrier; no
+    // subsequent flush can prove the lost writes reached disk.
+    flush_failed: bool = false,
 };
 
 fn fdDiskRead(ctx: ?*anyopaque, offset: u64, buf: [*]u8, len: usize) callconv(.c) c_int {
@@ -4471,6 +4519,7 @@ fn fdDiskRead(ctx: ?*anyopaque, offset: u64, buf: [*]u8, len: usize) callconv(.c
 fn fdDiskWrite(ctx: ?*anyopaque, offset: u64, buf: [*]const u8, len: usize) callconv(.c) c_int {
     const d: *FdDisk = @ptrCast(@alignCast(ctx.?));
     if (d.ro) return -KW_EROFS;
+    if (d.flush_failed) return -KW_EIO;
     var off: usize = 0;
     while (off < len) {
         const n = pwrite(d.fd, buf + off, len - off, @intCast(offset + off));
@@ -4486,7 +4535,10 @@ fn fdDiskWrite(ctx: ?*anyopaque, offset: u64, buf: [*]const u8, len: usize) call
 fn fdDiskFlush(ctx: ?*anyopaque) callconv(.c) c_int {
     const d: *FdDisk = @ptrCast(@alignCast(ctx.?));
     if (d.ro) return 0;
-    return if (fsync(d.fd) == 0) 0 else -KW_EIO;
+    if (d.flush_failed) return -KW_EIO;
+    if (fullFsyncFd(d.fd)) return 0;
+    d.flush_failed = true;
+    return -KW_EIO;
 }
 
 // Host-only FDs (TCP listeners & PortForwardMux host end) closed immediately in

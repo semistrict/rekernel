@@ -343,34 +343,57 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
     else
         try std.fmt.allocPrint(a, "{s}/{s}", .{ kernel_dir, kit.lds });
 
-    // In SMP (--shared-memory) builds, wasm-ld requires TLS input sections
-    // (.tdata/.tbss with WASM_SEG_FLAG_TLS) to land in its native .tdata TLS
-    // template section rather than being swallowed into .uk.user.data/.bss.
+    // In SMP (--shared-memory) builds:
+    // 1. wasm-ld requires TLS input sections (.tdata/.tbss with WASM_SEG_FLAG_TLS)
+    //    to land in its native .tdata TLS template section rather than being
+    //    swallowed into .uk.user.data/.bss.
+    // 2. When __uk_cow_start is defined (process-split COW fork()), strip any
+    //    pre-__uk_cow_start `.bss..uk_user` catch-all from vmlinux.lds.S so
+    //    `*(.uk.user.bss)` stays inside `.uk.user.bss` after `__uk_cow_start`.
     const lds_path = blk: {
         if (!is_smp) break :blk raw_lds_path;
         const lds_text = std.Io.Dir.cwd().readFileAlloc(io, raw_lds_path, a, .unlimited) catch break :blk raw_lds_path;
-        if (std.mem.indexOf(u8, lds_text, ".uk.user.data") == null or
-            (std.mem.indexOf(u8, lds_text, " .tdata .tdata.*") == null and
-            std.mem.indexOf(u8, lds_text, " .tbss  .tbss.*") == null and
-            std.mem.indexOf(u8, lds_text, " .tbss .tbss.*") == null))
+        var cur: []const u8 = lds_text;
+        var modified = false;
+
+        if (std.mem.indexOf(u8, cur, "__uk_cow_start") != null and
+            std.mem.indexOf(u8, cur, ".uk.user.bss") != null)
         {
-            break :blk raw_lds_path;
+            if (std.mem.indexOf(u8, cur, ".bss..uk_user")) |uk_pos| {
+                const cow_pos = std.mem.indexOf(u8, cur, "__uk_cow_start").?;
+                if (uk_pos < cow_pos) {
+                    if (std.mem.indexOfPos(u8, cur, uk_pos, "}")) |close_pos| {
+                        cur = try std.fmt.allocPrint(a, "{s}{s}", .{ cur[0..uk_pos], cur[close_pos + 1 ..] });
+                        modified = true;
+                    }
+                }
+            }
         }
-        const s1 = try std.mem.replaceOwned(u8, a, lds_text, " .tdata .tdata.*", "");
-        const s2 = try std.mem.replaceOwned(u8, a, s1, " .tbss  .tbss.*", "");
-        const s3 = try std.mem.replaceOwned(u8, a, s2, " .tbss .tbss.*", "");
-        const s4 = if (std.mem.indexOf(u8, s3, ".tdata :") == null)
-            try std.mem.replaceOwned(
-                u8,
-                a,
-                s3,
-                "__uk_cow_start = .;",
-                ".tdata : { *(.tdata .tdata.* .tbss .tbss.*) }\n __uk_cow_start = .;",
-            )
-        else
-            s3;
+
+        if (std.mem.indexOf(u8, cur, ".uk.user.data") != null and
+            (std.mem.indexOf(u8, cur, " .tdata .tdata.*") != null or
+            std.mem.indexOf(u8, cur, " .tbss  .tbss.*") != null or
+            std.mem.indexOf(u8, cur, " .tbss .tbss.*") != null))
+        {
+            const s1 = try std.mem.replaceOwned(u8, a, cur, " .tdata .tdata.*", "");
+            const s2 = try std.mem.replaceOwned(u8, a, s1, " .tbss  .tbss.*", "");
+            const s3 = try std.mem.replaceOwned(u8, a, s2, " .tbss .tbss.*", "");
+            cur = if (std.mem.indexOf(u8, s3, ".tdata :") == null)
+                try std.mem.replaceOwned(
+                    u8,
+                    a,
+                    s3,
+                    "__uk_cow_start = .;",
+                    ".tdata : { *(.tdata .tdata.* .tbss .tbss.*) }\n __uk_cow_start = .;",
+                )
+            else
+                s3;
+            modified = true;
+        }
+
+        if (!modified) break :blk raw_lds_path;
         const patched_lds = try std.fmt.allocPrint(a, "{s}/vmlinux.smp.lds", .{tmp});
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = patched_lds, .data = s4 });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = patched_lds, .data = cur });
         break :blk patched_lds;
     };
 
