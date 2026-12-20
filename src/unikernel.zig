@@ -24,6 +24,8 @@ pub const LinkUnikernelOptions = struct {
     ports: []const spec.PortSpec = &.{},
     output_wasm: []const u8,
     opt: []const u8 = "O2",
+    lto: bool = false,
+    pgo_use: ?[]const u8 = null,
     wasm_ld_override: ?[]const u8 = null,
     clang_override: ?[]const u8 = null,
 };
@@ -109,6 +111,8 @@ fn compileWasmC(
     out_obj: []const u8,
     opt: []const u8,
     is_smp: bool,
+    lto: bool,
+    pgo_use: ?[]const u8,
 ) !void {
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(arena, &.{
@@ -134,6 +138,12 @@ fn compileWasmC(
     });
     if (is_smp) {
         try argv.appendSlice(arena, &.{ "-matomics", "-pthread" });
+    }
+    if (lto) {
+        try argv.append(arena, "-flto");
+    }
+    if (pgo_use) |prof| {
+        try argv.append(arena, try std.fmt.allocPrint(arena, "-fprofile-instr-use={s}", .{prof}));
     }
     try argv.appendSlice(arena, &.{ "-c", src_path, "-o", out_obj });
     try native.runChecked(arena, io, argv.items);
@@ -205,7 +215,7 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
         const obj_path: []const u8 = blk: {
             if (std.mem.endsWith(u8, app.path, ".c")) {
                 const o = try std.fmt.allocPrint(a, "{s}/app_{d}.o", .{ tmp, idx });
-                try compileWasmC(a, io, clang, sysroot_inc, app.path, o, opts.opt, is_smp);
+                try compileWasmC(a, io, clang, sysroot_inc, app.path, o, opts.opt, is_smp, opts.lto, opts.pgo_use);
                 break :blk o;
             } else if (std.mem.endsWith(u8, app.path, ".zig")) {
                 const zig_bin = try native.findZig(a, io);
@@ -290,12 +300,13 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
         .ports = opts.ports,
     });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = disp_c, .data = disp_src });
-    try compileWasmC(a, io, clang, sysroot_inc, disp_c, disp_o, opts.opt, is_smp);
+    try compileWasmC(a, io, clang, sysroot_inc, disp_c, disp_o, opts.opt, is_smp, opts.lto, opts.pgo_use);
 
     // Relocatable-link user bundle (dispatcher + localized apps + musl libc.a + compiler_rt.a).
     const user_reloc = try std.fmt.allocPrint(a, "{s}/user_bundle.o", .{tmp});
     var r_argv: std.ArrayList([]const u8) = .empty;
     try r_argv.appendSlice(a, &.{ wasm_ld, "-mwasm64", "-r" });
+    if (opts.lto) try r_argv.appendSlice(a, &.{ "--lto-O3", "--lto-CGO3" });
     if (is_smp) try r_argv.append(a, "--no-check-features");
     try r_argv.append(a, disp_o);
     try r_argv.appendSlice(a, app_local_objs.items);
@@ -368,7 +379,9 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
         wasm_ld,
         "-mwasm64",
         try std.fmt.allocPrint(a, "--script={s}", .{lds_path}),
+        "--gc-sections",
     });
+    if (opts.lto) try f_argv.appendSlice(a, &.{ "--lto-O3", "--lto-CGO3" });
     if (is_smp) try f_argv.append(a, "--no-check-features");
     for (kit.flags) |flag| {
         // rekernel_host never accesses an exported indirect function table;

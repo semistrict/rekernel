@@ -664,8 +664,12 @@ pub fn main(init: std.process.Init) !void {
     var cli_cmd: std.ArrayList([]const u8) = .empty;
 
     var emit_wasm: ?[]const u8 = null;
+    var seal_target: seal.TargetKind = .native;
     var wasm_ld: ?[]const u8 = env_map.get("REKERNEL_WASM_LD");
     var wasm_clang: ?[]const u8 = env_map.get("REKERNEL_WASM_CLANG");
+    var wasm_opt_bin: ?[]const u8 = env_map.get("REKERNEL_WASM_OPT");
+    var no_wasm_opt = false;
+    var wasm_pgo_profile: ?[]const u8 = null;
     var strip = false;
     var timings = false;
     var no_obj_cache = false;
@@ -753,6 +757,27 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, a, "--emit-wasm") and i + 1 < rest.len) {
             i += 1;
             emit_wasm = rest[i];
+        } else if (std.mem.eql(u8, a, "--target") and i + 1 < rest.len) {
+            i += 1;
+            if (std.mem.eql(u8, rest[i], "web") or std.mem.eql(u8, rest[i], "browser") or std.mem.eql(u8, rest[i], "wasm")) {
+                seal_target = .web;
+            } else if (std.mem.eql(u8, rest[i], "native")) {
+                seal_target = .native;
+            } else {
+                const msg = try std.fmt.allocPrint(arena, "rekernel seal: invalid --target '{s}' (expected native or web)\n", .{rest[i]});
+                try std.Io.File.stderr().writeStreamingAll(io, msg);
+                c._exit(1);
+            }
+        } else if (std.mem.eql(u8, a, "--web")) {
+            seal_target = .web;
+        } else if (std.mem.eql(u8, a, "--wasm-opt") and i + 1 < rest.len) {
+            i += 1;
+            wasm_opt_bin = rest[i];
+        } else if (std.mem.eql(u8, a, "--no-wasm-opt")) {
+            no_wasm_opt = true;
+        } else if (std.mem.eql(u8, a, "--wasm-pgo-profile") and i + 1 < rest.len) {
+            i += 1;
+            wasm_pgo_profile = rest[i];
         } else if (std.mem.eql(u8, a, "--wasm-ld") and i + 1 < rest.len) {
             i += 1;
             wasm_ld = rest[i];
@@ -863,9 +888,13 @@ pub fn main(init: std.process.Init) !void {
         .spec = spec,
         .repo_root = repo_root,
         .output = output,
+        .target = seal_target,
         .emit_wasm = emit_wasm,
         .wasm_ld = wasm_ld,
         .wasm_clang = wasm_clang,
+        .wasm_opt_bin = wasm_opt_bin,
+        .no_wasm_opt = no_wasm_opt,
+        .wasm_pgo_profile = wasm_pgo_profile,
         .strip = strip,
         .timings = timings,
         .obj_cache_dir = resolved_obj_cache,
@@ -888,6 +917,8 @@ pub fn main(init: std.process.Init) !void {
     });
     defer gpa.free(res.output_path);
     defer if (res.header_path) |h| gpa.free(h);
+    defer if (res.web_loader_path) |p| gpa.free(p);
+    defer if (res.web_manifest_path) |p| gpa.free(p);
 
     const bin_mib = @as(f64, @floatFromInt(res.binary_bytes)) / 1048576.0;
     const initrd_mib = @as(f64, @floatFromInt(res.initrd_bytes)) / 1048576.0;
@@ -919,10 +950,19 @@ pub fn main(init: std.process.Init) !void {
         const hline = try std.fmt.allocPrint(arena, "  header: {s}\n", .{h});
         try std.Io.File.stdout().writeStreamingAll(io, hline);
     }
+    if (res.web_loader_path) |lp| {
+        const lline = try std.fmt.allocPrint(arena, "  web loader: {s}\n", .{lp});
+        try std.Io.File.stdout().writeStreamingAll(io, lline);
+    }
+    if (res.web_manifest_path) |mp| {
+        const mline = try std.fmt.allocPrint(arena, "  web manifest: {s}\n", .{mp});
+        try std.Io.File.stdout().writeStreamingAll(io, mline);
+    }
 }
 
 test {
     _ = @import("jit_cache.zig");
     _ = @import("obj_cache.zig");
+    _ = @import("wasm_opt.zig");
     std.testing.refAllDecls(@This());
 }

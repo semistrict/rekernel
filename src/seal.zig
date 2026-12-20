@@ -13,14 +13,21 @@ const native = @import("native.zig");
 const spec_mod = @import("spec.zig");
 const unikernel = @import("unikernel.zig");
 const wasm_mod = @import("wasm.zig");
+const wasm_opt = @import("wasm_opt.zig");
+
+pub const TargetKind = wasm_opt.TargetKind;
 
 pub const SealOptions = struct {
     spec: spec_mod.UnikernelSpec,
     repo_root: []const u8,
     output: []const u8,
+    target: TargetKind = .native,
     emit_wasm: ?[]const u8 = null,
     wasm_ld: ?[]const u8 = null,
     wasm_clang: ?[]const u8 = null,
+    wasm_opt_bin: ?[]const u8 = null,
+    no_wasm_opt: bool = false,
+    wasm_pgo_profile: ?[]const u8 = null,
     strip: bool = false,
     lib: bool = false,
     lto: bool = false,
@@ -45,12 +52,15 @@ pub const SealOptions = struct {
 pub const SealResult = struct {
     output_path: []u8,
     header_path: ?[]u8 = null,
+    web_loader_path: ?[]u8 = null,
+    web_manifest_path: ?[]u8 = null,
     binary_bytes: u64,
     initrd_bytes: usize,
     snapshot_bytes: usize = 0,
     rootfs_entries: usize,
     apps_linked: usize,
     is_smp: bool,
+    wasm_opt_applied: bool = false,
     jit_baked: usize = 0,
     jit_obj_hits: usize = 0,
     jit_obj_compiled: usize = 0,
@@ -340,31 +350,102 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
             .ports = spec.ports.items,
             .output_wasm = tmp_wasm,
             .opt = opts.opt,
+            .lto = opts.lto,
+            .pgo_use = opts.pgo_use,
             .wasm_ld_override = opts.wasm_ld,
             .clang_override = opts.wasm_clang,
         });
         defer gpa.free(linked.wasm_path);
         is_smp = linked.is_smp;
         wasm_to_seal = tmp_wasm;
-
-        if (std.mem.endsWith(u8, output_abs, ".wasm")) {
-            return .{
-                .output_path = try gpa.dupe(u8, output_abs),
-                .header_path = null,
-                .binary_bytes = linked.wasm_bytes,
-                .initrd_bytes = initrd_bytes.len,
-                .rootfs_entries = asset_overlay.count(),
-                .apps_linked = spec.apps.items.len,
-                .is_smp = is_smp,
-                .elapsed_ms = monotonicMs(io) - t0,
-            };
-        }
     } else {
         const kw = spec.kernel_wasm orelse return error.MissingAppsOrKernelWasm;
         if (!native.fileExists(io, kw)) return error.KernelNotFound;
         wasm_to_seal = kw;
     }
     defer if (cleanup_tmp_wasm) std.Io.Dir.cwd().deleteFile(io, wasm_to_seal) catch {};
+
+    // Unified Wasm-level optimization stage (Binaryen IPO, inter-module inlining,
+    // DAE, GUFA, DCE, and Wasm-level PGO) executed BEFORE lowering to wasm2c C
+    // shards OR emitting a browser-compatible WebAssembly bundle!
+    var opt_tmp_wasm: ?[]u8 = null;
+    defer if (opt_tmp_wasm) |p| std.Io.Dir.cwd().deleteFile(io, p) catch {};
+    var wasm_opt_applied = false;
+    var wasm_opt_passes: []const u8 = "none";
+
+    if (!opts.no_wasm_opt) {
+        var rbuf: [6]u8 = undefined;
+        io.random(&rbuf);
+        const ohex = std.fmt.bytesToHex(rbuf, .lower);
+        const opt_out = try std.fmt.allocPrint(a, "{s}/rekernel-opt-{d}-{s}.wasm", .{ native.tempBase(), c.getpid(), ohex });
+        const opt_res = try wasm_opt.optimizeWasmModule(a, io, .{
+            .input_wasm = wasm_to_seal,
+            .output_wasm = opt_out,
+            .opt = opts.opt,
+            .lto = opts.lto,
+            .strip = opts.strip,
+            .wasm_pgo_profile = opts.wasm_pgo_profile orelse opts.pgo_use,
+            .wasm_opt_override = opts.wasm_opt_bin,
+            .timings = opts.timings,
+        });
+        wasm_opt_applied = opt_res.applied;
+        wasm_opt_passes = opt_res.passes_summary;
+        if (opt_res.applied) {
+            opt_tmp_wasm = opt_out;
+            wasm_to_seal = opt_out;
+        }
+    }
+
+    // Raw `.wasm` emission (when output ends with .wasm and target is native)
+    if (opts.target == .native and std.mem.endsWith(u8, output_abs, ".wasm")) {
+        if (!std.mem.eql(u8, wasm_to_seal, output_abs)) {
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(io, wasm_to_seal, a, .unlimited);
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = output_abs, .data = bytes });
+        }
+        const st = try std.Io.Dir.cwd().statFile(io, output_abs, .{});
+        return .{
+            .output_path = try gpa.dupe(u8, output_abs),
+            .header_path = null,
+            .binary_bytes = st.size,
+            .initrd_bytes = initrd_bytes.len,
+            .rootfs_entries = asset_overlay.count(),
+            .apps_linked = spec.apps.items.len,
+            .is_smp = is_smp,
+            .wasm_opt_applied = wasm_opt_applied,
+            .elapsed_ms = monotonicMs(io) - t0,
+        };
+    }
+
+    // Browser-compatible WebAssembly bundle target (`--target web`):
+    // emits the Wasm-IPO/PGO-optimized `.wasm` (with custom sections) + `.mjs`
+    // host-JS/Node.js-shim browser launcher + `.json` manifest.
+    if (opts.target == .web) {
+        const web_res = try wasm_opt.emitWebBundle(gpa, a, io, .{
+            .optimized_wasm_path = wasm_to_seal,
+            .output_base = output_abs,
+            .binary_name = binary_name,
+            .initrd_bytes = initrd_bytes,
+            .cmdline = effective_cmdline,
+            .ports = ports_str,
+            .memory_mib = spec.memory_mib,
+            .is_smp = is_smp,
+            .opt_passes = wasm_opt_passes,
+            .pgo_applied = (opts.wasm_pgo_profile != null or opts.pgo_use != null),
+            .lto_applied = opts.lto,
+        });
+        return .{
+            .output_path = web_res.wasm_path,
+            .web_loader_path = web_res.loader_path,
+            .web_manifest_path = web_res.manifest_path,
+            .binary_bytes = web_res.wasm_bytes,
+            .initrd_bytes = initrd_bytes.len,
+            .rootfs_entries = asset_overlay.count(),
+            .apps_linked = spec.apps.items.len,
+            .is_smp = is_smp,
+            .wasm_opt_applied = wasm_opt_applied,
+            .elapsed_ms = monotonicMs(io) - t0,
+        };
+    }
 
     const host_src = try std.fmt.allocPrint(a, "{s}/runtime/rekernel_host.zig", .{opts.repo_root});
     const do_snapshot = opts.snapshot or spec.snapshot;
