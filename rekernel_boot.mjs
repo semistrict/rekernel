@@ -1,4 +1,4 @@
-import { createKernel, serveJsPrograms, opfsAvailable } from "./web.mjs";
+import { createKernel, serveJsPrograms, serveWasm64Programs, opfsAvailable, dataDiskInfo, encodeKwsparse } from "./web.mjs";
 
 const BASE_PREFIX = "/rekernel";
 const MAIN_ENTRY = "./assets/index-CpcPuO6o.js";
@@ -428,34 +428,96 @@ async function ensureCrossOriginIsolated() {
   return false;
 }
 
+async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
+  const res = await origFetch(url);
+  if (!res.ok) throw new Error(`Failed to fetch ${url}: HTTP ${res.status}`);
+  const total = Number(res.headers.get("content-length") || "0");
+  if (!res.body || !total) {
+    return new Uint8Array(await res.arrayBuffer());
+  }
+  const reader = res.body.getReader();
+  const out = new Uint8Array(total);
+  let loaded = 0;
+  let lastReport = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    out.set(value, loaded);
+    loaded += value.length;
+    const now = performance.now();
+    if (now - lastReport > 120 || loaded === total) {
+      lastReport = now;
+      const mb = (loaded / 1048576).toFixed(1);
+      const totMb = (total / 1048576).toFixed(1);
+      const pct = Math.round(pctStart + (pctEnd - pctStart) * (loaded / total));
+      setProgress(label, `${mb} / ${totMb} MiB`, pct);
+    }
+  }
+  return loaded === total ? out : out.subarray(0, loaded);
+}
+
 (async () => {
   try {
+    // Pure-wasm64 only: do not support browsers without WebAssembly memory64 + SharedArrayBuffer
     const isolated = await ensureCrossOriginIsolated();
     if (!isolated) return;
 
-    const origFetch = window.fetch.bind(window);
-    setProgress("Booting Linux 7.3 in WebAssembly", "Loading kernel, OPFS & host-JS bridge...", 22);
-    const hasOpfs = await opfsAvailable();
-    const kwjsBytes = new Uint8Array(await (await origFetch("./kwjs")).arrayBuffer());
-
-    const tBoot0 = performance.now();
-    const disks = [];
-    if (hasOpfs) {
-      disks.push({ kind: "data", backend: "opfs", name: "t3code-ghpages-opfs", template: "bundled" });
+    try {
+      new WebAssembly.Memory({ initial: 1n, maximum: 2n, shared: true, address: "i64" });
+    } catch {
+      throw new Error("This app requires a WebAssembly memory64 (Wasm64) browser (Chrome 133+ or Firefox 134+).");
     }
-    disks.push({ kind: "http", url: new URL("./tools.img", location.href).href, readOnly: true });
-    disks.push({ kind: "http", url: new URL("./t3-server.img", location.href).href, readOnly: true });
+
+    const hasOpfs = await opfsAvailable();
+    if (!hasOpfs) {
+      throw new Error("Origin Private File System (OPFS) is required for persistent storage.");
+    }
+
+    const origFetch = window.fetch.bind(window);
+    const DATA_DISK_NAME = "t3code-w64-data";
+    const TOOLS_DISK_NAME = "rekernel-tools-w64";
+    const DATA_DISK_VER = "v1";
+    const TOOLS_DISK_VER = "v2";
+
+    setProgress("Checking OPFS storage", "Inspecting cached pure-wasm64 disks...", 16);
+    const [dataInfo, toolsInfo] = await Promise.all([
+      dataDiskInfo({ backend: "opfs", name: DATA_DISK_NAME, version: DATA_DISK_VER }),
+      dataDiskInfo({ backend: "opfs", name: TOOLS_DISK_NAME, version: TOOLS_DISK_VER }),
+    ]);
+
+    const dataTemplate = (dataInfo.exists && dataInfo.complete && dataInfo.size)
+      ? encodeKwsparse({ size: dataInfo.size, blockSize: 4096, blocks: [] })
+      : new Uint8Array(await (await origFetch("./data-template.kwsparse.gz")).arrayBuffer());
+
+    let toolsTemplate;
+    if (toolsInfo.exists && toolsInfo.complete && toolsInfo.size) {
+      setProgress("Pure-wasm64 tools ready", "Loaded from OPFS cache (0 B downloaded)", 48);
+      toolsTemplate = encodeKwsparse({ size: toolsInfo.size, blockSize: 4096, blocks: [] });
+    } else {
+      toolsTemplate = await fetchWithProgress(
+        origFetch,
+        "./tools-wasm64.kwsparse.gz",
+        "Downloading pure-wasm64 toolchain (Codex, Python 3.14, Git, BusyBox)",
+        18,
+        52,
+      );
+    }
+
+    setProgress("Booting pure-wasm64 Linux 7.3", "Zero ARM emulator · Memory64 SMP + OPFS...", 58);
+    const tBoot0 = performance.now();
+    const disks = [
+      { kind: "data", backend: "opfs", name: DATA_DISK_NAME, version: DATA_DISK_VER, template: dataTemplate },
+      { kind: "http", url: new URL("./t3-server.img", location.href).href, readOnly: true, ignoreValidator: true },
+      { kind: "data", backend: "opfs", name: TOOLS_DISK_NAME, version: TOOLS_DISK_VER, template: toolsTemplate },
+    ];
 
     const params = new URLSearchParams(location.search);
     const wispUrl = params.get("wisp");
     const kernelOpts = {
-      kernel: new URL("./unkernel.wasm", location.href),
-      distro: new URL("./alpine.erofs", location.href),
-      memory: 1024,
-      cpus: 2,
+      kernel: new URL("./rekernel-browser-wasm64.wasm", location.href),
+      memory: 128,
       worker: true,
       disks,
-      mounts: { "/mnt/kwjs": { kwjs: kwjsBytes } },
     };
     if (wispUrl) {
       kernelOpts.net = { kind: "net", backend: { kind: "wisp", servers: wispUrl } };
@@ -463,95 +525,52 @@ async function ensureCrossOriginIsolated() {
 
     const vm = await createKernel(kernelOpts);
     const bootMs = Math.round(performance.now() - tBoot0);
-    console.log("[rekernel-t3] Linux 7.3 booted in", bootMs, "ms (OPFS=" + hasOpfs + ")");
+    console.log("[rekernel-t3] Pure-wasm64 Linux 7.3 booted in", bootMs, "ms (ZERO kwemu, OPFS=true)");
+
+    let consoleOut = "";
+    let token = "";
+    const tokenRe = /(?:Token:\s*|#token=)([A-Z0-9]+)/;
+    vm.onOutput((b) => {
+      const s = typeof b === "string" ? b : dec.decode(b);
+      consoleOut += s;
+      if (!token) {
+        const clean = consoleOut.replace(/\x1b\[[0-9;]*m/g, "");
+        const m = tokenRe.exec(clean);
+        if (m) token = m[1];
+      }
+      if (s.includes("ERROR") || s.includes("WARN") || s.includes("[init]")) {
+        console.log("[guest]", s.trimEnd());
+      }
+    });
 
     const jsSrv = serveJsPrograms(vm.vsock, { log: (m) => console.log("[kwjs]", m) });
-    window.__rekernel = { vm, jsSrv, bootMs, hasOpfs };
+    const w64Srv = serveWasm64Programs(vm.vsock, { log: (m) => console.log("[kwwasm64]", m) });
+    window.__rekernel = {
+      vm, jsSrv, w64Srv, bootMs, hasOpfs, arch: "wasm64",
+      logs: { get out() { return consoleOut; } },
+    };
 
-    setProgress("Mounting tools & workspace", "Python 3.14, Git 2.54, Bash 5.3 & T3 Code server...", 48);
-    const policyB64 = btoa(JSON.stringify({ schemaVersion: 1, organization: "rekernel", limits: { connect: false, telemetry: false } }) + "\n");
-    const toolsDev = hasOpfs ? "/dev/wdc" : "/dev/wdb";
-    const t3Dev = hasOpfs ? "/dev/wdd" : "/dev/wdc";
-    await vm.exec("sh", ["-c",
-      "chmod 755 /mnt/kwjs/kwjs && cp /mnt/kwjs/kwjs /usr/bin/node && chmod 755 /usr/bin/node && " +
-      "mkdir -p /etc/t3code /mnt/tools /mnt/t3 /data/t3-home /data/workspace /usr/libexec && " +
-      "mount -t ext2 -o ro " + toolsDev + " /mnt/tools && " +
-      "mount -t ext2 -o ro " + t3Dev + " /mnt/t3 && " +
-      "ln -sf /mnt/tools/bin/bash /bin/bash && " +
-      "for f in /mnt/tools/usr/bin/*; do ln -sf \"$f\" \"/usr/bin/$(basename \"$f\")\"; done && " +
-      "ln -sf /usr/bin/python3 /usr/bin/python && " +
-      "for f in /mnt/tools/usr/lib/*; do [ -e \"/usr/lib/$(basename \"$f\")\" ] || ln -sf \"$f\" \"/usr/lib/$(basename \"$f\")\"; done && " +
-      "ln -sfn /mnt/tools/usr/libexec/git-core /usr/libexec/git-core && " +
-      "for d in /mnt/tools/usr/share/*; do [ -e \"/usr/share/$(basename \"$d\")\" ] || ln -sf \"$d\" \"/usr/share/$(basename \"$d\")\"; done && " +
-      "echo " + policyB64 + " | base64 -d > /etc/t3code/policy.json && " +
-      "if [ ! -f /data/workspace/README.md ]; then printf '# Browser Workspace (Linux 7.3 + OPFS)\n\nRunning unmodified T3 Code in your browser via rekernel Wasm Linux 7.3 + Host-JS Node 22+ + SQLite Wasm + node-pty + Python 3.14 + Git 2.54 + Bash 5.3.\n' > /data/workspace/README.md; fi"
-    ], { user: "root" });
-
-    setProgress("Starting T3 Code server", "Host-JS Node 22+ & SQLite Wasm on OPFS...", 68);
+    setProgress("Starting T3 Code server", "Host-JS Node 22+ · SQLite Wasm · Pure-wasm64 Codex...", 74);
     const tSrv = performance.now();
-    const srv = await vm.spawn("/usr/bin/node", [
-      "/mnt/t3/dist/bin.mjs",
-      "--port", "3773", "--host", "127.0.0.1",
-      "--base-dir", "/data/t3-home",
-      "--auto-bootstrap-project-from-cwd",
-      "--no-browser",
-      "/data/workspace",
-    ], {
-      user: "root",
-      pty: false,
-      env: {
-        HOME: "/root",
-        SHELL: "/bin/bash",
-        TERM: "xterm-256color",
-        TERMINFO: "/usr/share/terminfo",
-        PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-        SSL_CERT_FILE: "/etc/ssl/certs/ca-certificates.crt",
-      },
-    });
-    window.__rekernel.t3Server = srv;
-
-    let t3Out = "", t3Err = "", token = "";
-    window.__rekernel.logs = { get out() { return t3Out; }, get err() { return t3Err; } };
-    const tokenRe = /(?:Token:\s*|#token=)([A-Z0-9]+)\r?\n/;
-    (async () => {
-      const r = srv.stdout.getReader();
-      for (;;) {
-        const c = await r.read(); if (c.done) break;
-        const s = dec.decode(c.value);
-        t3Out += s;
-        const m = tokenRe.exec(t3Out);
-        if (m && !token) token = m[1];
-      }
-    })();
-    (async () => {
-      const r = srv.stderr.getReader();
-      for (;;) {
-        const c = await r.read(); if (c.done) break;
-        const s = dec.decode(c.value);
-        t3Err += s;
-        console.warn("[t3-server]", s);
-      }
-    })();
 
     const cookieJar = new Map();
-    const deadline = Date.now() + 45000;
+    const deadline = Date.now() + 60000;
     let ready = false;
-    while (Date.now() < deadline && srv.exitCode === null) {
+    while (Date.now() < deadline) {
       try {
         const r = await guestHttpFetch(vm, "/api/auth/session", { method: "GET" }, cookieJar);
         if (r.status === 200) { ready = true; break; }
       } catch {}
-      await new Promise((r) => setTimeout(r, 50));
+      await new Promise((r) => setTimeout(r, 100));
     }
     if (!ready) {
-      await new Promise((r) => setTimeout(r, 150));
-      throw new Error("T3 Code server exited(" + srv.exitCode + "): " + t3Err.slice(-600) + " | OUT: " + t3Out.slice(-400));
+      throw new Error("T3 Code server did not become ready within 60s. Console: " + consoleOut.slice(-800));
     }
     const serverReadyMs = Math.round(performance.now() - tSrv);
     window.__rekernel.serverReadyMs = serverReadyMs;
     console.log("[rekernel-t3] T3 Code server ready in", serverReadyMs, "ms");
 
-    setProgress("Authenticating local session", "Connecting UI to in-browser Linux...", 86);
+    setProgress("Authenticating local session", "Connecting UI to pure-wasm64 Linux 7.3...", 88);
     for (let i = 0; i < 60 && !token; i++) await new Promise((r) => setTimeout(r, 50));
     if (token) {
       const authRes = await guestHttpFetch(vm, "/api/auth/browser-session", {

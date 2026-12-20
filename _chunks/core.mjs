@@ -19399,6 +19399,24 @@ var Kernel = class Kernel {
 			},
 			wasm_sync_begin: () => k.syncBegan(),
 			wasm_sync_end: () => k.syncEnded(),
+			wasm_uk_cow_init: () => 0,
+			wasm_uk_fork: () => -38,
+			wasm_uk_cpu_dead: () => {},
+			wasm_uk_cpu_is_dead: () => 0,
+			wasm_hnet_claim_port: () => -1,
+			wasm_hnet_accept: () => -38,
+			wasm_hnet_recv: () => -38n,
+			wasm_hnet_send: () => -38n,
+			wasm_hnet_poll: () => -38,
+			wasm_hnet_wake: () => {},
+			wasm_hnet_connect: () => -38,
+			wasm_hnet_so_error: () => -38,
+			wasm_hnet_shutdown: () => -38,
+			wasm_hnet_close: () => -38,
+			wasm_exec_caps: () => 0,
+			wasm_exec_spawn: () => -38,
+			wasm_exec_wait_state: () => 0,
+			wasm_exec_wake_state: () => {},
 			wasm_snapshot_point: new WebAssembly.Suspending((result, blocker, freeMap, freeBits) => k.snapshotPoint(result, blocker, freeMap, freeBits)),
 			wasm_switch_to: new WebAssembly.Suspending((prev, next, isNew, prevDead) => {
 				if (k.result) return stackDropped();
@@ -35569,7 +35587,7 @@ function attachEventConn(conn, reader, payload, ctx) {
 	}
 	session.attachEvents(conn, reader);
 }
-function parseStart(payload, hostNowNs) {
+function parseStart$1(payload, hostNowNs) {
 	const dv = view(payload);
 	let at = 0;
 	const u16 = () => {
@@ -35637,7 +35655,7 @@ async function startSession(conn, reader, payload, ctx) {
 	const hostNow = hostClockNs();
 	let parsed;
 	try {
-		parsed = parseStart(payload, hostNow);
+		parsed = parseStart$1(payload, hostNow);
 	} catch (e) {
 		ctx.log(`[kwjs] bad START frame: ${e.message}`);
 		conn.reset();
@@ -35921,6 +35939,340 @@ var JsWorkerPool = class {
 		for (const w of [...this.#idle]) w.ep.terminate();
 	}
 };
+const WASM64_EXEC_PORT = 1025;
+const W64_CH_INITIAL = 262208;
+const W64_CH_MAX = 16777288;
+function w64ChannelRoom(sab, bytes) {
+	const need = 64 + bytes;
+	if (need > 16777288) return false;
+	if (sab.byteLength < need) {
+		let size = sab.byteLength;
+		while (size < need) size *= 2;
+		sab.grow(Math.min(size, W64_CH_MAX));
+	}
+	return sab.byteLength >= need;
+}
+const td = new TextDecoder();
+var FrameReader = class {
+	reader;
+	chunks = [];
+	total = 0;
+	constructor(readable) {
+		this.reader = readable.getReader();
+	}
+	async need(n) {
+		while (this.total < n) {
+			let r;
+			try {
+				r = await this.reader.read();
+			} catch {
+				return false;
+			}
+			if (r.done) return false;
+			this.chunks.push(r.value);
+			this.total += r.value.byteLength;
+		}
+		return true;
+	}
+	take(n) {
+		const out = new Uint8Array(n);
+		let off = 0;
+		while (off < n) {
+			const c = this.chunks[0];
+			const take = Math.min(n - off, c.byteLength);
+			out.set(c.subarray(0, take), off);
+			off += take;
+			if (take === c.byteLength) this.chunks.shift();
+			else this.chunks[0] = c.subarray(take);
+			this.total -= take;
+		}
+		return out;
+	}
+	async readFrame() {
+		if (!await this.need(8)) return null;
+		const hdr = this.take(8);
+		const dv = new DataView(hdr.buffer, hdr.byteOffset, 8);
+		const len = dv.getUint32(0, true);
+		const op = dv.getUint32(4, true);
+		if (len > 67108864) return null;
+		if (len === 0) return {
+			op,
+			payload: /* @__PURE__ */ new Uint8Array(0)
+		};
+		if (!await this.need(len)) return null;
+		return {
+			op,
+			payload: this.take(len)
+		};
+	}
+	cancel() {
+		this.reader.cancel().catch(() => {});
+	}
+};
+function sendFrame(writer, op, payload) {
+	const len = payload ? payload.byteLength : 0;
+	const frame = new Uint8Array(8 + len);
+	const dv = new DataView(frame.buffer);
+	dv.setUint32(0, len, true);
+	dv.setUint32(4, op, true);
+	if (payload && len > 0) frame.set(payload, 8);
+	writer.write(frame).catch(() => {});
+}
+function parseStart(buf) {
+	const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+	let off = 0;
+	const readU32 = () => {
+		const v = dv.getUint32(off, true);
+		off += 4;
+		return v;
+	};
+	const readU64 = () => {
+		const v = dv.getBigUint64(off, true);
+		off += 8;
+		return v;
+	};
+	const readStr = () => {
+		const n = readU32();
+		const s = td.decode(buf.subarray(off, off + n));
+		off += n;
+		return s;
+	};
+	const pid = readU32();
+	const path = readStr();
+	const fileSize = Number(readU64());
+	const mtimeNs = readU64();
+	const argc = readU32();
+	const argv = [];
+	for (let i = 0; i < argc; i++) argv.push(readStr());
+	const envc = readU32();
+	const envp = [];
+	for (let i = 0; i < envc; i++) envp.push(readStr());
+	return {
+		pid,
+		path,
+		fileSize,
+		mtimeNs,
+		argv,
+		envp
+	};
+}
+function serveWasm64ProgramsWith(vsock, opts) {
+	const port = opts.port ?? 1025;
+	const log = opts.log ?? (() => {});
+	const moduleCache = /* @__PURE__ */ new Map();
+	const activeWorkers = /* @__PURE__ */ new Set();
+	let nextProcId = 1;
+	let closed = false;
+	const listener = vsock.listen(port, (conn) => {
+		if (closed) {
+			conn.reset();
+			return;
+		}
+		handleConnection(conn).catch((e) => {
+			log(`kwwasm64: connection error: ${e instanceof Error ? e.message : String(e)}`);
+			try {
+				conn.reset();
+			} catch {}
+		});
+	});
+	async function handleConnection(conn) {
+		const reader = new FrameReader(conn.readable);
+		const writer = conn.writable.getWriter();
+		const startFrame = await reader.readFrame();
+		if (!startFrame || startFrame.op !== 1) {
+			conn.reset();
+			return;
+		}
+		const info = parseStart(startFrame.payload);
+		const cacheKey = `${info.path}:${info.fileSize}:${info.mtimeNs}`;
+		let modPromise = moduleCache.get(cacheKey);
+		if (modPromise) {
+			const rep = /* @__PURE__ */ new Uint8Array(4);
+			new DataView(rep.buffer).setUint32(0, 0, true);
+			sendFrame(writer, 2, rep);
+		} else {
+			const rep = /* @__PURE__ */ new Uint8Array(4);
+			new DataView(rep.buffer).setUint32(0, 1, true);
+			sendFrame(writer, 2, rep);
+			const parts = [];
+			let totalBytes = 0;
+			for (;;) {
+				const f = await reader.readFrame();
+				if (!f || f.op !== 3) {
+					conn.reset();
+					return;
+				}
+				if (f.payload.byteLength === 0) break;
+				parts.push(f.payload);
+				totalBytes += f.payload.byteLength;
+			}
+			const full = new Uint8Array(totalBytes);
+			let off = 0;
+			for (const p of parts) {
+				full.set(p, off);
+				off += p.byteLength;
+			}
+			modPromise = WebAssembly.compile(full);
+			moduleCache.set(cacheKey, modPromise);
+			modPromise.catch(() => moduleCache.delete(cacheKey));
+		}
+		const module = await modPromise;
+		const procId = nextProcId++;
+		let done = false;
+		const procWorkers = /* @__PURE__ */ new Set();
+		const pendingReplies = /* @__PURE__ */ new Map();
+		let nextSeq = 1;
+		const cleanup = (exitCode) => {
+			if (done) return;
+			done = true;
+			if (exitCode !== void 0) {
+				const b = /* @__PURE__ */ new Uint8Array(4);
+				new DataView(b.buffer).setInt32(0, exitCode, true);
+				try {
+					sendFrame(writer, 6, b);
+				} catch {}
+			}
+			for (const w of procWorkers) {
+				activeWorkers.delete(w);
+				try {
+					w.terminate();
+				} catch {}
+			}
+			procWorkers.clear();
+			for (const cb of pendingReplies.values()) cb(/* @__PURE__ */ new Uint8Array(0));
+			pendingReplies.clear();
+			try {
+				writer.close().catch(() => {});
+			} catch {}
+		};
+		(async () => {
+			for (;;) {
+				const f = await reader.readFrame();
+				if (!f) break;
+				if (f.op === 5 && f.payload.byteLength >= 4) {
+					const seq = new DataView(f.payload.buffer, f.payload.byteOffset, 4).getUint32(0, true);
+					const cb = pendingReplies.get(seq);
+					if (cb) {
+						pendingReplies.delete(seq);
+						cb(f.payload.subarray(4));
+					}
+				}
+			}
+			cleanup();
+		})();
+		const attachThreadChannel = (tid, sab) => {
+			const ctrl = new Int32Array(sab, 0, 16);
+			const loop = async () => {
+				let lastReq = Atomics.load(ctrl, 0);
+				while (!done) {
+					const cur = Atomics.load(ctrl, 0);
+					if (cur === lastReq) {
+						const wait = Atomics.waitAsync(ctrl, 0, lastReq);
+						if (wait.async) await wait.value;
+						continue;
+					}
+					lastReq = cur;
+					const len = Atomics.load(ctrl, 2);
+					const body = new Uint8Array(len);
+					body.set(new Uint8Array(sab, 64, len));
+					const seq = nextSeq++;
+					const wire = new Uint8Array(8 + len);
+					const wdv = new DataView(wire.buffer);
+					wdv.setUint32(0, seq, true);
+					wdv.setUint32(4, tid, true);
+					wire.set(body, 8);
+					const reply = await new Promise((resolve) => {
+						pendingReplies.set(seq, resolve);
+						sendFrame(writer, 4, wire);
+					});
+					if (done) break;
+					if (w64ChannelRoom(sab, reply.byteLength)) {
+						new Uint8Array(sab, 64, reply.byteLength).set(reply);
+						Atomics.store(ctrl, 2, reply.byteLength);
+					} else Atomics.store(ctrl, 2, 0);
+					Atomics.store(ctrl, 1, lastReq);
+					Atomics.notify(ctrl, 1, 1);
+				}
+			};
+			loop();
+		};
+		const spawnThread = (tid, extra) => {
+			const sab = new SharedArrayBuffer(W64_CH_INITIAL, { maxByteLength: W64_CH_MAX });
+			attachThreadChannel(tid, sab);
+			const ep = opts.spawn();
+			procWorkers.add(ep);
+			activeWorkers.add(ep);
+			ep.listen({
+				message: (m) => {
+					if (done) return;
+					if (m.type === "clone") spawnThread(m.childTid, {
+						memory: m.memory,
+						metaOff: m.metaOff,
+						fn: m.fn,
+						arg: m.arg,
+						stack: m.stack,
+						tls: m.tls,
+						ctid: m.ctid
+					});
+					else if (m.type === "exit") {
+						if (m.tid === 0 || m.group) cleanup(m.code);
+						else {
+							procWorkers.delete(ep);
+							activeWorkers.delete(ep);
+							try {
+								ep.terminate();
+							} catch {}
+						}
+					} else if (m.type === "log") log(`[w64:t${m.tid}] ${m.message}`);
+					else if (m.type === "error") {
+						log(`kwwasm64[${info.path}:tid=${m.tid}]: ${m.message}`);
+						if (m.tid === 0) cleanup(1);
+					}
+				},
+				error: (e) => {
+					log(`kwwasm64[${info.path}:tid=${tid}] worker error: ${String(e)}`);
+					if (tid === 0) cleanup(1);
+				},
+				exit: () => {
+					procWorkers.delete(ep);
+					activeWorkers.delete(ep);
+					if (tid === 0 && !done) cleanup(1);
+				}
+			});
+			ep.post({
+				type: "run",
+				id: procId,
+				tid,
+				pid: info.pid,
+				path: info.path,
+				module,
+				memory: extra?.memory,
+				metaOff: extra?.metaOff,
+				sab,
+				argv: info.argv,
+				envp: info.envp,
+				threadFn: extra?.fn,
+				threadArg: extra?.arg,
+				threadStack: extra?.stack,
+				threadTls: extra?.tls,
+				threadCtid: extra?.ctid
+			});
+		};
+		sendFrame(writer, 7);
+		spawnThread(0);
+	}
+	return {
+		port,
+		close() {
+			closed = true;
+			listener.close();
+			for (const w of activeWorkers) try {
+				w.terminate();
+			} catch {}
+			activeWorkers.clear();
+		}
+	};
+}
 new TextEncoder();
 new TextDecoder();
 new TextDecoder("utf-8", { fatal: true });
@@ -40875,4 +41227,4 @@ async function loadVkShader(wasm) {
 		return r;
 	} };
 }
-export { ABS_MAX, ABS_X, ABS_Y, ANSI, ATT_MTU, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BT_RX_WINDOW, BT_TX_WINDOW, BU, BaseDisk, BluetoothDevice, BluetoothHost, BootError, CAMERA_CODECS, CAMERA_FOURCC_H264, CAMERA_FOURCC_I420, CAMERA_FOURCC_NV12, CAMERA_FOURCC_YUYV, CAMERA_MAX_FRAME_BYTES, CAPTURE_MAX_S, CAPTURE_TARGET_S, CHUNK_CLOCK, CHUNK_QUEUE_BYTES, CHUNK_QUEUE_MAX, CMD_PORT, CameraChunkQueue, CameraFrameStore, CameraFramesReader, CameraFramesWriter, CameraHost, ChunkGate, ChunkRingReader, ChunkRingWriter, CommandError, Conn, ConsoleRouter, CowDisk, DAX_DEFAULT_BASE, DAX_F_RO, DAX_REQUIRED_IMPORTS, DAX_SECTION_SIZE, DAX_SUBSECTION_SIZE, DEFAULT_DISPLAY_SIZE, DEVICE_SPEC_VERSION, DOM_CODE_TO_LINUX, DRM_FORMATS, DT, DaxHost, Deframer, DiskInUseError, DisplayHost, DistroDisk, EV_ABS, EV_KEY, EV_REL, EV_SYN, FAKE_LOOPBACK_CHAR, FAKE_LOOPBACK_SERVICE, FOURCC_ARGB8888, FOURCC_XRGB8888, FS_DEFAULT_OWNER, F_DISCARD, F_FLUSH, F_RO, F_WRITE_ZEROES, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, FlushTracker, FsError, GATT_PROP_BROADCAST, GATT_PROP_EXTENDED, GATT_PROP_INDICATE, GATT_PROP_NOTIFY, GATT_PROP_READ, GATT_PROP_SIGNED_WRITE, GATT_PROP_WRITE, GATT_PROP_WRITE_NO_RESPONSE, GL_FORWARDER, GL_PORT, GattError, GlHost, H264Pattern, H264_PROFILES, H4Framer, H4StreamController, HOLD_CLOCK_LAG_MS, HTTP_MAX_HEADER_BYTES, HttpBase, IMPORTANT, INPUT_KEYBOARD, INPUT_MOUSE, INPUT_TABLET, IRQ_BT, IRQ_DAX, IRQ_SERIAL, IRQ_SYNC, IRQ_USB, InputHost, JS_EXEC_PORT, JitHost, KSTAMP, KWSPARSE_MAGIC, Kernel, KernelInstance, MAX_CPUS, MUX, MemoryDaxDisk, MemoryFs, MountError, NetStack, OPFS_EXTENT, OpfsDisk, PROFILE_ANON, PROFILE_UNKNOWN, PtyError, REL_WHEEL, REL_X, REL_Y, RemoteTunnel, SCAN_REPEAT_MS, SERIAL_MAX_PORTS, SHM_PAGE_SIZE, SNAPSHOT_COMMIT_TIMEOUT_MS, SOUND_FORMAT_S16_LE, SOUND_FORMAT_U8, SS, SerialDevice, SerialHost, ShmClient, ShmDevice, ShmError, ShmInPlace, ShmShareServer, SnapshotCommitError, SoundHost, SoundInQueue, SoundInRingReader, SoundInRingWriter, SoundRingReader, SoundRingWriter, SparseBase, StreamHost, TTY_DETACH_TIMEOUT, TTY_FEATURE_CONNECT, TTY_FEATURE_DETACH, TTY_FEATURE_PIPES, TTY_FEATURE_USER, TTY_PORT, TTY_SIGNALS, TTY_VERSION, TU, TUNNEL_MTU, TtyFrameParser, UNUSED, USB_DEFAULT_PORTS, USB_MAX_PORTS, USB_PROTECTED_CLASSES, UsbDevice, UsbHost, VA_PORT, VK_ERROR_FEATURE_NOT_PRESENT, VK_FEATURES, VK_MAX_FRAME, VK_MAX_OBJECTS, VK_PORT, VK_SUBGROUP_SIZE, VSOCK_GUEST_CID, VSOCK_HEADER_SIZE, VSOCK_HOST_CID, VaHost, VirtualLeController, VkDeviceLost, VkHost, VkRenderer, VkResultError, VsockDevice, VsockError, VsockHost, WASI_EXEC_PORT, WorkerKernel, ZERO_BLOCK, ZeroBase, advertisingData, alignDown, alignUp, attachPty, avccToAnnexB, blackFrame, bundledBoot, camera420, camera420Layout, cameraCompressed, cameraFourcc, cameraFrameBytes, cameraInitBits, cameraPixelFormat, canonicalUuid, checkJspi, checkSupport, computeVariant, connectGuest, constrainBaseline, convertPcm, coreDevices, createCameraFrames, createChunkRing, createKernelOn, createSoundInRing, createSoundRing, createTailscaleClient, decodeHeader, decodeKwsparse, decodeSerialConfig, decodeSnapshot, decodeVsockHeader, deriveSpeed, deviceAddress, dkey, domButtonToLinux, domCodeToLinux, download, effectiveExt, encodeKwsparse, encodeSerialConfig, encodeSnapshot, encodeTtyAttach, encodeTtyFrame, encodeTtyOpen, encodeTtyResize, encodeVsockPacket, execSubprocess, extendDevices, fakeDemoPeripheral, fetchOver, fetchRoutes, filterConfig, firstLine, floatToPcm, formatAddress, formatProfile, fragmentInputs, frame, frame$1, frameToPpm, gunzipIfNeeded, gzipBlob, h264Codec, h264Level, h4Length, inlineShm, ip4$1 as ip4, ip4str, isDiskSpec, isNetSpec, isWhole, isZeroBlock, jitFma, jitSimd, jitTail, jitWideMul, jsSharedChannelAvailable, kwsparseHeader, loadBytes, loadKernelModule, loadTailscale, loadVkShader, moduleIsMemory64, nalTypes, nalUnits, newStats, noGpu, parameterSets, parseAddress, parseConfig, patternSource, pcmToFloat32, pipelineVariant, policyBackend, probeDistro, pruneDeadBindings, randomControllerAddress, readDistroHeader, readKwsparse, readTexture, registerSqliteWasmBackend, relinkVertexOutputs, resolveTunnelName, rgbaTo, rgbaToI420, rgbaToNv12, rgbaToYuyv, serveJsProgramsWith, serveWasiProgramsWith, sharedMemoryAvailable, shortUuid, smpKernelFromBundle, snapshotCpuMismatch, snapshotDaxMismatch, snapshotDeviceMismatch, snapshotDiskMismatch, spawnPty, spawnSubprocess, symbolizeProfile, testPattern, vkDeviceDescriptor, wavHeader, wispBackend, withParameterSets, xrgbToRgba, yuv420To };
+export { ABS_MAX, ABS_X, ABS_Y, ANSI, ATT_MTU, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BT_RX_WINDOW, BT_TX_WINDOW, BU, BaseDisk, BluetoothDevice, BluetoothHost, BootError, CAMERA_CODECS, CAMERA_FOURCC_H264, CAMERA_FOURCC_I420, CAMERA_FOURCC_NV12, CAMERA_FOURCC_YUYV, CAMERA_MAX_FRAME_BYTES, CAPTURE_MAX_S, CAPTURE_TARGET_S, CHUNK_CLOCK, CHUNK_QUEUE_BYTES, CHUNK_QUEUE_MAX, CMD_PORT, CameraChunkQueue, CameraFrameStore, CameraFramesReader, CameraFramesWriter, CameraHost, ChunkGate, ChunkRingReader, ChunkRingWriter, CommandError, Conn, ConsoleRouter, CowDisk, DAX_DEFAULT_BASE, DAX_F_RO, DAX_REQUIRED_IMPORTS, DAX_SECTION_SIZE, DAX_SUBSECTION_SIZE, DEFAULT_DISPLAY_SIZE, DEVICE_SPEC_VERSION, DOM_CODE_TO_LINUX, DRM_FORMATS, DT, DaxHost, Deframer, DiskInUseError, DisplayHost, DistroDisk, EV_ABS, EV_KEY, EV_REL, EV_SYN, FAKE_LOOPBACK_CHAR, FAKE_LOOPBACK_SERVICE, FOURCC_ARGB8888, FOURCC_XRGB8888, FS_DEFAULT_OWNER, F_DISCARD, F_FLUSH, F_RO, F_WRITE_ZEROES, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, FlushTracker, FsError, GATT_PROP_BROADCAST, GATT_PROP_EXTENDED, GATT_PROP_INDICATE, GATT_PROP_NOTIFY, GATT_PROP_READ, GATT_PROP_SIGNED_WRITE, GATT_PROP_WRITE, GATT_PROP_WRITE_NO_RESPONSE, GL_FORWARDER, GL_PORT, GattError, GlHost, H264Pattern, H264_PROFILES, H4Framer, H4StreamController, HOLD_CLOCK_LAG_MS, HTTP_MAX_HEADER_BYTES, HttpBase, IMPORTANT, INPUT_KEYBOARD, INPUT_MOUSE, INPUT_TABLET, IRQ_BT, IRQ_DAX, IRQ_SERIAL, IRQ_SYNC, IRQ_USB, InputHost, JS_EXEC_PORT, JitHost, KSTAMP, KWSPARSE_MAGIC, Kernel, KernelInstance, MAX_CPUS, MUX, MemoryDaxDisk, MemoryFs, MountError, NetStack, OPFS_EXTENT, OpfsDisk, PROFILE_ANON, PROFILE_UNKNOWN, PtyError, REL_WHEEL, REL_X, REL_Y, RemoteTunnel, SCAN_REPEAT_MS, SERIAL_MAX_PORTS, SHM_PAGE_SIZE, SNAPSHOT_COMMIT_TIMEOUT_MS, SOUND_FORMAT_S16_LE, SOUND_FORMAT_U8, SS, SerialDevice, SerialHost, ShmClient, ShmDevice, ShmError, ShmInPlace, ShmShareServer, SnapshotCommitError, SoundHost, SoundInQueue, SoundInRingReader, SoundInRingWriter, SoundRingReader, SoundRingWriter, SparseBase, StreamHost, TTY_DETACH_TIMEOUT, TTY_FEATURE_CONNECT, TTY_FEATURE_DETACH, TTY_FEATURE_PIPES, TTY_FEATURE_USER, TTY_PORT, TTY_SIGNALS, TTY_VERSION, TU, TUNNEL_MTU, TtyFrameParser, UNUSED, USB_DEFAULT_PORTS, USB_MAX_PORTS, USB_PROTECTED_CLASSES, UsbDevice, UsbHost, VA_PORT, VK_ERROR_FEATURE_NOT_PRESENT, VK_FEATURES, VK_MAX_FRAME, VK_MAX_OBJECTS, VK_PORT, VK_SUBGROUP_SIZE, VSOCK_GUEST_CID, VSOCK_HEADER_SIZE, VSOCK_HOST_CID, VaHost, VirtualLeController, VkDeviceLost, VkHost, VkRenderer, VkResultError, VsockDevice, VsockError, VsockHost, WASI_EXEC_PORT, WASM64_EXEC_PORT, WorkerKernel, ZERO_BLOCK, ZeroBase, advertisingData, alignDown, alignUp, attachPty, avccToAnnexB, blackFrame, bundledBoot, camera420, camera420Layout, cameraCompressed, cameraFourcc, cameraFrameBytes, cameraInitBits, cameraPixelFormat, canonicalUuid, checkJspi, checkSupport, computeVariant, connectGuest, constrainBaseline, convertPcm, coreDevices, createCameraFrames, createChunkRing, createKernelOn, createSoundInRing, createSoundRing, createTailscaleClient, decodeHeader, decodeKwsparse, decodeSerialConfig, decodeSnapshot, decodeVsockHeader, deriveSpeed, deviceAddress, dkey, domButtonToLinux, domCodeToLinux, download, effectiveExt, encodeKwsparse, encodeSerialConfig, encodeSnapshot, encodeTtyAttach, encodeTtyFrame, encodeTtyOpen, encodeTtyResize, encodeVsockPacket, execSubprocess, extendDevices, fakeDemoPeripheral, fetchOver, fetchRoutes, filterConfig, firstLine, floatToPcm, formatAddress, formatProfile, fragmentInputs, frame, frame$1, frameToPpm, gunzipIfNeeded, gzipBlob, h264Codec, h264Level, h4Length, inlineShm, ip4$1 as ip4, ip4str, isDiskSpec, isNetSpec, isWhole, isZeroBlock, jitFma, jitSimd, jitTail, jitWideMul, jsSharedChannelAvailable, kwsparseHeader, loadBytes, loadKernelModule, loadTailscale, loadVkShader, moduleIsMemory64, nalTypes, nalUnits, newStats, noGpu, parameterSets, parseAddress, parseConfig, patternSource, pcmToFloat32, pipelineVariant, policyBackend, probeDistro, pruneDeadBindings, randomControllerAddress, readDistroHeader, readKwsparse, readTexture, registerSqliteWasmBackend, relinkVertexOutputs, resolveTunnelName, rgbaTo, rgbaToI420, rgbaToNv12, rgbaToYuyv, serveJsProgramsWith, serveWasiProgramsWith, serveWasm64ProgramsWith, sharedMemoryAvailable, shortUuid, smpKernelFromBundle, snapshotCpuMismatch, snapshotDaxMismatch, snapshotDeviceMismatch, snapshotDiskMismatch, spawnPty, spawnSubprocess, symbolizeProfile, testPattern, vkDeviceDescriptor, wavHeader, wispBackend, withParameterSets, xrgbToRgba, yuv420To };
