@@ -476,7 +476,7 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
     const origFetch = window.fetch.bind(window);
     const DATA_DISK_NAME = "t3code-w64-data";
     const TOOLS_DISK_NAME = "rekernel-tools-w64";
-    const DATA_DISK_VER = "v1";
+    const DATA_DISK_VER = "v2";
     const TOOLS_DISK_VER = "v2";
 
     setProgress("Checking OPFS storage", "Inspecting cached pure-wasm64 disks...", 16);
