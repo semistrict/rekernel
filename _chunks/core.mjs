@@ -22383,8 +22383,213 @@ function wispBackend(url, opts = {}) {
 		streams.delete(id);
 		if (st.open) ws?.send(packet(4, id, Uint8Array.of(2)));
 	}
+	const fetchProxyBase = (opts.fetchProxyUrl ?? (urls[0] ? urls[0].replace(/^ws(s?):/, "http$1:").replace(/\/wisp\/?$/, "/proxy") : "")).replace(/\/+$/, "");
+	function openFetchProxy(ev) {
+		const dec = new TextDecoder();
+		const ac = new AbortController();
+		let closed = false;
+		let dispatched = false;
+		let rxBuf = /* @__PURE__ */ new Uint8Array(0);
+		let reqMethod = "";
+		let reqTarget = "";
+		let reqHeaders = [];
+		let headerDone = false;
+		let isChunked = false;
+		let contentLength = 0;
+		const appendBuf = (chunk) => {
+			if (chunk.length === 0) return;
+			const next = new Uint8Array(rxBuf.length + chunk.length);
+			next.set(rxBuf, 0);
+			next.set(chunk, rxBuf.length);
+			rxBuf = next;
+		};
+		const findSeq = (hay, needle) => {
+			outer: for (let i = 0; i <= hay.length - needle.length; i++) {
+				for (let j = 0; j < needle.length; j++) if (hay[i + j] !== needle[j]) continue outer;
+				return i;
+			}
+			return -1;
+		};
+		const decodeChunked = (src) => {
+			const parts = [];
+			let total = 0;
+			let pos = 0;
+			for (;;) {
+				const crlf = findSeq(src.subarray(pos), [13, 10]);
+				if (crlf < 0) return {
+					done: false,
+					body: /* @__PURE__ */ new Uint8Array(0)
+				};
+				const sizeLine = dec.decode(src.subarray(pos, pos + crlf)).split(";")[0].trim();
+				const sz = Number.parseInt(sizeLine, 16);
+				if (!Number.isFinite(sz) || sz < 0) return {
+					done: false,
+					body: /* @__PURE__ */ new Uint8Array(0)
+				};
+				pos += crlf + 2;
+				if (sz === 0) {
+					if (src.length < pos + 2) return {
+						done: false,
+						body: /* @__PURE__ */ new Uint8Array(0)
+					};
+					const out = new Uint8Array(total);
+					let o = 0;
+					for (const p of parts) {
+						out.set(p, o);
+						o += p.length;
+					}
+					return {
+						done: true,
+						body: out
+					};
+				}
+				if (src.length < pos + sz + 2) return {
+					done: false,
+					body: /* @__PURE__ */ new Uint8Array(0)
+				};
+				parts.push(src.subarray(pos, pos + sz));
+				total += sz;
+				pos += sz + 2;
+			}
+		};
+		const finish = (err) => {
+			if (closed) return;
+			closed = true;
+			ac.abort();
+			ev.onClose(err);
+		};
+		const sendText = (s) => {
+			if (!closed) ev.onData(enc$1.encode(s));
+		};
+		const dispatch = (bodyBytes) => {
+			if (dispatched || closed) return;
+			dispatched = true;
+			const targetPath = reqTarget.startsWith("/") ? reqTarget : "/" + reqTarget;
+			const targetUrl = fetchProxyBase + targetPath;
+			const headers = new Headers();
+			headers.set("X-Rekernel-Proxy", "1");
+			for (const [k, v] of reqHeaders) {
+				const lk = k.toLowerCase();
+				if (lk === "host" || lk === "connection" || lk === "content-length" || lk === "transfer-encoding" || lk === "accept-encoding" || lk === "user-agent") {
+					if (lk === "user-agent" && !headers.has("x-rekernel-user-agent")) headers.set("x-rekernel-user-agent", v);
+					continue;
+				}
+				try {
+					headers.append(k, v);
+				} catch {}
+			}
+			const bodyCopy = reqMethod !== "GET" && reqMethod !== "HEAD" && bodyBytes.byteLength > 0 ? bodyBytes.slice() : void 0;
+			fetch(targetUrl, {
+				method: reqMethod,
+				headers,
+				body: bodyCopy,
+				mode: "cors",
+				credentials: "omit",
+				signal: ac.signal
+			}).then(async (res) => {
+				if (closed) return;
+				let head = `HTTP/1.1 ${res.status} ${res.statusText || "OK"}\r\n`;
+				res.headers.forEach((v, k) => {
+					const lk = k.toLowerCase();
+					if (lk === "transfer-encoding" || lk === "content-length" || lk === "content-encoding" || lk === "connection") return;
+					head += `${k}: ${v}\r\n`;
+				});
+				head += "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+				sendText(head);
+				if (res.body && reqMethod !== "HEAD") {
+					const reader = res.body.getReader();
+					try {
+						for (;;) {
+							const { done, value } = await reader.read();
+							if (done || closed) break;
+							if (value && value.byteLength > 0) {
+								sendText(`${value.byteLength.toString(16)}\r\n`);
+								ev.onData(value);
+								sendText("\r\n");
+							}
+						}
+					} finally {
+						try {
+							reader.releaseLock();
+						} catch {}
+					}
+				}
+				if (!closed) {
+					sendText("0\r\n\r\n");
+					ev.onEnd();
+					finish(null);
+				}
+			}).catch((e) => {
+				if (closed) return;
+				const msg = e instanceof Error ? e.message : String(e);
+				const body = enc$1.encode(msg);
+				sendText(`HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: ${body.byteLength}\r\nConnection: close\r\n\r\n`);
+				ev.onData(body);
+				ev.onEnd();
+				finish(null);
+			});
+		};
+		const tryProcess = () => {
+			if (dispatched || closed) return;
+			if (!headerDone) {
+				const sep = findSeq(rxBuf, [
+					13,
+					10,
+					13,
+					10
+				]);
+				if (sep < 0) return;
+				const headStr = dec.decode(rxBuf.subarray(0, sep));
+				rxBuf = rxBuf.subarray(sep + 4);
+				const lines = headStr.split("\r\n");
+				const reqLine = (lines[0] ?? "").split(" ");
+				reqMethod = (reqLine[0] ?? "GET").toUpperCase();
+				reqTarget = reqLine[1] ?? "/";
+				reqHeaders = [];
+				for (let i = 1; i < lines.length; i++) {
+					const ln = lines[i];
+					const colon = ln.indexOf(":");
+					if (colon <= 0) continue;
+					const k = ln.slice(0, colon).trim();
+					const v = ln.slice(colon + 1).trim();
+					reqHeaders.push([k, v]);
+					const lk = k.toLowerCase();
+					if (lk === "content-length") contentLength = Number.parseInt(v, 10) || 0;
+					if (lk === "transfer-encoding" && v.toLowerCase().includes("chunked")) isChunked = true;
+				}
+				headerDone = true;
+			}
+			if (isChunked) {
+				const r = decodeChunked(rxBuf);
+				if (r.done) dispatch(r.body);
+			} else if (rxBuf.length >= contentLength) dispatch(rxBuf.subarray(0, contentLength));
+		};
+		queueMicrotask(() => {
+			if (!closed) ev.onConnect();
+		});
+		return {
+			write(u8) {
+				if (closed || dispatched) return;
+				appendBuf(u8);
+				tryProcess();
+				ev.onDrain();
+			},
+			end() {
+				if (headerDone && !dispatched && !closed) dispatch(rxBuf);
+			},
+			destroy() {
+				finish(null);
+			},
+			pause() {},
+			resume() {},
+			get buffered() {
+				return 0;
+			}
+		};
+	}
 	return {
 		connect({ host, port }, ev) {
+			if (fetchProxyBase && host === "10.0.3.1" && port === 8080) return openFetchProxy(ev);
 			const { id, st } = open(TYPE_TCP, host, port, ev);
 			return {
 				write(u8) {
@@ -22536,9 +22741,25 @@ async function buildDisks(items, registry, ctx) {
 		skipped
 	};
 }
+const noneBackend = {
+	connect(_target, ev) {
+		queueMicrotask(() => ev.onClose(/* @__PURE__ */ new Error("direct network disabled (tunnel-only mode)")));
+		return {
+			write() {},
+			end() {},
+			destroy() {},
+			pause() {},
+			resume() {},
+			buffered: 0
+		};
+	},
+	lookup() {
+		return Promise.reject(Object.assign(/* @__PURE__ */ new Error("direct DNS disabled (tunnel-only mode)"), { code: "ENOTFOUND" }));
+	}
+};
 function buildNet(spec, registry, ctx, tunnel) {
 	checkVersion(spec, "net");
-	const make = registry?.backends[spec.backend.kind];
+	const make = spec.backend.kind === "none" ? (() => noneBackend) : registry?.backends[spec.backend.kind];
 	try {
 		if (!make) throw new BootError("support", `network backend "${spec.backend.kind}" is not available on this platform`);
 		if (spec.tailscale && !tunnel) throw new BootError("support", "net.tailscale: this platform cannot load the Tailscale client (Platform.tailscale)");
@@ -35534,13 +35755,20 @@ function serveJsProgramsWith(vsock, opts) {
 		if (!opts.loadSqliteModule) return Promise.resolve(void 0);
 		return sqlitePromise ??= opts.loadSqliteModule().catch(() => void 0);
 	};
+	let tlsPromise;
+	const getTlsModule = () => {
+		if (!opts.loadTlsModule) return Promise.resolve(void 0);
+		return tlsPromise ??= opts.loadTlsModule().catch(() => void 0);
+	};
 	if (opts.loadSqliteModule) getSqliteModule();
+	if (opts.loadTlsModule) getTlsModule();
 	const ctx = {
 		log,
 		stats,
 		pool,
 		sessions: /* @__PURE__ */ new Map(),
-		getSqliteModule
+		getSqliteModule,
+		getTlsModule
 	};
 	const listener = vsock.listen(port, (conn) => {
 		acceptConn(conn, ctx).catch((e) => log(`[kwjs] ${errorText(e)}`));
@@ -35679,8 +35907,8 @@ async function startSession(conn, reader, payload, ctx) {
 	crypto.getRandomValues(token);
 	const tokenHex = hex(token);
 	writer.write(new JsEnc().bytes(token).frame(4)).catch(() => {});
-	const sqliteModule = await ctx.getSqliteModule();
-	new JsSession(ctx, tokenHex, parsed.start, conn, reader, writer, sqliteModule).start();
+	const [sqliteModule, tlsModule] = await Promise.all([ctx.getSqliteModule(), ctx.getTlsModule()]);
+	new JsSession(ctx, tokenHex, parsed.start, conn, reader, writer, sqliteModule, tlsModule).start();
 }
 var JsSession = class {
 	ended = false;
@@ -35691,13 +35919,14 @@ var JsSession = class {
 	#reader;
 	#writer;
 	#sqliteModule;
+	#tlsModule;
 	#eventConn;
 	#eventReader;
 	#worker;
 	#ctl;
 	#replyHead = /* @__PURE__ */ new Uint8Array(8);
 	#replyView = view(this.#replyHead);
-	constructor(ctx, token, start, conn, reader, writer, sqliteModule) {
+	constructor(ctx, token, start, conn, reader, writer, sqliteModule, tlsModule) {
 		this.#ctx = ctx;
 		this.#token = token;
 		this.#start = start;
@@ -35705,6 +35934,7 @@ var JsSession = class {
 		this.#reader = reader;
 		this.#writer = writer;
 		this.#sqliteModule = sqliteModule;
+		this.#tlsModule = tlsModule;
 	}
 	start() {
 		const ctx = this.#ctx;
@@ -35753,7 +35983,8 @@ var JsSession = class {
 			t: "start",
 			start: this.#start,
 			channel,
-			sqliteModule: this.#sqliteModule
+			sqliteModule: this.#sqliteModule,
+			tlsModule: this.#tlsModule
 		});
 	}
 	attachEvents(conn, reader) {

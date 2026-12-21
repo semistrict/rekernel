@@ -1,4 +1,4 @@
-import { createKernel, serveJsPrograms, serveWasm64Programs, opfsAvailable, dataDiskInfo, encodeKwsparse } from "./web.mjs";
+import { createKernel, loadTailscale, serveJsPrograms, serveWasiPrograms, serveWasm64Programs, opfsAvailable, dataDiskInfo, encodeKwsparse, browserDirFs, pickHostDirectory, hostDirectoryPickerAvailable } from "./web.mjs";
 
 const BASE_PREFIX = "/rekernel";
 const MAIN_ENTRY = "./assets/index-CpcPuO6o.js";
@@ -21,6 +21,7 @@ function setProgress(title, detail, pct) {
 }
 
 function stripBase(pathname) {
+  if (!BASE_PREFIX) return pathname;
   if (pathname === BASE_PREFIX) return "/";
   if (pathname.startsWith(BASE_PREFIX + "/")) return pathname.slice(BASE_PREFIX.length);
   return pathname;
@@ -63,7 +64,7 @@ function createGuestWebSocketClass(vm, getCookie) {
     constructor(url, protocols) {
       super();
       const u = new URL(String(url), location.href);
-      const isSameOrigin = (u.host === location.host || u.hostname === "127.0.0.1" || u.hostname === "localhost") && !u.pathname.startsWith("/__wisp");
+      const isSameOrigin = (u.host === location.host || u.hostname === "127.0.0.1" || u.hostname === "localhost") && !u.pathname.startsWith("/wisp") && !u.pathname.startsWith("/__wisp");
       if (!isSameOrigin) {
         return new NativeWebSocket(url, protocols);
       }
@@ -477,7 +478,7 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
     const DATA_DISK_NAME = "t3code-w64-data";
     const TOOLS_DISK_NAME = "rekernel-tools-w64";
     const DATA_DISK_VER = "v3-32g";
-    const TOOLS_DISK_VER = "v2";
+    const TOOLS_DISK_VER = "v13";
 
     setProgress("Checking OPFS storage", "Inspecting cached pure-wasm64 disks...", 16);
     const [dataInfo, toolsInfo] = await Promise.all([
@@ -487,7 +488,7 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
 
     const dataTemplate = (dataInfo.exists && dataInfo.complete && dataInfo.size)
       ? encodeKwsparse({ size: dataInfo.size, blockSize: 4096, blocks: [] })
-      : new Uint8Array(await (await origFetch("./data-template.kwsparse.gz")).arrayBuffer());
+      : new Uint8Array(await (await origFetch("./data-template-32g.kwsparse.gz")).arrayBuffer());
 
     let toolsTemplate;
     if (toolsInfo.exists && toolsInfo.complete && toolsInfo.size) {
@@ -496,14 +497,14 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
     } else {
       toolsTemplate = await fetchWithProgress(
         origFetch,
-        "./tools-wasm64.kwsparse.gz",
+        `./tools-wasm64.kwsparse.gz?v=${TOOLS_DISK_VER}`,
         "Downloading pure-wasm64 toolchain (Codex, Python 3.14, Git, BusyBox)",
         18,
         52,
       );
     }
 
-    setProgress("Booting pure-wasm64 Linux 7.3", "Zero ARM emulator · Memory64 SMP + OPFS...", 58);
+    setProgress("Booting pure-wasm64 Linux 7.3", "Zero ARM emulator · Memory64 SMP + 32 GiB OPFS + Wisp...", 58);
     const tBoot0 = performance.now();
     const disks = [
       { kind: "data", backend: "opfs", name: DATA_DISK_NAME, version: DATA_DISK_VER, template: dataTemplate },
@@ -511,21 +512,120 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
       { kind: "data", backend: "opfs", name: TOOLS_DISK_NAME, version: TOOLS_DISK_VER, template: toolsTemplate },
     ];
 
+    const TS_KEY = "rekernel_tailscale_v1";
+    function readTailscaleCfg() {
+      try {
+        const raw = localStorage.getItem(TS_KEY);
+        const parsed = raw ? JSON.parse(raw) : {};
+        return parsed && typeof parsed === "object" ? parsed : {};
+      } catch {
+        return {};
+      }
+    }
+    function writeTailscaleCfg(cfg) {
+      try {
+        localStorage.setItem(TS_KEY, JSON.stringify(cfg));
+      } catch {}
+    }
+
     const params = new URLSearchParams(location.search);
-    const wispParam = params.get("wisp"); const wispUrl = wispParam === "0" ? null : (wispParam || "wss://d7mini.semistrict.com/wisp/");
+    const tsCfg = readTailscaleCfg();
+    if (params.get("tailscale") === "1") tsCfg.enabled = true;
+    else if (params.get("tailscale") === "0") tsCfg.enabled = false;
+    if (params.get("ts-only") === "1") tsCfg.only = true;
+    else if (params.get("ts-only") === "0") tsCfg.only = false;
+    if (params.get("ts-exit")) tsCfg.exitNode = params.get("ts-exit");
+
+    const tsEnabled = Boolean(tsCfg.enabled);
+    const tsOnly = tsEnabled && Boolean(tsCfg.only);
+
+    const defaultWisp = "wss://d7mini.semistrict.com/wisp/";
+    const wispParam = params.get("wisp");
+    const wispUrl = (wispParam === "0" || wispParam === "off" || tsOnly) ? null : (wispParam || defaultWisp);
     const kernelOpts = {
-      kernel: new URL("./rekernel-browser-wasm64.wasm", location.href),
+      kernel: new URL("./rekernel-browser-wasm64.wasm?v=9p4", location.href),
       memory: 128,
       worker: true,
       disks,
     };
-    if (wispUrl) {
-      kernelOpts.net = { kind: "net", backend: { kind: "wisp", servers: wispUrl } };
+
+    const tsUiState = {
+      enabled: tsEnabled,
+      only: tsOnly,
+      authUrl: "",
+      status: null,
+      error: "",
+      listeners: new Set(),
+    };
+    const notifyTsUi = () => { for (const fn of tsUiState.listeners) { try { fn(); } catch {} } };
+
+    let tailscaleSpec = null;
+    if (tsEnabled) {
+      try {
+        setProgress("Loading Tailscale client", "Pure-JS WireGuard + DERP over WebSocket...", 54);
+        await loadTailscale();
+        const savedState = tsCfg.state && typeof tsCfg.state === "object" ? tsCfg.state : undefined;
+        const alreadyAuth = Boolean(savedState?.authorized);
+        tailscaleSpec = {
+          hostname: tsCfg.hostname || "d7mini",
+          acceptRoutes: true,
+          ...(savedState ? { state: savedState } : {}),
+          ...(!alreadyAuth && tsCfg.authKey ? { authKey: tsCfg.authKey } : {}),
+          ...(tsCfg.exitNode ? { exitNode: tsCfg.exitNode } : {}),
+          ...(tsCfg.controlURL ? { controlURL: tsCfg.controlURL } : {}),
+          ...(tsCfg.controlPublicKey ? { controlPublicKey: tsCfg.controlPublicKey } : {}),
+        };
+        kernelOpts.onTailscale = (ev) => {
+          if (ev.type === "state") {
+            const cur = readTailscaleCfg();
+            cur.enabled = true;
+            cur.state = ev.state;
+            if (ev.state?.authorized && cur.authKey) delete cur.authKey;
+            writeTailscaleCfg(cur);
+            notifyTsUi();
+          } else if (ev.type === "authurl") {
+            tsUiState.authUrl = ev.url || "";
+            console.log("[rekernel-ts] Login URL:", tsUiState.authUrl);
+            notifyTsUi();
+          } else if (ev.type === "status") {
+            tsUiState.status = ev.status;
+            if (ev.status?.state === "running") tsUiState.authUrl = "";
+            if (ev.status?.error) tsUiState.error = ev.status.error;
+            notifyTsUi();
+          }
+        };
+      } catch (e) {
+        tsUiState.error = String(e?.message || e);
+        console.warn("[rekernel-ts] Failed to load Tailscale chunk:", e);
+      }
+    }
+
+    if (wispUrl || tailscaleSpec) {
+      kernelOpts.net = {
+        kind: "net",
+        backend: wispUrl ? { kind: "wisp", servers: wispUrl } : { kind: "none" },
+        ...(tailscaleSpec ? { tailscale: tailscaleSpec } : {}),
+      };
     }
 
     const vm = await createKernel(kernelOpts);
     const bootMs = Math.round(performance.now() - tBoot0);
-    console.log("[rekernel-t3] Pure-wasm64 Linux 7.3 booted in", bootMs, "ms (ZERO kwemu, OPFS=true)");
+    console.log("[rekernel-t3] Pure-wasm64 Linux 7.3 booted in", bootMs, "ms (ZERO kwemu, OPFS=true, tailscale=" + tsEnabled + ", wisp=" + Boolean(wispUrl) + ")");
+
+    // Dynamically switch kwjs HTTPS to direct rustls TLS 1.3 whenever Tailscale Exit Node or Tailscale-only is active
+    let lastDirectTls = null;
+    const syncDirectTlsFlag = () => {
+      const st = vm.tailscale?.status?.() ?? tsUiState.status;
+      const wantDirect = Boolean(tsOnly || st?.exitNode?.usable);
+      if (wantDirect === lastDirectTls) return;
+      lastDirectTls = wantDirect;
+      const cmd = wantDirect
+        ? "mkdir -p /run/rekernel && touch /run/rekernel/direct_tls"
+        : "rm -f /run/rekernel/direct_tls";
+      void vm.exec("/bin/sh", ["-c", cmd]).catch(() => {});
+    };
+    tsUiState.listeners.add(syncDirectTlsFlag);
+    syncDirectTlsFlag();
 
     let consoleOut = "";
     let token = "";
@@ -544,9 +644,166 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
     });
 
     const jsSrv = serveJsPrograms(vm.vsock, { log: (m) => console.log("[kwjs]", m) });
+    const wasiSrv = serveWasiPrograms(vm.vsock, { log: (m) => console.log("[kwwasi]", m) });
     const w64Srv = serveWasm64Programs(vm.vsock, { log: (m) => console.log("[kwwasm64]", m) });
+
+    // --- Host directory mounting over 9P2000.L (AF_VSOCK port 564) ---
+    const HOST_BASE_KEY = "rekernel_host_mount_base";
+    const HOST_PATH_MAP_KEY = "rekernel_host_mount_paths";
+    const mountedHostDirs = new Map();
+    const mountListeners = new Set();
+    const notifyMounts = () => { for (const fn of mountListeners) { try { fn(); } catch {} } };
+
+    function defaultHostBaseDir() {
+      try {
+        const saved = localStorage.getItem(HOST_BASE_KEY);
+        if (saved && saved.startsWith("/")) return saved.replace(/\/+$/, "") || "/";
+      } catch {}
+      const ua = navigator.userAgent || "";
+      return /Mac OS X|Macintosh/i.test(ua) ? "/Users" : "/home";
+    }
+
+    function saveHostBaseDir(dir) {
+      const clean = normalizeGuestPath(dir);
+      try { localStorage.setItem(HOST_BASE_KEY, clean); } catch {}
+      return clean;
+    }
+
+    function loadRememberedPaths() {
+      try {
+        const raw = localStorage.getItem(HOST_PATH_MAP_KEY);
+        const parsed = raw ? JSON.parse(raw) : {};
+        return parsed && typeof parsed === "object" ? parsed : {};
+      } catch {
+        return {};
+      }
+    }
+
+    function rememberFolderPath(name, fullPath) {
+      if (!name || !fullPath) return;
+      try {
+        const map = loadRememberedPaths();
+        map[name] = fullPath;
+        localStorage.setItem(HOST_PATH_MAP_KEY, JSON.stringify(map));
+        const parent = fullPath.slice(0, fullPath.lastIndexOf("/")) || "/";
+        if (parent !== "/") localStorage.setItem(HOST_BASE_KEY, parent);
+      } catch {}
+    }
+
+    function normalizeGuestPath(p) {
+      let s = String(p || "").trim();
+      if (!s) return defaultHostBaseDir();
+      if (!s.startsWith("/")) s = "/" + s;
+      s = s.replace(/\/+/g, "/");
+      if (s.length > 1 && s.endsWith("/")) s = s.slice(0, -1);
+      return s;
+    }
+
+    function resolveHostMountPath(folderName, explicitOrBase) {
+      const safeName = String(folderName || "workspace").replace(/[\/]+/g, "-").trim() || "workspace";
+      const remembered = loadRememberedPaths()[safeName];
+      let target;
+      if (explicitOrBase && String(explicitOrBase).trim()) {
+        const norm = normalizeGuestPath(explicitOrBase);
+        if (norm.endsWith("/" + safeName)) target = norm;
+        else target = norm === "/" ? "/" + safeName : norm + "/" + safeName;
+      } else if (remembered && remembered.startsWith("/")) {
+        target = normalizeGuestPath(remembered);
+      } else {
+        const base = defaultHostBaseDir();
+        target = base === "/" ? "/" + safeName : base + "/" + safeName;
+      }
+      let p = target;
+      let n = 2;
+      while (mountedHostDirs.has(p)) {
+        p = `${target}-${n++}`;
+      }
+      return p;
+    }
+
+    async function mountHostFolder(opts = {}) {
+      const readOnly = !!opts.readOnly;
+      const handle = opts.handle || await pickHostDirectory({
+        mode: readOnly ? "read" : "readwrite",
+        startIn: opts.startIn,
+      });
+      const mountPath = opts.path
+        ? normalizeGuestPath(opts.path)
+        : resolveHostMountPath(handle.name, opts.baseDir);
+      const fs = browserDirFs(handle, { readOnly });
+      const mount = await vm.mount(mountPath, fs, { readOnly, inodes: "path" });
+      const entry = { path: mountPath, name: handle.name || mountPath.split("/").pop(), readOnly, handle, mount };
+      mountedHostDirs.set(mountPath, entry);
+      rememberFolderPath(entry.name, mountPath);
+      if (mount.closed && typeof mount.closed.then === "function") {
+        mount.closed.then(() => {
+          if (mountedHostDirs.get(mountPath) === entry) {
+            mountedHostDirs.delete(mountPath);
+            notifyMounts();
+          }
+        });
+      }
+      notifyMounts();
+      console.log(`[rekernel-t3] Mounted host folder "${entry.name}" at ${mountPath} (${readOnly ? "ro" : "rw"})`);
+      return { path: mountPath, name: entry.name, readOnly };
+    }
+
+    async function unmountHostFolder(mountPath) {
+      const entry = mountedHostDirs.get(mountPath);
+      if (!entry) return false;
+      await entry.mount.unmount();
+      mountedHostDirs.delete(mountPath);
+      notifyMounts();
+      return true;
+    }
+
+    function listHostMounts() {
+      return [...mountedHostDirs.values()].map((e) => ({
+        path: e.path,
+        name: e.name,
+        readOnly: e.readOnly,
+        state: e.mount.state,
+      }));
+    }
+
     window.__rekernel = {
       vm, jsSrv, w64Srv, bootMs, hasOpfs, arch: "wasm64",
+      browserDirFs, pickHostDirectory, hostDirectoryPickerAvailable,
+      mountHostFolder, unmountHostFolder, listHostMounts,
+      tailscale: {
+        get client() { return vm.tailscale; },
+        get status() { return vm.tailscale?.status?.() ?? tsUiState.status; },
+        get authUrl() { return tsUiState.authUrl; },
+        get enabled() { return tsEnabled; },
+        get only() { return tsOnly; },
+        setExitNode(choice) {
+          const clean = choice ? String(choice).trim() : "";
+          const cur = readTailscaleCfg();
+          if (clean) cur.exitNode = clean;
+          else delete cur.exitNode;
+          writeTailscaleCfg(cur);
+          vm.tailscale?.setExitNode?.(clean || null);
+          notifyTsUi();
+        },
+        enable(opts = {}) {
+          const cur = { ...readTailscaleCfg(), ...opts, enabled: true };
+          writeTailscaleCfg(cur);
+          location.reload();
+        },
+        async disable({ logout = false } = {}) {
+          if (logout) {
+            try { await vm.tailscale?.logout?.(); } catch {}
+          }
+          const cur = readTailscaleCfg();
+          cur.enabled = false;
+          if (logout) {
+            delete cur.state;
+            delete cur.authKey;
+          }
+          writeTailscaleCfg(cur);
+          location.reload();
+        },
+      },
       logs: { get out() { return consoleOut; } },
     };
 
@@ -617,7 +874,7 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
           return r;
         }
         // Rewrite any stray root-relative static asset fetch to BASE_PREFIX
-        if (!u.pathname.startsWith(BASE_PREFIX + "/") && (
+        if (BASE_PREFIX && !u.pathname.startsWith(BASE_PREFIX + "/") && (
           u.pathname.startsWith("/assets/") ||
           u.pathname.startsWith("/dockyard/") ||
           u.pathname === "/manifest.webmanifest" ||
@@ -645,6 +902,349 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
 
     setProgress("Launching T3 Code", "Linux 7.3 (" + bootMs + " ms) · Server (" + serverReadyMs + " ms)", 96);
     await import(MAIN_ENTRY);
+
+    // Floating bottom-right toolbar: Tailscale (BYO exit node / tailnet) + Host Folders (9P)
+    if (typeof document !== "undefined") {
+      const bar = document.createElement("div");
+      bar.id = "rekernel-toolbar";
+      bar.style.cssText = "position:fixed;right:14px;bottom:14px;z-index:2147483000;display:flex;align-items:flex-end;gap:8px;font-family:ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;font-size:12px;color:#e4e4e7;";
+
+      // --- Tailscale Pill & Popover ---
+      const tsWrap = document.createElement("div");
+      tsWrap.id = "rekernel-tailscale";
+      tsWrap.style.cssText = "position:relative;display:flex;flex-direction:column;align-items:flex-end;";
+
+      const tsPanel = document.createElement("div");
+      tsPanel.id = "rekernel-tailscale-panel";
+      tsPanel.style.cssText = "display:none;margin-bottom:8px;width:310px;background:#141519;border:1px solid rgba(255,255,255,0.14);border-radius:10px;box-shadow:0 12px 32px rgba(0,0,0,0.45);padding:10px;";
+
+      const tsPill = document.createElement("button");
+      tsPill.type = "button";
+      tsPill.id = "rekernel-tailscale-pill";
+      tsPill.style.cssText = "display:inline-flex;align-items:center;gap:6px;padding:6px 11px;border-radius:999px;border:1px solid rgba(255,255,255,0.15);background:rgba(20,21,25,0.92);backdrop-filter:blur(8px);color:#e4e4e7;cursor:pointer;font-size:12px;font-weight:500;box-shadow:0 4px 16px rgba(0,0,0,0.35);";
+
+      const tsHead = document.createElement("div");
+      tsHead.style.cssText = "display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;";
+      const tsBadge = document.createElement("span");
+      tsBadge.style.cssText = "font-size:11px;color:#a1a1aa;";
+      tsHead.innerHTML = `<span style="font-weight:600;color:#f4f4f5;">Tailscale (BYO Network)</span>`;
+      tsHead.appendChild(tsBadge);
+
+      const tsInfo = document.createElement("div");
+      tsInfo.style.cssText = "font-size:11px;color:#a1a1aa;margin-bottom:8px;line-height:1.45;word-break:break-word;";
+
+      const tsLoginBtn = document.createElement("a");
+      tsLoginBtn.target = "_blank";
+      tsLoginBtn.rel = "noopener noreferrer";
+      tsLoginBtn.textContent = "Sign in to Tailscale →";
+      tsLoginBtn.style.cssText = "display:none;text-align:center;text-decoration:none;width:100%;box-sizing:border-box;padding:7px 10px;margin-bottom:8px;border-radius:7px;background:#2563eb;color:#ffffff;font-weight:600;font-size:12px;";
+
+      const tsExitLabel = document.createElement("label");
+      tsExitLabel.style.cssText = "display:block;font-size:11px;color:#a1a1aa;margin-bottom:4px;";
+      tsExitLabel.textContent = "Exit node (routes all traffic via your device):";
+
+      const tsExitSelect = document.createElement("select");
+      tsExitSelect.id = "rekernel-tailscale-exit";
+      tsExitSelect.style.cssText = "width:100%;box-sizing:border-box;padding:5px 8px;margin-bottom:8px;border-radius:6px;border:1px solid rgba(255,255,255,0.14);background:#09090b;color:#f4f4f5;font-size:11px;outline:none;";
+      tsExitSelect.onchange = () => {
+        window.__rekernel.tailscale.setExitNode(tsExitSelect.value);
+      };
+
+      const tsOnlyRow = document.createElement("label");
+      tsOnlyRow.style.cssText = "display:flex;align-items:center;gap:6px;font-size:11px;color:#d4d4d8;margin-bottom:8px;cursor:pointer;user-select:none;";
+      const tsOnlyCheck = document.createElement("input");
+      tsOnlyCheck.type = "checkbox";
+      tsOnlyCheck.checked = Boolean(readTailscaleCfg().only);
+      tsOnlyCheck.onchange = () => {
+        const cur = readTailscaleCfg();
+        cur.only = tsOnlyCheck.checked;
+        writeTailscaleCfg(cur);
+        renderTailscale();
+      };
+      const tsOnlyText = document.createElement("span");
+      tsOnlyText.textContent = "Tailscale-only (disable Cloudflare proxy on reload)";
+      tsOnlyRow.append(tsOnlyCheck, tsOnlyText);
+
+      const tsAdvDetails = document.createElement("details");
+      tsAdvDetails.style.cssText = "margin-bottom:8px;";
+      const tsAdvSummary = document.createElement("summary");
+      tsAdvSummary.textContent = "Advanced (auth key / Headscale)";
+      tsAdvSummary.style.cssText = "font-size:11px;color:#71717a;cursor:pointer;user-select:none;";
+      const tsAuthInput = document.createElement("input");
+      tsAuthInput.type = "password";
+      tsAuthInput.placeholder = "Optional tskey-auth-... (leave blank for browser login)";
+      tsAuthInput.value = readTailscaleCfg().authKey || "";
+      tsAuthInput.style.cssText = "width:100%;box-sizing:border-box;padding:5px 8px;margin-top:6px;border-radius:6px;border:1px solid rgba(255,255,255,0.14);background:#09090b;color:#f4f4f5;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;outline:none;";
+      const tsCtrlInput = document.createElement("input");
+      tsCtrlInput.type = "text";
+      tsCtrlInput.placeholder = "Optional Headscale URL (e.g. https://hs.example.com)";
+      tsCtrlInput.value = readTailscaleCfg().controlURL || "";
+      tsCtrlInput.style.cssText = "width:100%;box-sizing:border-box;padding:5px 8px;margin-top:5px;border-radius:6px;border:1px solid rgba(255,255,255,0.14);background:#09090b;color:#f4f4f5;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;outline:none;";
+      const tsPubInput = document.createElement("input");
+      tsPubInput.type = "text";
+      tsPubInput.placeholder = "Optional Headscale public key (mkey:...)";
+      tsPubInput.value = readTailscaleCfg().controlPublicKey || "";
+      tsPubInput.style.cssText = "width:100%;box-sizing:border-box;padding:5px 8px;margin-top:5px;border-radius:6px;border:1px solid rgba(255,255,255,0.14);background:#09090b;color:#f4f4f5;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;outline:none;";
+      tsAdvDetails.append(tsAdvSummary, tsAuthInput, tsCtrlInput, tsPubInput);
+
+      const tsActions = document.createElement("div");
+      tsActions.style.cssText = "display:flex;gap:6px;";
+
+      const tsPrimaryBtn = document.createElement("button");
+      tsPrimaryBtn.type = "button";
+      tsPrimaryBtn.style.cssText = "flex:1;padding:6px 10px;border-radius:7px;border:1px solid rgba(255,255,255,0.16);background:#27272a;color:#f4f4f5;cursor:pointer;font-size:12px;font-weight:500;";
+
+      const tsLogoutBtn = document.createElement("button");
+      tsLogoutBtn.type = "button";
+      tsLogoutBtn.textContent = "Log out";
+      tsLogoutBtn.style.cssText = "display:none;padding:6px 10px;border-radius:7px;border:1px solid rgba(248,113,113,0.35);background:none;color:#fca5a5;cursor:pointer;font-size:12px;";
+
+      tsPrimaryBtn.onclick = () => {
+        const cur = readTailscaleCfg();
+        const ak = tsAuthInput.value.trim();
+        const cu = tsCtrlInput.value.trim();
+        const pk = tsPubInput.value.trim();
+        if (ak) cur.authKey = ak; else delete cur.authKey;
+        if (cu) cur.controlURL = cu; else delete cur.controlURL;
+        if (pk) cur.controlPublicKey = pk; else delete cur.controlPublicKey;
+        cur.only = tsOnlyCheck.checked;
+        if (!tsEnabled) {
+          cur.enabled = true;
+          writeTailscaleCfg(cur);
+          location.reload();
+        } else {
+          writeTailscaleCfg(cur);
+          location.reload();
+        }
+      };
+      tsLogoutBtn.onclick = () => {
+        void window.__rekernel.tailscale.disable({ logout: true });
+      };
+      tsActions.append(tsPrimaryBtn, tsLogoutBtn);
+      tsPanel.append(tsHead, tsInfo, tsLoginBtn, tsExitLabel, tsExitSelect, tsOnlyRow, tsAdvDetails, tsActions);
+
+      function renderTailscale() {
+        const st = vm.tailscale?.status?.() ?? tsUiState.status;
+        const cur = readTailscaleCfg();
+        const savedExit = cur.exitNode || "";
+        const ip = st?.addresses?.[0] || "";
+        const stateStr = !tsEnabled ? "off" : (st?.state || (tsUiState.authUrl ? "needs-login" : "connecting"));
+        let dotColor = "#71717a";
+        let label = "Tailscale";
+        if (tsEnabled) {
+          if (tsUiState.authUrl) {
+            dotColor = "#f59e0b";
+            label = "Tailscale · Sign in";
+          } else if (stateStr === "running" && ip) {
+            dotColor = st?.exitNode?.usable ? "#22c55e" : (savedExit ? "#f59e0b" : "#38bdf8");
+            label = st?.exitNode?.usable ? `Tailscale · Exit: ${st.exitNode.name || savedExit}` : `Tailscale · ${ip}`;
+          } else if (tsUiState.error || st?.error) {
+            dotColor = "#ef4444";
+            label = "Tailscale · Error";
+          } else {
+            dotColor = "#f59e0b";
+            label = "Tailscale · Connecting";
+          }
+        }
+        tsPill.innerHTML = `<span style="width:7px;height:7px;border-radius:999px;background:${dotColor};display:inline-block;"></span><span>${label}</span>`;
+        tsBadge.textContent = !tsEnabled ? "off" : (tsOnly ? `${stateStr} · no proxy` : stateStr);
+
+        if (!tsEnabled) {
+          tsInfo.textContent = "Connect your Tailscale tailnet and choose an Exit Node to route all Linux + Node/OpenCode TLS traffic through your own network instead of Cloudflare.";
+          tsLoginBtn.style.display = "none";
+          tsExitLabel.style.display = "none";
+          tsExitSelect.style.display = "none";
+          tsPrimaryBtn.textContent = "Connect Tailscale & Reload";
+          tsLogoutBtn.style.display = "none";
+        } else {
+          const lines = [];
+          if (ip) lines.push(`IP: ${ip}${st?.relay ? ` · DERP ${st.relay}` : ""}`);
+          if (st?.exitNode) {
+            lines.push(st.exitNode.usable
+              ? `Exit node active: ${st.exitNode.name || savedExit} (all traffic encrypted via WireGuard)`
+              : `Exit node '${savedExit}' unavailable: ${st.exitNode.reason || "offline"} (internet blocked)`);
+          } else if (stateStr === "running") {
+            lines.push(tsOnly
+              ? "Connected to tailnet (Cloudflare proxy disabled). Pick an Exit Node below for internet access."
+              : "Connected to tailnet. Pick an Exit Node below to route all internet traffic through your own device.");
+          } else if (tsUiState.authUrl) {
+            lines.push("Click below to authorize this browser session on your Tailscale account.");
+          } else {
+            lines.push("Connecting to Tailscale control plane over WebSocket...");
+          }
+          if (tsUiState.error || st?.error) lines.push(`Error: ${tsUiState.error || st.error}`);
+          tsInfo.textContent = lines.join(" ");
+
+          if (tsUiState.authUrl) {
+            tsLoginBtn.href = tsUiState.authUrl;
+            tsLoginBtn.style.display = "block";
+          } else {
+            tsLoginBtn.style.display = "none";
+          }
+
+          tsExitLabel.style.display = "block";
+          tsExitSelect.style.display = "block";
+          const exitNodes = Array.isArray(st?.exitNodes) ? st.exitNodes : [];
+          const prevVal = savedExit;
+          tsExitSelect.innerHTML = "";
+          const noneOpt = document.createElement("option");
+          noneOpt.value = "";
+          noneOpt.textContent = "None (tailnet peers only)";
+          tsExitSelect.appendChild(noneOpt);
+          let seenSaved = !prevVal;
+          for (const n of exitNodes) {
+            const val = n.name || n.dnsName || n.addresses?.[0] || "";
+            if (!val) continue;
+            if (val === prevVal) seenSaved = true;
+            const opt = document.createElement("option");
+            opt.value = val;
+            opt.textContent = `${val}${n.online === false ? " (offline)" : ""}`;
+            tsExitSelect.appendChild(opt);
+          }
+          if (prevVal && !seenSaved) {
+            const opt = document.createElement("option");
+            opt.value = prevVal;
+            opt.textContent = `${prevVal} (saved)`;
+            tsExitSelect.appendChild(opt);
+          }
+          tsExitSelect.value = prevVal;
+
+          tsPrimaryBtn.textContent = cur.only !== tsOnly ? "Apply & Reload" : "Reconnect";
+          tsLogoutBtn.style.display = "inline-block";
+        }
+      }
+
+      tsPill.onclick = () => {
+        const opening = tsPanel.style.display === "none";
+        tsPanel.style.display = opening ? "block" : "none";
+        if (opening) renderTailscale();
+      };
+      tsUiState.listeners.add(renderTailscale);
+      renderTailscale();
+      tsWrap.append(tsPanel, tsPill);
+      bar.appendChild(tsWrap);
+
+      // --- Host Folder Mount Pill & Popover (9P2000.L over AF_VSOCK) ---
+      if (hostDirectoryPickerAvailable()) {
+      const wrap = document.createElement("div");
+      wrap.id = "rekernel-host-mounts";
+      wrap.style.cssText = "position:relative;display:flex;flex-direction:column;align-items:flex-end;";
+
+      const panel = document.createElement("div");
+      panel.style.cssText = "display:none;margin-bottom:8px;width:290px;background:#141519;border:1px solid rgba(255,255,255,0.14);border-radius:10px;box-shadow:0 12px 32px rgba(0,0,0,0.45);padding:10px;";
+
+      const listEl = document.createElement("div");
+      listEl.style.cssText = "display:flex;flex-direction:column;gap:6px;margin-bottom:8px;";
+
+      const statusEl = document.createElement("div");
+      statusEl.style.cssText = "font-size:11px;color:#a1a1aa;margin-top:6px;word-break:break-word;display:none;";
+
+      const pathLabel = document.createElement("label");
+      pathLabel.style.cssText = "display:block;font-size:11px;color:#a1a1aa;margin-bottom:4px;";
+      pathLabel.textContent = "Host parent dir (browsers hide full paths):";
+
+      const pathInput = document.createElement("input");
+      pathInput.type = "text";
+      pathInput.id = "rekernel-mount-base-input";
+      pathInput.value = defaultHostBaseDir();
+      pathInput.placeholder = "/Users/you/src";
+      pathInput.style.cssText = "width:100%;box-sizing:border-box;padding:5px 8px;margin-bottom:8px;border-radius:6px;border:1px solid rgba(255,255,255,0.14);background:#09090b;color:#f4f4f5;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;outline:none;";
+      pathInput.onchange = () => {
+        pathInput.value = saveHostBaseDir(pathInput.value);
+      };
+
+      const addBtn = document.createElement("button");
+      addBtn.type = "button";
+      addBtn.textContent = "+ Mount local folder";
+      addBtn.style.cssText = "width:100%;padding:6px 10px;border-radius:7px;border:1px solid rgba(255,255,255,0.16);background:#27272a;color:#f4f4f5;cursor:pointer;font-size:12px;font-weight:500;";
+      addBtn.onclick = async () => {
+        statusEl.style.display = "block";
+        statusEl.style.color = "#a1a1aa";
+        statusEl.textContent = "Choose a folder to mount read-write at its host path...";
+        try {
+          const baseDir = saveHostBaseDir(pathInput.value);
+          pathInput.value = baseDir;
+          const res = await mountHostFolder({ baseDir });
+          statusEl.style.color = "#4ade80";
+          statusEl.textContent = `Mounted ${res.path}`;
+        } catch (e) {
+          if (e && e.name === "AbortError") {
+            statusEl.style.display = "none";
+          } else {
+            statusEl.style.color = "#f87171";
+            statusEl.textContent = String(e?.message || e);
+          }
+        }
+      };
+
+      const headerEl = document.createElement("div");
+      headerEl.style.cssText = "display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;";
+      headerEl.innerHTML = `<span style="font-weight:600;color:#f4f4f5;">Host Folders (9P)</span><span style="font-size:11px;color:#71717a;">live rw</span>`;
+
+      panel.append(headerEl, listEl, pathLabel, pathInput, addBtn, statusEl);
+
+      const pill = document.createElement("button");
+      pill.type = "button";
+      pill.id = "rekernel-mount-pill";
+      pill.style.cssText = "display:inline-flex;align-items:center;gap:6px;padding:6px 11px;border-radius:999px;border:1px solid rgba(255,255,255,0.15);background:rgba(20,21,25,0.92);backdrop-filter:blur(8px);color:#e4e4e7;cursor:pointer;font-size:12px;font-weight:500;box-shadow:0 4px 16px rgba(0,0,0,0.35);";
+      pill.onclick = () => {
+        panel.style.display = panel.style.display === "none" ? "block" : "none";
+      };
+
+      function renderMounts() {
+        const items = listHostMounts();
+        pill.textContent = items.length ? `Host Folders (${items.length})` : "Mount Folder";
+        listEl.innerHTML = "";
+        if (!items.length) {
+          const empty = document.createElement("div");
+          empty.style.cssText = "font-size:11px;color:#71717a;padding:4px 2px;";
+          empty.textContent = "No host folders mounted yet.";
+          listEl.appendChild(empty);
+          return;
+        }
+        for (const item of items) {
+          const row = document.createElement("div");
+          row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:6px;padding:5px 7px;border-radius:6px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);";
+          const pathBtn = document.createElement("button");
+          pathBtn.type = "button";
+          pathBtn.title = "Copy mount path";
+          pathBtn.textContent = item.path;
+          pathBtn.style.cssText = "background:none;border:none;color:#93c5fd;cursor:pointer;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;padding:0;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;";
+          pathBtn.onclick = async () => {
+            try { await navigator.clipboard?.writeText(item.path); } catch {}
+            statusEl.style.display = "block";
+            statusEl.style.color = "#93c5fd";
+            statusEl.textContent = `Copied ${item.path}`;
+          };
+          const umBtn = document.createElement("button");
+          umBtn.type = "button";
+          umBtn.textContent = "Unmount";
+          umBtn.style.cssText = "background:none;border:1px solid rgba(248,113,113,0.35);border-radius:5px;color:#fca5a5;cursor:pointer;font-size:11px;padding:2px 6px;";
+          umBtn.onclick = async () => {
+            try {
+              await unmountHostFolder(item.path);
+              statusEl.style.display = "block";
+              statusEl.style.color = "#a1a1aa";
+              statusEl.textContent = `Unmounted ${item.path}`;
+            } catch (e) {
+              statusEl.style.display = "block";
+              statusEl.style.color = "#f87171";
+              statusEl.textContent = String(e?.message || e);
+            }
+          };
+          row.append(pathBtn, umBtn);
+          listEl.appendChild(row);
+        }
+      }
+
+      mountListeners.add(renderMounts);
+      renderMounts();
+      wrap.append(panel, pill);
+      bar.appendChild(wrap);
+      }
+      document.body.appendChild(bar);
+    }
+
     window.__T3_BROWSER_BOOTED__ = { ok: true, bootMs, serverReadyMs, hasOpfs };
   } catch (err) {
     console.error("[rekernel-t3] Boot failed:", err);
