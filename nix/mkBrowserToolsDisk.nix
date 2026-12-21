@@ -84,7 +84,7 @@ WASI_WRAP_EOF
       *.mjs|*.ts)
         cat > "$STAGE/usr/bin/${cmd}" <<JS_WRAP_EOF
 #!/usr/bin/env node
-await import("$entry_file");
+import "$entry_file";
 JS_WRAP_EOF
         ;;
       *)
