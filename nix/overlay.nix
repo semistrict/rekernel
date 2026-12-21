@@ -120,7 +120,6 @@ in
   libiconv = buildPkgs.runCommand "wasm64-sysroot-iconv" { } ''
     mkdir -p "$out/include" "$out/lib"
   '';
-  libiconvReal = final.libiconv;
   bashNonInteractive = buildPkgs.runCommand "wasm64-sh-stub" { } ''
     mkdir -p "$out/bin"
     ln -s /bin/sh "$out/bin/sh"

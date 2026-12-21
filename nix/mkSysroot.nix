@@ -23,6 +23,7 @@ let
 in
 {
   name ? "rekernel-wasm64-sysroot",
+  uapiHeaders ? null,
 }:
 pkgs.stdenv.mkDerivation {
   pname = name;
@@ -226,9 +227,43 @@ PYEOF
       -OReleaseSmall -femit-bin="$SYSROOT/lib/libcompiler_rt.a" \
       "$TMPDIR/zig-rt/compiler_rt.zig"
 
-    # Expose Linux 7.3 UAPI headers (for OpenSSL/curl/etc.).
-    mkdir -p "$out/uapi-headers"
-    ln -s "${pkgs.linuxHeaders}/include" "$out/uapi-headers/include"
+    # Expose arch-neutral Linux 7.3 UAPI headers (never host x86_64 asm/ headers).
+    # wasm64 uses the generic 64-bit little-endian Linux ABI (asm/* -> asm-generic/*
+    # with __BITS_PER_LONG=64 and little_endian byteorder).
+    mkdir -p "$out/uapi-headers/include"
+    ${if uapiHeaders != null then ''
+      cp -rL "${uapiHeaders}/include/." "$out/uapi-headers/include/"
+    '' else if pkgs.stdenv.hostPlatform.isLinux then ''
+      cp -rL "${pkgs.linuxHeaders}/include/linux" "$out/uapi-headers/include/linux"
+      cp -rL "${pkgs.linuxHeaders}/include/asm-generic" "$out/uapi-headers/include/asm-generic"
+      mkdir -p "$out/uapi-headers/include/asm"
+      for f in "$out/uapi-headers/include/asm-generic/"*.h; do
+        ln -s "../asm-generic/$(basename "$f")" "$out/uapi-headers/include/asm/$(basename "$f")"
+      done
+      rm -f "$out/uapi-headers/include/asm/bitsperlong.h" "$out/uapi-headers/include/asm/byteorder.h"
+      cat > "$out/uapi-headers/include/asm/bitsperlong.h" <<'BPLEOF'
+#ifndef __ASM_WASM64_BITSPERLONG_H
+#define __ASM_WASM64_BITSPERLONG_H
+#define __BITS_PER_LONG 64
+#include <asm-generic/bitsperlong.h>
+#endif
+BPLEOF
+      cat > "$out/uapi-headers/include/asm/byteorder.h" <<'BOEOF'
+#ifndef __ASM_WASM64_BYTEORDER_H
+#define __ASM_WASM64_BYTEORDER_H
+#include <linux/byteorder/little_endian.h>
+#endif
+BOEOF
+    '' else ''
+      mkdir -p "$out/uapi-headers/include/linux"
+      cat > "$out/uapi-headers/include/linux/version.h" <<'VEREOF'
+#define LINUX_VERSION_CODE 459520
+#define KERNEL_VERSION(a,b,c) (((a) << 16) + ((b) << 8) + ((c) > 255 ? 255 : (c)))
+#define LINUX_VERSION_MAJOR 7
+#define LINUX_VERSION_PATCHLEVEL 3
+#define LINUX_VERSION_SUBLEVEL 0
+VEREOF
+    ''}
 
     runHook postBuild
   '';

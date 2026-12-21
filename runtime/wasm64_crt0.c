@@ -10,6 +10,7 @@
 #include <limits.h>
 #include <spawn.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -136,14 +137,34 @@ int posix_spawn_file_actions_addfchdir_np(posix_spawn_file_actions_t *fa, int fd
 }
 
 /* W64_SYS_SPAWN = 9001: pack (flags, exe, argc, argv[], envc, envp[], [smode[3], cwd]) -> child pid or -errno */
+#define RK_MAX_TRACKED_FD 64
+
+static int rk_push_opened_fd(int **list, size_t *count, size_t *cap, int fd) {
+    if (*count == *cap) {
+        size_t new_cap = (*cap == 0) ? 16 : (*cap * 2);
+        int *nl = (int *)realloc(*list, new_cap * sizeof(int));
+        if (!nl) return ENOMEM;
+        *list = nl;
+        *cap = new_cap;
+    }
+    (*list)[(*count)++] = fd;
+    return 0;
+}
+
 static int rk_posix_spawn_impl(pid_t *pid_out, const char *path, int search_path,
                                const posix_spawn_file_actions_t *fa,
                                char *const argv[], char *const envp[]) {
     if (!path) return EINVAL;
 
     int32_t smode[3] = { -1, -1, -1 }; /* -1 = inherit, -3 = /dev/null, >=0 = dup2(fd, i) */
-    int opened_fds[16];
-    int n_opened = 0;
+    int vfd[RK_MAX_TRACKED_FD];        /* -1 = inherit, -2 = closed, >=0 = mapped parent fd */
+    uint8_t dirty_high[RK_MAX_TRACKED_FD];
+    for (int i = 0; i < RK_MAX_TRACKED_FD; i++) {
+        vfd[i] = -1;
+        dirty_high[i] = 0;
+    }
+    int *opened_fds = NULL;
+    size_t n_opened = 0, cap_opened = 0;
     char cwd[PATH_MAX];
     cwd[0] = '\0';
     int has_ext = 0;
@@ -153,31 +174,111 @@ static int rk_posix_spawn_impl(pid_t *pid_out, const char *path, int search_path
         has_ext = 1;
         for (struct rk_fdop *op = (struct rk_fdop *)fa->__actions; op; op = op->next) {
             if (op->kind == RK_FDOP_DUP2) {
-                if (op->fd >= 0 && op->fd < 3) {
-                    int src = op->srcfd;
-                    if (src >= 0 && src < 3 && smode[src] >= 0) src = smode[src];
-                    smode[op->fd] = src;
+                if (op->srcfd < 0 || op->fd < 0) {
+                    err = EBADF;
+                    goto cleanup_fds;
+                }
+                if (op->srcfd < RK_MAX_TRACKED_FD && vfd[op->srcfd] == -2) {
+                    err = EBADF;
+                    goto cleanup_fds;
+                }
+                int real_src = (op->srcfd < RK_MAX_TRACKED_FD && vfd[op->srcfd] >= 0)
+                    ? vfd[op->srcfd]
+                    : op->srcfd;
+                if (op->fd < RK_MAX_TRACKED_FD) {
+                    vfd[op->fd] = real_src;
+                    if (op->fd >= 3) dirty_high[op->fd] = (real_src != op->fd) ? 1 : 0;
+                } else if (real_src != op->fd) {
+                    err = ENOTSUP;
+                    goto cleanup_fds;
                 }
             } else if (op->kind == RK_FDOP_CLOSE) {
-                if (op->fd >= 0 && op->fd < 3) {
-                    smode[op->fd] = -3;
+                if (op->fd < 0) {
+                    err = EBADF;
+                    goto cleanup_fds;
+                }
+                if (op->fd < RK_MAX_TRACKED_FD) {
+                    vfd[op->fd] = -2;
+                    if (op->fd >= 3) dirty_high[op->fd] = 0;
                 }
             } else if (op->kind == RK_FDOP_OPEN) {
-                int ofd = open(op->path, op->oflag | O_CLOEXEC, op->mode);
+                if (op->fd < 0) {
+                    err = EBADF;
+                    goto cleanup_fds;
+                }
+                int ofd = -1;
+                if (op->path[0] != '/' && cwd[0] != '\0') {
+                    int dfd = open(cwd, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                    if (dfd < 0) {
+                        err = errno ? errno : ENOENT;
+                        goto cleanup_fds;
+                    }
+                    ofd = openat(dfd, op->path, op->oflag | O_CLOEXEC, op->mode);
+                    int saved_errno = errno;
+                    close(dfd);
+                    errno = saved_errno;
+                } else {
+                    ofd = open(op->path, op->oflag | O_CLOEXEC, op->mode);
+                }
                 if (ofd < 0) {
                     err = errno ? errno : EIO;
                     goto cleanup_fds;
                 }
-                if (n_opened < 16) opened_fds[n_opened++] = ofd;
-                if (op->fd >= 0 && op->fd < 3) {
-                    smode[op->fd] = ofd;
+                err = rk_push_opened_fd(&opened_fds, &n_opened, &cap_opened, ofd);
+                if (err != 0) {
+                    close(ofd);
+                    goto cleanup_fds;
+                }
+                if (op->fd < RK_MAX_TRACKED_FD) {
+                    vfd[op->fd] = ofd;
+                    if (op->fd >= 3) dirty_high[op->fd] = 1;
+                } else {
+                    err = ENOTSUP;
+                    goto cleanup_fds;
                 }
             } else if (op->kind == RK_FDOP_CHDIR) {
-                size_t cl = strlen(op->path);
-                if (cl >= sizeof(cwd)) cl = sizeof(cwd) - 1;
-                memcpy(cwd, op->path, cl);
-                cwd[cl] = '\0';
+                if (op->path[0] == '/' || cwd[0] == '\0') {
+                    size_t cl = strlen(op->path);
+                    if (cl >= sizeof(cwd)) {
+                        err = ENAMETOOLONG;
+                        goto cleanup_fds;
+                    }
+                    memcpy(cwd, op->path, cl + 1);
+                } else {
+                    size_t base_len = strlen(cwd);
+                    size_t add_len = strlen(op->path);
+                    if (base_len + 1 + add_len >= sizeof(cwd)) {
+                        err = ENAMETOOLONG;
+                        goto cleanup_fds;
+                    }
+                    if (cwd[base_len - 1] != '/') cwd[base_len++] = '/';
+                    memcpy(cwd + base_len, op->path, add_len + 1);
+                }
+            } else if (op->kind == RK_FDOP_FCHDIR) {
+                if (op->fd < 0 || (op->fd < RK_MAX_TRACKED_FD && vfd[op->fd] == -2)) {
+                    err = EBADF;
+                    goto cleanup_fds;
+                }
+                int real_fd = (op->fd < RK_MAX_TRACKED_FD && vfd[op->fd] >= 0) ? vfd[op->fd] : op->fd;
+                char proc_fd[64];
+                snprintf(proc_fd, sizeof(proc_fd), "/proc/self/fd/%d", real_fd);
+                ssize_t n = readlink(proc_fd, cwd, sizeof(cwd) - 1);
+                if (n <= 0) {
+                    err = errno ? errno : EBADF;
+                    goto cleanup_fds;
+                }
+                cwd[n] = '\0';
             }
+        }
+        /* Reject unclosed file actions targeting fd >= 3 that W64_SYS_SPAWN cannot remap. */
+        for (int i = 3; i < RK_MAX_TRACKED_FD; i++) {
+            if (dirty_high[i]) {
+                err = ENOTSUP;
+                goto cleanup_fds;
+            }
+        }
+        for (int i = 0; i < 3; i++) {
+            smode[i] = (vfd[i] == -2) ? -3 : vfd[i];
         }
     }
 
@@ -228,7 +329,8 @@ static int rk_posix_spawn_impl(pid_t *pid_out, const char *path, int search_path
     }
 
 cleanup_fds:
-    for (int i = 0; i < n_opened; i++) close(opened_fds[i]);
+    for (size_t i = 0; i < n_opened; i++) close(opened_fds[i]);
+    free(opened_fds);
     return err;
 }
 

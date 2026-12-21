@@ -122,30 +122,66 @@ pkgs.stdenv.mkDerivation {
     STAGE="$TMPDIR/stage"
     mkdir -p "$STAGE/usr/bin" "$STAGE/usr/lib" "$STAGE/usr/libexec" "$STAGE/usr/share" "$STAGE/bin" "$STAGE/etc"
 
-    # 1. Stage pure-wasm64 OS core & GNU distro packages (preserving intra-package
-    #    relative symlinks like coreutils single-binary applets without duplicating binaries!).
-    for pkg in ${lib.concatMapStringsSep " " (p: lib.escapeShellArg "${p}") wasm64Packages}; do
-      if [ -d "$pkg/bin" ]; then
-        for entry in "$pkg/bin/"*; do
-          [ -e "$entry" ] || [ -L "$entry" ] || continue
-          base="$(basename "$entry")"
-          if [ -L "$entry" ]; then
-            target="$(readlink "$entry")"
-            case "$target" in
-              /*) cp -L "$entry" "$STAGE/usr/bin/$base" ;;
-              *)  ln -sf "$target" "$STAGE/usr/bin/$base" ;;
-            esac
-          else
-            cp -f "$entry" "$STAGE/usr/bin/$base"
-          fi
-        done
-      fi
-      for sub in lib libexec share; do
-        if [ -d "$pkg/$sub" ]; then
-          cp -rL "$pkg/$sub/." "$STAGE/usr/$sub/"
-        fi
-      done
-    done
+    # 1. Stage pure-wasm64 OS core & GNU distro packages, preserving intra-package
+    #    relative symlinks AND deduplicating symlinkJoin absolute symlinks to the same
+    #    real target binary (e.g. coreutils single-binary applets) into relative symlinks.
+    python3 - "$STAGE" ${lib.concatMapStringsSep " " (p: lib.escapeShellArg "${p}") wasm64Packages} <<'STAGE_PY'
+import os, shutil, sys
+
+stage = sys.argv[1]
+pkgs_dirs = sys.argv[2:]
+usr_bin = os.path.join(stage, "usr", "bin")
+os.makedirs(usr_bin, exist_ok=True)
+
+# Map realpath(src) -> staged filename in usr/bin so multi-call binaries (coreutils, brush)
+# are copied once even when passed through pkgs.symlinkJoin.
+real_to_name = {}
+
+# First pass: stage real files (and symlink targets whose basename matches their realpath)
+# so canonical names like "coreutils" and "brush" claim the real binary first.
+entries = []
+for pkg in pkgs_dirs:
+    bdir = os.path.join(pkg, "bin")
+    if os.path.isdir(bdir):
+        for name in sorted(os.listdir(bdir)):
+            entries.append((os.path.join(bdir, name), name))
+
+def is_canonical(pair):
+    src, name = pair
+    rp = os.path.realpath(src)
+    return 0 if os.path.basename(rp) == name else 1
+
+for src, name in sorted(entries, key=is_canonical):
+    dst = os.path.join(usr_bin, name)
+    if os.path.lexists(dst):
+        os.unlink(dst)
+    if os.path.islink(src):
+        raw = os.readlink(src)
+        if not os.path.isabs(raw):
+            os.symlink(raw, dst)
+            continue
+        rp = os.path.realpath(src)
+        if rp in real_to_name:
+            os.symlink(real_to_name[rp], dst)
+            continue
+        shutil.copy2(rp, dst)
+        real_to_name[rp] = name
+    elif os.path.isfile(src):
+        rp = os.path.realpath(src)
+        if rp in real_to_name:
+            os.symlink(real_to_name[rp], dst)
+            continue
+        shutil.copy2(rp, dst)
+        real_to_name[rp] = name
+
+for pkg in pkgs_dirs:
+    for sub in ("lib", "libexec", "share"):
+        sdir = os.path.join(pkg, sub)
+        if os.path.isdir(sdir):
+            ddir = os.path.join(stage, "usr", sub)
+            os.makedirs(ddir, exist_ok=True)
+            shutil.copytree(sdir, ddir, symlinks=False, dirs_exist_ok=True)
+STAGE_PY
 
     # Wire /usr/bin/node -> kwjs so all JS tools execute strictly on kwjs
     if [ -f "$STAGE/usr/bin/kwjs" ] && [ ! -e "$STAGE/usr/bin/node" ]; then

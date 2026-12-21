@@ -83,6 +83,13 @@ fn getEnvOpt(env_map: *const std.process.Environ.Map, key: []const u8) ?[]const 
     return null;
 }
 
+fn parseLinkMode(raw: ?[]const u8) !LinkMode {
+    const mode = raw orelse return .relocatable;
+    if (std.mem.eql(u8, mode, "relocatable")) return .relocatable;
+    if (std.mem.eql(u8, mode, "standalone")) return .standalone;
+    return error.InvalidLinkMode;
+}
+
 fn resolveToolchainEnv(arena: std.mem.Allocator, io: std.Io, env_map: *const std.process.Environ.Map) !ToolchainEnv {
     const kit_dir = getEnvOpt(env_map, "REKERNEL_KIT") orelse
         getEnvOpt(env_map, "KW_UK_KIT") orelse
@@ -114,8 +121,16 @@ fn resolveToolchainEnv(arena: std.mem.Allocator, io: std.Io, env_map: *const std
         native.findInPath(arena, io, "pkg-config") orelse
         native.findInPath(arena, io, "pkgconf");
 
-    const link_mode_str = getEnvOpt(env_map, "REKERNEL_LINK_MODE") orelse "relocatable";
-    const link_mode: LinkMode = if (std.mem.eql(u8, link_mode_str, "standalone")) .standalone else .relocatable;
+    const link_mode = parseLinkMode(getEnvOpt(env_map, "REKERNEL_LINK_MODE")) catch {
+        const bad = getEnvOpt(env_map, "REKERNEL_LINK_MODE") orelse "";
+        const msg = try std.fmt.allocPrint(
+            arena,
+            "wasm64-unknown-linux-musl-cc: error: invalid REKERNEL_LINK_MODE '{s}' (expected 'relocatable' or 'standalone')\n",
+            .{bad},
+        );
+        try std.Io.File.stderr().writeStreamingAll(io, msg);
+        return error.InvalidLinkMode;
+    };
     const crt0 = getEnvOpt(env_map, "REKERNEL_CRT0") orelse blk: {
         const cand = try std.fmt.allocPrint(arena, "{s}/lib/wasm64_crt0.o", .{sysroot_dir});
         break :blk if (native.fileExists(io, cand)) cand else null;
@@ -331,6 +346,17 @@ fn linkRelocatableOutput(
     const sysroot_lib_flag = try std.fmt.allocPrint(arena, "-L{s}/lib", .{tc.sysroot_dir});
 
     const is_standalone = (tc.link_mode == .standalone) and !relocatable and !nostdlib;
+    if (is_standalone) {
+        if (tc.crt0 == null or !native.fileExists(io, tc.crt0.?)) {
+            const msg = try std.fmt.allocPrint(
+                arena,
+                "wasm64-unknown-linux-musl-ld: error: standalone link mode requires REKERNEL_CRT0 or {s}/lib/wasm64_crt0.o\n",
+                .{tc.sysroot_dir},
+            );
+            try std.Io.File.stderr().writeStreamingAll(io, msg);
+            return 1;
+        }
+    }
 
     var rand_buf: [6]u8 = undefined;
     io.random(&rand_buf);
@@ -948,4 +974,11 @@ test "filterLinkerFlags strips ELF-only flags and keeps library search flags" {
     try std.testing.expectEqualStrings("--whole-archive", flt.flags[2]);
     try std.testing.expectEqualStrings("foo.a", flt.flags[3]);
     try std.testing.expectEqualStrings("--no-whole-archive", flt.flags[4]);
+}
+
+test "parseLinkMode accepts valid modes and rejects typos" {
+    try std.testing.expectEqual(LinkMode.relocatable, try parseLinkMode(null));
+    try std.testing.expectEqual(LinkMode.relocatable, try parseLinkMode("relocatable"));
+    try std.testing.expectEqual(LinkMode.standalone, try parseLinkMode("standalone"));
+    try std.testing.expectError(error.InvalidLinkMode, parseLinkMode("standalne"));
 }

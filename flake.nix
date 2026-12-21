@@ -215,23 +215,26 @@ PYEOF
             '';
           };
 
+          gnuUserlandPackages = [
+            distroPkgs.coreutils
+            distroPkgs.gnugrep
+            distroPkgs.gnused
+            distroPkgs.gawk
+            distroPkgs.diffutils
+            distroPkgs.gnupatch
+            distroPkgs.gnutar
+            distroPkgs.gzip
+            distroPkgs.findutils
+            distroPkgs.gnumake
+            distroPkgs.jq
+            distroPkgs.curl
+          ];
+
           gnuUserland = pkgs.symlinkJoin {
             name = "rekernel-wasm64-gnu-userland";
-            paths = [
-              distroPkgs.coreutils
-              distroPkgs.gnugrep
-              distroPkgs.gnused
-              distroPkgs.gawk
-              distroPkgs.diffutils
-              distroPkgs.gnupatch
-              distroPkgs.gnutar
-              distroPkgs.gzip
-              distroPkgs.findutils
-              distroPkgs.gnumake
-              distroPkgs.jq
-              distroPkgs.curl
-            ];
+            paths = gnuUserlandPackages;
           };
+
           guestTools = self.lib.${system}.mkGuestTools {
             kitDir = sysroot;
           };
@@ -239,8 +242,7 @@ PYEOF
           distroDisk = self.lib.${system}.mkBrowserToolsDisk {
             name = "rekernel-wasm64-distro";
             sizeMiB = 128;
-            wasm64Packages = [
-              gnuUserland
+            wasm64Packages = gnuUserlandPackages ++ [
               brush
               guestTools
             ];
@@ -314,10 +316,8 @@ PYEOF
             let
               llvmPkgs = pkgs.llvmPackages_22 or pkgs.llvmPackages_21 or pkgs.llvmPackages;
               clangBin = if clang != null then "${clang}" else "${llvmPkgs.clang-unwrapped}/bin/clang";
-              wasmLdBin =
-                if wasmLd != null then "${wasmLd}"
-                else if builtins.pathExists "${kitDir}/bin/wasm-ld" then "${kitDir}/bin/wasm-ld"
-                else "${llvmPkgs.lld}/bin/wasm-ld";
+              wasmLdArg = if wasmLd != null then "${wasmLd}" else "";
+              defaultWasmLd = "${llvmPkgs.lld}/bin/wasm-ld";
               sysroot = "${kitDir}/sysroot";
             in
             pkgs.stdenv.mkDerivation {
@@ -330,6 +330,13 @@ PYEOF
               buildPhase = ''
                 runHook preBuild
                 mkdir -p "$out/bin" "$TMPDIR/build"
+                if [ -n "${wasmLdArg}" ]; then
+                  WASM_LD="${wasmLdArg}"
+                elif [ -x "${kitDir}/bin/wasm-ld" ]; then
+                  WASM_LD="${kitDir}/bin/wasm-ld"
+                else
+                  WASM_LD="${defaultWasmLd}"
+                fi
                 CLANG_RES="$("${clangBin}" -print-resource-dir)"
                 CFLAGS="--target=wasm64-unknown-unknown -nostdinc -isystem ${sysroot}/include -isystem ${kitDir}/uapi-headers/include -isystem $CLANG_RES/include -matomics -mbulk-memory -msimd128 -mtail-call -mextended-const -mexception-handling -mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh=false -O2 -D_GNU_SOURCE -D__linux__=1 -D__unix__=1"
                 LDFLAGS="-mwasm64 --no-entry --shared-memory --max-memory=2147483648 --import-memory --export-table --allow-undefined --gc-sections --strip-all --no-check-features --export=_rk_init --export=_rk_exit --export=__stack_pointer --export=__main_argc_argv -L${sysroot}/lib"
@@ -359,15 +366,15 @@ PYEOF
                 }
                 KWBOX_EOF
                 "${clangBin}" $CFLAGS -c "$TMPDIR/build/kwbox_9p.c" -o "$TMPDIR/build/kwbox.o"
-                "${wasmLdBin}" $LDFLAGS "$CRT0" "$TMPDIR/build/kwbox.o" "${sysroot}/lib/libc.a" $LIBRT -o "$out/bin/kwbox"
+                "$WASM_LD" $LDFLAGS "$CRT0" "$TMPDIR/build/kwbox.o" "${sysroot}/lib/libc.a" $LIBRT -o "$out/bin/kwbox"
 
                 # kwwasi (wasm32-wasip1 host offload executor)
                 "${clangBin}" $CFLAGS -c "${unkernel}/guest/src/kwwasi.c" -o "$TMPDIR/build/kwwasi.o"
-                "${wasmLdBin}" $LDFLAGS "$CRT0" "$TMPDIR/build/kwwasi.o" "${sysroot}/lib/libc.a" $LIBRT -o "$out/bin/kwwasi"
+                "$WASM_LD" $LDFLAGS "$CRT0" "$TMPDIR/build/kwwasi.o" "${sysroot}/lib/libc.a" $LIBRT -o "$out/bin/kwwasi"
 
                 # kwjs (host-JS / Node.js Worker executor)
                 "${clangBin}" $CFLAGS -DRK_BROWSER_WASM64 -c "${unkernel}/guest/src/kwjs.c" -o "$TMPDIR/build/kwjs.o"
-                "${wasmLdBin}" $LDFLAGS "$CRT0" "$TMPDIR/build/kwjs.o" "${sysroot}/lib/libc.a" $LIBRT -o "$out/bin/kwjs"
+                "$WASM_LD" $LDFLAGS "$CRT0" "$TMPDIR/build/kwjs.o" "${sysroot}/lib/libc.a" $LIBRT -o "$out/bin/kwjs"
                 ln -sf kwjs "$out/bin/node"
                 runHook postBuild
               '';
