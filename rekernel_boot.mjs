@@ -478,7 +478,7 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
     const DATA_DISK_NAME = "t3code-w64-data";
     const TOOLS_DISK_NAME = "rekernel-tools-w64";
     const DATA_DISK_VER = "v3-32g";
-    const TOOLS_DISK_VER = "v13";
+    const TOOLS_DISK_VER = "v16";
 
     setProgress("Checking OPFS storage", "Inspecting cached pure-wasm64 disks...", 16);
     const [dataInfo, toolsInfo] = await Promise.all([
@@ -508,7 +508,7 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
     const tBoot0 = performance.now();
     const disks = [
       { kind: "data", backend: "opfs", name: DATA_DISK_NAME, version: DATA_DISK_VER, template: dataTemplate },
-      { kind: "http", url: new URL("./t3-server.img", location.href).href, readOnly: true, ignoreValidator: true },
+      { kind: "http", url: new URL("./images/t3-server.img", location.href).href, readOnly: true, ignoreValidator: true },
       { kind: "data", backend: "opfs", name: TOOLS_DISK_NAME, version: TOOLS_DISK_VER, template: toolsTemplate },
     ];
 
@@ -539,11 +539,11 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
     const tsEnabled = Boolean(tsCfg.enabled);
     const tsOnly = tsEnabled && Boolean(tsCfg.only);
 
-    const defaultWisp = "wss://d7mini.semistrict.com/wisp/";
+    const defaultWisp = new URL("./wisp/", location.href).href.replace(/^http/, "ws");
     const wispParam = params.get("wisp");
     const wispUrl = (wispParam === "0" || wispParam === "off" || tsOnly) ? null : (wispParam || defaultWisp);
     const kernelOpts = {
-      kernel: new URL("./rekernel-browser-wasm64.wasm?v=9p4", location.href),
+      kernel: new URL("./rekernel-browser-wasm64.wasm?v=distro1", location.href),
       memory: 128,
       worker: true,
       disks,
