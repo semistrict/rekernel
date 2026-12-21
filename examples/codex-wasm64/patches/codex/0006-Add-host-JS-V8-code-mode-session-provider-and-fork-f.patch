@@ -1,0 +1,487 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ramon Nogueira <ramon@echophase.com>
+Date: Mon, 21 Dec 2026 07:35:16 +0200
+Subject: [PATCH] Add host-JS V8 code-mode session provider and fork-free
+ wasm64 PTY/waitpid support
+
+
+diff --git a/codex-rs/core/src/code_mode_host.rs b/codex-rs/core/src/code_mode_host.rs
+index 13ebf1d..b0d322f 100644
+--- a/codex-rs/core/src/code_mode_host.rs
++++ b/codex-rs/core/src/code_mode_host.rs
+@@ -406,6 +406,404 @@ impl Drop for HostConnection {
+     }
+ }
+ 
++#[cfg(target_arch = "wasm64")]
++mod host_js_code_mode {
++    use std::collections::HashMap;
++    use std::process::Stdio;
++    use std::sync::Arc;
++    use std::sync::atomic::AtomicU64;
++    use std::sync::atomic::Ordering;
++    use std::time::Duration;
++    use std::time::Instant;
++
++    use codex_code_mode::CellId;
++    use codex_code_mode::CodeModeNestedToolCall;
++    use codex_code_mode::CodeModeOutputTruncation;
++    use codex_code_mode::CodeModeSession;
++    use codex_code_mode::CodeModeSessionCellExecutionLimits;
++    use codex_code_mode::CodeModeSessionDelegate;
++    use codex_code_mode::CodeModeSessionOptions;
++    use codex_code_mode::CodeModeSessionProvider;
++    use codex_code_mode::CodeModeSessionProviderFuture;
++    use codex_code_mode::CodeModeSessionResultFuture;
++    use codex_code_mode::ExecuteRequest;
++    use codex_code_mode::FunctionCallOutputContentItem;
++    use codex_code_mode::RuntimeResponse;
++    use codex_code_mode::StartedCell;
++    use codex_code_mode::TerminateRequest;
++    use codex_code_mode::WaitOutcome;
++    use codex_code_mode::WaitRequest;
++    use serde_json::Value as JsonValue;
++    use tokio::io::AsyncBufReadExt;
++    use tokio::io::AsyncWriteExt;
++    use tokio::io::BufReader;
++    use tokio::process::Command;
++    use tokio::sync::Mutex;
++    use tokio::sync::oneshot;
++    use tokio_util::sync::CancellationToken;
++
++    const HOST_JS_RUNNER: &str = r#"
++const pending = new Map();
++let nextCallId = 1;
++const send = (obj) => { process.stdout.write(JSON.stringify(obj) + "\n"); };
++
++let started = false;
++let rxBuf = "";
++const onLine = (line) => {
++  if (!line.trim()) return;
++  let msg;
++  try { msg = JSON.parse(line); } catch { return; }
++  if (msg.type === "tool_result") {
++    const p = pending.get(msg.id);
++    if (p) {
++      pending.delete(msg.id);
++      if (msg.ok) p.resolve(msg.value);
++      else p.reject(new Error(msg.error || "tool call failed"));
++    }
++    return;
++  }
++  if (msg.type === "start" && !started) {
++    started = true;
++    void runCell(msg);
++  }
++};
++process.stdin.setEncoding("utf8");
++process.stdin.on("data", (chunk) => {
++  rxBuf += String(chunk);
++  for (;;) {
++    const nl = rxBuf.indexOf("\n");
++    if (nl < 0) break;
++    const line = rxBuf.slice(0, nl);
++    rxBuf = rxBuf.slice(nl + 1);
++    onLine(line);
++  }
++});
++process.stdin.resume();
++
++class ExitSignal extends Error {}
++
++function stringifyVal(v) {
++  if (typeof v === "string") return v;
++  if (v === undefined) return "undefined";
++  try { return JSON.stringify(v); } catch { return String(v); }
++}
++
++async function runCell(msg) {
++  const items = [];
++  const storeObj = Object.assign({}, msg.store || {});
++  const ALL_TOOLS = (msg.tools || []).map((t) => ({
++    name: t.name,
++    description: t.description || "",
++    ...(t.signature ? { signature: t.signature } : {}),
++  }));
++  const tools = {};
++  for (const t of (msg.tools || [])) {
++    tools[t.name] = (input) => new Promise((resolve, reject) => {
++      const id = String(nextCallId++);
++      pending.set(id, { resolve, reject });
++      send({ type: "tool_call", id, name: t.name, input: input === undefined ? null : input });
++    });
++  }
++  const text = (v) => { items.push({ type: "input_text", text: stringifyVal(v) }); };
++  const image = (v, detail) => {
++    const url = typeof v === "string" ? v : (v && (v.image_url || (v.data ? `data:${v.mimeType || "image/png"};base64,${v.data}` : "")));
++    if (url) items.push({ type: "input_image", image_url: url, ...(detail ? { detail } : {}) });
++  };
++  const audio = (v) => {
++    const url = typeof v === "string" ? v : (v && (v.audio_url || (v.data ? `data:${v.mimeType || "audio/wav"};base64,${v.data}` : "")));
++    if (url) items.push({ type: "input_audio", audio_url: url });
++  };
++  const generatedImage = (r) => {
++    if (r && r.image_url) items.push({ type: "input_image", image_url: r.image_url });
++    if (r && r.output_hint) items.push({ type: "input_text", text: String(r.output_hint) });
++  };
++  const store = (k, v) => { storeObj[String(k)] = v; };
++  const load = (k) => storeObj[String(k)];
++  const notify = (v) => { send({ type: "notify", text: stringifyVal(v) }); };
++  const exit = () => { throw new ExitSignal(); };
++  const yield_control = () => {};
++
++  let error = null;
++  try {
++    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
++    const fn = new AsyncFunction(
++      "tools", "ALL_TOOLS", "text", "image", "audio", "generatedImage",
++      "store", "load", "notify", "exit", "yield_control",
++      msg.source || ""
++    );
++    await fn(tools, ALL_TOOLS, text, image, audio, generatedImage, store, load, notify, exit, yield_control);
++  } catch (err) {
++    if (!(err instanceof ExitSignal)) {
++      error = err && err.stack ? String(err.stack) : String(err);
++    }
++  }
++  send({ type: "done", items, store: storeObj, error });
++  process.exit(0);
++}
++"#;
++
++    pub struct HostJsCodeModeSessionProvider;
++
++    impl HostJsCodeModeSessionProvider {
++        pub fn new() -> Self {
++            Self
++        }
++    }
++
++    impl CodeModeSessionProvider for HostJsCodeModeSessionProvider {
++        fn availability(&self) -> Result<(), String> {
++            Ok(())
++        }
++
++        fn create_session(&self) -> CodeModeSessionProviderFuture<'_> {
++            Box::pin(async {
++                Ok(Arc::new(HostJsCodeModeSession {
++                    store: Arc::new(Mutex::new(serde_json::Map::new())),
++                    next_cell: AtomicU64::new(1),
++                }) as Arc<dyn CodeModeSession>)
++            })
++        }
++
++        fn create_session_with_limits<'a>(
++            &'a self,
++            _limits: CodeModeSessionCellExecutionLimits,
++        ) -> CodeModeSessionProviderFuture<'a> {
++            self.create_session()
++        }
++
++        fn create_session_with_options<'a>(
++            &'a self,
++            _options: CodeModeSessionOptions,
++        ) -> CodeModeSessionProviderFuture<'a> {
++            self.create_session()
++        }
++    }
++
++    struct HostJsCodeModeSession {
++        store: Arc<Mutex<serde_json::Map<String, JsonValue>>>,
++        next_cell: AtomicU64,
++    }
++
++    impl CodeModeSession for HostJsCodeModeSession {
++        fn output_truncation(&self) -> CodeModeOutputTruncation {
++            CodeModeOutputTruncation::Client
++        }
++
++        fn execute<'a>(
++            &'a self,
++            request: ExecuteRequest,
++            delegate: Arc<dyn CodeModeSessionDelegate>,
++            _preempt: Option<CancellationToken>,
++        ) -> CodeModeSessionResultFuture<'a, StartedCell> {
++            let cell_num = self.next_cell.fetch_add(1, Ordering::Relaxed);
++            let cell_id = CellId::new(format!("hostjs-cell-{cell_num}"));
++            let store = Arc::clone(&self.store);
++            Box::pin(async move {
++                let (tx, rx) = oneshot::channel::<Result<RuntimeResponse, String>>();
++                let cell_id_task = cell_id.clone();
++                tokio::spawn(async move {
++                    let t0 = Instant::now();
++                    let res = run_host_js_cell(cell_id_task.clone(), request, delegate.clone(), store, t0).await;
++                    delegate.cell_closed(&cell_id_task);
++                    let _ = tx.send(res);
++                });
++                Ok(StartedCell::from_result_receiver(cell_id, rx))
++            })
++        }
++
++        fn wait<'a>(
++            &'a self,
++            request: WaitRequest,
++            _preempt: Option<CancellationToken>,
++        ) -> CodeModeSessionResultFuture<'a, WaitOutcome> {
++            Box::pin(async move {
++                Ok(WaitOutcome::MissingCell(RuntimeResponse::Result {
++                    cell_id: request.cell_id,
++                    content_items: Vec::new(),
++                    error_text: Some("cell already completed".to_string()),
++                    result_buffered_for: Duration::ZERO,
++                    code_mode_host_duration: Some(Duration::ZERO),
++                }))
++            })
++        }
++
++        fn terminate<'a>(
++            &'a self,
++            request: TerminateRequest,
++        ) -> CodeModeSessionResultFuture<'a, WaitOutcome> {
++            Box::pin(async move {
++                Ok(WaitOutcome::MissingCell(RuntimeResponse::Terminated {
++                    cell_id: request.cell_id,
++                    content_items: Vec::new(),
++                    code_mode_host_duration: Some(Duration::ZERO),
++                }))
++            })
++        }
++
++        fn shutdown<'a>(&'a self) -> CodeModeSessionResultFuture<'a, ()> {
++            Box::pin(async { Ok(()) })
++        }
++    }
++
++    async fn run_host_js_cell(
++        cell_id: CellId,
++        request: ExecuteRequest,
++        delegate: Arc<dyn CodeModeSessionDelegate>,
++        store: Arc<Mutex<serde_json::Map<String, JsonValue>>>,
++        t0: Instant,
++    ) -> Result<RuntimeResponse, String> {
++        let mut child = Command::new("/usr/bin/node")
++            .arg("-e")
++            .arg(HOST_JS_RUNNER)
++            .stdin(Stdio::piped())
++            .stdout(Stdio::piped())
++            .stderr(Stdio::piped())
++            .spawn()
++            .map_err(|e| format!("failed to spawn host-JS code-mode runner (/usr/bin/node): {e}"))?;
++
++        let pid = child.id();
++        let stdin = Arc::new(Mutex::new(
++            child.stdin.take().ok_or_else(|| "missing node stdin".to_string())?,
++        ));
++        let stdout = child.stdout.take().ok_or_else(|| "missing node stdout".to_string())?;
++        let tool_map: Arc<HashMap<String, codex_code_mode::ToolDefinition>> = Arc::new(
++            request
++                .enabled_tools
++                .iter()
++                .map(|t| (t.name.clone(), t.clone()))
++                .collect(),
++        );
++        let tools_json: Vec<JsonValue> = request
++            .enabled_tools
++            .iter()
++            .map(|t| {
++                serde_json::json!({
++                    "name": t.name,
++                    "description": t.description,
++                    "signature": t.signature,
++                })
++            })
++            .collect();
++        let store_snap = store.lock().await.clone();
++        let start_msg = serde_json::json!({
++            "type": "start",
++            "source": request.source,
++            "tools": tools_json,
++            "store": store_snap,
++        });
++        {
++            let mut w = stdin.lock().await;
++            let mut line = serde_json::to_string(&start_msg).map_err(|e| e.to_string())?;
++            line.push('\n');
++            w.write_all(line.as_bytes()).await.map_err(|e| e.to_string())?;
++            w.flush().await.map_err(|e| e.to_string())?;
++        }
++
++        let mut lines = BufReader::new(stdout).lines();
++        let cancel = CancellationToken::new();
++        let mut final_items: Vec<FunctionCallOutputContentItem> = Vec::new();
++        let mut final_error: Option<String> = None;
++        let mut got_done = false;
++
++        while let Ok(Some(line)) = lines.next_line().await {
++            let Ok(msg) = serde_json::from_str::<JsonValue>(&line) else {
++                continue;
++            };
++            match msg.get("type").and_then(JsonValue::as_str) {
++                Some("tool_call") => {
++                    let id = msg.get("id").and_then(JsonValue::as_str).unwrap_or("").to_string();
++                    let name = msg.get("name").and_then(JsonValue::as_str).unwrap_or("").to_string();
++                    let input = msg.get("input").cloned().filter(|v| !v.is_null());
++                    let Some(def) = tool_map.get(&name).cloned() else {
++                        let reply = serde_json::json!({
++                            "type": "tool_result",
++                            "id": id,
++                            "ok": false,
++                            "error": format!("unknown tool: {name}"),
++                        });
++                        let mut w = stdin.lock().await;
++                        let _ = w.write_all(format!("{reply}\n").as_bytes()).await;
++                        let _ = w.flush().await;
++                        continue;
++                    };
++                    let delegate_c = Arc::clone(&delegate);
++                    let stdin_c = Arc::clone(&stdin);
++                    let cell_c = cell_id.clone();
++                    let cancel_c = cancel.child_token();
++                    tokio::spawn(async move {
++                        let inv = CodeModeNestedToolCall {
++                            cell_id: cell_c,
++                            runtime_tool_call_id: id.clone(),
++                            tool_name: def.tool_name,
++                            tool_kind: def.kind,
++                            input,
++                        };
++                        let reply = match delegate_c.invoke_tool(inv, cancel_c).await {
++                            Ok(val) => serde_json::json!({
++                                "type": "tool_result",
++                                "id": id,
++                                "ok": true,
++                                "value": val.into_json(),
++                            }),
++                            Err(err) => serde_json::json!({
++                                "type": "tool_result",
++                                "id": id,
++                                "ok": false,
++                                "error": err,
++                            }),
++                        };
++                        let mut w = stdin_c.lock().await;
++                        let _ = w.write_all(format!("{reply}\n").as_bytes()).await;
++                        let _ = w.flush().await;
++                    });
++                }
++                Some("notify") => {
++                    let text = msg.get("text").and_then(JsonValue::as_str).unwrap_or("").to_string();
++                    let _ = delegate
++                        .notify(request.tool_call_id.clone(), cell_id.clone(), text, cancel.child_token())
++                        .await;
++                }
++                Some("done") => {
++                    if let Some(items_val) = msg.get("items") {
++                        if let Ok(parsed) = serde_json::from_value::<Vec<FunctionCallOutputContentItem>>(items_val.clone()) {
++                            final_items = parsed;
++                        }
++                    }
++                    if let Some(JsonValue::Object(new_store)) = msg.get("store") {
++                        *store.lock().await = new_store.clone();
++                    }
++                    final_error = msg.get("error").and_then(JsonValue::as_str).map(ToString::to_string);
++                    got_done = true;
++                    break;
++                }
++                _ => {}
++            }
++        }
++
++        cancel.cancel();
++        if let Some(p) = pid {
++            let _ = tokio::task::spawn_blocking(move || {
++                let mut st: libc::c_int = 0;
++                unsafe { libc::waitpid(p as libc::pid_t, &mut st, 0) };
++            })
++            .await;
++        }
++        if !got_done && final_error.is_none() {
++            final_error = Some("host-JS code-mode runner exited without result".to_string());
++        }
++        Ok(RuntimeResponse::Result {
++            cell_id,
++            content_items: final_items,
++            error_text: final_error,
++            result_buffered_for: Duration::ZERO,
++            code_mode_host_duration: Some(t0.elapsed()),
++        })
++    }
++}
++
++#[cfg(target_arch = "wasm64")]
++pub use host_js_code_mode::HostJsCodeModeSessionProvider;
++
+ #[cfg(test)]
+ #[path = "code_mode_host_tests.rs"]
+ mod tests;
+diff --git a/codex-rs/core/src/thread_manager.rs b/codex-rs/core/src/thread_manager.rs
+index 24ca762..e57a3ae 100644
+--- a/codex-rs/core/src/thread_manager.rs
++++ b/codex-rs/core/src/thread_manager.rs
+@@ -1047,6 +1047,11 @@ impl ThreadManager {
+         config: &Config,
+         host_program: PathBuf,
+     ) -> Arc<dyn CodeModeSessionProvider> {
++        #[cfg(target_arch = "wasm64")]
++        if !host_program.is_file() {
++            let _ = config;
++            return Arc::new(crate::code_mode_host::HostJsCodeModeSessionProvider::new());
++        }
+         let provider = Arc::new(ProcessOwnedGrpcCodeModeSessionProvider::with_host_program(
+             host_program,
+         ));
+diff --git a/codex-rs/utils/pty/src/posix_child.rs b/codex-rs/utils/pty/src/posix_child.rs
+index 0605225..edd53cd 100644
+--- a/codex-rs/utils/pty/src/posix_child.rs
++++ b/codex-rs/utils/pty/src/posix_child.rs
+@@ -355,6 +355,38 @@ impl NativeChild {
+                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                 Err(error) => return Err(error),
+             }
++            #[cfg(target_arch = "wasm64")]
++            {
++                let pid = self
++                    .pid
++                    .ok_or_else(|| io::Error::from_raw_os_error(libc::ECHILD))?;
++                let res = tokio::task::spawn_blocking(move || {
++                    let mut status: libc::c_int = 0;
++                    let r = unsafe { libc::waitpid(pid, &mut status, 0) };
++                    if r < 0 {
++                        Err(io::Error::last_os_error())
++                    } else {
++                        Ok(ExitStatus::from_raw(status))
++                    }
++                })
++                .await
++                .map_err(io::Error::other)?;
++                match res {
++                    Ok(status) => {
++                        self.pid = None;
++                        self.status = Some(status);
++                        return Ok(status);
++                    }
++                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
++                    Err(e) => {
++                        if e.raw_os_error() == Some(libc::ECHILD) {
++                            self.pid = None;
++                        }
++                        return Err(e);
++                    }
++                }
++            }
++            #[cfg(not(target_arch = "wasm64"))]
+             self.sigchld
+                 .recv()
+                 .await
+diff --git a/codex-rs/utils/pty/src/pty.rs b/codex-rs/utils/pty/src/pty.rs
+index 47d330e..85b838e 100644
+--- a/codex-rs/utils/pty/src/pty.rs
++++ b/codex-rs/utils/pty/src/pty.rs
+@@ -357,6 +357,7 @@ async fn spawn_process_unix(
+         match crate::spawn_helper::spawn(&command, crate::spawn_helper::Setup::Pty).await? {
+             Some(child) => child,
+             None => {
++                #[cfg(not(target_arch = "wasm64"))]
+                 unsafe {
+                     command.inner.pre_exec(configure_child_terminal);
+                 }
