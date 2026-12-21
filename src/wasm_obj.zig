@@ -552,10 +552,13 @@ pub fn localizeWasmObject(arena: std.mem.Allocator, input: []const u8, opts: Loc
 }
 
 /// Inspect a relocatable Wasm object's linking symbol table and return all
-/// strong (non-weak) undefined symbol names, plus whether `main` is defined.
+/// strong (non-weak) undefined symbol names, plus which `main` entrypoint symbols are defined.
 pub const RelocInspectResult = struct {
     strong_undefined: [][]const u8,
     has_main: bool,
+    has_sym_main: bool = false,
+    has_sym_main_argc_argv: bool = false,
+    has_sym_main_void: bool = false,
 };
 
 pub fn inspectRelocatableObject(arena: std.mem.Allocator, input: []const u8) !RelocInspectResult {
@@ -565,6 +568,9 @@ pub fn inspectRelocatableObject(arena: std.mem.Allocator, input: []const u8) !Re
     var imports: ImportInfo = .{};
     var strong_undefs: std.ArrayList([]const u8) = .empty;
     var has_main = false;
+    var has_sym_main = false;
+    var has_sym_main_argc_argv = false;
+    var has_sym_main_void = false;
     var p: usize = 8;
 
     while (p < input.len) {
@@ -651,11 +657,15 @@ pub fn inspectRelocatableObject(arena: std.mem.Allocator, input: []const u8) !Re
 
                             if (!effectively_undef and kind == SYMTAB_FUNCTION) {
                                 if (name_opt) |nm| {
-                                    if (std.mem.eql(u8, nm, "main") or
-                                        std.mem.eql(u8, nm, "__main_argc_argv") or
-                                        std.mem.eql(u8, nm, "__main_void"))
-                                    {
+                                    if (std.mem.eql(u8, nm, "main")) {
                                         has_main = true;
+                                        has_sym_main = true;
+                                    } else if (std.mem.eql(u8, nm, "__main_argc_argv")) {
+                                        has_main = true;
+                                        has_sym_main_argc_argv = true;
+                                    } else if (std.mem.eql(u8, nm, "__main_void")) {
+                                        has_main = true;
+                                        has_sym_main_void = true;
                                     }
                                 }
                             }
@@ -676,6 +686,9 @@ pub fn inspectRelocatableObject(arena: std.mem.Allocator, input: []const u8) !Re
     return .{
         .strong_undefined = try strong_undefs.toOwnedSlice(arena),
         .has_main = has_main,
+        .has_sym_main = has_sym_main,
+        .has_sym_main_argc_argv = has_sym_main_argc_argv,
+        .has_sym_main_void = has_sym_main_void,
     };
 }
 

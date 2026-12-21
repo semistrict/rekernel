@@ -122,9 +122,25 @@ pkgs.stdenv.mkDerivation {
     STAGE="$TMPDIR/stage"
     mkdir -p "$STAGE/usr/bin" "$STAGE/usr/lib" "$STAGE/usr/libexec" "$STAGE/usr/share" "$STAGE/bin" "$STAGE/etc"
 
-    # 1. Stage thin wasm64 OS core packages
+    # 1. Stage pure-wasm64 OS core & GNU distro packages (preserving intra-package
+    #    relative symlinks like coreutils single-binary applets without duplicating binaries!).
     for pkg in ${lib.concatMapStringsSep " " (p: lib.escapeShellArg "${p}") wasm64Packages}; do
-      for sub in bin lib libexec share; do
+      if [ -d "$pkg/bin" ]; then
+        for entry in "$pkg/bin/"*; do
+          [ -e "$entry" ] || [ -L "$entry" ] || continue
+          base="$(basename "$entry")"
+          if [ -L "$entry" ]; then
+            target="$(readlink "$entry")"
+            case "$target" in
+              /*) cp -L "$entry" "$STAGE/usr/bin/$base" ;;
+              *)  ln -sf "$target" "$STAGE/usr/bin/$base" ;;
+            esac
+          else
+            cp -f "$entry" "$STAGE/usr/bin/$base"
+          fi
+        done
+      fi
+      for sub in lib libexec share; do
         if [ -d "$pkg/$sub" ]; then
           cp -rL "$pkg/$sub/." "$STAGE/usr/$sub/"
         fi
@@ -136,13 +152,20 @@ pkgs.stdenv.mkDerivation {
       ln -sf kwjs "$STAGE/usr/bin/node"
     fi
 
-    # Symlink BusyBox applets if busybox is present
+    # Symlink BusyBox applets ONLY as fallback where no real GNU/POSIX binary was installed
     if [ -f "$STAGE/usr/bin/busybox" ]; then
       for app in ${lib.concatMapStringsSep " " lib.escapeShellArg busyboxApplets}; do
-        if [ ! -e "$STAGE/usr/bin/$app" ]; then
+        if [ ! -e "$STAGE/usr/bin/$app" ] && [ ! -L "$STAGE/usr/bin/$app" ]; then
           ln -sf busybox "$STAGE/usr/bin/$app"
         fi
       done
+    fi
+    if [ -e "$STAGE/usr/bin/bash" ] || [ -L "$STAGE/usr/bin/bash" ]; then
+      ln -sf /usr/bin/bash "$STAGE/bin/bash"
+    fi
+    if [ -e "$STAGE/usr/bin/sh" ] || [ -L "$STAGE/usr/bin/sh" ]; then
+      ln -sf /usr/bin/sh "$STAGE/bin/sh"
+    elif [ -f "$STAGE/usr/bin/busybox" ]; then
       ln -sf /usr/bin/busybox "$STAGE/bin/sh"
     fi
 

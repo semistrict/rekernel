@@ -1,0 +1,62 @@
+{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1797460341,
+        "narHash": "sha256-NxW4dvb9hbBje56jymYsBWiG0ychvcbDJknuLDnO7zE=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "23bf3288d87fd6d46b0f2ef6e7050b770839f5d6",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs",
+        "unkernel": "unkernel",
+        "wabt": "wabt"
+      }
+    },
+    "unkernel": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1797843591,
+        "narHash": "sha256-qXY1fE28uckVeQ4kaSLrKMCqwAppLau36ATrhViSuXY=",
+        "owner": "semistrict",
+        "repo": "unkernel",
+        "rev": "7e5a45752102539f56f27e4709dde9b26587a809",
+        "type": "github"
+      },
+      "original": {
+        "owner": "semistrict",
+        "ref": "t3/build-wasm-unikernels",
+        "repo": "unkernel",
+        "type": "github"
+      }
+    },
+    "wabt": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1797759882,
+        "narHash": "sha256-V9zkLau3hz/od4fcDpIGauSzk5PA4LeNUcgjuV6Cjpg=",
+        "owner": "semistrict",
+        "repo": "wabt",
+        "rev": "70ae9aae50a657eeb3637c8863c0820984472739",
+        "type": "github"
+      },
+      "original": {
+        "owner": "semistrict",
+        "repo": "wabt",
+        "type": "github"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

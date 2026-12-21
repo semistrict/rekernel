@@ -83,9 +83,174 @@
               mainProgram = "rekernel";
             };
           };
+          sysroot = import ./nix/mkSysroot.nix {
+            inherit pkgs unkernel;
+            crt0Src = ./runtime/wasm64_crt0.c;
+          } {};
+
+          distroPkgs = import ./nix/pkgs.nix {
+            inherit nixpkgs rekernel;
+            localSystem = system;
+            kitDir = sysroot;
+            linkMode = "standalone";
+          };
+
+          mkRustWasm64 = import ./nix/mkRustWasm64.nix {
+            inherit pkgs rekernel sysroot;
+            targetSpec = ./examples/codex-wasm64/wasm64-unknown-linux-musl.json;
+            patchesDir = ./examples/codex-wasm64/patches;
+          };
+
+          brush = mkRustWasm64 {
+            pname = "brush";
+            version = "0.5.0";
+            src = pkgs.fetchFromGitHub {
+              owner = "reubeno";
+              repo = "brush";
+              rev = "542727c603a8ba6ec71adc93f2c34957f8b678dc";
+              hash = "sha256-v9JK8FPr0qH+bTWvZr2rkUupvHcUfnMXynDr158IcXg=";
+            };
+            cargoHash = "sha256-04g1hJl1ms0t1VNUAf77kTm3eJmE8Vt2JPqBmvRglc4=";
+            cargoBuildFlags = [
+              "--no-default-features"
+              "--features" "minimal,basic,vt"
+              "-p" "brush-shell"
+              "--bin" "brush"
+            ];
+            bins = [ "brush" ];
+            binSymlinks = {
+              bash = "brush";
+              sh = "brush";
+            };
+            postPatch = ''
+              python3 - brush-core/src/sys/unix/commands.rs brush-core/src/sys/tokio_process.rs <<'PYEOF'
+import sys
+
+p = sys.argv[1]
+s = open(p).read()
+# On wasm64 (kwwasm64), avoid pre_exec hooks which force Rust std::process::Command
+# off the posix_spawn fast path onto fork().
+old_inject = """impl CommandFdInjectionExt for std::process::Command {
+    fn inject_fds(
+        &mut self,
+        open_files: impl Iterator<Item = (ShellFd, openfiles::OpenFile)>,
+    ) -> Result<(), error::Error> {"""
+new_inject = old_inject + """
+        #[cfg(target_arch = "wasm64")]
+        {
+            let _ = open_files;
+            return Ok(());
+        }"""
+assert old_inject in s, "could not find inject_fds"
+s = s.replace(old_inject, new_inject, 1)
+s = s.replace(
+    "self.pre_exec(pre_exec_take_foreground);",
+    '#[cfg(not(target_arch = "wasm64"))]\n            self.pre_exec(pre_exec_take_foreground);',
+)
+s = s.replace(
+    "self.pre_exec(pre_exec_lead_session);",
+    '#[cfg(not(target_arch = "wasm64"))]\n            self.pre_exec(pre_exec_lead_session);',
+)
+open(p, "w").write(s)
+
+# On wasm64 (kwwasm64), wait via blocking wait4() on a Tokio blocking thread
+# instead of tokio::process's SIGCHLD epoll driver.
+tp = sys.argv[2]
+ts = open(tp).read()
+old_spawn = """    let mut command = tokio::process::Command::from(compose_std_command(command)?);
+    command.kill_on_drop(kill_on_drop);
+    let child = command.spawn()?;"""
+new_spawn = """    #[cfg(target_arch = "wasm64")]
+    {
+        let _ = kill_on_drop;
+        let mut child = compose_std_command(command)?.spawn()?;
+        #[expect(clippy::cast_possible_wrap)]
+        let pid = Some(child.id() as ProcessId);
+        let pgid = match process_group {
+            ProcessGroup::Inherit => None,
+            ProcessGroup::Join(pgid) => Some(pgid),
+            ProcessGroup::New { .. } | ProcessGroup::NewSession => pid,
+        };
+        let exited = tokio::task::spawn_blocking(move || {
+            let status = child.wait()?;
+            Ok(ExecutionResult::from(std::process::Output {
+                status,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            }))
+        })
+        .map(|res| match res {
+            Ok(inner) => inner,
+            Err(e) => Err(std::io::Error::other(e)),
+        });
+        return Ok(ChildProcess::from_future(exited).native_child(pid, pgid));
+    }
+
+    #[cfg(not(target_arch = "wasm64"))]
+    {
+        let mut command = tokio::process::Command::from(compose_std_command(command)?);
+        command.kill_on_drop(kill_on_drop);
+        let child = command.spawn()?;
+        #[expect(clippy::cast_possible_wrap)]
+        let pid = child.id().map(|id| id as ProcessId);
+        if pid.is_none() {
+            tracing::warn!("could not retrieve pid for child process");
+        }
+        let pgid = match process_group {
+            ProcessGroup::Inherit => None,
+            ProcessGroup::Join(pgid) => Some(pgid),
+            ProcessGroup::New { .. } | ProcessGroup::NewSession => pid,
+        };
+        let exited = child
+            .wait_with_output()
+            .map(|output| output.map(ExecutionResult::from));
+        return Ok(ChildProcess::from_future(exited).native_child(pid, pgid));
+    }"""
+old_end = "    Ok(ChildProcess::from_future(exited).native_child(pid, pgid))"
+i0 = ts.index(old_spawn)
+i1 = ts.index(old_end, i0) + len(old_end)
+ts = ts[:i0] + new_spawn + ts[i1:]
+open(tp, "w").write(ts)
+PYEOF
+            '';
+          };
+
+          gnuUserland = pkgs.symlinkJoin {
+            name = "rekernel-wasm64-gnu-userland";
+            paths = [
+              distroPkgs.coreutils
+              distroPkgs.gnugrep
+              distroPkgs.gnused
+              distroPkgs.gawk
+              distroPkgs.diffutils
+              distroPkgs.gnupatch
+              distroPkgs.gnutar
+              distroPkgs.gzip
+              distroPkgs.findutils
+              distroPkgs.gnumake
+              distroPkgs.jq
+              distroPkgs.curl
+            ];
+          };
+          guestTools = self.lib.${system}.mkGuestTools {
+            kitDir = sysroot;
+          };
+
+          distroDisk = self.lib.${system}.mkBrowserToolsDisk {
+            name = "rekernel-wasm64-distro";
+            sizeMiB = 128;
+            wasm64Packages = [
+              gnuUserland
+              brush
+              guestTools
+            ];
+            extraFiles = {
+              "/etc/ssl/certs/ca-certificates.crt" = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+            };
+          };
         in
         {
-          inherit rekernel wasm2c;
+          inherit rekernel wasm2c sysroot gnuUserland brush guestTools distroDisk;
           default = rekernel;
         });
 
@@ -95,11 +260,26 @@
           pkgSet = self.packages.${system};
         in
         {
+          mkSysroot = import ./nix/mkSysroot.nix {
+            inherit pkgs unkernel;
+            crt0Src = ./runtime/wasm64_crt0.c;
+          };
+
           mkUnikernelPkgs = args:
             import ./nix/pkgs.nix ({
               inherit nixpkgs;
               rekernel = pkgSet.rekernel;
               localSystem = system;
+              kitDir = pkgSet.sysroot;
+            } // args);
+
+          mkDistroPkgs = args:
+            import ./nix/pkgs.nix ({
+              inherit nixpkgs;
+              rekernel = pkgSet.rekernel;
+              localSystem = system;
+              kitDir = pkgSet.sysroot;
+              linkMode = "standalone";
             } // args);
 
           mkUnikernel = import ./nix/mkUnikernel.nix {
@@ -122,6 +302,14 @@
             inherit pkgs;
           };
 
+          mkRustWasm64 = import ./nix/mkRustWasm64.nix {
+            inherit pkgs;
+            rekernel = pkgSet.rekernel;
+            sysroot = pkgSet.sysroot;
+            targetSpec = ./examples/codex-wasm64/wasm64-unknown-linux-musl.json;
+            patchesDir = ./examples/codex-wasm64/patches;
+          };
+
           mkGuestTools = { kitDir, wasmLd ? null, clang ? null, llvmBin ? null }:
             let
               llvmPkgs = pkgs.llvmPackages_22 or pkgs.llvmPackages_21 or pkgs.llvmPackages;
@@ -142,8 +330,20 @@
               buildPhase = ''
                 runHook preBuild
                 mkdir -p "$out/bin" "$TMPDIR/build"
-                CFLAGS="--target=wasm64-unknown-unknown --sysroot=${sysroot} -isystem ${sysroot}/include -isystem ${kitDir}/uapi-headers/include -matomics -mbulk-memory -mreference-types -mmultivalue -O2 -pthread -D_GNU_SOURCE"
-                LDFLAGS="--no-entry --shared-memory --max-memory=4294967296 --import-memory --export-memory --export-table --allow-undefined --strip-all --export=_rk_init --export=_rk_exit --export=__main_argc_argv -L${sysroot}/lib"
+                CLANG_RES="$("${clangBin}" -print-resource-dir)"
+                CFLAGS="--target=wasm64-unknown-unknown -nostdinc -isystem ${sysroot}/include -isystem ${kitDir}/uapi-headers/include -isystem $CLANG_RES/include -matomics -mbulk-memory -msimd128 -mtail-call -mextended-const -mexception-handling -mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh=false -O2 -D_GNU_SOURCE -D__linux__=1 -D__unix__=1"
+                LDFLAGS="-mwasm64 --no-entry --shared-memory --max-memory=2147483648 --import-memory --export-table --allow-undefined --gc-sections --strip-all --no-check-features --export=_rk_init --export=_rk_exit --export=__stack_pointer --export=__main_argc_argv -L${sysroot}/lib"
+
+                if [ -f "${sysroot}/lib/wasm64_crt0.o" ]; then
+                  CRT0="${sysroot}/lib/wasm64_crt0.o"
+                else
+                  "${clangBin}" $CFLAGS -c "${./runtime/wasm64_crt0.c}" -o "$TMPDIR/build/crt0.o"
+                  CRT0="$TMPDIR/build/crt0.o"
+                fi
+                LIBRT=""
+                if [ -f "${sysroot}/lib/libcompiler_rt.a" ]; then
+                  LIBRT="${sysroot}/lib/libcompiler_rt.a"
+                fi
 
                 # kwbox (9P host directory mount helper)
                 cat > "$TMPDIR/build/kwbox_9p.c" <<'KWBOX_EOF'
@@ -159,16 +359,15 @@
                 }
                 KWBOX_EOF
                 "${clangBin}" $CFLAGS -c "$TMPDIR/build/kwbox_9p.c" -o "$TMPDIR/build/kwbox.o"
-                "${clangBin}" $CFLAGS -c "${./examples/codex-wasm64/wasm64_crt0.c}" -o "$TMPDIR/build/crt0.o"
-                "${wasmLdBin}" $LDFLAGS "$TMPDIR/build/crt0.o" "$TMPDIR/build/kwbox.o" -lc -o "$out/bin/kwbox"
+                "${wasmLdBin}" $LDFLAGS "$CRT0" "$TMPDIR/build/kwbox.o" "${sysroot}/lib/libc.a" $LIBRT -o "$out/bin/kwbox"
 
                 # kwwasi (wasm32-wasip1 host offload executor)
                 "${clangBin}" $CFLAGS -c "${unkernel}/guest/src/kwwasi.c" -o "$TMPDIR/build/kwwasi.o"
-                "${wasmLdBin}" $LDFLAGS "$TMPDIR/build/crt0.o" "$TMPDIR/build/kwwasi.o" -lc -o "$out/bin/kwwasi"
+                "${wasmLdBin}" $LDFLAGS "$CRT0" "$TMPDIR/build/kwwasi.o" "${sysroot}/lib/libc.a" $LIBRT -o "$out/bin/kwwasi"
 
                 # kwjs (host-JS / Node.js Worker executor)
                 "${clangBin}" $CFLAGS -DRK_BROWSER_WASM64 -c "${unkernel}/guest/src/kwjs.c" -o "$TMPDIR/build/kwjs.o"
-                "${wasmLdBin}" $LDFLAGS "$TMPDIR/build/crt0.o" "$TMPDIR/build/kwjs.o" -lc -o "$out/bin/kwjs"
+                "${wasmLdBin}" $LDFLAGS "$CRT0" "$TMPDIR/build/kwjs.o" "${sysroot}/lib/libc.a" $LIBRT -o "$out/bin/kwjs"
                 ln -sf kwjs "$out/bin/node"
                 runHook postBuild
               '';

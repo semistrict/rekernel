@@ -59,6 +59,11 @@ fn isAllowedKernelUndef(sym: []const u8) bool {
     return false;
 }
 
+const LinkMode = enum {
+    relocatable,
+    standalone,
+};
+
 const ToolchainEnv = struct {
     kit_dir: []const u8,
     sysroot_dir: []const u8,
@@ -66,6 +71,9 @@ const ToolchainEnv = struct {
     llvm_bin: []const u8,
     wasm_ld: []const u8,
     pkg_config: ?[]const u8,
+    link_mode: LinkMode,
+    crt0: ?[]const u8,
+    max_memory: []const u8,
 };
 
 fn getEnvOpt(env_map: *const std.process.Environ.Map, key: []const u8) ?[]const u8 {
@@ -106,6 +114,14 @@ fn resolveToolchainEnv(arena: std.mem.Allocator, io: std.Io, env_map: *const std
         native.findInPath(arena, io, "pkg-config") orelse
         native.findInPath(arena, io, "pkgconf");
 
+    const link_mode_str = getEnvOpt(env_map, "REKERNEL_LINK_MODE") orelse "relocatable";
+    const link_mode: LinkMode = if (std.mem.eql(u8, link_mode_str, "standalone")) .standalone else .relocatable;
+    const crt0 = getEnvOpt(env_map, "REKERNEL_CRT0") orelse blk: {
+        const cand = try std.fmt.allocPrint(arena, "{s}/lib/wasm64_crt0.o", .{sysroot_dir});
+        break :blk if (native.fileExists(io, cand)) cand else null;
+    };
+    const max_memory = getEnvOpt(env_map, "REKERNEL_MAX_MEMORY") orelse "2147483648";
+
     return .{
         .kit_dir = kit_dir,
         .sysroot_dir = sysroot_dir,
@@ -113,6 +129,9 @@ fn resolveToolchainEnv(arena: std.mem.Allocator, io: std.Io, env_map: *const std
         .llvm_bin = llvm_bin,
         .wasm_ld = wasm_ld,
         .pkg_config = pkg_config,
+        .link_mode = link_mode,
+        .crt0 = crt0,
+        .max_memory = max_memory,
     };
 }
 
@@ -311,9 +330,23 @@ fn linkRelocatableOutput(
 
     const sysroot_lib_flag = try std.fmt.allocPrint(arena, "-L{s}/lib", .{tc.sysroot_dir});
 
+    const is_standalone = (tc.link_mode == .standalone) and !relocatable and !nostdlib;
+
+    var rand_buf: [6]u8 = undefined;
+    io.random(&rand_buf);
+    const hex = std.fmt.bytesToHex(rand_buf, .lower);
+    const reloc_path = if (is_standalone)
+        try std.fmt.allocPrint(arena, "{s}/rk-reloc-{d}-{s}.o", .{ native.tempBase(), c.getpid(), hex })
+    else
+        out_path;
+    defer if (is_standalone) {
+        std.Io.Dir.cwd().deleteFile(io, reloc_path) catch {};
+    };
+
     // 1. Produce clean relocatable wasm64 .o containing app + its package static libs
     //    (e.g. -lz, -lssl, -lonig), WITHOUT baking libc.a into the executable so
-    //    `rekernel seal` can fuse multiple Nix packages into one multicall unikernel.
+    //    `rekernel seal` can fuse multiple Nix packages into one multicall unikernel
+    //    (or step 3 below can link a standalone kwwasm64 executable).
     var out_argv: std.ArrayList([]const u8) = .empty;
     try out_argv.appendSlice(arena, &.{ tc.wasm_ld, "-mwasm64", "-r", "--no-check-features" });
     var li: usize = 0;
@@ -340,11 +373,11 @@ fn linkRelocatableOutput(
         try out_argv.append(arena, arg);
     }
     if (!nostdlib) try out_argv.append(arena, sysroot_lib_flag);
-    try out_argv.appendSlice(arena, &.{ "-o", out_path });
+    try out_argv.appendSlice(arena, &.{ "-o", reloc_path });
 
     const rc1 = try runPassthrough(io, out_argv.items, null);
     if (rc1 != 0) return rc1;
-    if (relocatable or nostdlib or allow_undefined) return 0;
+    if (relocatable or nostdlib or (!is_standalone and allow_undefined)) return 0;
 
     // 2. Validate that all strong undefined symbols resolve against sysroot libc.a +
     //    libcompiler_rt.a + ALLOWED_KERNEL_UNDEFS so autoconf/CMake link probes
@@ -354,14 +387,15 @@ fn linkRelocatableOutput(
     const libc_a = try std.fmt.allocPrint(arena, "{s}/lib/libc.a", .{tc.sysroot_dir});
     const rt_a = try std.fmt.allocPrint(arena, "{s}/lib/libcompiler_rt.a", .{tc.sysroot_dir});
 
-    var rand_buf: [6]u8 = undefined;
-    io.random(&rand_buf);
-    const hex = std.fmt.bytesToHex(rand_buf, .lower);
     const check_path = try std.fmt.allocPrint(arena, "{s}/rk-ldchk-{d}-{s}.o", .{ native.tempBase(), c.getpid(), hex });
     defer std.Io.Dir.cwd().deleteFile(io, check_path) catch {};
 
     var chk_argv: std.ArrayList([]const u8) = .empty;
-    try chk_argv.appendSlice(arena, &.{ tc.wasm_ld, "-mwasm64", "-r", "--no-check-features", out_path });
+    try chk_argv.appendSlice(arena, &.{ tc.wasm_ld, "-mwasm64", "-r", "--no-check-features" });
+    if (is_standalone) {
+        if (tc.crt0) |crt0_path| try chk_argv.append(arena, crt0_path);
+    }
+    try chk_argv.append(arena, reloc_path);
     try chk_argv.append(arena, sysroot_lib_flag);
     if (native.fileExists(io, libc_a)) try chk_argv.append(arena, libc_a);
     if (native.fileExists(io, rt_a)) try chk_argv.append(arena, rt_a);
@@ -369,29 +403,99 @@ fn linkRelocatableOutput(
 
     const rc2 = try runPassthrough(io, chk_argv.items, null);
     if (rc2 != 0) {
-        std.Io.Dir.cwd().deleteFile(io, out_path) catch {};
+        if (!is_standalone) std.Io.Dir.cwd().deleteFile(io, out_path) catch {};
         return rc2;
     }
 
     const chk_bytes = try std.Io.Dir.cwd().readFileAlloc(io, check_path, arena, .unlimited);
     const info = try wasm_obj.inspectRelocatableObject(arena, chk_bytes);
 
-    var missing_count: usize = 0;
-    for (info.strong_undefined) |sym| {
-        if (!isAllowedKernelUndef(sym)) {
-            const msg = try std.fmt.allocPrint(arena, "wasm64-unknown-linux-musl-ld: error: undefined symbol: {s}\n", .{sym});
-            try std.Io.File.stderr().writeStreamingAll(io, msg);
-            missing_count += 1;
+    if (!allow_undefined) {
+        var missing_count: usize = 0;
+        for (info.strong_undefined) |sym| {
+            if (!isAllowedKernelUndef(sym)) {
+                const msg = try std.fmt.allocPrint(arena, "wasm64-unknown-linux-musl-ld: error: undefined symbol: {s}\n", .{sym});
+                try std.Io.File.stderr().writeStreamingAll(io, msg);
+                missing_count += 1;
+            }
         }
-    }
-    if (missing_count > 0) {
-        std.Io.Dir.cwd().deleteFile(io, out_path) catch {};
-        return 1;
+        if (missing_count > 0) {
+            if (!is_standalone) std.Io.Dir.cwd().deleteFile(io, out_path) catch {};
+            return 1;
+        }
     }
     if (!info.has_main) {
         try std.Io.File.stderr().writeStreamingAll(io, "wasm64-unknown-linux-musl-ld: error: undefined symbol: main\n");
-        std.Io.Dir.cwd().deleteFile(io, out_path) catch {};
+        if (!is_standalone) std.Io.Dir.cwd().deleteFile(io, out_path) catch {};
         return 1;
+    }
+
+    // 3. In standalone mode (for pure-wasm64 distro binaries executed via kwwasm64),
+    //    link the final stripped executable with wasm64_crt0.o + libc.a + libcompiler_rt.a,
+    //    exporting ONLY the exact main symbol defined by the application so libc.a's
+    //    main_void.o / main_envp.o adapters never collide with Rust or 2-arg/3-arg C mains.
+    if (is_standalone) {
+        const app_bytes = try std.Io.Dir.cwd().readFileAlloc(io, reloc_path, arena, .unlimited);
+        const app_info = try wasm_obj.inspectRelocatableObject(arena, app_bytes);
+        const main_export: []const u8 = if (app_info.has_sym_main)
+            "--export=main"
+        else if (app_info.has_sym_main_argc_argv)
+            "--export=__main_argc_argv"
+        else if (app_info.has_sym_main_void)
+            "--export=__main_void"
+        else
+            "--export-if-defined=main";
+
+        const syms_path = try std.fmt.allocPrint(arena, "{s}/rk-syms-{d}-{s}.txt", .{ native.tempBase(), c.getpid(), hex });
+        defer std.Io.Dir.cwd().deleteFile(io, syms_path) catch {};
+        if (!allow_undefined) {
+            var syms_buf: std.ArrayList(u8) = .empty;
+            for (info.strong_undefined) |sym| {
+                try syms_buf.appendSlice(arena, sym);
+                try syms_buf.append(arena, '\n');
+            }
+            for (ALLOWED_KERNEL_UNDEFS) |sym| {
+                try syms_buf.appendSlice(arena, sym);
+                try syms_buf.append(arena, '\n');
+            }
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = syms_path, .data = syms_buf.items });
+        }
+
+        const max_mem_flag = try std.fmt.allocPrint(arena, "--max-memory={s}", .{tc.max_memory});
+        var final_argv: std.ArrayList([]const u8) = .empty;
+        try final_argv.appendSlice(arena, &.{
+            tc.wasm_ld,
+            "-mwasm64",
+            "--gc-sections",
+            "--strip-all",
+            "--no-check-features",
+            "--no-entry",
+            "--import-memory",
+            "--shared-memory",
+            max_mem_flag,
+            "--export-table",
+            "--export=_rk_init",
+            "--export=_rk_exit",
+            "--export=__stack_pointer",
+            main_export,
+        });
+        if (allow_undefined) {
+            try final_argv.append(arena, "--allow-undefined");
+        } else {
+            try final_argv.append(arena, try std.fmt.allocPrint(arena, "--allow-undefined-file={s}", .{syms_path}));
+        }
+        if (tc.crt0) |crt0_path| try final_argv.append(arena, crt0_path);
+        try final_argv.append(arena, reloc_path);
+        try final_argv.append(arena, sysroot_lib_flag);
+        if (native.fileExists(io, libc_a)) try final_argv.append(arena, libc_a);
+        if (native.fileExists(io, rt_a)) try final_argv.append(arena, rt_a);
+        try final_argv.appendSlice(arena, &.{ "-o", out_path });
+
+        const rc3 = try runPassthrough(io, final_argv.items, null);
+        if (rc3 != 0) {
+            std.Io.Dir.cwd().deleteFile(io, out_path) catch {};
+            return rc3;
+        }
     }
 
     // Mark executable so install scripts / configure checks see +x bit.
@@ -579,7 +683,8 @@ fn handleCc(
             if (!std.mem.eql(u8, a, "-") and
                 (std.mem.endsWith(u8, a, ".o") or std.mem.endsWith(u8, a, ".a") or
                 std.mem.endsWith(u8, a, ".rlib") or
-                std.mem.endsWith(u8, a, ".lo") or std.mem.endsWith(u8, a, ".obj")))
+                std.mem.endsWith(u8, a, ".lo") or std.mem.endsWith(u8, a, ".obj") or
+                isWasmMagic(io, a)))
             {
                 try inputs.append(arena, .{ .obj = a });
             } else {
@@ -624,6 +729,10 @@ fn handleCc(
     try base_flags.append(arena, "-nostdinc");
     if (!nostdinc) {
         try base_flags.appendSlice(arena, &.{ "-isystem", try std.fmt.allocPrint(arena, "{s}/include", .{tc.sysroot_dir}) });
+        const uapi_inc = try std.fmt.allocPrint(arena, "{s}/uapi-headers/include", .{tc.kit_dir});
+        if (native.fileExists(io, uapi_inc)) {
+            try base_flags.appendSlice(arena, &.{ "-isystem", uapi_inc });
+        }
         if (res_dir) |rd| {
             try base_flags.appendSlice(arena, &.{ "-isystem", try std.fmt.allocPrint(arena, "{s}/include", .{rd}) });
         }

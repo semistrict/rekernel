@@ -13,6 +13,8 @@
   wasmLd ? null,
   clang ? null,
   llvmBin ? null,
+  linkMode ? "relocatable",
+  crt0 ? null,
   extraOverlays ? [ ],
 }:
 let
@@ -27,6 +29,7 @@ let
       rekernelBin = "${rekernel}/bin/rekernel";
       kitStr = "${kitDir}";
       wasmLdStr = if wasmLd != null then "${wasmLd}" else "${llvmPkgs.lld}/bin/wasm-ld";
+      crt0Str = if crt0 != null then "${crt0}" else "${kitStr}/sysroot/lib/wasm64_crt0.o";
 
       mkShim = mode: ''
         cat > "$out/bin/${targetPrefix}${mode}" <<'EOF'
@@ -36,6 +39,10 @@ let
         export REKERNEL_WASM_CLANG="${clangBin}"
         export REKERNEL_LLVM_BIN="${llvmToolsDir}"
         export REKERNEL_PKG_CONFIG="${pkgConfigBin}"
+        export REKERNEL_LINK_MODE="${linkMode}"
+        if [ -f "${crt0Str}" ]; then
+          export REKERNEL_CRT0="${crt0Str}"
+        fi
         exec "${rekernelBin}" _toolchain "${mode}" "$@"
         EOF
         chmod +x "$out/bin/${targetPrefix}${mode}"
