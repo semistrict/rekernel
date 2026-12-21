@@ -476,7 +476,7 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
     const origFetch = window.fetch.bind(window);
     const DATA_DISK_NAME = "t3code-w64-data";
     const TOOLS_DISK_NAME = "rekernel-tools-w64";
-    const DATA_DISK_VER = "v2";
+    const DATA_DISK_VER = "v3-32g";
     const TOOLS_DISK_VER = "v2";
 
     setProgress("Checking OPFS storage", "Inspecting cached pure-wasm64 disks...", 16);
@@ -512,7 +512,7 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
     ];
 
     const params = new URLSearchParams(location.search);
-    const wispUrl = params.get("wisp");
+    const wispParam = params.get("wisp"); const wispUrl = wispParam === "0" ? null : (wispParam || "wss://d7mini.semistrict.com/wisp/");
     const kernelOpts = {
       kernel: new URL("./rekernel-browser-wasm64.wasm", location.href),
       memory: 128,
