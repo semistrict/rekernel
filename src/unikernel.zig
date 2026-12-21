@@ -28,6 +28,10 @@ pub const LinkUnikernelOptions = struct {
     pgo_use: ?[]const u8 = null,
     wasm_ld_override: ?[]const u8 = null,
     clang_override: ?[]const u8 = null,
+    /// When true (used by `--target web`), bypass the native host-socket `uk_hnet`
+    /// fast-path on `connect`/`sendto`/`sendmsg` so outbound traffic flows cleanly
+    /// through the Linux TCP/IP stack (`kwnet` -> Wisp) instead of returning `-ENOSYS`.
+    disable_hnet: bool = false,
 };
 
 pub const LinkUnikernelResult = struct {
@@ -463,6 +467,44 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
         break :blk patched_lds;
     };
 
+    var web_wrap_o: ?[]const u8 = null;
+    if (opts.disable_hnet) {
+        const wrap_c = try std.fmt.allocPrint(a, "{s}/web_kwnet_wrap.c", .{tmp});
+        const wrap_o = try std.fmt.allocPrint(a, "{s}/web_kwnet_wrap.o", .{tmp});
+        const wrap_src =
+            \\extern long __se_sys_connect(long a0, long a1, long a2);
+            \\extern long __se_sys_sendto(long a0, long a1, long a2, long a3, long a4, long a5);
+            \\extern long __se_sys_sendmsg(long a0, long a1, long a2);
+            \\extern int uk_syscall_epilogue_slow(long *retp);
+            \\
+            \\long __wrap___uk_kstack_connect(long a0, long a1, long a2) {
+            \\    long ret;
+            \\    for (;;) {
+            \\        ret = __se_sys_connect(a0, a1, a2);
+            \\        if (!uk_syscall_epilogue_slow(&ret)) return ret;
+            \\    }
+            \\}
+            \\long __wrap___uk_kstack_sendto(long a0, long a1, long a2, long a3, long a4, long a5) {
+            \\    long ret;
+            \\    for (;;) {
+            \\        ret = __se_sys_sendto(a0, a1, a2, a3, a4, a5);
+            \\        if (!uk_syscall_epilogue_slow(&ret)) return ret;
+            \\    }
+            \\}
+            \\long __wrap___uk_kstack_sendmsg(long a0, long a1, long a2) {
+            \\    long ret;
+            \\    for (;;) {
+            \\        ret = __se_sys_sendmsg(a0, a1, a2);
+            \\        if (!uk_syscall_epilogue_slow(&ret)) return ret;
+            \\    }
+            \\}
+            \\
+        ;
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = wrap_c, .data = wrap_src });
+        try compileWasmC(a, io, clang, sysroot_inc, wrap_c, wrap_o, opts.opt, is_smp, opts.lto, opts.pgo_use);
+        web_wrap_o = wrap_o;
+    }
+
     var f_argv: std.ArrayList([]const u8) = .empty;
     try f_argv.appendSlice(a, &.{
         wasm_ld,
@@ -472,6 +514,13 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
     });
     if (opts.lto) try f_argv.appendSlice(a, &.{ "--lto-O3", "--lto-CGO3" });
     if (is_smp) try f_argv.append(a, "--no-check-features");
+    if (web_wrap_o != null) {
+        try f_argv.appendSlice(a, &.{
+            "--wrap=__uk_kstack_connect",
+            "--wrap=__uk_kstack_sendto",
+            "--wrap=__uk_kstack_sendmsg",
+        });
+    }
     for (kit.flags) |flag| {
         // rekernel_host never accesses an exported indirect function table;
         // omitting --export-table lets wasm2c prove the table is statically
@@ -492,6 +541,7 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
         }
     }
     try f_argv.appendSlice(a, &.{ bundle_local, uctors_o });
+    if (web_wrap_o) |wo| try f_argv.append(a, wo);
     try f_argv.appendSlice(a, kit_archives.items);
     try f_argv.appendSlice(a, &.{ "-o", opts.output_wasm });
     try native.runChecked(a, io, f_argv.items);

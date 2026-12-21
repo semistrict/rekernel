@@ -2,3 +2,4 @@
 0002-Use-rustls-instead-of-native-tls-openssl-sys-on-wasm.patch
 0003-Fix-linux-sandbox-statfs-and-statx-types-for-wasm64-.patch
 0004-Set-codex-rs-workspace-version-to-0.166.0-for-releas.patch
+0005-Support-REKERNEL_FETCH_PROXY-HTTP-gateway-and-SSE-mo.patch
