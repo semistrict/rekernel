@@ -44,11 +44,13 @@ emulation, and zero Node.js dependency.
 
 ## Layout
 
-- `flake.nix` — Nix flake (`packages.{rekernel,wasm2c}`, `overlays.wasm64`, `lib.{mkUnikernelPkgs,mkUnikernel,mkKernelKit}`, `devShells.default`)
+- `flake.nix` — Nix flake (`packages.{rekernel,wasm2c}`, `overlays.wasm64`, `lib.{mkUnikernelPkgs,mkUnikernel,mkKernelKit,mkBrowserToolsDisk,mkWasiGoPackage,mkGuestTools}`, `devShells.default`)
 - `nix/pkgs.nix` — SMP `wasm64-unknown-linux-musl` Nixpkgs `crossSystem` powered by `rekernel _toolchain`
-- `nix/overlay.nix` — self-contained Nixpkgs cross-overlay (multi-process `MAP_SHARED` `postgresql_17`, `lua5_4`, `sqlite`, `jq`, `curl`, `openssl`, `python3Minimal`)
+- `nix/overlay.nix` — self-contained Nixpkgs cross-overlay (multi-process `MAP_SHARED` `postgresql_17`, `lua5_4`, `sqlite`, `jq`, `curl`, `openssl`, `python3Minimal`, `busybox`, `git`)
 - `nix/mkUnikernel.nix` — declarative Nix unikernel builder invoking `rekernel seal --spec`
 - `nix/mkKernelKit.nix` — declarative Nix guest kernel builder with `extraPatches` / `extraConfig` / `extraConfigFragments`
+- `nix/mkBrowserToolsDisk.nix` — declarative Nix builder for sparse ext4/`.kwsparse.gz` browser tools disks (thin `wasm64` OS core + `kwwasi` `wasm32-wasip1` tools + `kwjs` JS tools)
+- `nix/mkWasiGoPackage.nix` — zero-patch `GOOS=wasip1 GOARCH=wasm` Go WASI CLI builder (e.g. `tsgo`)
 - `examples/hello/` & `examples/postgres/` — declarative Nix unikernel flake examples
 - `build.zig` / `build.zig.zon` — Zig 0.17.1 build & test definitions (`zig build`, `zig build test`)
 - `src/main.zig` — CLI entrypoint (`build`, `seal`, `run`, `exec`, `ps`, `stop`, `start`, `rm`, `mkdisk`, `_toolchain`)

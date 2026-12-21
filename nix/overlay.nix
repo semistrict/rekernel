@@ -314,4 +314,197 @@ PYEOF
     doCheck = false;
     doInstallCheck = false;
   });
+
+  # BusyBox: pure wasm64 static core POSIX userland (hush shell + standard applets).
+  busybox = (prev.busybox.override {
+    enableStatic = true;
+    enableMinimal = false;
+  }).overrideAttrs (old: {
+    nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ buildPkgs.perl buildPkgs.python3 ];
+    configurePhase = ''
+      runHook preConfigure
+      make HOSTCC="${buildPkgs.stdenv.cc}/bin/cc" allnoconfig
+      cat >> .config <<'BBEOF'
+CONFIG_STATIC=y
+CONFIG_NOMMU=y
+CONFIG_FEATURE_PREFER_APPLETS=y
+CONFIG_FEATURE_SH_STANDALONE=y
+CONFIG_HUSH=y
+CONFIG_SH_IS_HUSH=y
+CONFIG_ASH=n
+CONFIG_HUSH_BASH_COMPAT=y
+CONFIG_HUSH_BRACE_EXPANSION=y
+CONFIG_HUSH_HELP=y
+CONFIG_HUSH_INTERACTIVE=y
+CONFIG_HUSH_SAVEHISTORY=y
+CONFIG_HUSH_JOB=n
+CONFIG_HUSH_TICK=y
+CONFIG_HUSH_IF=y
+CONFIG_HUSH_LOOPS=y
+CONFIG_HUSH_CASE=y
+CONFIG_HUSH_FUNCTIONS=y
+CONFIG_HUSH_LOCAL=y
+CONFIG_HUSH_RANDOM_SUPPORT=y
+CONFIG_HUSH_EXPORT=y
+CONFIG_HUSH_EXPORT_N=y
+CONFIG_HUSH_MODE_X=y
+CONFIG_HUSH_SET=y
+CONFIG_HUSH_UNSET=y
+CONFIG_HUSH_ULIMIT=y
+CONFIG_HUSH_UMASK=y
+CONFIG_HUSH_GETOPTS=y
+CONFIG_HUSH_MEMLEAK=n
+CONFIG_HUSH_ECHO=y
+CONFIG_HUSH_PRINTF=y
+CONFIG_HUSH_TEST=y
+CONFIG_HUSH_TYPE=y
+CONFIG_HUSH_READ=y
+CONFIG_HUSH_TIMES=y
+CONFIG_HUSH_TRAP=y
+CONFIG_HUSH_KILL=y
+CONFIG_HUSH_WAIT=y
+CONFIG_CAT=y
+CONFIG_CHMOD=y
+CONFIG_CHOWN=y
+CONFIG_CP=y
+CONFIG_CUT=y
+CONFIG_DATE=y
+CONFIG_DD=y
+CONFIG_DF=y
+CONFIG_DIRNAME=y
+CONFIG_DU=y
+CONFIG_ECHO=y
+CONFIG_ENV=y
+CONFIG_EXPR=y
+CONFIG_FALSE=y
+CONFIG_FIND=y
+CONFIG_GREP=y
+CONFIG_EGREP=y
+CONFIG_FGREP=y
+CONFIG_GZIP=y
+CONFIG_GUNZIP=y
+CONFIG_HEAD=y
+CONFIG_ID=y
+CONFIG_KILL=y
+CONFIG_LN=y
+CONFIG_LS=y
+CONFIG_MD5SUM=y
+CONFIG_MKDIR=y
+CONFIG_MKTEMP=y
+CONFIG_MV=y
+CONFIG_PRINTF=y
+CONFIG_PS=y
+CONFIG_PWD=y
+CONFIG_READLINK=y
+CONFIG_REALPATH=y
+CONFIG_RM=y
+CONFIG_RMDIR=y
+CONFIG_SED=y
+CONFIG_SEQ=y
+CONFIG_SHA256SUM=y
+CONFIG_SLEEP=y
+CONFIG_SORT=y
+CONFIG_STAT=y
+CONFIG_TAIL=y
+CONFIG_TAR=y
+CONFIG_FEATURE_TAR_CREATE=y
+CONFIG_FEATURE_TAR_GZIP=y
+CONFIG_TEE=y
+CONFIG_TEST=y
+CONFIG_TEST1=y
+CONFIG_TEST2=y
+CONFIG_TOUCH=y
+CONFIG_TR=y
+CONFIG_TRUE=y
+CONFIG_UNAME=y
+CONFIG_UNIQ=y
+CONFIG_UNZIP=y
+CONFIG_WC=y
+CONFIG_WHICH=y
+CONFIG_WHOAMI=y
+CONFIG_XARGS=y
+CONFIG_YES=y
+CONFIG_MOUNT=y
+CONFIG_UMOUNT=y
+BBEOF
+      yes "" | make HOSTCC="${buildPkgs.stdenv.cc}/bin/cc" oldconfig || true
+      runHook postConfigure
+    '';
+    makeFlags = [
+      "CC=${final.stdenv.cc.targetPrefix}cc"
+      "LD=${final.stdenv.cc.targetPrefix}ld"
+      "AR=${final.stdenv.cc.targetPrefix}ar"
+      "STRIP=true"
+      "HOSTCC=${buildPkgs.stdenv.cc}/bin/cc"
+      "SKIP_STRIP=y"
+    ];
+    buildPhase = ''
+      runHook preBuild
+      make -j$NIX_BUILD_CORES $makeFlags busybox
+      runHook postBuild
+    '';
+    installPhase = ''
+      runHook preInstall
+      mkdir -p "$out/bin"
+      cp busybox "$out/bin/busybox"
+      runHook postInstall
+    '';
+    doCheck = false;
+  });
+
+  # Git: pure wasm64 static build with zlib, OpenSSL, and curl HTTPS transport.
+  git = (prev.git.override {
+    guiSupport = false;
+    pythonSupport = false;
+    perlSupport = false;
+    nlsSupport = false;
+    withManual = false;
+    withLibsecret = false;
+    withPCRE2 = false;
+    sendEmailSupport = false;
+    svnSupport = false;
+  }).overrideAttrs (old: {
+    configureFlags = [
+      "--with-zlib=${final.zlib}"
+      "--with-openssl=${final.openssl}"
+      "--with-curl=${final.curl}"
+      "--without-expat"
+      "--without-iconv"
+      "--without-tcltk"
+      "ac_cv_fread_reads_directories=yes"
+      "ac_cv_snprintf_returns_bogus=no"
+      "ac_cv_iconv_omits_bom=no"
+    ];
+    makeFlags = [
+      "CC=${final.stdenv.cc.targetPrefix}cc"
+      "AR=${final.stdenv.cc.targetPrefix}ar"
+      "NO_PERL=YesPlease"
+      "NO_PYTHON=YesPlease"
+      "NO_TCLTK=YesPlease"
+      "NO_GETTEXT=YesPlease"
+      "NO_EXPAT=YesPlease"
+      "NO_ICONV=YesPlease"
+      "NO_REGEX=YesPlease"
+      "NO_MMAP=YesPlease"
+      "NO_PTHREADS="
+      "NEEDS_SSL_WITH_CURL=YesPlease"
+      "ZLIB_PATH=${final.zlib}"
+      "OPENSSLDIR=${final.openssl}"
+      "CURLDIR=${final.curl}"
+      "CURL_LDFLAGS=-L${final.curl}/lib -lcurl -L${final.openssl}/lib -lssl -lcrypto -L${final.zlib}/lib -lz"
+      "prefix=${placeholder "out"}"
+    ];
+    buildFlags = [ "git" "git-remote-http" ];
+    installPhase = ''
+      runHook preInstall
+      mkdir -p "$out/bin" "$out/libexec/git-core"
+      cp git "$out/bin/git"
+      cp git-remote-http "$out/libexec/git-core/git-remote-http"
+      ln -sf git-remote-http "$out/libexec/git-core/git-remote-https"
+      runHook postInstall
+    '';
+    outputs = [ "out" ];
+    doCheck = false;
+    doInstallCheck = false;
+  });
 }

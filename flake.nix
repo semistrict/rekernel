@@ -112,6 +112,68 @@
             inherit pkgs;
             rekernel = pkgSet.rekernel;
           };
+
+          mkBrowserToolsDisk = import ./nix/mkBrowserToolsDisk.nix {
+            inherit pkgs;
+            rekernel = pkgSet.rekernel;
+          };
+
+          mkWasiGoPackage = import ./nix/mkWasiGoPackage.nix {
+            inherit pkgs;
+          };
+
+          mkGuestTools = { kitDir, wasmLd ? null, clang ? null, llvmBin ? null }:
+            let
+              llvmPkgs = pkgs.llvmPackages_22 or pkgs.llvmPackages_21 or pkgs.llvmPackages;
+              clangBin = if clang != null then "${clang}" else "${llvmPkgs.clang-unwrapped}/bin/clang";
+              wasmLdBin =
+                if wasmLd != null then "${wasmLd}"
+                else if builtins.pathExists "${kitDir}/bin/wasm-ld" then "${kitDir}/bin/wasm-ld"
+                else "${llvmPkgs.lld}/bin/wasm-ld";
+              sysroot = "${kitDir}/sysroot";
+            in
+            pkgs.stdenv.mkDerivation {
+              pname = "rekernel-guest-tools";
+              version = "0.2.0";
+              src = "${unkernel}/guest/src";
+              dontUnpack = true;
+              dontPatchELF = true;
+              dontStrip = true;
+              buildPhase = ''
+                runHook preBuild
+                mkdir -p "$out/bin" "$TMPDIR/build"
+                CFLAGS="--target=wasm64-unknown-unknown --sysroot=${sysroot} -isystem ${sysroot}/include -isystem ${kitDir}/uapi-headers/include -matomics -mbulk-memory -mreference-types -mmultivalue -O2 -pthread -D_GNU_SOURCE"
+                LDFLAGS="--no-entry --shared-memory --max-memory=4294967296 --import-memory --export-memory --export-table --allow-undefined --strip-all --export=_rk_init --export=_rk_exit --export=__main_argc_argv -L${sysroot}/lib"
+
+                # kwbox (9P host directory mount helper)
+                cat > "$TMPDIR/build/kwbox_9p.c" <<'KWBOX_EOF'
+                #define main kw9p_main
+                #include "${unkernel}/guest/src/kw9p.c"
+                #undef main
+                int main(int argc, char **argv) {
+                  if (argc >= 2 && strcmp(argv[1], "9p") == 0) {
+                    return kw9p_main(argc - 1, argv + 1);
+                  }
+                  fprintf(stderr, "usage: kwbox 9p NAME MOUNTPOINT [ro]\n");
+                  return 2;
+                }
+                KWBOX_EOF
+                "${clangBin}" $CFLAGS -c "$TMPDIR/build/kwbox_9p.c" -o "$TMPDIR/build/kwbox.o"
+                "${clangBin}" $CFLAGS -c "${./examples/codex-wasm64/wasm64_crt0.c}" -o "$TMPDIR/build/crt0.o"
+                "${wasmLdBin}" $LDFLAGS "$TMPDIR/build/crt0.o" "$TMPDIR/build/kwbox.o" -lc -o "$out/bin/kwbox"
+
+                # kwwasi (wasm32-wasip1 host offload executor)
+                "${clangBin}" $CFLAGS -c "${unkernel}/guest/src/kwwasi.c" -o "$TMPDIR/build/kwwasi.o"
+                "${wasmLdBin}" $LDFLAGS "$TMPDIR/build/crt0.o" "$TMPDIR/build/kwwasi.o" -lc -o "$out/bin/kwwasi"
+
+                # kwjs (host-JS / Node.js Worker executor)
+                "${clangBin}" $CFLAGS -DRK_BROWSER_WASM64 -c "${unkernel}/guest/src/kwjs.c" -o "$TMPDIR/build/kwjs.o"
+                "${wasmLdBin}" $LDFLAGS "$TMPDIR/build/crt0.o" "$TMPDIR/build/kwjs.o" -lc -o "$out/bin/kwjs"
+                ln -sf kwjs "$out/bin/node"
+                runHook postBuild
+              '';
+              installPhase = "true";
+            };
         });
 
       devShells = forAllSystems (system:
