@@ -44,13 +44,13 @@ emulation, and zero Node.js dependency.
 
 ## Layout
 
-- `flake.nix` — Nix flake (`packages.{rekernel,wasm2c,sysroot,programSysroot,gnuUserland,brush,codex,guestTools,distroDisk}`, `overlays.wasm64`, `lib.{mkUnikernelPkgs,mkDistroPkgs,mkUnikernel,mkKernelKit,mkSysroot,mkRustWasm64,mkBrowserToolsDisk,mkWasiGoPackage,mkGuestTools}`, `devShells.default`)
+- `flake.nix` — Nix flake (`packages.{rekernel,toolchain,wasm2c,sysroot,programSysroot,gnuUserland,brush,codex,guestTools,distroDisk}`, `overlays.wasm64`, `lib.{mkUnikernelPkgs,mkDistroPkgs,mkUnikernel,mkKernelKit,mkSysroot,mkRustWasm64,mkBrowserToolsDisk,mkWasiGoPackage,mkGuestTools}`, `devShells.default`)
 - `nix/pkgs.nix` — SMP `wasm64-unknown-linux-musl` Nixpkgs `crossSystem` powered by `rekernel _toolchain`
 - `nix/mkSysroot.nix` — musl + `compiler_rt` + `crt0` sysroot (`pic` for programs run from files)
 - `nix/mkRustWasm64.nix` — Rust programs run from files (patched `std` and crates: `examples/codex-wasm64/patches`)
 - `nix/mkGuestTools.nix` & `nix/kwbox.c` — `kwjs`/`node`, `kwwasi`, `kwexecd`, `kwbox` for browser and Node.js guests
 - `nix/overlay.nix` — self-contained Nixpkgs cross-overlay (multi-process `MAP_SHARED` `postgresql_17`, `lua5_4`, `sqlite`, `jq`, `curl`, `openssl`, `python3Minimal`, `git`)
-- `nix/patches/` — changes to packages of the overlay that need more than a flag (`vfork_call()` in place of `fork()`)
+- `nix/patches/` — changes to packages of the overlay that need more than a flag (`vfork_call()` in place of `fork()`, in programs that run from files)
 - `nix/mkUnikernel.nix` — declarative Nix unikernel builder invoking `rekernel seal --spec`
 - `nix/mkKernelKit.nix` — declarative Nix guest kernel builder with `extraPatches` / `extraConfig` / `extraConfigFragments`
 - `nix/mkBrowserToolsDisk.nix` — declarative Nix builder for sparse ext4/`.kwsparse.gz` browser tools disks (thin `wasm64` OS core + `kwwasi` `wasm32-wasip1` tools + `kwjs` JS tools)

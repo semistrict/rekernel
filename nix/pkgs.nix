@@ -173,5 +173,8 @@ import nixpkgs {
         dontStrip = true;
       } cleanStdenv;
   };
-  crossOverlays = [ (import ./overlay.nix) ] ++ extraOverlays;
+  crossOverlays = [
+    (final: prev: { rekernelLinkMode = linkMode; })
+    (import ./overlay.nix)
+  ] ++ extraOverlays;
 }

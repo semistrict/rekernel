@@ -51,8 +51,9 @@
             '';
           };
 
-          # Everything for the guest is compiled with this: it has only what it runs with.
-          rekernel = pkgs.stdenv.mkDerivation {
+          # What compiles everything for the guest, with only what that needs: all of it is built
+          # again when this changes.
+          toolchain = pkgs.stdenv.mkDerivation {
             pname = "rekernel";
             version = "0.2.0";
             src = pkgs.lib.cleanSourceWith {
@@ -85,6 +86,20 @@
               license = pkgs.lib.licenses.gpl2Plus;
               mainProgram = "rekernel";
             };
+          };
+
+          # The same, installed, with `rekernel patch-kernel`.
+          rekernel = pkgs.symlinkJoin {
+            inherit (toolchain) name meta;
+            paths = [ toolchain ];
+            nativeBuildInputs = [ pkgs.makeWrapper ];
+            postBuild = ''
+              share="$out/share/rekernel"
+              mkdir -p "$share/scripts" "$share/unkernel/kernel/patches"
+              cp ${./scripts/apply-kernel-patches.py} "$share/scripts/apply-kernel-patches.py"
+              ln -s "${unkernelDir "kernel/patches/linux"}" "$share/unkernel/kernel/patches/linux"
+              wrapProgram "$out/bin/rekernel" --set-default REKERNEL_SHARE_DIR "$share"
+            '';
           };
 
           # For programs that are fused into the kernel, and for those that it runs from files.
@@ -184,7 +199,7 @@
           };
         in
         {
-          inherit rekernel wasm2c sysroot programSysroot gnuUserland brush codex guestTools distroDisk;
+          inherit rekernel toolchain wasm2c sysroot programSysroot gnuUserland brush codex guestTools distroDisk;
           default = rekernel;
         });
 
@@ -199,7 +214,7 @@
           mkUnikernelPkgs = args:
             import ./nix/pkgs.nix ({
               inherit nixpkgs;
-              rekernel = pkgSet.rekernel;
+              rekernel = pkgSet.toolchain;
               localSystem = system;
               kitDir = pkgSet.sysroot;
             } // args);
@@ -208,7 +223,7 @@
           mkDistroPkgs = args:
             import ./nix/pkgs.nix ({
               inherit nixpkgs;
-              rekernel = pkgSet.rekernel;
+              rekernel = pkgSet.toolchain;
               localSystem = system;
               kitDir = pkgSet.programSysroot;
               linkMode = "pic";
@@ -216,7 +231,7 @@
 
           mkUnikernel = import ./nix/mkUnikernel.nix {
             inherit pkgs;
-            rekernel = pkgSet.rekernel;
+            rekernel = pkgSet.toolchain;
             wasm2c = pkgSet.wasm2c;
           };
 
@@ -228,7 +243,7 @@
 
           mkBrowserToolsDisk = import ./nix/mkBrowserToolsDisk.nix {
             inherit pkgs;
-            rekernel = pkgSet.rekernel;
+            rekernel = pkgSet.toolchain;
           };
 
           mkWasiGoPackage = import ./nix/mkWasiGoPackage.nix {
@@ -237,7 +252,7 @@
 
           mkRustWasm64 = import ./nix/mkRustWasm64.nix {
             inherit pkgs;
-            rekernel = pkgSet.rekernel;
+            rekernel = pkgSet.toolchain;
             sysroot = pkgSet.programSysroot;
             targetSpec = ./examples/codex-wasm64/wasm64-unknown-linux-musl.json;
             patchesDir = ./examples/codex-wasm64/patches;

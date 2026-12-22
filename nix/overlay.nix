@@ -8,6 +8,10 @@ let
   lib = final.lib;
   buildPkgs = final.buildPackages;
 
+  # Programs that run from files (`linkMode`, pkgs.nix) have no fork(). Those that are fused into
+  # a native unikernel need it: what their children exec runs in the process that calls it.
+  withoutFork = lib.optionals ((final.rekernelLinkMode or "relocatable") == "pic");
+
   # Shared autoconf / gnulib cross-compilation cache answers for wasm64-unknown-linux-musl.
   gnuCrossConfigureFlags = [
     "ac_cv_func_malloc_0_nonnull=yes"
@@ -282,7 +286,7 @@ in
 
   # CPython 3 minimal (static musl build).
   python3Minimal = prev.python3Minimal.overrideAttrs (old: {
-    patches = (old.patches or [ ]) ++ [ ./patches/python3-vfork-call.patch ];
+    patches = (old.patches or [ ]) ++ withoutFork [ ./patches/python3-vfork-call.patch ];
     postInstall = builtins.replaceStrings [ "rm -R " "rm $out" ] [ "rm -rf " "rm -f $out" ] (old.postInstall or "");
     allowedReferences = null;
     disallowedReferences = [ ];
@@ -487,7 +491,7 @@ PYEOF
     doInstallCheck = false;
   });
 
-  # Vim: `:!`, filters and system() need no fork() with the patch. Jobs, channels and
+  # Vim: `:!`, filters and system() need no fork() with the patch and USE_POSIX_SPAWN. Jobs, channels and
   # terminal windows would, and are off.
   vim = (prev.vim.override {
     pixman = null;
@@ -513,7 +517,7 @@ PYEOF
         "--disable-pixman"
       ];
     env = (old.env or { }) // {
-      NIX_CFLAGS_COMPILE = toString [ (old.env.NIX_CFLAGS_COMPILE or "") "-DUSE_POSIX_SPAWN" ];
+      NIX_CFLAGS_COMPILE = toString ([ (old.env.NIX_CFLAGS_COMPILE or "") ] ++ withoutFork [ "-DUSE_POSIX_SPAWN" ]);
     };
     # Where the runtime files are in the guest, not in the Nix store.
     makeFlags = [
@@ -592,7 +596,7 @@ PYEOF
     runtimeShellPackage = null;
     gettext = buildPkgs.gettext;
   }).overrideAttrs (old: {
-    patches = (old.patches or [ ]) ++ [ ./patches/git-vfork-call.patch ];
+    patches = (old.patches or [ ]) ++ withoutFork [ ./patches/git-vfork-call.patch ];
     configureFlags = [
       "--without-expat"
       "--without-iconv"
@@ -669,7 +673,7 @@ PYEOF
     selinuxSupport = false;
     singleBinary = "symlinks";
   }).overrideAttrs (old: {
-    patches = (old.patches or [ ]) ++ [ ./patches/coreutils-vfork-call.patch ];
+    patches = (old.patches or [ ]) ++ withoutFork [ ./patches/coreutils-vfork-call.patch ];
     buildInputs = [ ];
     nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ buildPkgs.python3 ];
     configureFlags = gnuCrossConfigureFlags ++ [
@@ -795,7 +799,7 @@ PYEOF
   gawk = (prev.gawk.override {
     interactive = false;
   }).overrideAttrs (old: {
-    patches = (old.patches or [ ]) ++ [ ./patches/gawk-vfork-call.patch ];
+    patches = (old.patches or [ ]) ++ withoutFork [ ./patches/gawk-vfork-call.patch ];
     buildInputs = [ ];
     configureFlags = gnuCrossConfigureFlags ++ [
       "--disable-nls"
@@ -892,7 +896,7 @@ PYEOF
 
   # GNU tar (pure wasm64).
   gnutar = prev.gnutar.overrideAttrs (old: {
-    patches = (old.patches or [ ]) ++ [ ./patches/gnutar-vfork-call.patch ];
+    patches = (old.patches or [ ]) ++ withoutFork [ ./patches/gnutar-vfork-call.patch ];
     buildInputs = [ ];
     configureFlags = gnuCrossConfigureFlags ++ [
       "--disable-nls"
