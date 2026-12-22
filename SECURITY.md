@@ -305,6 +305,13 @@ Dynamic AOT Child (`libdynhost.a` + compiled `.wasm` / lifted `aarch64` ELF)
   within one container can observe cache/timing side channels against one
   another. Cross-container isolation uses separate host processes with no shared
   memory.
+- **Programs run from files (`--target web` only):** In a browser or Node.js,
+  the kernel runs position-independent `wasm64` programs from its disks on its
+  own linear memory, as a NOMMU system does. Nothing separates such programs
+  from each other, or the kernel from them: any of them can read and change the
+  whole guest, whatever its user ID. The boundary is around the guest: the
+  WebAssembly sandbox and the host interfaces the page gives the kernel.
+  Native binaries have no loader for such programs.
 - **Build-time inputs:** `rekernel build` reads local files referenced by `COPY`
   from the build context and executes `RUN` layers inside a sandboxed Linux 7.3
   builder binary.

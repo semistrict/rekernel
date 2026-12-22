@@ -10,6 +10,7 @@
   "dynamic-linking": false,
   "eh-frame-header": false,
   "emit-debug-gdb-scripts": false,
+  "entry-name": "__main_argc_argv",
   "env": "musl",
   "executables": true,
   "features": "+bulk-memory,+atomics,+mutable-globals,+sign-ext,+nontrapping-fptoint",
@@ -28,7 +29,7 @@
   "only-cdylib": false,
   "os": "linux",
   "panic-strategy": "abort",
-  "relocation-model": "static",
+  "relocation-model": "pic",
   "singlethread": false,
   "target-c-int-width": 32,
   "target-family": [

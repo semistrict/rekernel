@@ -1,8 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Ramon Nogueira <ramon@echophase.com>
+From: rekernel <rekernel@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 07:35:16 +0200
-Subject: [PATCH] Add host-JS V8 code-mode session provider and fork-free
- wasm64 PTY/waitpid support
+Subject: [PATCH] Add host-JS V8 code-mode session provider on wasm64
 
 
 diff --git a/codex-rs/core/src/code_mode_host.rs b/codex-rs/core/src/code_mode_host.rs
@@ -430,58 +429,3 @@ index 24ca762..e57a3ae 100644
          let provider = Arc::new(ProcessOwnedGrpcCodeModeSessionProvider::with_host_program(
              host_program,
          ));
-diff --git a/codex-rs/utils/pty/src/posix_child.rs b/codex-rs/utils/pty/src/posix_child.rs
-index 0605225..edd53cd 100644
---- a/codex-rs/utils/pty/src/posix_child.rs
-+++ b/codex-rs/utils/pty/src/posix_child.rs
-@@ -355,6 +355,38 @@ impl NativeChild {
-                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                 Err(error) => return Err(error),
-             }
-+            #[cfg(target_arch = "wasm64")]
-+            {
-+                let pid = self
-+                    .pid
-+                    .ok_or_else(|| io::Error::from_raw_os_error(libc::ECHILD))?;
-+                let res = tokio::task::spawn_blocking(move || {
-+                    let mut status: libc::c_int = 0;
-+                    let r = unsafe { libc::waitpid(pid, &mut status, 0) };
-+                    if r < 0 {
-+                        Err(io::Error::last_os_error())
-+                    } else {
-+                        Ok(ExitStatus::from_raw(status))
-+                    }
-+                })
-+                .await
-+                .map_err(io::Error::other)?;
-+                match res {
-+                    Ok(status) => {
-+                        self.pid = None;
-+                        self.status = Some(status);
-+                        return Ok(status);
-+                    }
-+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-+                    Err(e) => {
-+                        if e.raw_os_error() == Some(libc::ECHILD) {
-+                            self.pid = None;
-+                        }
-+                        return Err(e);
-+                    }
-+                }
-+            }
-+            #[cfg(not(target_arch = "wasm64"))]
-             self.sigchld
-                 .recv()
-                 .await
-diff --git a/codex-rs/utils/pty/src/pty.rs b/codex-rs/utils/pty/src/pty.rs
-index 47d330e..85b838e 100644
---- a/codex-rs/utils/pty/src/pty.rs
-+++ b/codex-rs/utils/pty/src/pty.rs
-@@ -357,6 +357,7 @@ async fn spawn_process_unix(
-         match crate::spawn_helper::spawn(&command, crate::spawn_helper::Setup::Pty).await? {
-             Some(child) => child,
-             None => {
-+                #[cfg(not(target_arch = "wasm64"))]
-                 unsafe {
-                     command.inner.pre_exec(configure_child_terminal);
-                 }

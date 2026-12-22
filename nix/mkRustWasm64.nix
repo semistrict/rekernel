@@ -3,7 +3,8 @@
 #
 # Hermetic Nix builder for pure-Wasm64 Linux (wasm64-unknown-linux-musl) Rust
 # binaries using `pkgs.rustc` + `pkgs.rustPlatform.rustLibSrc` + vendored Cargo
-# dependencies (`fetchCargoVendor`) + `rekernel _toolchain` standalone linker.
+# dependencies (`fetchCargoVendor`) + the `rekernel _toolchain` linker. The result
+# is a program that the kernel runs from a file; `sysroot` is a `pic` one.
 # Zero network access, zero rustup, zero ~/.cargo leakage inside the Nix sandbox.
 {
   pkgs,
@@ -23,6 +24,7 @@ in
   pname,
   version,
   src,
+  # Of the dependencies that the lock file of the patched source names.
   cargoHash,
   cargoRoot ? ".",
   cargoBuildFlags ? [ ],
@@ -30,20 +32,21 @@ in
   binSymlinks ? { },
   optLevel ? "s",
   lto ? "thin",
-  linkMode ? "standalone",
-  postPatch ? "",
+  # Applied to `src`, in this order.
+  patches ? [ ],
+  extraNativeBuildInputs ? [ ],
+  env ? { },
 }:
 let
   cargoVendor = pkgs.rustPlatform.fetchCargoVendor {
-    inherit pname version src;
-    sourceRoot = null;
+    inherit pname version src patches cargoRoot;
     hash = cargoHash;
   };
 in
 pkgs.stdenv.mkDerivation {
-  inherit pname version src;
+  inherit pname version src patches env;
 
-  nativeBuildInputs = [
+  nativeBuildInputs = extraNativeBuildInputs ++ [
     pkgs.rustc
     pkgs.cargo
     pkgs.python3
@@ -58,23 +61,20 @@ pkgs.stdenv.mkDerivation {
   dontPatchELF = true;
   dontStrip = true;
 
-  postPatch = postPatch;
-
   buildPhase = ''
     runHook preBuild
 
     WORK="$TMPDIR/wasm64-rust"
     mkdir -p "$WORK/bin" "$WORK/rust-std" "$WORK/vendor"
 
-    # 1. Create standalone wasm64-unknown-linux-musl cc/ar shims backed by rekernel _toolchain.
+    # 1. Create wasm64-unknown-linux-musl cc/ar shims backed by rekernel _toolchain.
     cat > "$WORK/bin/wasm64-cc" <<EOF
 #!${pkgs.runtimeShell}
 export REKERNEL_KIT="${sysroot}"
 export REKERNEL_WASM_LD="${wasmLdBin}"
 export REKERNEL_WASM_CLANG="${clangBin}"
 export REKERNEL_LLVM_BIN="${llvmBin}"
-export REKERNEL_LINK_MODE="${linkMode}"
-export REKERNEL_CRT0="${sysroot}/sysroot/lib/wasm64_crt0.o"
+export REKERNEL_LINK_MODE=pic
 exec "${rekernel}/bin/rekernel" _toolchain cc "\$@"
 EOF
     cat > "$WORK/bin/wasm64-ar" <<EOF
@@ -129,23 +129,18 @@ def clear_checksum(crate_dir):
         d["files"] = {}
         json.dump(d, open(cs, "w"))
 
-# Patch all vendored libc-* crates (both app's libc and rust-std's locked libc)
-for d in sorted(glob.glob(os.path.join(vendor_dir, "libc-*"))):
-    if not os.path.isdir(d):
-        continue
-    for p in sorted(glob.glob(os.path.join(patches_dir, "libc", "*.patch"))):
-        subprocess.run(["patch", "-d", d, "-p1"], stdin=open(p, "rb"), check=True)
-    clear_checksum(d)
-
-# Patch linux-raw-sys-* crates
-for d in sorted(glob.glob(os.path.join(vendor_dir, "linux-raw-sys-*"))):
-    if not os.path.isdir(d):
-        continue
-    for p in sorted(glob.glob(os.path.join(patches_dir, "linux-raw-sys", "*.patch"))):
-        rc = subprocess.run(["patch", "-d", d, "-p1", "--forward"], stdin=open(p, "rb")).returncode
-        if rc != 0:
-            raise SystemExit(f"failed to patch {d}")
-    clear_checksum(d)
+# Patch the crates that have a queue of patches: libc for every version of it (the app's and
+# rust-std's), zlib-rs-0.5 for the 0.5 versions of zlib-rs.
+for queue in sorted(os.listdir(patches_dir)):
+    if queue in ("codex", "rust-std", "rustix", "backtrace"):
+        continue  # not crates, or below
+    for d in sorted(glob.glob(os.path.join(vendor_dir, "*"))):
+        if not re.match(re.escape(queue) + r"[-.][0-9]", os.path.basename(d)):
+            continue
+        for p in sorted(glob.glob(os.path.join(patches_dir, queue, "*.patch"))):
+            if subprocess.run(["patch", "-d", d, "-p1", "--forward"], stdin=open(p, "rb")).returncode != 0:
+                raise SystemExit(f"failed to patch {d}")
+        clear_checksum(d)
 
 # Patch rustix-* crates (version-agnostic: add wasm64 to ioctl/linux.rs + guard statx_flags if present)
 for d in sorted(glob.glob(os.path.join(vendor_dir, "rustix-*"))):
@@ -185,11 +180,7 @@ PYEOF
 
     # 4. Write offline Cargo config pointing at vendored sources & wasm64 linker.
     cat > "$WORK/cargo-config.toml" <<EOF
-[source.crates-io]
-replace-with = "vendored-sources"
-
-[source.vendored-sources]
-directory = "$CRATES_ROOT"
+$(sed "s|@vendor@|$WORK/vendor|g" "$WORK/vendor/.cargo/config.toml")
 
 [target.wasm64-unknown-linux-musl]
 linker = "$WORK/bin/wasm64-cc"
@@ -198,7 +189,10 @@ EOF
 
     export CC_wasm64_unknown_linux_musl="$WORK/bin/wasm64-cc"
     export AR_wasm64_unknown_linux_musl="$WORK/bin/wasm64-ar"
+    export RANLIB_wasm64_unknown_linux_musl="${llvmBin}/llvm-ranlib"
     export RUSTC_BOOTSTRAP=1
+    # The musl of the sysroot is newer than what the libc crate assumes without being told.
+    export RUST_LIBC_UNSTABLE_MUSL_V1_2_3=1
     export __CARGO_TESTS_ONLY_SRC_ROOT="$WORK/rust-std"
     export CARGO_HOME="$WORK/cargo-home"
     mkdir -p "$CARGO_HOME"

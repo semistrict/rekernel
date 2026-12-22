@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rekernel <rekernel@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 02:49:41 +0200
+Subject: [PATCH] Leave the PowerShell grammar out on wasm64
+
+Compiling its lexer takes LLVM's WebAssembly backend 7 GB of memory. Only
+commands for Windows are parsed with it, and one that it cannot parse is
+already handled.
+
+diff --git a/codex-rs/shell-command/Cargo.toml b/codex-rs/shell-command/Cargo.toml
+index 37452ca..fc1a9ba 100644
+--- a/codex-rs/shell-command/Cargo.toml
++++ b/codex-rs/shell-command/Cargo.toml
+@@ -19,10 +19,12 @@ serde_json = { workspace = true }
+ shlex = { workspace = true }
+ tree-sitter = { workspace = true }
+ tree-sitter-bash = { workspace = true }
+-tree-sitter-powershell = { workspace = true }
+ url = { workspace = true }
+ which = { workspace = true }
+ 
++[target.'cfg(not(target_arch = "wasm64"))'.dependencies]
++tree-sitter-powershell = { workspace = true }
++
+ [target.'cfg(windows)'.dependencies]
+ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Memory"] }
+ 
+diff --git a/codex-rs/shell-command/src/command_safety/mod.rs b/codex-rs/shell-command/src/command_safety/mod.rs
+index 44d0103..fd7e35d 100644
+--- a/codex-rs/shell-command/src/command_safety/mod.rs
++++ b/codex-rs/shell-command/src/command_safety/mod.rs
+@@ -3,7 +3,16 @@
+ #[cfg(test)]
+ #[allow(dead_code)]
+ mod powershell_parser;
++#[cfg(not(target_arch = "wasm64"))]
+ mod powershell_tree_sitter;
+ 
+ pub mod is_dangerous_command;
++#[cfg(not(target_arch = "wasm64"))]
+ pub(crate) use powershell_tree_sitter::try_parse_powershell_commands;
++
++/// LLVM needs 7 GB of memory to compile the PowerShell grammar to WebAssembly. Without it every
++/// script is opaque, as one is that the grammar doesn't cover.
++#[cfg(target_arch = "wasm64")]
++pub(crate) fn try_parse_powershell_commands(_script: &str) -> Option<Vec<Vec<String>>> {
++    None
++}
+diff --git a/codex-rs/shell-command/src/command_safety/windows_dangerous_commands.rs b/codex-rs/shell-command/src/command_safety/windows_dangerous_commands.rs
+index 8072b88..fee3890 100644
+--- a/codex-rs/shell-command/src/command_safety/windows_dangerous_commands.rs
++++ b/codex-rs/shell-command/src/command_safety/windows_dangerous_commands.rs
+@@ -1,4 +1,4 @@
+-use crate::command_safety::powershell_tree_sitter::try_parse_powershell_commands;
++use crate::command_safety::try_parse_powershell_commands;
+ use once_cell::sync::Lazy;
+ use regex::Regex;
+ use shlex::split as shlex_split;

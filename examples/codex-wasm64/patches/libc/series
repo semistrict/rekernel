@@ -1,1 +1,2 @@
 0001-Add-wasm64-unknown-linux-musl-target-definitions-aar.patch
+0002-Pass-the-arguments-of-syscall-and-prctl-as-longs-on-.patch

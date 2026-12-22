@@ -354,7 +354,7 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
             .pgo_use = opts.pgo_use,
             .wasm_ld_override = opts.wasm_ld,
             .clang_override = opts.wasm_clang,
-            .disable_hnet = (opts.target == .web),
+            .web = (opts.target == .web),
         });
         defer gpa.free(linked.wasm_path);
         is_smp = linked.is_smp;

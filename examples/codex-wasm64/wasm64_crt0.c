@@ -1,1 +1,0 @@
-../../runtime/wasm64_crt0.c

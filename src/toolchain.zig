@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
 // Pure-Zig wasm64-unknown-linux-musl SMP cross-toolchain driver invoked by
-// Nixpkgs `crossSystem` (`nix/pkgs.nix`) and standalone builds.
-// Zero Node.js dependency, sub-millisecond startup, emits clean relocatable
-// wasm64 .o executables ready to fuse into multi-app unikernels via `rekernel seal`.
+// Nixpkgs `crossSystem` (`nix/pkgs.nix`) and by hand.
+// Zero Node.js dependency, sub-millisecond startup. Emits relocatable wasm64 .o
+// executables, which `rekernel seal` fuses into a unikernel, or programs that
+// the unikernel runs from files (`LinkMode`).
 
 const std = @import("std");
 const c = std.c;
 const native = @import("native.zig");
 const wasm_obj = @import("wasm_obj.zig");
+const wasm_pic = @import("wasm_pic.zig");
 
 const TARGET_TRIPLE = "wasm64-unknown-linux-musl";
 const CLANG_TARGET = "wasm64-unknown-unknown";
@@ -26,6 +28,15 @@ const WASM_FEATURE_FLAGS = [_][]const u8{
     "-wasm-use-legacy-eh=false",
 };
 
+/// For programs that the kernel loads at any address of its memory (link mode
+/// `pic`). Every symbol is the program's own, so no access needs a GOT, and its
+/// TLS block is at a fixed offset from the thread pointer (wasm_pic.zig).
+const PIC_FLAGS = [_][]const u8{ "-fPIE", "-ftls-model=local-exec" };
+
+/// A program imports the kernel's memory, whose maximum must not be above the one that the
+/// import declares. The program uses what the kernel gives it, so declare the most there can be.
+const PROGRAM_MAX_MEMORY = "17179869184"; // 16 GiB, the most that wasm-ld and the engines allow
+
 const ALLOWED_KERNEL_UNDEFS = [_][]const u8{
     "kw_uk_syscall",
     "kw_uk_clone",
@@ -36,6 +47,7 @@ const ALLOWED_KERNEL_UNDEFS = [_][]const u8{
     "kw_uk_poll",
     "kw_uk_exit_on_kstack",
     "kw_uk_unmap_exit",
+    wasm_pic.preempt_import,
     "__stack_pointer",
     "__indirect_function_table",
     "__memory_base",
@@ -44,6 +56,7 @@ const ALLOWED_KERNEL_UNDEFS = [_][]const u8{
     "__tls_size",
     "__tls_align",
     "__wasm_init_tls",
+    "__wasm_call_ctors",
     "__uk_run_user_ctors",
     "__cp_begin",
     "__cp_end",
@@ -59,9 +72,12 @@ fn isAllowedKernelUndef(sym: []const u8) bool {
     return false;
 }
 
+/// What linking a program (no -r, no -nostdlib) produces.
 const LinkMode = enum {
+    /// An object with its libraries but not libc.a, for `rekernel seal` to fuse into a unikernel.
     relocatable,
-    standalone,
+    /// A position-independent program, which the kernel runs from a file, in the kernel's memory.
+    pic,
 };
 
 const ToolchainEnv = struct {
@@ -72,8 +88,6 @@ const ToolchainEnv = struct {
     wasm_ld: []const u8,
     pkg_config: ?[]const u8,
     link_mode: LinkMode,
-    crt0: ?[]const u8,
-    max_memory: []const u8,
 };
 
 fn getEnvOpt(env_map: *const std.process.Environ.Map, key: []const u8) ?[]const u8 {
@@ -85,9 +99,7 @@ fn getEnvOpt(env_map: *const std.process.Environ.Map, key: []const u8) ?[]const 
 
 fn parseLinkMode(raw: ?[]const u8) !LinkMode {
     const mode = raw orelse return .relocatable;
-    if (std.mem.eql(u8, mode, "relocatable")) return .relocatable;
-    if (std.mem.eql(u8, mode, "standalone")) return .standalone;
-    return error.InvalidLinkMode;
+    return std.meta.stringToEnum(LinkMode, mode) orelse error.InvalidLinkMode;
 }
 
 fn resolveToolchainEnv(arena: std.mem.Allocator, io: std.Io, env_map: *const std.process.Environ.Map) !ToolchainEnv {
@@ -125,17 +137,12 @@ fn resolveToolchainEnv(arena: std.mem.Allocator, io: std.Io, env_map: *const std
         const bad = getEnvOpt(env_map, "REKERNEL_LINK_MODE") orelse "";
         const msg = try std.fmt.allocPrint(
             arena,
-            "wasm64-unknown-linux-musl-cc: error: invalid REKERNEL_LINK_MODE '{s}' (expected 'relocatable' or 'standalone')\n",
+            "wasm64-unknown-linux-musl-cc: error: invalid REKERNEL_LINK_MODE '{s}' (expected 'relocatable' or 'pic')\n",
             .{bad},
         );
         try std.Io.File.stderr().writeStreamingAll(io, msg);
         return error.InvalidLinkMode;
     };
-    const crt0 = getEnvOpt(env_map, "REKERNEL_CRT0") orelse blk: {
-        const cand = try std.fmt.allocPrint(arena, "{s}/lib/wasm64_crt0.o", .{sysroot_dir});
-        break :blk if (native.fileExists(io, cand)) cand else null;
-    };
-    const max_memory = getEnvOpt(env_map, "REKERNEL_MAX_MEMORY") orelse "2147483648";
 
     return .{
         .kit_dir = kit_dir,
@@ -145,8 +152,6 @@ fn resolveToolchainEnv(arena: std.mem.Allocator, io: std.Io, env_map: *const std
         .wasm_ld = wasm_ld,
         .pkg_config = pkg_config,
         .link_mode = link_mode,
-        .crt0 = crt0,
-        .max_memory = max_memory,
     };
 }
 
@@ -203,11 +208,13 @@ fn runPassthrough(io: std.Io, argv: []const []const u8, env_map: ?*const std.pro
         .stdout = .inherit,
         .stderr = .inherit,
     });
-    const term = try child.wait(io);
-    return switch (term) {
-        .exited => |code| code,
-        else => 1,
-    };
+    switch (try child.wait(io)) {
+        .exited => |code| return code,
+        // Such as SIGKILL, which is all there is to see when the system ran out of memory.
+        .signal => |signal| std.debug.print("rekernel: {s} was ended by signal {d}\n", .{ argv[0], @intFromEnum(signal) }),
+        else => std.debug.print("rekernel: {s} did not exit\n", .{argv[0]}),
+    }
+    return 1;
 }
 
 fn getClangResourceDir(arena: std.mem.Allocator, io: std.Io, compiler: []const u8) ?[]const u8 {
@@ -238,10 +245,10 @@ const FilteredLdFlags = struct {
 
 fn isTwoArgElfLdFlag(f: []const u8) bool {
     const flags = [_][]const u8{
-        "-z",             "-rpath",      "-rpath-link", "-soname",
-        "-h",             "-Map",        "--version-script", "--dynamic-list",
-        "--dynamic-linker", "-dynamic-linker", "-e", "--entry",
-        "-T",             "--script",    "--auxiliary", "-f",
+        "-z",               "-rpath",          "-rpath-link",      "-soname",
+        "-h",               "-Map",            "--version-script", "--dynamic-list",
+        "--dynamic-linker", "-dynamic-linker", "-e",               "--entry",
+        "-T",               "--script",        "--auxiliary",      "-f",
         "-m",
     };
     for (flags) |x| {
@@ -301,11 +308,11 @@ fn filterLinkerFlags(arena: std.mem.Allocator, raw: []const []const u8) !Filtere
 
 fn isSkipSingleCompileFlag(f: []const u8) bool {
     const skip = [_][]const u8{
-        "-fPIC",        "-fpic",       "-fPIE",             "-fpie",
-        "-pie",         "-no-pie",     "-nopie",            "-rdynamic",
-        "-export-dynamic", "-pthread", "-pthreads",         "-static",
-        "-static-libgcc", "-static-libstdc++", "-static-pie", "-m64",
-        "-s",           "-Bstatic",    "-Bdynamic",         "-Wl,--as-needed",
+        "-fPIC",              "-fpic",             "-fPIE",       "-fpie",
+        "-pie",               "-no-pie",           "-nopie",      "-rdynamic",
+        "-export-dynamic",    "-pthread",          "-pthreads",   "-static",
+        "-static-libgcc",     "-static-libstdc++", "-static-pie", "-m64",
+        "-s",                 "-Bstatic",          "-Bdynamic",   "-Wl,--as-needed",
         "-Wl,--no-as-needed",
     };
     for (skip) |x| {
@@ -316,16 +323,47 @@ fn isSkipSingleCompileFlag(f: []const u8) bool {
 
 fn isTwoArgCompileFlag(f: []const u8) bool {
     const flags = [_][]const u8{
-        "-I",           "-isystem",      "-iquote",   "-idirafter",
-        "-include",     "-imacros",      "-D",        "-U",
-        "-MT",          "-MQ",           "-MF",       "-Xpreprocessor",
-        "-Xclang",      "-mllvm",        "-target",   "--target",
-        "-isysroot",    "--sysroot",     "-B",
+        "-I",        "-isystem",  "-iquote", "-idirafter",
+        "-include",  "-imacros",  "-D",      "-U",
+        "-MT",       "-MQ",       "-MF",     "-Xpreprocessor",
+        "-Xclang",   "-mllvm",    "-target", "--target",
+        "-isysroot", "--sysroot", "-B",
     };
     for (flags) |x| {
         if (std.mem.eql(u8, f, x)) return true;
     }
     return false;
+}
+
+/// What clang defines for a Linux target, which wasm64-unknown-unknown is not one of.
+const LINUX_MACRO_FLAGS = [_][]const u8{
+    "-D__linux__=1",
+    "-D__linux=1",
+    "-D__gnu_linux__=1",
+    "-D__unix__=1",
+    "-D__unix=1",
+};
+
+/// Whether the language is the GNU dialect (`-std=gnu17`, or no `-std`), which has the
+/// macros `linux` and `unix` too.
+fn isGnuMode(compile_flags: []const []const u8) bool {
+    var gnu = true;
+    for (compile_flags) |f| {
+        if (std.mem.eql(u8, f, "-ansi")) gnu = false;
+        if (std.mem.startsWith(u8, f, "-std=")) gnu = std.mem.startsWith(u8, f, "-std=gnu");
+    }
+    return gnu;
+}
+
+/// Whether nothing defines `main`. With a program's crt0, libc.a's adapter from
+/// `__main_argc_argv` to the other names is there all the same, and lacks one.
+fn lacksMain(info: wasm_obj.RelocInspectResult) bool {
+    for (info.strong_undefined) |sym| {
+        for (wasm_obj.MAIN_SYMBOLS) |name| {
+            if (std.mem.eql(u8, sym, name)) return true;
+        }
+    }
+    return !info.has_main;
 }
 
 fn linkRelocatableOutput(
@@ -345,34 +383,24 @@ fn linkRelocatableOutput(
 
     const sysroot_lib_flag = try std.fmt.allocPrint(arena, "-L{s}/lib", .{tc.sysroot_dir});
 
-    const is_standalone = (tc.link_mode == .standalone) and !relocatable and !nostdlib;
-    if (is_standalone) {
-        if (tc.crt0 == null or !native.fileExists(io, tc.crt0.?)) {
-            const msg = try std.fmt.allocPrint(
-                arena,
-                "wasm64-unknown-linux-musl-ld: error: standalone link mode requires REKERNEL_CRT0 or {s}/lib/wasm64_crt0.o\n",
-                .{tc.sysroot_dir},
-            );
-            try std.Io.File.stderr().writeStreamingAll(io, msg);
-            return 1;
-        }
-    }
+    const is_program = tc.link_mode != .relocatable and !relocatable and !nostdlib;
+    const crt0 = try std.fmt.allocPrint(arena, "{s}/lib/crt0.o", .{tc.sysroot_dir});
 
     var rand_buf: [6]u8 = undefined;
     io.random(&rand_buf);
     const hex = std.fmt.bytesToHex(rand_buf, .lower);
-    const reloc_path = if (is_standalone)
+    const reloc_path = if (is_program)
         try std.fmt.allocPrint(arena, "{s}/rk-reloc-{d}-{s}.o", .{ native.tempBase(), c.getpid(), hex })
     else
         out_path;
-    defer if (is_standalone) {
+    defer if (is_program) {
         std.Io.Dir.cwd().deleteFile(io, reloc_path) catch {};
     };
 
     // 1. Produce clean relocatable wasm64 .o containing app + its package static libs
     //    (e.g. -lz, -lssl, -lonig), WITHOUT baking libc.a into the executable so
     //    `rekernel seal` can fuse multiple Nix packages into one multicall unikernel
-    //    (or step 3 below can link a standalone kwwasm64 executable).
+    //    (or step 3 below can link a program).
     var out_argv: std.ArrayList([]const u8) = .empty;
     try out_argv.appendSlice(arena, &.{ tc.wasm_ld, "-mwasm64", "-r", "--no-check-features" });
     var li: usize = 0;
@@ -403,7 +431,8 @@ fn linkRelocatableOutput(
 
     const rc1 = try runPassthrough(io, out_argv.items, null);
     if (rc1 != 0) return rc1;
-    if (relocatable or nostdlib or (!is_standalone and allow_undefined)) return 0;
+    const objects_argc = out_argv.items.len;
+    if (relocatable or nostdlib or (!is_program and allow_undefined)) return 0;
 
     // 2. Validate that all strong undefined symbols resolve against sysroot libc.a +
     //    libcompiler_rt.a + ALLOWED_KERNEL_UNDEFS so autoconf/CMake link probes
@@ -418,23 +447,33 @@ fn linkRelocatableOutput(
 
     var chk_argv: std.ArrayList([]const u8) = .empty;
     try chk_argv.appendSlice(arena, &.{ tc.wasm_ld, "-mwasm64", "-r", "--no-check-features" });
-    if (is_standalone) {
-        if (tc.crt0) |crt0_path| try chk_argv.append(arena, crt0_path);
-    }
+    if (is_program) try chk_argv.append(arena, crt0);
     try chk_argv.append(arena, reloc_path);
     try chk_argv.append(arena, sysroot_lib_flag);
     if (native.fileExists(io, libc_a)) try chk_argv.append(arena, libc_a);
     if (native.fileExists(io, rt_a)) try chk_argv.append(arena, rt_a);
     try chk_argv.appendSlice(arena, &.{ "-o", check_path });
 
-    const rc2 = try runPassthrough(io, chk_argv.items, null);
-    if (rc2 != 0) {
-        if (!is_standalone) std.Io.Dir.cwd().deleteFile(io, out_path) catch {};
-        return rc2;
-    }
+    const info = while (true) {
+        const rc2 = try runPassthrough(io, chk_argv.items, null);
+        if (rc2 != 0) {
+            if (!is_program) std.Io.Dir.cwd().deleteFile(io, out_path) catch {};
+            return rc2;
+        }
+        const chk_bytes = try std.Io.Dir.cwd().readFileAlloc(io, check_path, arena, .unlimited);
+        const checked = try wasm_obj.inspectRelocatableObject(arena, chk_bytes);
+        if (!lacksMain(checked) or out_argv.items.len != objects_argc) break checked;
 
-    const chk_bytes = try std.Io.Dir.cwd().readFileAlloc(io, check_path, arena, .unlimited);
-    const info = try wasm_obj.inspectRelocatableObject(arena, chk_bytes);
+        // Nothing in step 1 refers to `main`, so one in a static library was left there:
+        // link the objects again and ask for it. (Not the first time: an object's own
+        // `main` can have another of these names than that of a library.)
+        // -r takes no --undefined; this has the same effect, and exports nothing with -r.
+        for (wasm_obj.MAIN_SYMBOLS) |name| {
+            try out_argv.append(arena, try std.fmt.allocPrint(arena, "--export-if-defined={s}", .{name}));
+        }
+        const rc = try runPassthrough(io, out_argv.items, null);
+        if (rc != 0) return rc;
+    };
 
     if (!allow_undefined) {
         var missing_count: usize = 0;
@@ -446,32 +485,18 @@ fn linkRelocatableOutput(
             }
         }
         if (missing_count > 0) {
-            if (!is_standalone) std.Io.Dir.cwd().deleteFile(io, out_path) catch {};
+            if (!is_program) std.Io.Dir.cwd().deleteFile(io, out_path) catch {};
             return 1;
         }
     }
     if (!info.has_main) {
         try std.Io.File.stderr().writeStreamingAll(io, "wasm64-unknown-linux-musl-ld: error: undefined symbol: main\n");
-        if (!is_standalone) std.Io.Dir.cwd().deleteFile(io, out_path) catch {};
+        if (!is_program) std.Io.Dir.cwd().deleteFile(io, out_path) catch {};
         return 1;
     }
 
-    // 3. In standalone mode (for pure-wasm64 distro binaries executed via kwwasm64),
-    //    link the final stripped executable with wasm64_crt0.o + libc.a + libcompiler_rt.a,
-    //    exporting ONLY the exact main symbol defined by the application so libc.a's
-    //    main_void.o / main_envp.o adapters never collide with Rust or 2-arg/3-arg C mains.
-    if (is_standalone) {
-        const app_bytes = try std.Io.Dir.cwd().readFileAlloc(io, reloc_path, arena, .unlimited);
-        const app_info = try wasm_obj.inspectRelocatableObject(arena, app_bytes);
-        const main_export: []const u8 = if (app_info.has_sym_main)
-            "--export=main"
-        else if (app_info.has_sym_main_argc_argv)
-            "--export=__main_argc_argv"
-        else if (app_info.has_sym_main_void)
-            "--export=__main_void"
-        else
-            "--export-if-defined=main";
-
+    // 3. Link the program, stripped, with crt0 + libc.a + libcompiler_rt.a.
+    if (is_program) {
         const syms_path = try std.fmt.allocPrint(arena, "{s}/rk-syms-{d}-{s}.txt", .{ native.tempBase(), c.getpid(), hex });
         defer std.Io.Dir.cwd().deleteFile(io, syms_path) catch {};
         if (!allow_undefined) {
@@ -487,30 +512,32 @@ fn linkRelocatableOutput(
             try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = syms_path, .data = syms_buf.items });
         }
 
-        const max_mem_flag = try std.fmt.allocPrint(arena, "--max-memory={s}", .{tc.max_memory});
         var final_argv: std.ArrayList([]const u8) = .empty;
         try final_argv.appendSlice(arena, &.{
             tc.wasm_ld,
             "-mwasm64",
             "--gc-sections",
-            "--strip-all",
             "--no-check-features",
             "--no-entry",
             "--import-memory",
             "--shared-memory",
-            max_mem_flag,
-            "--export-table",
-            "--export=_rk_init",
-            "--export=_rk_exit",
-            "--export=__stack_pointer",
-            main_export,
+            "--max-memory=" ++ PROGRAM_MAX_MEMORY,
+            // wasm_pic.zig drops the exports of the TLS globals again. Function names stay,
+            // for the engine's stack traces: a trap in the program has no other trace.
+            "--experimental-pic",
+            "-pie",
+            "--strip-debug",
+            "--import-table",
+            "--export=" ++ wasm_pic.tls_base_export,
+            "--export=" ++ wasm_pic.tls_size_export,
+            "--export=" ++ wasm_pic.tls_align_export,
         });
         if (allow_undefined) {
             try final_argv.append(arena, "--allow-undefined");
         } else {
             try final_argv.append(arena, try std.fmt.allocPrint(arena, "--allow-undefined-file={s}", .{syms_path}));
         }
-        if (tc.crt0) |crt0_path| try final_argv.append(arena, crt0_path);
+        try final_argv.append(arena, crt0);
         try final_argv.append(arena, reloc_path);
         try final_argv.append(arena, sysroot_lib_flag);
         if (native.fileExists(io, libc_a)) try final_argv.append(arena, libc_a);
@@ -522,6 +549,9 @@ fn linkRelocatableOutput(
             std.Io.Dir.cwd().deleteFile(io, out_path) catch {};
             return rc3;
         }
+        const linked = try std.Io.Dir.cwd().readFileAlloc(io, out_path, arena, .unlimited);
+        const program = try wasm_pic.finalizeProgram(arena, linked);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = program.bytes });
     }
 
     // Mark executable so install scripts / configure checks see +x bit.
@@ -708,9 +738,9 @@ fn handleCc(
         if (std.mem.eql(u8, a, "-") or !std.mem.startsWith(u8, a, "-")) {
             if (!std.mem.eql(u8, a, "-") and
                 (std.mem.endsWith(u8, a, ".o") or std.mem.endsWith(u8, a, ".a") or
-                std.mem.endsWith(u8, a, ".rlib") or
-                std.mem.endsWith(u8, a, ".lo") or std.mem.endsWith(u8, a, ".obj") or
-                isWasmMagic(io, a)))
+                    std.mem.endsWith(u8, a, ".rlib") or
+                    std.mem.endsWith(u8, a, ".lo") or std.mem.endsWith(u8, a, ".obj") or
+                    isWasmMagic(io, a)))
             {
                 try inputs.append(arena, .{ .obj = a });
             } else {
@@ -738,12 +768,13 @@ fn handleCc(
     var base_flags: std.ArrayList([]const u8) = .empty;
     try base_flags.append(arena, "--target=" ++ CLANG_TARGET);
     try base_flags.appendSlice(arena, &WASM_FEATURE_FLAGS);
+    if (tc.link_mode == .pic) try base_flags.appendSlice(arena, &PIC_FLAGS);
     try base_flags.appendSlice(arena, &.{
-        "-D__linux__=1",
-        "-D__unix__=1",
         "-D__unkernel__=1",
         "-D__rekernel__=1",
     });
+    try base_flags.appendSlice(arena, &LINUX_MACRO_FLAGS);
+    if (isGnuMode(compile_flags.items)) try base_flags.appendSlice(arena, &.{ "-Dlinux=1", "-Dunix=1" });
     if (is_cpp and !has_custom_exceptions) try base_flags.append(arena, "-fno-exceptions");
     for (nix_cflags_words) |f| {
         if (isSkipSingleCompileFlag(f) or
@@ -964,8 +995,8 @@ test "filterLinkerFlags strips ELF-only flags and keeps library search flags" {
     const a = arena_state.allocator();
 
     const flt = try filterLinkerFlags(a, &.{
-        "-z", "relro", "-rpath", "/nix/store/x/lib", "-L/tmp/lib", "-lz",
-        "--as-needed", "--allow-undefined", "--whole-archive", "foo.a", "--no-whole-archive",
+        "-z",          "relro",             "-rpath",          "/nix/store/x/lib", "-L/tmp/lib",         "-lz",
+        "--as-needed", "--allow-undefined", "--whole-archive", "foo.a",            "--no-whole-archive",
     });
     try std.testing.expect(flt.allow_undefined);
     try std.testing.expectEqual(@as(usize, 5), flt.flags.len);
@@ -976,9 +1007,26 @@ test "filterLinkerFlags strips ELF-only flags and keeps library search flags" {
     try std.testing.expectEqualStrings("--no-whole-archive", flt.flags[4]);
 }
 
+test "isGnuMode follows the last -std" {
+    try std.testing.expect(isGnuMode(&.{"-O2"}));
+    try std.testing.expect(isGnuMode(&.{ "-std=c99", "-std=gnu11" }));
+    try std.testing.expect(!isGnuMode(&.{ "-std=gnu11", "-std=c++17" }));
+    try std.testing.expect(!isGnuMode(&.{"-ansi"}));
+}
+
+test "lacksMain sees through the adapter of libc.a" {
+    var none = [_][]const u8{};
+    var printf = [_][]const u8{"printf"};
+    var adapted = [_][]const u8{ "printf", "main" };
+    try std.testing.expect(!lacksMain(.{ .strong_undefined = &none, .has_main = true }));
+    try std.testing.expect(!lacksMain(.{ .strong_undefined = &printf, .has_main = true }));
+    try std.testing.expect(lacksMain(.{ .strong_undefined = &printf, .has_main = false }));
+    try std.testing.expect(lacksMain(.{ .strong_undefined = &adapted, .has_main = true }));
+}
+
 test "parseLinkMode accepts valid modes and rejects typos" {
     try std.testing.expectEqual(LinkMode.relocatable, try parseLinkMode(null));
     try std.testing.expectEqual(LinkMode.relocatable, try parseLinkMode("relocatable"));
-    try std.testing.expectEqual(LinkMode.standalone, try parseLinkMode("standalone"));
+    try std.testing.expectEqual(LinkMode.pic, try parseLinkMode("pic"));
     try std.testing.expectError(error.InvalidLinkMode, parseLinkMode("standalne"));
 }

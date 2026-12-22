@@ -1,0 +1,113 @@
+Start children with vfork_call() (unkernel's musl): wasm64 has no fork(), and a vfork()
+that returned twice cannot be made there.
+
+diff --git a/src/timeout.c b/src/timeout.c
+--- a/src/timeout.c
++++ b/src/timeout.c
+@@ -53,6 +53,7 @@
+ # include <sys/prctl.h>
+ #endif
+ #include <sys/wait.h>
++#include <vfork_call.h>
+ 
+ #include "system.h"
+ #include "cl-strtod.h"
+@@ -504,6 +505,47 @@ disable_core_dumps (void)
+   return false;
+ }
+ 
++struct command_child
++{
++  char **argv;
++  sigset_t const *orig_set;
++  pid_t timeout_pid;
++};
++
++static int
++run_command (void *arg)
++{
++  struct command_child const *c = arg;
++
++#if HAVE_PRCTL
++  /* Add protection if the parent dies without signaling child.  */
++  prctl (PR_SET_PDEATHSIG, term_signal);
++#endif
++  /* If we're already reparented to init, don't proceed.  Be aware that
++     'timeout' may actually be started by the init process.  E.g., when
++     the shell is the entrypoint to a container.  */
++  if (getppid () != c->timeout_pid)
++    return EXIT_CANCELED;
++
++  /* Restore signal mask for child.  */
++  if (sigprocmask (SIG_SETMASK, c->orig_set, NULL) != 0)
++    {
++      error (0, errno, _("child failed to reset signal mask"));
++      return EXIT_CANCELED;
++    }
++
++  /* exec doesn't reset SIG_IGN -> SIG_DFL.  */
++  signal (SIGTTIN, SIG_DFL);
++  signal (SIGTTOU, SIG_DFL);
++
++  execvp (c->argv[0], c->argv);
++
++  /* exit like sh, env, nohup, ...  */
++  int exit_status = errno == ENOENT ? EXIT_ENOENT : EXIT_CANNOT_INVOKE;
++  error (0, errno, _("failed to run command %s"), quote (command));
++  return exit_status;
++}
++
+ int
+ main (int argc, char **argv)
+ {
+@@ -592,47 +634,14 @@ main (int argc, char **argv)
+      of init for child processes, as is done by systemd(1).  */
+   pid_t timeout_pid = getpid ();
+ 
+-  /* We cannot use posix_spawn here since the child will have an exit status of
+-     127 for any failure.  If implemented through fork and exec, posix_spawn
+-     will return successfully and 'timeout' will have no way to determine if it
+-     should exit with EXIT_CANNOT_INVOKE or EXIT_ENOENT upon checking the exit
+-     status of the child.  */
+-  monitored_pid = fork ();
++  /* The child sets its state and runs the command, in our memory, while we wait.  */
++  monitored_pid = vfork_call (run_command, &(struct command_child)
++    { .argv = argv, .orig_set = &orig_set, .timeout_pid = timeout_pid });
+   if (monitored_pid == -1)
+     {
+       error (0, errno, _("fork system call failed"));
+       return EXIT_CANCELED;
+     }
+-  else if (monitored_pid == 0)  /* child */
+-    {
+-#if HAVE_PRCTL
+-      /* Add protection if the parent dies without signaling child.  */
+-      prctl (PR_SET_PDEATHSIG, term_signal);
+-#endif
+-      /* If we're already reparented to init, don't proceed.  Be aware that
+-         'timeout' may actually be started by the init process.  E.g., when
+-         the shell is the entrypoint to a container.  */
+-      if (getppid () != timeout_pid)
+-        return EXIT_CANCELED;
+-
+-      /* Restore signal mask for child.  */
+-      if (sigprocmask (SIG_SETMASK, &orig_set, NULL) != 0)
+-        {
+-          error (0, errno, _("child failed to reset signal mask"));
+-          return EXIT_CANCELED;
+-        }
+-
+-      /* exec doesn't reset SIG_IGN -> SIG_DFL.  */
+-      signal (SIGTTIN, SIG_DFL);
+-      signal (SIGTTOU, SIG_DFL);
+-
+-      execvp (argv[0], argv);
+-
+-      /* exit like sh, env, nohup, ...  */
+-      int exit_status = errno == ENOENT ? EXIT_ENOENT : EXIT_CANNOT_INVOKE;
+-      error (0, errno, _("failed to run command %s"), quote (command));
+-      return exit_status;
+-    }
+   else
+     {
+       pid_t wait_result;

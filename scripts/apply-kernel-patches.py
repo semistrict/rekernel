@@ -16,39 +16,9 @@ import re
 import subprocess
 import sys
 
-BASE_UNIKERNEL_PATCHES = [
-    "wasm-unikernel-SMP-COW-fork-HOTPLUG_CPU-hnet-FS-DAX-.patch",
-    "wasm-unikernel-a-program-s-threads-on-every-CPU-each.patch",
-    "wasm-unikernel-place-.uk.user.bss-in-the-image.patch",
-    "wasm-unikernel-run-the-task-s-work-as-its-system-cal.patch",
-    "wasm-unikernel-a-writable-shared-DAX-mapping-unshare.patch",
-    "wasm-unikernel-fix-MAP_SHARED-writeback-MAP_FIXED-fi.patch",
-    "wasm-unikernel-fix-futex-hash-bucket-collision-deadl.patch",
-    "wasm-unikernel-harden-syscall-pointer-length-bounds-.patch",
-    "wasm-unikernel-publish-clone-tid-before-wake-and-unm.patch",
-    "wasm-unikernel-pin-threads-under-cow-fork.patch",
-    "wasm-unikernel-direct-per-syscall-abi.patch",
-    "wasm-unikernel-smp-cow-fork-hnet-dax.patch",
-]
-
-
-def discover_base_unikernel_patches(patches_dir: str) -> list[str]:
-    series_path = os.path.join(patches_dir, "series")
-    if os.path.isfile(series_path):
-        found: list[str] = []
-        for raw in open(series_path, encoding="utf-8").read().splitlines():
-            name = raw.split("#", 1)[0].strip()
-            if name and name.startswith("wasm-unikernel-") and name.endswith(".patch"):
-                p = os.path.join(patches_dir, name)
-                if os.path.isfile(p):
-                    found.append(p)
-        if found:
-            return found
-    return [
-        os.path.join(patches_dir, name)
-        for name in BASE_UNIKERNEL_PATCHES
-        if os.path.isfile(os.path.join(patches_dir, name))
-    ]
+def unikernel_patches(patches_dir: str) -> list[str]:
+    """The series' wasm-unikernel-* patches, in the order they apply."""
+    return [p for p in expand_patch_paths([patches_dir]) if os.path.basename(p).startswith("wasm-unikernel-")]
 
 
 def validate_patch_hunks(patch_file: str) -> None:
@@ -160,26 +130,34 @@ def expand_patch_paths(specs: list[str]) -> list[str]:
     return result
 
 
-def apply_patch_idempotent(linux_dir: str, patch_file: str, strict_fuzz: bool = True) -> None:
-    validate_patch_hunks(patch_file)
-    base = os.path.basename(patch_file)
-    fuzz_args = ["--fuzz=0"] if strict_fuzz else []
-    rev = subprocess.run(
-        ["patch", "-p1", "--dry-run", "-R", "--batch", "--silent", "--no-backup-if-mismatch", *fuzz_args, "-i", patch_file],
-        cwd=linux_dir,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    if rev.returncode == 0:
-        print(f"apply-kernel-patches: already applied: {base}")
-        return
-    res = subprocess.run(
-        ["patch", "-p1", "--forward", "--batch", "--no-backup-if-mismatch", *fuzz_args, "-i", patch_file],
-        cwd=linux_dir,
-    )
-    if res.returncode != 0:
-        raise SystemExit(f"apply-kernel-patches: failed to apply {patch_file}")
-    print(f"apply-kernel-patches: applied: {base}")
+def run_patch(linux_dir: str, patch_file: str, *options: str, **kwargs) -> bool:
+    # --force, not --batch, which takes a patch the other way round if that is how it fits.
+    cmd = ["patch", "-p1", "--force", "--no-backup-if-mismatch", "--fuzz=0", *options, "-i", patch_file]
+    return subprocess.run(cmd, cwd=linux_dir, **kwargs).returncode == 0
+
+
+def is_applied(linux_dir: str, patch_file: str) -> bool:
+    quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    return run_patch(linux_dir, patch_file, "--dry-run", "-R", **quiet)
+
+
+def apply_series(linux_dir: str, patches: list[str]) -> None:
+    """Apply the patches that the tree does not have yet.
+
+    A patch may change what an earlier one added, which then no longer looks
+    applied: the last one that does tells how far the tree is.
+    """
+    for p in patches:
+        validate_patch_hunks(p)
+    done = next((i for i in range(len(patches), 0, -1) if is_applied(linux_dir, patches[i - 1])), 0)
+    for i, p in enumerate(patches):
+        base = os.path.basename(p)
+        if i < done:
+            print(f"apply-kernel-patches: already applied: {base}")
+        elif run_patch(linux_dir, p):
+            print(f"apply-kernel-patches: applied: {base}")
+        else:
+            raise SystemExit(f"apply-kernel-patches: failed to apply {p}")
 
 
 def merge_kconfig_lines(base_text: str, extra_specs: list[str]) -> str:
@@ -226,11 +204,8 @@ def main() -> None:
         raise SystemExit(f"apply-kernel-patches: linux_dir not found: {linux_dir}")
 
     patches_dir = find_unkernel_patches_dir(args.unkernel_patches)
-    for p in discover_base_unikernel_patches(patches_dir):
-        apply_patch_idempotent(linux_dir, p)
-
-    for extra in expand_patch_paths(args.extra_patch):
-        apply_patch_idempotent(linux_dir, extra)
+    apply_series(linux_dir, unikernel_patches(patches_dir))
+    apply_series(linux_dir, expand_patch_paths(args.extra_patch))
 
     if args.extra_config:
         defcfg_path = os.path.join(linux_dir, "arch/wasm/configs/kw_unikernel_smp_defconfig")

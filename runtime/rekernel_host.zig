@@ -60,6 +60,7 @@ const KW_EINVAL: i32 = 22;
 const KW_EMFILE: i32 = 24;
 const KW_EROFS: i32 = 30;
 const KW_EPIPE: i32 = 32;
+const KW_ENOSYS: i32 = 38;
 const KW_EOPNOTSUPP: i32 = 95;
 const KW_EADDRINUSE: i32 = 98;
 const KW_ENETUNREACH: i32 = 101;
@@ -5855,6 +5856,22 @@ fn stopExecBroker() void {
 export fn w2c_unkernel_wasm_exec_caps(_: *W2cUnkernel) callconv(.c) u32 {
     return if (g_exec_fd >= 0) g_exec_caps else 0;
 }
+
+// Programs that the kernel loads from files need a host that compiles Wasm at run time
+// (unkernel/js/core/programs.ts); here user code is only what was sealed into the image.
+export fn w2c_unkernel_wasm_program_open(_: *W2cUnkernel, _: u64, _: u64, _: u64, _: u64) callconv(.c) i32 {
+    return -KW_ENOSYS;
+}
+export fn w2c_unkernel_wasm_program_write(_: *W2cUnkernel, _: u32, _: u64, _: u64, _: u64) callconv(.c) i32 {
+    return -KW_ENOSYS;
+}
+export fn w2c_unkernel_wasm_program_compile(_: *W2cUnkernel, _: u32, _: u64) callconv(.c) i32 {
+    return -KW_ENOSYS;
+}
+export fn w2c_unkernel_wasm_program_start(_: *W2cUnkernel, _: u32, _: u64) callconv(.c) i64 {
+    return -KW_ENOSYS;
+}
+export fn w2c_unkernel_wasm_program_close(_: *W2cUnkernel, _: u32) callconv(.c) void {}
 
 export fn w2c_unkernel_wasm_exec_spawn(
     uk: *W2cUnkernel,

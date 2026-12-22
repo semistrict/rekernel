@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rekernel <rekernel@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:55:39 +0200
+Subject: [PATCH] Pass the arguments of syscall() and prctl() as longs on
+ wasm64
+
+
+diff --git a/src/lib.rs b/src/lib.rs
+index 7afa57a..82012a5 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -217,6 +217,7 @@
+ // DIFF(1.0): The thread local references that raise this lint were removed in 1.0
+ #![cfg_attr(feature = "rustc-dep-of-std", allow(static_mut_refs))]
+ #![cfg_attr(not(feature = "rustc-dep-of-std"), no_std)]
++#![cfg_attr(target_arch = "wasm64", feature(fn_traits, unboxed_closures))]
+ #![cfg_attr(feature = "rustc-dep-of-std", no_core)]
+ 
+ #[macro_use]
+diff --git a/src/unix/linux_like/linux/mod.rs b/src/unix/linux_like/linux/mod.rs
+index 8dc58bc..646f230 100644
+--- a/src/unix/linux_like/linux/mod.rs
++++ b/src/unix/linux_like/linux/mod.rs
+@@ -3622,6 +3622,7 @@ extern "C" {
+     pub fn vhangup() -> c_int;
+     pub fn sync();
+     pub fn syncfs(fd: c_int) -> c_int;
++    #[cfg(not(target_arch = "wasm64"))] // musl/b64/wasm64.rs
+     pub fn syscall(num: c_long, ...) -> c_long;
+     pub fn sched_setaffinity(
+         pid: crate::pid_t,
+diff --git a/src/unix/linux_like/linux/musl/b64/mod.rs b/src/unix/linux_like/linux/musl/b64/mod.rs
+index 1475631..e10cb6d 100644
+--- a/src/unix/linux_like/linux/musl/b64/mod.rs
++++ b/src/unix/linux_like/linux/musl/b64/mod.rs
+@@ -61,6 +61,10 @@ cfg_if! {
+     if #[cfg(any(target_arch = "aarch64", target_arch = "wasm64"))] {
+         mod aarch64;
+         pub use self::aarch64::*;
++        #[cfg(target_arch = "wasm64")]
++        mod wasm64;
++        #[cfg(target_arch = "wasm64")]
++        pub use self::wasm64::*;
+     } else if #[cfg(target_arch = "mips64")] {
+         mod mips64;
+         pub use self::mips64::*;
+diff --git a/src/unix/linux_like/linux/musl/b64/wasm64.rs b/src/unix/linux_like/linux/musl/b64/wasm64.rs
+new file mode 100644
+index 0000000..a8ba8e8
+--- /dev/null
++++ b/src/unix/linux_like/linux/musl/b64/wasm64.rs
+@@ -0,0 +1,83 @@
++//! `syscall()` and `prctl()`.
++//!
++//! These read each of their variadic arguments as a long. Elsewhere an int is passed in a register
++//! or stack slot of a long's size too, so callers pass what they have. On wasm64 variadic arguments
++//! have the size of their type, and an int read as a long takes the next argument with it. So here
++//! these are not C's functions but values that can be called like them, which convert each argument.
++
++use core::mem::{self, size_of};
++use core::ops::{Fn, FnMut, FnOnce};
++
++use crate::prelude::*;
++
++extern "C" {
++    fn __syscall_longs(
++        num: c_long,
++        a: c_long,
++        b: c_long,
++        c: c_long,
++        d: c_long,
++        e: c_long,
++        f: c_long,
++    ) -> c_long;
++    fn __prctl_longs(option: c_int, a: c_long, b: c_long, c: c_long, d: c_long) -> c_int;
++}
++
++/// The long that a register would hold for `value`: an integer, a pointer, or something with the
++/// representation of one, which is what callers pass.
++#[inline]
++unsafe fn as_long<T>(value: T) -> c_long {
++    const { assert!(size_of::<T>().is_power_of_two() && size_of::<T>() <= 8) };
++    match size_of::<T>() {
++        1 => mem::transmute_copy::<T, u8>(&value) as c_long,
++        2 => mem::transmute_copy::<T, u16>(&value) as c_long,
++        4 => mem::transmute_copy::<T, u32>(&value) as c_long,
++        _ => mem::transmute_copy::<T, c_long>(&value),
++    }
++}
++
++#[derive(Clone, Copy, Debug)]
++pub struct Syscall;
++#[derive(Clone, Copy, Debug)]
++pub struct Prctl;
++
++pub const syscall: Syscall = Syscall;
++pub const prctl: Prctl = Prctl;
++
++/// Make `$name` callable with `$first` and as many arguments as there are `$arg`s.
++macro_rules! callable {
++    ($name:ident($first:ty $(, $arg:ident)*) -> $result:ty { $function:ident $(, $zero:literal)* }) => {
++        impl<$($arg),*> FnOnce<($first, $($arg,)*)> for $name {
++            type Output = $result;
++            #[inline]
++            extern "rust-call" fn call_once(self, args: ($first, $($arg,)*)) -> $result {
++                self.call(args)
++            }
++        }
++        impl<$($arg),*> FnMut<($first, $($arg,)*)> for $name {
++            #[inline]
++            extern "rust-call" fn call_mut(&mut self, args: ($first, $($arg,)*)) -> $result {
++                self.call(args)
++            }
++        }
++        impl<$($arg),*> Fn<($first, $($arg,)*)> for $name {
++            #[inline]
++            extern "rust-call" fn call(&self, args: ($first, $($arg,)*)) -> $result {
++                let (first, $($arg,)*) = args;
++                unsafe { $function(first, $(as_long($arg),)* $($zero),*) }
++            }
++        }
++    };
++}
++callable!(Syscall(c_long) -> c_long { __syscall_longs, 0, 0, 0, 0, 0, 0 });
++callable!(Syscall(c_long, A) -> c_long { __syscall_longs, 0, 0, 0, 0, 0 });
++callable!(Syscall(c_long, A, B) -> c_long { __syscall_longs, 0, 0, 0, 0 });
++callable!(Syscall(c_long, A, B, C) -> c_long { __syscall_longs, 0, 0, 0 });
++callable!(Syscall(c_long, A, B, C, D) -> c_long { __syscall_longs, 0, 0 });
++callable!(Syscall(c_long, A, B, C, D, E) -> c_long { __syscall_longs, 0 });
++callable!(Syscall(c_long, A, B, C, D, E, F) -> c_long { __syscall_longs });
++callable!(Prctl(c_int) -> c_int { __prctl_longs, 0, 0, 0, 0 });
++callable!(Prctl(c_int, A) -> c_int { __prctl_longs, 0, 0, 0 });
++callable!(Prctl(c_int, A, B) -> c_int { __prctl_longs, 0, 0 });
++callable!(Prctl(c_int, A, B, C) -> c_int { __prctl_longs, 0 });
++callable!(Prctl(c_int, A, B, C, D) -> c_int { __prctl_longs });
+diff --git a/src/unix/linux_like/linux_l4re_shared.rs b/src/unix/linux_like/linux_l4re_shared.rs
+index dc1f27f..bf0c860 100644
+--- a/src/unix/linux_like/linux_l4re_shared.rs
++++ b/src/unix/linux_like/linux_l4re_shared.rs
+@@ -1780,6 +1780,7 @@ extern "C" {
+         flags: c_ulong,
+         data: *const c_void,
+     ) -> c_int;
++    #[cfg(not(target_arch = "wasm64"))] // musl/b64/wasm64.rs
+     #[cfg_attr(gnu_time_bits64, link_name = "__prctl_time64")]
+     pub fn prctl(option: c_int, ...) -> c_int;
+     #[cfg_attr(gnu_time_bits64, link_name = "__ppoll64")]

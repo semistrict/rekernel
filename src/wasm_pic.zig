@@ -1,0 +1,630 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 rekernel contributors
+// Post-link pass over a position-independent wasm64 program (`wasm-ld -pie`)
+// that the guest kernel runs in its own linear memory, as one of its tasks.
+//
+// Such a program differs from an ELF one in two ways the linker cannot fix:
+//
+//   - Nothing interrupts it. The kernel polls for its timer, IPIs and signals,
+//     so code without system calls would hold its CPU for as long as it runs
+//     and could not be killed. Each `loop` counts its iterations in a local
+//     and calls the kernel's `kw_uk_preempt` every `poll_interval` of them. For
+//     recursion, functions that call others count their calls in a global.
+//
+//   - wasm-ld keeps the thread's TLS block in `__tls_base`, one global of the
+//     instance, but all threads of the program share that instance. Under
+//     musl's TLS layout (variant I, as arm64) the block of the running thread
+//     is at a constant offset from its thread pointer, which the kernel
+//     switches with the task (`kw_uk_tls`), so reads of `__tls_base` become
+//     `kw_uk_tls + offset`.
+
+const std = @import("std");
+
+pub const preempt_import = "kw_uk_preempt";
+pub const thread_pointer_import = "kw_uk_tls";
+pub const tls_base_export = "__tls_base";
+pub const tls_size_export = "__tls_size";
+pub const tls_align_export = "__tls_align";
+
+/// Between two polls: iterations of the loops of one call of a function, and
+/// calls of functions that call others (a power of two).
+pub const poll_interval = 4096;
+
+/// musl's GAP_ABOVE_TP (arch/wasm64/pthread_arch.h): bytes between the thread pointer and the TLS block.
+const gap_above_tp = 16;
+
+pub const Stats = struct {
+    polled_loops: usize = 0,
+    polled_functions: usize = 0,
+    tls_reads: usize = 0,
+};
+
+pub const Result = struct {
+    bytes: []u8,
+    stats: Stats,
+};
+
+const Section = enum(u8) {
+    custom = 0,
+    type = 1,
+    import = 2,
+    function = 3,
+    global = 6,
+    @"export" = 7,
+    code = 10,
+    _,
+};
+
+const ExternalKind = enum(u8) { func = 0, table = 1, memory = 2, global = 3, tag = 4, _ };
+
+const Reader = struct {
+    buf: []const u8,
+    pos: usize = 0,
+
+    fn atEnd(r: *const Reader) bool {
+        return r.pos >= r.buf.len;
+    }
+
+    fn byte(r: *Reader) !u8 {
+        if (r.pos >= r.buf.len) return error.TruncatedWasm;
+        defer r.pos += 1;
+        return r.buf[r.pos];
+    }
+
+    fn take(r: *Reader, n: usize) ![]const u8 {
+        if (n > r.buf.len - r.pos) return error.TruncatedWasm;
+        defer r.pos += n;
+        return r.buf[r.pos..][0..n];
+    }
+
+    fn uleb(r: *Reader, comptime T: type) !T {
+        var v: u64 = 0;
+        var shift: u32 = 0;
+        while (true) : (shift += 7) {
+            const b = try r.byte();
+            if (shift >= 64) return error.Leb128Overflow;
+            v |= @as(u64, b & 0x7f) << @intCast(shift);
+            if (b & 0x80 == 0) break;
+        }
+        return std.math.cast(T, v) orelse error.Leb128Overflow;
+    }
+
+    fn sleb64(r: *Reader) !i64 {
+        var v: u64 = 0;
+        var shift: u32 = 0;
+        while (true) {
+            const b = try r.byte();
+            if (shift >= 64) return error.Leb128Overflow;
+            v |= @as(u64, b & 0x7f) << @intCast(shift);
+            shift += 7;
+            if (b & 0x80 != 0) continue;
+            if (shift < 64 and b & 0x40 != 0) v |= ~@as(u64, 0) << @intCast(shift);
+            return @bitCast(v);
+        }
+    }
+
+    /// Skip a LEB128 number of either signedness.
+    fn skipLeb(r: *Reader) !void {
+        while (try r.byte() & 0x80 != 0) {}
+    }
+
+    fn name(r: *Reader) ![]const u8 {
+        return r.take(try r.uleb(usize));
+    }
+
+    fn skipLimits(r: *Reader) !void {
+        const flags = try r.byte();
+        try r.skipLeb();
+        if (flags & 0x01 != 0) try r.skipLeb();
+    }
+
+    fn skipMemarg(r: *Reader) !void {
+        const alignment = try r.uleb(u32);
+        if (alignment & 0x40 != 0) try r.skipLeb();
+        try r.skipLeb();
+    }
+};
+
+const Writer = struct {
+    gpa: std.mem.Allocator,
+    out: std.ArrayList(u8) = .empty,
+
+    fn bytes(w: *Writer, b: []const u8) !void {
+        try w.out.appendSlice(w.gpa, b);
+    }
+
+    fn uleb(w: *Writer, value: u64) !void {
+        var v = value;
+        while (true) {
+            const low: u8 = @intCast(v & 0x7f);
+            v >>= 7;
+            try w.out.append(w.gpa, if (v != 0) low | 0x80 else low);
+            if (v == 0) return;
+        }
+    }
+
+    fn sleb(w: *Writer, value: i64) !void {
+        var v = value;
+        while (true) {
+            const low: u8 = @intCast(v & 0x7f);
+            v >>= 7;
+            const done = (v == 0 and low & 0x40 == 0) or (v == -1 and low & 0x40 != 0);
+            try w.out.append(w.gpa, if (done) low else low | 0x80);
+            if (done) return;
+        }
+    }
+
+    fn section(w: *Writer, id: Section, payload: []const u8) !void {
+        try w.bytes(&.{@backingInt(id)});
+        try w.uleb(payload.len);
+        try w.bytes(payload);
+    }
+};
+
+const op = struct {
+    const call = 0x10;
+    const drop = 0x1a;
+    const local_get = 0x20;
+    const local_tee = 0x22;
+    const global_get = 0x23;
+    const global_set = 0x24;
+    const i32_const = 0x41;
+    const i64_const = 0x42;
+    const i32_eqz = 0x45;
+    const i32_add = 0x6a;
+    const i32_and = 0x71;
+    const i64_add = 0x7c;
+    const @"if" = 0x04;
+    const loop = 0x03;
+    const end = 0x0b;
+    const void_block = 0x40;
+};
+
+/// Skip the immediates of the instruction whose first byte was `opcode`.
+fn skipImmediates(r: *Reader, opcode: u8) !void {
+    switch (opcode) {
+        // block, loop, if, try: a block type
+        0x02, 0x03, 0x04, 0x06 => try r.skipLeb(),
+        // catch, throw, rethrow, br, br_if, delegate; call, return_call; ref.func; locals, globals, table.get/set; memory.size/grow
+        0x07, 0x08, 0x09, 0x0c, 0x0d, 0x18, 0x10, 0x12, 0xd2, 0x20...0x26, 0x3f, 0x40 => try r.skipLeb(),
+        // unreachable, nop, else, throw_ref, end, return, catch_all, drop, select; ref.is_null
+        0x00, 0x01, 0x05, 0x0a, 0x0b, 0x0f, 0x19, 0x1a, 0x1b, 0xd1 => {},
+        // br_table
+        0x0e => for (0..try r.uleb(usize) + 1) |_| try r.skipLeb(),
+        // call_indirect, return_call_indirect
+        0x11, 0x13 => {
+            try r.skipLeb();
+            try r.skipLeb();
+        },
+        // select t*
+        0x1c => for (0..try r.uleb(usize)) |_| try r.skipLeb(),
+        // try_table: a block type and its catch clauses
+        0x1f => {
+            try r.skipLeb();
+            for (0..try r.uleb(usize)) |_| {
+                const kind = try r.byte();
+                if (kind > 3) return error.UnknownWasmInstruction;
+                if (kind < 2) try r.skipLeb();
+                try r.skipLeb();
+            }
+        },
+        // loads and stores
+        0x28...0x3e => try r.skipMemarg(),
+        // i32.const, i64.const, ref.null
+        0x41, 0x42, 0xd0 => try r.skipLeb(),
+        0x43 => _ = try r.take(4),
+        0x44 => _ = try r.take(8),
+        // comparisons, arithmetic, conversions, sign extension
+        0x45...0xc4 => {},
+        // saturating truncation, bulk memory, tables
+        0xfc => switch (try r.uleb(u32)) {
+            0...7 => {},
+            9, 11, 13, 15, 16, 17 => try r.skipLeb(),
+            8, 10, 12, 14 => {
+                try r.skipLeb();
+                try r.skipLeb();
+            },
+            else => return error.UnknownWasmInstruction,
+        },
+        // SIMD
+        0xfd => switch (try r.uleb(u32)) {
+            0...11, 92, 93 => try r.skipMemarg(),
+            12, 13 => _ = try r.take(16),
+            21...34 => _ = try r.byte(),
+            84...91 => {
+                try r.skipMemarg();
+                _ = try r.byte();
+            },
+            else => {},
+        },
+        // atomics
+        0xfe => switch (try r.uleb(u32)) {
+            0x03 => _ = try r.byte(),
+            0x00...0x02, 0x10...0x4e => try r.skipMemarg(),
+            else => return error.UnknownWasmInstruction,
+        },
+        else => return error.UnknownWasmInstruction,
+    }
+}
+
+/// What the pass needs to know of a module, gathered from the sections before the code.
+const Module = struct {
+    /// Parameters of each function type.
+    type_params: std.ArrayList(u32) = .empty,
+    /// Type of each function the module defines.
+    func_types: std.ArrayList(u32) = .empty,
+    imported_globals: u32 = 0,
+    /// Constant initialiser of each global the module defines, if it is one.
+    global_values: std.ArrayList(?i64) = .empty,
+    preempt_func: ?u32 = null,
+    thread_pointer: ?u32 = null,
+    tls_base: ?u32 = null,
+    tls_align: ?u32 = null,
+
+    fn parseTypes(m: *Module, gpa: std.mem.Allocator, r: *Reader) !void {
+        for (0..try r.uleb(usize)) |_| {
+            if (try r.byte() != 0x60) return error.UnsupportedWasmType;
+            const params = try r.uleb(u32);
+            for (0..params) |_| try r.skipLeb();
+            for (0..try r.uleb(usize)) |_| try r.skipLeb();
+            try m.type_params.append(gpa, params);
+        }
+    }
+
+    fn parseImports(m: *Module, r: *Reader) !void {
+        var funcs: u32 = 0;
+        for (0..try r.uleb(usize)) |_| {
+            _ = try r.name();
+            const field = try r.name();
+            switch (@as(ExternalKind, @fromBackingInt(@intCast(try r.byte())))) {
+                .func => {
+                    try r.skipLeb();
+                    if (std.mem.eql(u8, field, preempt_import)) m.preempt_func = funcs;
+                    funcs += 1;
+                },
+                .table => {
+                    try r.skipLeb();
+                    try r.skipLimits();
+                },
+                .memory => try r.skipLimits(),
+                .global => {
+                    try r.skipLeb();
+                    _ = try r.byte();
+                    if (std.mem.eql(u8, field, thread_pointer_import)) m.thread_pointer = m.imported_globals;
+                    m.imported_globals += 1;
+                },
+                .tag => {
+                    _ = try r.byte();
+                    try r.skipLeb();
+                },
+                _ => return error.UnsupportedWasmImport,
+            }
+        }
+    }
+
+    fn parseGlobals(m: *Module, gpa: std.mem.Allocator, r: *Reader) !void {
+        for (0..try r.uleb(usize)) |_| {
+            try r.skipLeb();
+            _ = try r.byte();
+            const first = try r.byte();
+            var value: ?i64 = null;
+            if (first == op.i32_const or first == op.i64_const) {
+                value = try r.sleb64();
+                if (try r.byte() != op.end) return error.UnsupportedWasmGlobal;
+            } else {
+                var opcode = first;
+                while (opcode != op.end) : (opcode = try r.byte()) try skipImmediates(r, opcode);
+            }
+            try m.global_values.append(gpa, value);
+        }
+    }
+
+    fn parseExports(m: *Module, r: *Reader) !void {
+        for (0..try r.uleb(usize)) |_| {
+            const field = try r.name();
+            const kind: ExternalKind = @fromBackingInt(@intCast(try r.byte()));
+            const index = try r.uleb(u32);
+            if (kind != .global) continue;
+            if (std.mem.eql(u8, field, tls_base_export)) m.tls_base = index;
+            if (std.mem.eql(u8, field, tls_align_export)) m.tls_align = index;
+        }
+    }
+
+    /// The global the pass adds: calls of functions that call others.
+    fn callCounter(m: *const Module) u32 {
+        return m.imported_globals + @as(u32, @intCast(m.global_values.items.len));
+    }
+
+    /// Offset of the running thread's TLS block from its thread pointer.
+    fn tlsOffset(m: *const Module) !i64 {
+        const index = m.tls_align orelse return error.MissingTlsAlignExport;
+        if (index < m.imported_globals) return error.MissingTlsAlignExport;
+        const value = m.global_values.items[index - m.imported_globals] orelse return error.MissingTlsAlignExport;
+        const alignment: u64 = @intCast(@max(value, 1));
+        return @intCast(std.mem.alignForward(u64, gap_above_tp, alignment));
+    }
+};
+
+/// if (!(<i32 on the stack> & (poll_interval - 1))) kw_uk_preempt();
+fn writePoll(m: *const Module, code: *Writer) !void {
+    try code.bytes(&.{op.i32_const});
+    try code.sleb(poll_interval - 1);
+    try code.bytes(&.{ op.i32_and, op.i32_eqz, op.@"if", op.void_block, op.call });
+    try code.uleb(m.preempt_func orelse return error.MissingPreemptImport);
+    try code.bytes(&.{ op.drop, op.end });
+}
+
+fn isCall(opcode: u8) bool {
+    // call, call_indirect, return_call, return_call_indirect
+    return opcode >= 0x10 and opcode <= 0x13;
+}
+
+fn rewriteBody(gpa: std.mem.Allocator, m: *const Module, params: u32, body: []const u8, out: *Writer, stats: *Stats) !void {
+    var r: Reader = .{ .buf = body };
+    const groups = try r.uleb(u32);
+    const decls_start = r.pos;
+    var locals: u32 = params;
+    for (0..groups) |_| {
+        locals += try r.uleb(u32);
+        try r.skipLeb();
+    }
+    const decls = body[decls_start..r.pos];
+    const counter = locals;
+
+    var code: Writer = .{ .gpa = gpa };
+    defer code.out.deinit(gpa);
+    var has_loop = false;
+    var has_call = false;
+    while (!r.atEnd()) {
+        const start = r.pos;
+        const opcode = try r.byte();
+        if (opcode == op.global_get or opcode == op.global_set) {
+            const index = try r.uleb(u32);
+            if (m.tls_base != null and index == m.tls_base.?) {
+                if (opcode == op.global_set) {
+                    try code.bytes(&.{op.drop});
+                    continue;
+                }
+                stats.tls_reads += 1;
+                try code.bytes(&.{op.global_get});
+                try code.uleb(m.thread_pointer orelse return error.MissingThreadPointerImport);
+                try code.bytes(&.{op.i64_const});
+                try code.sleb(try m.tlsOffset());
+                try code.bytes(&.{op.i64_add});
+                continue;
+            }
+            try code.bytes(body[start..r.pos]);
+            continue;
+        }
+        try skipImmediates(&r, opcode);
+        try code.bytes(body[start..r.pos]);
+        if (isCall(opcode)) has_call = true;
+        if (opcode != op.loop) continue;
+
+        has_loop = true;
+        stats.polled_loops += 1;
+        try code.bytes(&.{op.local_get});
+        try code.uleb(counter);
+        try code.bytes(&.{ op.i32_const, 1, op.i32_add, op.local_tee });
+        try code.uleb(counter);
+        try writePoll(m, &code);
+    }
+
+    var func: Writer = .{ .gpa = gpa };
+    defer func.out.deinit(gpa);
+    try func.uleb(groups + @intFromBool(has_loop));
+    try func.bytes(decls);
+    if (has_loop) try func.bytes(&.{ 1, 0x7f }); // one i32
+    if (has_call) {
+        stats.polled_functions += 1;
+        try func.bytes(&.{op.global_get});
+        try func.uleb(m.callCounter());
+        try func.bytes(&.{ op.i32_const, 1, op.i32_add, op.global_set });
+        try func.uleb(m.callCounter());
+        try func.bytes(&.{op.global_get});
+        try func.uleb(m.callCounter());
+        try writePoll(m, &func);
+    }
+    try func.bytes(code.out.items);
+    try out.uleb(func.out.items.len);
+    try out.bytes(func.out.items);
+}
+
+fn rewriteExports(gpa: std.mem.Allocator, payload: []const u8, out: *Writer) !void {
+    var r: Reader = .{ .buf = payload };
+    var kept: Writer = .{ .gpa = gpa };
+    defer kept.out.deinit(gpa);
+    var count: u32 = 0;
+    for (0..try r.uleb(usize)) |_| {
+        const start = r.pos;
+        const field = try r.name();
+        _ = try r.byte();
+        try r.skipLeb();
+        // Exported for this pass, or to have wasm-ld define them.
+        const internal = [_][]const u8{ tls_base_export, tls_size_export, tls_align_export };
+        for (internal) |name| {
+            if (std.mem.eql(u8, field, name)) break;
+        } else {
+            try kept.bytes(payload[start..r.pos]);
+            count += 1;
+        }
+    }
+    try out.uleb(count);
+    try out.bytes(kept.out.items);
+}
+
+/// Rewrite a linked PIC program so that the kernel can preempt it and its
+/// threads each see their own TLS. The caller owns `bytes`.
+pub fn finalizeProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
+    if (wasm.len < 8 or !std.mem.eql(u8, wasm[0..8], "\x00asm\x01\x00\x00\x00")) return error.InvalidWasmMagic;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var m: Module = .{};
+    var stats: Stats = .{};
+    var out: Writer = .{ .gpa = gpa };
+    errdefer out.out.deinit(gpa);
+    try out.bytes(wasm[0..8]);
+
+    var sections: Reader = .{ .buf = wasm, .pos = 8 };
+    while (!sections.atEnd()) {
+        const id: Section = @fromBackingInt(@intCast(try sections.byte()));
+        const payload = try sections.take(try sections.uleb(usize));
+        var r: Reader = .{ .buf = payload };
+        switch (id) {
+            .type => try m.parseTypes(arena, &r),
+            .import => try m.parseImports(&r),
+            .function => for (0..try r.uleb(usize)) |_| try m.func_types.append(arena, try r.uleb(u32)),
+            .global => {
+                try m.parseGlobals(arena, &r);
+                const count = m.global_values.items.len;
+                var globals: Writer = .{ .gpa = arena };
+                try globals.uleb(count + 1);
+                r = .{ .buf = payload };
+                _ = try r.uleb(usize);
+                try globals.bytes(payload[r.pos..]);
+                try globals.bytes(&.{ 0x7f, 1, op.i32_const, 0, op.end }); // callCounter()
+                try out.section(id, globals.out.items);
+                continue;
+            },
+            .@"export" => {
+                try m.parseExports(&r);
+                var kept: Writer = .{ .gpa = arena };
+                try rewriteExports(arena, payload, &kept);
+                try out.section(id, kept.out.items);
+                continue;
+            },
+            .code => {
+                var code: Writer = .{ .gpa = arena };
+                const count = try r.uleb(usize);
+                if (count != m.func_types.items.len) return error.MalformedWasmCode;
+                try code.uleb(count);
+                for (m.func_types.items) |type_index| {
+                    if (type_index >= m.type_params.items.len) return error.MalformedWasmCode;
+                    const body = try r.take(try r.uleb(usize));
+                    try rewriteBody(gpa, &m, m.type_params.items[type_index], body, &code, &stats);
+                }
+                try out.section(id, code.out.items);
+                continue;
+            },
+            else => {},
+        }
+        try out.section(id, payload);
+    }
+    return .{ .bytes = try out.out.toOwnedSlice(gpa), .stats = stats };
+}
+
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+/// A module with one function (type () -> (), one i64 local) and the imports and exports the pass looks for.
+fn testModule(gpa: std.mem.Allocator, body: []const u8, tls_align: u8) ![]u8 {
+    var w: Writer = .{ .gpa = gpa };
+    errdefer w.out.deinit(gpa);
+    try w.bytes("\x00asm\x01\x00\x00\x00");
+    try w.section(.type, "\x02\x60\x00\x00\x60\x00\x01\x7e");
+    try w.section(.import, "\x02" ++
+        "\x03env\x0dkw_uk_preempt\x00\x01" ++
+        "\x03env\x09kw_uk_tls\x03\x7e\x01");
+    try w.section(.function, "\x01\x00");
+    // global 1: __tls_base (mut i64) = 0, global 2: __tls_align i64
+    try w.section(.global, &[_]u8{ 2, 0x7e, 1, op.i64_const, 0, op.end, 0x7e, 0, op.i64_const, tls_align, op.end });
+    try w.section(.@"export", "\x03" ++ "\x0a__tls_base\x03\x01" ++ "\x0b__tls_align\x03\x02" ++ "\x05start\x00\x01");
+    var code: Writer = .{ .gpa = gpa };
+    defer code.out.deinit(gpa);
+    try code.uleb(1);
+    try code.uleb(body.len + 3);
+    try code.bytes(&.{ 1, 1, 0x7e });
+    try code.bytes(body);
+    try w.section(.code, code.out.items);
+    return w.out.toOwnedSlice(gpa);
+}
+
+fn expectBody(body: []const u8, tls_align: u8, want: []const u8, want_stats: Stats) !void {
+    const gpa = testing.allocator;
+    const module = try testModule(gpa, body, tls_align);
+    defer gpa.free(module);
+    const res = try finalizeProgram(gpa, module);
+    defer gpa.free(res.bytes);
+    try testing.expectEqual(want_stats, res.stats);
+    // The code section is the last one: section id, sizes and count all fit one byte here.
+    const tail = res.bytes[res.bytes.len - want.len ..];
+    try testing.expectEqualSlices(u8, want, tail);
+}
+
+test "finalizeProgram polls the kernel in every loop" {
+    // loop br 0 end end
+    try expectBody(&.{ op.loop, op.void_block, 0x0c, 0, op.end, op.end }, 1, &.{
+        2,             1,             0x7e,         1,          0x7f, // locals: the i64, and the i32 counter (index 1)
+        op.loop,       op.void_block, op.local_get, 1,          op.i32_const,
+        1,             op.i32_add,    op.local_tee, 1,          op.i32_const,
+        0xff,          0x1f,          op.i32_and,   op.i32_eqz, op.@"if",
+        op.void_block, op.call,       0,            op.drop,    op.end,
+        0x0c,          0,             op.end,       op.end,
+    }, .{ .polled_loops = 1 });
+}
+
+test "finalizeProgram polls the kernel in functions that call others" {
+    // call 1 end
+    try expectBody(&.{ op.call, 1, op.end }, 1, &.{
+        1,             1,             0x7e,
+        op.global_get, 3,             op.i32_const,
+        1,             op.i32_add,    op.global_set,
+        3,             op.global_get, 3,
+        op.i32_const,  0xff,          0x1f,
+        op.i32_and,    op.i32_eqz,    op.@"if",
+        op.void_block, op.call,       0,
+        op.drop,       op.end,        op.call,
+        1,             op.end,
+    }, .{ .polled_functions = 1 });
+}
+
+test "finalizeProgram makes __tls_base relative to the thread pointer" {
+    // global.get __tls_base; global.set __tls_base; global.get kw_uk_tls; drop; end
+    const body = [_]u8{ op.global_get, 1, op.global_set, 1, op.global_get, 0, op.drop, op.end };
+    try expectBody(&body, 8, &.{
+        1,             1,          0x7e,
+        op.global_get, 0,          op.i64_const,
+        16,            op.i64_add, op.drop,
+        op.global_get, 0,          op.drop,
+        op.end,
+    }, .{ .tls_reads = 1 });
+    // An alignment above the gap moves the block.
+    try expectBody(&body, 32, &.{
+        op.global_get, 0, op.i64_const, 32,     op.i64_add, op.drop,
+        op.global_get, 0, op.drop,      op.end,
+    }, .{ .tls_reads = 1 });
+}
+
+test "finalizeProgram leaves immediates that look like instructions alone" {
+    // Each immediate below holds the bytes of `loop` or `global.get`.
+    const body = [_]u8{
+        0x42, 0x03, op.drop, // i64.const 3
+        0x44, 0x03, 0x40, 0x03, 0x40, 0x23, 0x01, 0x23, 0x01, op.drop, // f64.const
+        0xfd, 12, 3, 0x40, 3, 0x40, 3, 0x40, 3, 0x40, 0x23, 1, 0x23, 1, 0x23, 1, 0x23, 1, op.drop, // v128.const
+        0x0e, 2, 0, 0, 0, // br_table 0 0 0
+        0x1f, 0x40, 2, 0, 3, 0, 2, 3, op.end, // try_table (catch 3 0) (catch_all 3)
+        0xfe,   0x03, 0, // atomic.fence
+        op.end,
+    };
+    try expectBody(&body, 1, &body, .{});
+}
+
+test "finalizeProgram drops the exports made for it and rejects foreign input" {
+    const gpa = testing.allocator;
+    const module = try testModule(gpa, &.{op.end}, 1);
+    defer gpa.free(module);
+    const res = try finalizeProgram(gpa, module);
+    defer gpa.free(res.bytes);
+    try testing.expect(std.mem.indexOf(u8, res.bytes, tls_base_export) == null);
+    try testing.expect(std.mem.indexOf(u8, res.bytes, tls_align_export) == null);
+    try testing.expect(std.mem.indexOf(u8, res.bytes, "start") != null);
+
+    try testing.expectError(error.InvalidWasmMagic, finalizeProgram(gpa, "\x7fELF0000"));
+    try testing.expectError(error.TruncatedWasm, finalizeProgram(gpa, module[0 .. module.len - 2]));
+    const unknown = try testModule(gpa, &.{ 0xff, op.end }, 1);
+    defer gpa.free(unknown);
+    try testing.expectError(error.UnknownWasmInstruction, finalizeProgram(gpa, unknown));
+}

@@ -1,5 +1,0 @@
-#!/usr/bin/env bash
-set -euo pipefail
-REKERNEL_BIN="${REKERNEL_BIN:-$(cd "$(dirname "$0")/../../.." && pwd)/zig-out/bin/rekernel}"
-export REKERNEL_KIT="${REKERNEL_KIT:-$HOME/.rekernel/kits/unikernel-smp}"
-exec "$REKERNEL_BIN" _toolchain cc "$@"

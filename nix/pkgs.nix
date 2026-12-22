@@ -3,8 +3,9 @@
 #
 # Construct a full Nixpkgs `crossSystem` package set for SMP
 # `wasm64-unknown-linux-musl` using rekernel's pure-Zig `_toolchain` driver
-# (zero Node.js dependency, emits clean relocatable wasm64 `.o` executables
-# ready to fuse into multi-app unikernels via `mkUnikernel` / `rekernel seal`).
+# (zero Node.js dependency). Its executables are relocatable wasm64 `.o` files to
+# fuse into multi-app unikernels via `mkUnikernel` / `rekernel seal`, or programs
+# that the kernel runs from files (`linkMode`).
 {
   nixpkgs,
   rekernel,
@@ -13,8 +14,9 @@
   wasmLd ? null,
   clang ? null,
   llvmBin ? null,
+  # "relocatable": objects to fuse into a unikernel. "pic": programs that the kernel runs
+  # from files; `kitDir` must have a `pic` sysroot then.
   linkMode ? "relocatable",
-  crt0 ? null,
   extraOverlays ? [ ],
 }:
 let
@@ -29,7 +31,6 @@ let
       rekernelBin = "${rekernel}/bin/rekernel";
       kitStr = "${kitDir}";
       wasmLdStr = if wasmLd != null then "${wasmLd}" else "${llvmPkgs.lld}/bin/wasm-ld";
-      crt0Str = if crt0 != null then "${crt0}" else "${kitStr}/sysroot/lib/wasm64_crt0.o";
 
       mkShim = mode: ''
         cat > "$out/bin/${targetPrefix}${mode}" <<'EOF'
@@ -40,9 +41,6 @@ let
         export REKERNEL_LLVM_BIN="${llvmToolsDir}"
         export REKERNEL_PKG_CONFIG="${pkgConfigBin}"
         export REKERNEL_LINK_MODE="${linkMode}"
-        if [ -f "${crt0Str}" ]; then
-          export REKERNEL_CRT0="${crt0Str}"
-        fi
         exec "${rekernelBin}" _toolchain "${mode}" "$@"
         EOF
         chmod +x "$out/bin/${targetPrefix}${mode}"

@@ -115,8 +115,8 @@ let
   ];
 in
 {
-  # Our wasm64 sysroot's musl libc.a already provides iconv and Linux headers;
-  # short-circuit nixpkgs' stock musl-iconv/linuxHeaders/bash so cross builds stay 100% on our sysroot.
+  # Our wasm64 sysroot's musl libc.a already provides iconv;
+  # short-circuit nixpkgs' stock musl-iconv/bash so cross builds stay 100% on our sysroot.
   libiconv = buildPkgs.runCommand "wasm64-sysroot-iconv" { } ''
     mkdir -p "$out/include" "$out/lib"
   '';
@@ -282,6 +282,7 @@ in
 
   # CPython 3 minimal (static musl build).
   python3Minimal = prev.python3Minimal.overrideAttrs (old: {
+    patches = (old.patches or [ ]) ++ [ ./patches/python3-vfork-call.patch ];
     postInstall = builtins.replaceStrings [ "rm -R " "rm $out" ] [ "rm -rf " "rm -f $out" ] (old.postInstall or "");
     allowedReferences = null;
     disallowedReferences = [ ];
@@ -435,141 +436,142 @@ PYEOF
     doInstallCheck = false;
   });
 
-  # BusyBox: pure wasm64 static core POSIX userland (hush shell + standard applets).
-  busybox = (prev.busybox.override {
-    enableStatic = true;
-    enableMinimal = false;
-  }).overrideAttrs (old: {
-    nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ buildPkgs.perl buildPkgs.python3 ];
-    configurePhase = ''
-      runHook preConfigure
-      make HOSTCC="${buildPkgs.stdenv.cc}/bin/cc" allnoconfig
-      cat >> .config <<'BBEOF'
-CONFIG_STATIC=y
-CONFIG_NOMMU=y
-CONFIG_FEATURE_PREFER_APPLETS=y
-CONFIG_FEATURE_SH_STANDALONE=y
-CONFIG_HUSH=y
-CONFIG_SH_IS_HUSH=y
-CONFIG_ASH=n
-CONFIG_HUSH_BASH_COMPAT=y
-CONFIG_HUSH_BRACE_EXPANSION=y
-CONFIG_HUSH_HELP=y
-CONFIG_HUSH_INTERACTIVE=y
-CONFIG_HUSH_SAVEHISTORY=y
-CONFIG_HUSH_JOB=n
-CONFIG_HUSH_TICK=y
-CONFIG_HUSH_IF=y
-CONFIG_HUSH_LOOPS=y
-CONFIG_HUSH_CASE=y
-CONFIG_HUSH_FUNCTIONS=y
-CONFIG_HUSH_LOCAL=y
-CONFIG_HUSH_RANDOM_SUPPORT=y
-CONFIG_HUSH_EXPORT=y
-CONFIG_HUSH_EXPORT_N=y
-CONFIG_HUSH_MODE_X=y
-CONFIG_HUSH_SET=y
-CONFIG_HUSH_UNSET=y
-CONFIG_HUSH_ULIMIT=y
-CONFIG_HUSH_UMASK=y
-CONFIG_HUSH_GETOPTS=y
-CONFIG_HUSH_MEMLEAK=n
-CONFIG_HUSH_ECHO=y
-CONFIG_HUSH_PRINTF=y
-CONFIG_HUSH_TEST=y
-CONFIG_HUSH_TYPE=y
-CONFIG_HUSH_READ=y
-CONFIG_HUSH_TIMES=y
-CONFIG_HUSH_TRAP=y
-CONFIG_HUSH_KILL=y
-CONFIG_HUSH_WAIT=y
-CONFIG_CAT=y
-CONFIG_CHMOD=y
-CONFIG_CHOWN=y
-CONFIG_CP=y
-CONFIG_CUT=y
-CONFIG_DATE=y
-CONFIG_DD=y
-CONFIG_DF=y
-CONFIG_DIRNAME=y
-CONFIG_DU=y
-CONFIG_ECHO=y
-CONFIG_ENV=y
-CONFIG_EXPR=y
-CONFIG_FALSE=y
-CONFIG_FIND=y
-CONFIG_GREP=y
-CONFIG_EGREP=y
-CONFIG_FGREP=y
-CONFIG_GZIP=y
-CONFIG_GUNZIP=y
-CONFIG_HEAD=y
-CONFIG_ID=y
-CONFIG_KILL=y
-CONFIG_LN=y
-CONFIG_LS=y
-CONFIG_MD5SUM=y
-CONFIG_MKDIR=y
-CONFIG_MKTEMP=y
-CONFIG_MV=y
-CONFIG_PRINTF=y
-CONFIG_PS=y
-CONFIG_PWD=y
-CONFIG_READLINK=y
-CONFIG_REALPATH=y
-CONFIG_RM=y
-CONFIG_RMDIR=y
-CONFIG_SED=y
-CONFIG_SEQ=y
-CONFIG_SHA256SUM=y
-CONFIG_SLEEP=y
-CONFIG_SORT=y
-CONFIG_STAT=y
-CONFIG_TAIL=y
-CONFIG_TAR=y
-CONFIG_FEATURE_TAR_CREATE=y
-CONFIG_FEATURE_TAR_GZIP=y
-CONFIG_TEE=y
-CONFIG_TEST=y
-CONFIG_TEST1=y
-CONFIG_TEST2=y
-CONFIG_TOUCH=y
-CONFIG_TR=y
-CONFIG_TRUE=y
-CONFIG_UNAME=y
-CONFIG_UNIQ=y
-CONFIG_UNZIP=y
-CONFIG_WC=y
-CONFIG_WHICH=y
-CONFIG_WHOAMI=y
-CONFIG_XARGS=y
-CONFIG_YES=y
-CONFIG_MOUNT=y
-CONFIG_UMOUNT=y
-BBEOF
-      yes "" | make HOSTCC="${buildPkgs.stdenv.cc}/bin/cc" oldconfig || true
-      runHook postConfigure
-    '';
-    makeFlags = [
-      "CC=${final.stdenv.cc.targetPrefix}cc"
-      "LD=${final.stdenv.cc.targetPrefix}ld"
-      "AR=${final.stdenv.cc.targetPrefix}ar"
-      "STRIP=true"
-      "HOSTCC=${buildPkgs.stdenv.cc}/bin/cc"
-      "SKIP_STRIP=y"
+  # GNU binutils: all of its tools, for the object files of the common machines (each tool
+  # has a copy of what it knows, 6 MB for all of them). It does not know wasm64; what the
+  # tools assume without being told is x86-64.
+  binutils-unwrapped = (prev.binutils-unwrapped.override { gettext = null; }).overrideAttrs (old: {
+    configurePlatforms = [ "build" "host" ];
+    configureFlags = gnuCrossConfigureFlags ++ [
+      "--target=x86_64-linux-gnu"
+      "--program-prefix="
+      "--enable-targets=${lib.concatStringsSep "," [
+        "x86_64-linux-gnu"
+        "i686-linux-gnu"
+        "aarch64-linux-gnu"
+        "arm-linux-gnueabihf"
+        "riscv64-linux-gnu"
+        "powerpc64le-linux-gnu"
+        "s390x-linux-gnu"
+        "x86_64-w64-mingw32"
+      ]}"
+      "--enable-64-bit-bfd"
+      "--enable-deterministic-archives"
+      "--disable-shared"
+      "--enable-static"
+      "--disable-plugins"
+      "--disable-gprofng"
+      "--disable-gdb"
+      "--disable-nls"
+      "--disable-werror"
+      "--with-system-zlib"
+      "--without-zstd"
+      "--without-debuginfod"
     ];
-    buildPhase = ''
-      runHook preBuild
-      make -j$NIX_BUILD_CORES $makeFlags busybox
-      runHook postBuild
-    '';
+    makeFlags = [ "MAKEINFO=true" ];
+    installFlags = [ "MAKEINFO=true" ];
+    postInstall = "";
+    preFixup = "";
+    postFixup = "";
+    outputs = [ "out" ];
+    separateDebugInfo = false;
+    doCheck = false;
+    doInstallCheck = false;
+  });
+
+  # less: with the regular expressions of musl.
+  less = (prev.less.override { pcre2 = null; }).overrideAttrs (old: {
+    configureFlags = [
+      "--sysconfdir=/etc"
+      "--with-regex=posix"
+    ];
+    doInstallCheck = false;
+  });
+
+  # Vim: `:!`, filters and system() need no fork() with the patch. Jobs, channels and
+  # terminal windows would, and are off.
+  vim = (prev.vim.override {
+    pixman = null;
+    gettext = null;
+  }).overrideAttrs (old: {
+    patches = (old.patches or [ ]) ++ [ ./patches/vim-spawn.patch ];
+    configureFlags =
+      (lib.filter (f: f != "--enable-nls") old.configureFlags)
+      ++ [
+        "--disable-nls"
+        "--disable-channel"
+        "--disable-terminal"
+        "--disable-netbeans"
+        "--disable-cscope"
+        "--disable-gui"
+        "--without-x"
+        "--without-wayland"
+        "--disable-gpm"
+        "--disable-sysmouse"
+        "--disable-selinux"
+        "--disable-acl"
+        "--disable-libsodium"
+        "--disable-pixman"
+      ];
+    env = (old.env or { }) // {
+      NIX_CFLAGS_COMPILE = toString [ (old.env.NIX_CFLAGS_COMPILE or "") "-DUSE_POSIX_SPAWN" ];
+    };
+    # Where the runtime files are in the guest, not in the Nix store.
+    makeFlags = [
+      "VIMRCLOC=/usr/share/vim"
+      "VIMRUNTIMEDIR=/usr/share/vim/vim${lib.replaceStrings [ "." ] [ "" ] (lib.versions.majorMinor old.version)}"
+    ];
+    postFixup = "";
+    outputs = [ "out" ];
+  });
+
+  # unzip: its configure finds these two by running a program.
+  unzip = prev.unzip.overrideAttrs (old: {
+    buildFlags = map (
+      f: if lib.hasPrefix "LOCAL_UNZIP=" f then "${f} -DLARGE_FILE_SUPPORT -DUNICODE_WCHAR -DUNICODE_SUPPORT" else f
+    ) old.buildFlags;
+  });
+
+  # mount, umount and hexdump of util-linux.
+  util-linuxMinimal = (prev.util-linuxMinimal.override {
+    capabilitiesSupport = false;
+    libxcrypt = null;
+  }).overrideAttrs (old: {
+    configureFlags = gnuCrossConfigureFlags ++ [
+      "--disable-shared"
+      "--enable-static"
+      "--disable-all-programs"
+      "--enable-libuuid"
+      "--enable-libblkid"
+      "--enable-libmount"
+      "--enable-libsmartcols"
+      "--enable-mount"
+      "--enable-hexdump"
+      "--disable-nls"
+      "--disable-makeinstall-chown"
+      "--disable-makeinstall-setuid"
+      "--disable-asciidoc"
+      "--without-python"
+      "--without-systemd"
+      "--without-udev"
+      "--without-ncursesw"
+      "--without-ncurses"
+      "--without-tinfo"
+      "--without-readline"
+      "--without-cap-ng"
+    ];
     installPhase = ''
       runHook preInstall
       mkdir -p "$out/bin"
-      cp busybox "$out/bin/busybox"
+      for tool in mount umount hexdump; do install -m 0755 "$tool" "$out/bin/$tool"; done
       runHook postInstall
     '';
+    postInstall = "";
+    preFixup = "";
+    postFixup = "";
+    separateDebugInfo = false;
+    outputs = [ "out" ];
     doCheck = false;
+    doInstallCheck = false;
   });
 
   # Git: pure wasm64 static build with zlib, OpenSSL, and curl HTTPS transport.
@@ -580,14 +582,18 @@ BBEOF
     nlsSupport = false;
     withManual = false;
     withLibsecret = false;
-    withPCRE2 = false;
+    withpcre2 = false;
     sendEmailSupport = false;
     svnSupport = false;
+    rustSupport = false;
+    zlib-ng = final.zlib;
+    # For the scripts and wrappers that are not installed below.
+    makeWrapper = null;
+    runtimeShellPackage = null;
+    gettext = buildPkgs.gettext;
   }).overrideAttrs (old: {
+    patches = (old.patches or [ ]) ++ [ ./patches/git-vfork-call.patch ];
     configureFlags = [
-      "--with-zlib=${final.zlib}"
-      "--with-openssl=${final.openssl}"
-      "--with-curl=${final.curl}"
       "--without-expat"
       "--without-iconv"
       "--without-tcltk"
@@ -607,11 +613,22 @@ BBEOF
       "NO_REGEX=YesPlease"
       "NO_MMAP=YesPlease"
       "NO_PTHREADS="
+      "NO_RUST=YesPlease"
+      # daemonize() needs fork(): maintenance runs in the foreground.
+      "NO_POSIX_GOODIES=YesPlease"
+      # Find libexec/ and share/ next to the binary, wherever that is mounted.
+      "RUNTIME_PREFIX=YesPlease"
+      "PROCFS_EXECUTABLE_PATH=/proc/self/exe"
+      # configure makes these absolute, and git would then not look next to the binary.
+      "gitexecdir=libexec/git-core"
+      "template_dir=share/git-core/templates"
+      "ETC_GITCONFIG=/etc/gitconfig"
+      "ETC_GITATTRIBUTES=/etc/gitattributes"
       "NEEDS_SSL_WITH_CURL=YesPlease"
-      "ZLIB_PATH=${final.zlib}"
-      "OPENSSLDIR=${final.openssl}"
-      "CURLDIR=${final.curl}"
-      "CURL_LDFLAGS=-L${final.curl}/lib -lcurl -L${final.openssl}/lib -lssl -lcrypto -L${final.zlib}/lib -lz"
+      # configure's check links libcurl.a without the libraries it needs, and fails.
+      "NO_CURL="
+      "CURL_CFLAGS=-I${lib.getDev final.curl}/include"
+      "CURL_LDFLAGS=-L${lib.getLib final.curl}/lib -lcurl -L${lib.getLib final.openssl}/lib -lssl -lcrypto -L${lib.getLib final.zlib}/lib -lz"
       "prefix=${placeholder "out"}"
     ];
     buildFlags = [ "git" "git-remote-http" ];
@@ -619,10 +636,25 @@ BBEOF
       runHook preInstall
       mkdir -p "$out/bin" "$out/libexec/git-core"
       cp git "$out/bin/git"
+      # What a new repository starts with, without the sample hooks.
+      install -Dm644 templates/description "$out/share/git-core/templates/description"
+      install -Dm644 templates/info/exclude "$out/share/git-core/templates/info/exclude"
+      mkdir -p "$out/share/git-core/templates/hooks"
+      # What a clone or a push runs at the other end.
+      for name in git git-upload-pack git-receive-pack git-upload-archive; do
+        ln -s ../../bin/git "$out/libexec/git-core/$name"
+      done
       cp git-remote-http "$out/libexec/git-core/git-remote-http"
       ln -sf git-remote-http "$out/libexec/git-core/git-remote-https"
       runHook postInstall
     '';
+    preBuild = "";
+    preInstallCheck = "";
+    postBuild = "";
+    postInstall = "";
+    preFixup = "";
+    postFixup = "";
+    separateDebugInfo = false;
     outputs = [ "out" ];
     doCheck = false;
     doInstallCheck = false;
@@ -637,6 +669,7 @@ BBEOF
     selinuxSupport = false;
     singleBinary = "symlinks";
   }).overrideAttrs (old: {
+    patches = (old.patches or [ ]) ++ [ ./patches/coreutils-vfork-call.patch ];
     buildInputs = [ ];
     nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ buildPkgs.python3 ];
     configureFlags = gnuCrossConfigureFlags ++ [
@@ -762,6 +795,7 @@ PYEOF
   gawk = (prev.gawk.override {
     interactive = false;
   }).overrideAttrs (old: {
+    patches = (old.patches or [ ]) ++ [ ./patches/gawk-vfork-call.patch ];
     buildInputs = [ ];
     configureFlags = gnuCrossConfigureFlags ++ [
       "--disable-nls"
@@ -858,6 +892,7 @@ PYEOF
 
   # GNU tar (pure wasm64).
   gnutar = prev.gnutar.overrideAttrs (old: {
+    patches = (old.patches or [ ]) ++ [ ./patches/gnutar-vfork-call.patch ];
     buildInputs = [ ];
     configureFlags = gnuCrossConfigureFlags ++ [
       "--disable-nls"

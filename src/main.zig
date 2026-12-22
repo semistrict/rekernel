@@ -964,5 +964,6 @@ test {
     _ = @import("jit_cache.zig");
     _ = @import("obj_cache.zig");
     _ = @import("wasm_opt.zig");
+    _ = @import("wasm_pic.zig");
     std.testing.refAllDecls(@This());
 }

@@ -686,9 +686,18 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\    }
         \\}
         \\
+        \\extern long kw_sys_execve(long path, long argv, long envp);
+        \\
         \\int execve(const char *path, char *const argv[], char *const envp[]) {
         \\    const kw_prog_entry_t *entry = kw_multicall_lookup_exact(path);
         \\    if (!entry) {
+        \\        /* A position-independent program or a script: returns only if the kernel cannot run
+        \\         * it, as on a native host, which compiles no Wasm at run time (-ENOSYS). */
+        \\        long failed = kw_sys_execve((long)path, (long)argv, (long)envp);
+        \\        if (failed != -ENOSYS && failed != -ENOEXEC && failed != -ENOENT && failed != -EACCES) {
+        \\            errno = (int)-failed;
+        \\            return -1;
+        \\        }
         \\        /* If opt-in dynamic exec is enabled and path points to an enabled Wasm or
         \\         * aarch64 ELF binary on disk, dispatch it via the broker before falling back
         \\         * to basename lookup. When disabled, preserve default basename lookup. */

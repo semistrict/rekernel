@@ -1,0 +1,171 @@
+Start children with vfork_call() (unkernel's musl): wasm64 has no fork(), and a vfork()
+that returned twice cannot be made there.
+
+diff --git a/Modules/_posixsubprocess.c b/Modules/_posixsubprocess.c
+--- a/Modules/_posixsubprocess.c
++++ b/Modules/_posixsubprocess.c
+@@ -13,6 +13,7 @@
+ #  define _GNU_SOURCE
+ #endif
+ #include <unistd.h>               // close()
++#include <vfork_call.h>           // vfork_call()
+ #include <fcntl.h>                // fcntl()
+ #ifdef HAVE_SYS_TYPES_H
+ #  include <sys/types.h>
+@@ -864,13 +865,56 @@ error:
+ }
+ 
+ 
+-/* The main purpose of this wrapper function is to isolate vfork() from both
+- * subprocess_fork_exec() and child_exec(). A child process created via
+- * vfork() executes on the same stack as the parent process while the latter is
+- * suspended, so this function should not be inlined to avoid compiler bugs
+- * that might clobber data needed by the parent later. Additionally,
+- * child_exec() should not be inlined to avoid spurious -Wclobber warnings from
+- * GCC (see bpo-35823).
++/* The arguments of child_exec(). */
++struct child_args {
++    char *const *exec_array;
++    char *const *argv;
++    char *const *envp;
++    const char *cwd;
++    int p2cread;
++    int p2cwrite;
++    int c2pread;
++    int c2pwrite;
++    int errread;
++    int errwrite;
++    int errpipe_read;
++    int errpipe_write;
++    int close_fds;
++    int restore_signals;
++    int call_setsid;
++    pid_t pgid_to_set;
++    gid_t gid;
++    Py_ssize_t extra_group_size;
++    const gid_t *extra_groups;
++    uid_t uid;
++    int child_umask;
++    const void *child_sigmask;
++    int *fds_to_keep;
++    Py_ssize_t fds_to_keep_len;
++    PyObject *preexec_fn;
++    PyObject *preexec_fn_args_tuple;
++};
++
++static int
++child_main(void *p)
++{
++    const struct child_args *a = p;
++
++    child_exec(
++        a->exec_array, a->argv, a->envp, a->cwd, a->p2cread,
++        a->p2cwrite, a->c2pread, a->c2pwrite, a->errread, a->errwrite,
++        a->errpipe_read, a->errpipe_write, a->close_fds,
++        a->restore_signals, a->call_setsid, a->pgid_to_set, a->gid,
++        a->extra_group_size, a->extra_groups, a->uid, a->child_umask,
++        a->child_sigmask, a->fds_to_keep, a->fds_to_keep_len,
++        a->preexec_fn, a->preexec_fn_args_tuple);
++    return 255;
++}
++
++/* Run child_exec() in a child process, as after a vfork(): on a stack of its
++ * own, but in our memory. A copy of the process, which a preexec_fn may
++ * need, cannot be made here (wasm64), so there are none. The child starts
++ * with the signal mask of its parent, which our caller has blocked.
+  */
+ Py_NO_INLINE static pid_t
+ do_fork_exec(char *const exec_array[],
+@@ -891,74 +935,27 @@ do_fork_exec(char *const exec_array[],
+              PyObject *preexec_fn,
+              PyObject *preexec_fn_args_tuple)
+ {
+-
+-    pid_t pid;
+-
+-#ifdef VFORK_USABLE
+-    PyThreadState *vfork_tstate_save;
+-    if (child_sigmask) {
+-        /* These are checked by our caller; verify them in debug builds. */
+-        assert(uid == (uid_t)-1);
+-        assert(gid == (gid_t)-1);
+-        assert(extra_group_size < 0);
+-        assert(preexec_fn == Py_None);
+-
+-        /* Drop the GIL so that other threads can continue execution while this
+-         * thread in the parent remains blocked per vfork-semantics on the
+-         * child's exec syscall outcome. Exec does filesystem access which
+-         * can take an arbitrarily long time. This addresses GH-104372.
+-         *
+-         * The vfork'ed child still runs in our address space. Per POSIX it
+-         * must be limited to nothing but exec, but the Linux implementation
+-         * is a little more usable. See the child_exec() comment - The child
+-         * MUST NOT re-acquire the GIL.
+-         */
+-        vfork_tstate_save = PyEval_SaveThread();
+-        pid = vfork();
+-        if (pid != 0) {
+-            // Not in the child process, reacquire the GIL.
+-            PyEval_RestoreThread(vfork_tstate_save);
+-        }
+-        if (pid == (pid_t)-1) {
+-            /* If vfork() fails, fall back to using fork(). When it isn't
+-             * allowed in a process by the kernel, vfork can return -1
+-             * with errno EINVAL. https://bugs.python.org/issue47151. */
+-            pid = fork();
+-        }
+-    } else
+-#endif
+-    {
+-        pid = fork();
+-    }
+-
+-    if (pid != 0) {
+-        // Parent process.
+-        return pid;
+-    }
+-
+-    /* Child process.
+-     * See the comment above child_exec() for restrictions imposed on
+-     * the code below.
+-     */
+-
+     if (preexec_fn != Py_None) {
+-        /* We'll be calling back into Python later so we need to do this.
+-         * This call may not be async-signal-safe but neither is calling
+-         * back into Python.  The user asked us to use hope as a strategy
+-         * to avoid deadlock... */
+-        PyOS_AfterFork_Child();
++        errno = ENOSYS;
++        return -1;
+     }
+ 
+-    child_exec(exec_array, argv, envp, cwd,
+-               p2cread, p2cwrite, c2pread, c2pwrite,
+-               errread, errwrite, errpipe_read, errpipe_write,
+-               close_fds, restore_signals, call_setsid, pgid_to_set,
+-               gid, extra_group_size, extra_groups,
+-               uid, child_umask, child_sigmask,
+-               fds_to_keep, fds_to_keep_len,
+-               preexec_fn, preexec_fn_args_tuple);
+-    _exit(255);
+-    return 0;  /* Dead code to avoid a potential compiler warning. */
++    struct child_args args = {
++        exec_array, argv, envp, cwd, p2cread, p2cwrite, c2pread,
++        c2pwrite, errread, errwrite, errpipe_read, errpipe_write,
++        close_fds, restore_signals, call_setsid, pgid_to_set, gid,
++        extra_group_size, extra_groups, uid, child_umask,
++        child_sigmask, fds_to_keep, fds_to_keep_len, preexec_fn,
++        preexec_fn_args_tuple
++    };
++
++    /* Drop the GIL so that other threads can continue execution while this
++     * thread remains blocked on the child's exec, which does filesystem
++     * access (GH-104372). The child MUST NOT re-acquire it. */
++    PyThreadState *tstate = PyEval_SaveThread();
++    pid_t pid = vfork_call(child_main, &args);
++    PyEval_RestoreThread(tstate);
++    return pid;
+ }
+ 
+ /*[clinic input]

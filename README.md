@@ -48,6 +48,10 @@ multi-process SMP, sandboxed native binary (an **unkernel unikernel**) — using
   host Seatbelt/`seccomp-bpf`). Run mutually untrusted tenants in separate
   `rekernel` instances.
 
+- **Programs from files share the guest's memory (`--target web`):** See
+  [below](#programs-from-files-in-a-browser-or-nodejs). They are not isolated
+  from each other.
+
 ## Declarative Unikernels with Nix
 
 ```nix
@@ -107,6 +111,25 @@ zig build test
 
 ./build/hello-unikernel --cpus 4
 ```
+
+## Programs from Files in a Browser or Node.js
+
+A kernel sealed with `--target web` also runs `wasm64` programs from its disks:
+`exec` has the host instantiate them on the kernel's own memory, function table
+and `kw_sys_*` exports, so a system call is a WebAssembly call, and starting a
+program that has run before takes a fraction of a millisecond. They are
+ordinary processes (threads, signals, pipes, `posix_spawn()` and `exec`), but as
+on a NOMMU system there is no `fork()`, and no protection between them.
+
+They have to be position-independent, which the toolchain makes them with
+`REKERNEL_LINK_MODE=pic`. In the flake:
+
+- `lib.<system>.mkDistroPkgs { }`: Nixpkgs built as such programs.
+- `lib.<system>.mkRustWasm64`: Rust programs, with a patched `std` and crates.
+- `packages.<system>.{gnuUserland,brush,codex,guestTools}`: built with these;
+  `distroDisk` is an ext4 image of them.
+
+`unkernel/guest/src/rk_browser_init.c` is an init for such a guest.
 
 ## Real-Disk & FS-DAX Persistent Containers (`run` / `exec` / `stop` / `start`)
 

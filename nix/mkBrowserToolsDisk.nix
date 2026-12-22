@@ -2,9 +2,12 @@
 # Copyright (C) 2026 rekernel contributors
 #
 # Declarative Nix builder for pure-Wasm64 browser tools disks (Option 1):
-#   - Thin Wasm64 OS core (busybox, git, python3, kwbox, kwwasi, kwjs, optional wasm64 apps)
+#   - Thin Wasm64 OS core (GNU userland, git, python3, kwbox, kwwasi, kwjs, optional wasm64 apps)
 #   - Standard wasm32-wasip1 CLI compilers/tools invoked via `kwwasi` (e.g. tsgo.wasm)
 #   - JS tools strictly invoked via `kwjs` (`#!/usr/bin/env node`)
+#
+# The disk has `bin/`, `lib/`, `libexec/`, `share/` and `etc/` at its root, as unkernel's
+# `guest/src/rk_browser_init.c` expects where it mounts it (`mountPoint`).
 #
 # Produces a reproducible sparse ext4 disk image (`$out/tools.img`) and
 # gzipped kwsparse image (`$out/tools.kwsparse.gz`) ready for OPFS caching.
@@ -21,26 +24,18 @@ in
   sizeMiB ? 256,
   # Volume label for the ext4 filesystem.
   label ? "rktools",
+  # Where the guest mounts the disk.
+  mountPoint ? "/opt/w64",
   # List of wasm64-unknown-linux-musl packages whose `bin/`, `lib/`, `libexec/`, `share/`
-  # are copied into `/usr/` on the disk.
+  # are copied to the disk.
   wasm64Packages ? [ ],
   # Attrset of standalone wasm32-wasip1 binaries: { tsgo = "${tsgoWasi}/bin/tsgo.wasm"; }
-  # Installed to `/usr/share/<name>/<name>.wasm` with a `#!/usr/bin/kwwasi` wrapper in `/usr/bin/<name>`.
+  # Installed to `share/<name>/<name>.wasm` with a `kwwasi` wrapper in `bin/<name>`.
   wasiPrograms ? { },
   # Attrset of JS CLI entrypoints strictly executed via `kwjs` (`#!/usr/bin/env node`):
   # { pnpm = "${pnpmSrc}/pnpm.cjs"; }
-  # Installed to `/usr/share/<name>/<name>.cjs` (or copied directory) with a `/usr/bin/<name>` wrapper.
+  # Installed to `share/<name>/<name>.cjs` (or copied directory) with a `bin/<name>` wrapper.
   jsTools ? { },
-  # BusyBox applet names to symlink to `/usr/bin/busybox` (empty list disables auto-symlinks).
-  busyboxApplets ? [
-    "sh" "ash" "hush" "cat" "chmod" "chown" "cp" "cut" "date" "dd" "df"
-    "dirname" "du" "echo" "env" "expr" "false" "find" "grep" "egrep" "fgrep"
-    "gzip" "gunzip" "head" "id" "kill" "ln" "ls" "md5sum" "mkdir" "mktemp"
-    "mv" "printf" "ps" "pwd" "readlink" "realpath" "rm" "rmdir" "sed" "seq"
-    "sha256sum" "sleep" "sort" "stat" "tail" "tar" "tee" "test" "[" "[["
-    "touch" "tr" "true" "uname" "uniq" "unzip" "wc" "which" "whoami" "xargs"
-    "yes" "mount" "umount"
-  ],
   # Extra files/directories copied into the disk root: { "/etc/ssl/certs/ca-certificates.crt" = ...; }
   extraFiles ? { },
   # Optional shell snippet run on `$STAGE` before packing ext4.
@@ -48,26 +43,26 @@ in
 }:
 let
   wasiEntries = lib.mapAttrsToList (cmd: wasmPath: ''
-    mkdir -p "$STAGE/usr/share/${cmd}" "$STAGE/usr/bin"
-    cp -L "${wasmPath}" "$STAGE/usr/share/${cmd}/${cmd}.wasm"
-    chmod 0644 "$STAGE/usr/share/${cmd}/${cmd}.wasm"
-    cat > "$STAGE/usr/bin/${cmd}" <<'WASI_WRAP_EOF'
-#!/usr/bin/kwwasi /usr/share/${cmd}/${cmd}.wasm
+    mkdir -p "$STAGE/share/${cmd}" "$STAGE/bin"
+    cp -L "${wasmPath}" "$STAGE/share/${cmd}/${cmd}.wasm"
+    chmod 0644 "$STAGE/share/${cmd}/${cmd}.wasm"
+    cat > "$STAGE/bin/${cmd}" <<'WASI_WRAP_EOF'
+#!${mountPoint}/bin/kwwasi ${mountPoint}/share/${cmd}/${cmd}.wasm
 WASI_WRAP_EOF
-    chmod 0755 "$STAGE/usr/bin/${cmd}"
+    chmod 0755 "$STAGE/bin/${cmd}"
   '') wasiPrograms;
 
   jsEntries = lib.mapAttrsToList (cmd: entryPath: ''
-    mkdir -p "$STAGE/usr/share/${cmd}" "$STAGE/usr/bin"
+    mkdir -p "$STAGE/share/${cmd}" "$STAGE/bin"
     if [ -d "${entryPath}" ]; then
-      cp -rL "${entryPath}/." "$STAGE/usr/share/${cmd}/"
-      entry_file="$STAGE/usr/share/${cmd}/index.cjs"
-      if [ -f "$STAGE/usr/share/${cmd}/${cmd}.cjs" ]; then
-        entry_file="/usr/share/${cmd}/${cmd}.cjs"
-      elif [ -f "$STAGE/usr/share/${cmd}/${cmd}.mjs" ]; then
-        entry_file="/usr/share/${cmd}/${cmd}.mjs"
+      cp -rL "${entryPath}/." "$STAGE/share/${cmd}/"
+      entry_file="$STAGE/share/${cmd}/index.cjs"
+      if [ -f "$STAGE/share/${cmd}/${cmd}.cjs" ]; then
+        entry_file="${mountPoint}/share/${cmd}/${cmd}.cjs"
+      elif [ -f "$STAGE/share/${cmd}/${cmd}.mjs" ]; then
+        entry_file="${mountPoint}/share/${cmd}/${cmd}.mjs"
       else
-        entry_file="/usr/share/${cmd}/index.js"
+        entry_file="${mountPoint}/share/${cmd}/index.js"
       fi
     else
       ext="cjs"
@@ -76,25 +71,25 @@ WASI_WRAP_EOF
         *.js)  ext="js" ;;
         *.ts)  ext="ts" ;;
       esac
-      cp -L "${entryPath}" "$STAGE/usr/share/${cmd}/${cmd}.$ext"
-      chmod 0644 "$STAGE/usr/share/${cmd}/${cmd}.$ext"
-      entry_file="/usr/share/${cmd}/${cmd}.$ext"
+      cp -L "${entryPath}" "$STAGE/share/${cmd}/${cmd}.$ext"
+      chmod 0644 "$STAGE/share/${cmd}/${cmd}.$ext"
+      entry_file="${mountPoint}/share/${cmd}/${cmd}.$ext"
     fi
     case "$entry_file" in
       *.mjs|*.ts)
-        cat > "$STAGE/usr/bin/${cmd}" <<JS_WRAP_EOF
+        cat > "$STAGE/bin/${cmd}" <<JS_WRAP_EOF
 #!/usr/bin/env node
 import "$entry_file";
 JS_WRAP_EOF
         ;;
       *)
-        cat > "$STAGE/usr/bin/${cmd}" <<JS_WRAP_EOF
+        cat > "$STAGE/bin/${cmd}" <<JS_WRAP_EOF
 #!/usr/bin/env node
 require("$entry_file");
 JS_WRAP_EOF
         ;;
     esac
-    chmod 0755 "$STAGE/usr/bin/${cmd}"
+    chmod 0755 "$STAGE/bin/${cmd}"
   '') jsTools;
 
   extraFileEntries = lib.mapAttrsToList (dest: src: ''
@@ -120,20 +115,19 @@ pkgs.stdenv.mkDerivation {
   buildPhase = ''
     runHook preBuild
     STAGE="$TMPDIR/stage"
-    mkdir -p "$STAGE/usr/bin" "$STAGE/usr/lib" "$STAGE/usr/libexec" "$STAGE/usr/share" "$STAGE/bin" "$STAGE/etc"
+    mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/libexec" "$STAGE/share" "$STAGE/etc"
 
     # 1. Stage pure-wasm64 OS core & GNU distro packages, preserving intra-package
     #    relative symlinks AND deduplicating symlinkJoin absolute symlinks to the same
     #    real target binary (e.g. coreutils single-binary applets) into relative symlinks.
-    python3 - "$STAGE" ${lib.concatMapStringsSep " " (p: lib.escapeShellArg "${p}") wasm64Packages} <<'STAGE_PY'
-import os, shutil, sys
+    python3 - "$STAGE" ${lib.escapeShellArg mountPoint} ${lib.concatMapStringsSep " " (p: lib.escapeShellArg "${p}") wasm64Packages} <<'STAGE_PY'
+import os, re, shutil, sys
 
-stage = sys.argv[1]
-pkgs_dirs = sys.argv[2:]
-usr_bin = os.path.join(stage, "usr", "bin")
-os.makedirs(usr_bin, exist_ok=True)
+stage, mount_point = sys.argv[1:3]
+pkgs_dirs = sys.argv[3:]
+bin_dir = os.path.join(stage, "bin")
 
-# Map realpath(src) -> staged filename in usr/bin so multi-call binaries (coreutils, brush)
+# Map realpath(src) -> staged filename in bin so multi-call binaries (coreutils, brush)
 # are copied once even when passed through pkgs.symlinkJoin.
 real_to_name = {}
 
@@ -152,7 +146,7 @@ def is_canonical(pair):
     return 0 if os.path.basename(rp) == name else 1
 
 for src, name in sorted(entries, key=is_canonical):
-    dst = os.path.join(usr_bin, name)
+    dst = os.path.join(bin_dir, name)
     if os.path.lexists(dst):
         os.unlink(dst)
     if os.path.islink(src):
@@ -174,35 +168,46 @@ for src, name in sorted(entries, key=is_canonical):
         shutil.copy2(rp, dst)
         real_to_name[rp] = name
 
+def copy_tree(src, dst):
+    """Copy what `src` has, following its links except relative ones between files of the package."""
+    os.makedirs(dst, exist_ok=True)
+    for name in sorted(os.listdir(src)):
+        s, d = os.path.join(src, name), os.path.join(dst, name)
+        if os.path.isdir(s):
+            copy_tree(s, d)
+            continue
+        if os.path.lexists(d):
+            os.unlink(d)
+        if os.path.islink(s) and not os.path.isabs(os.readlink(s)):
+            os.symlink(os.readlink(s), d)
+        elif os.path.exists(s):
+            shutil.copy2(s, d)
+            os.chmod(d, os.stat(d).st_mode | 0o200)
+
 for pkg in pkgs_dirs:
     for sub in ("lib", "libexec", "share"):
         sdir = os.path.join(pkg, sub)
         if os.path.isdir(sdir):
-            ddir = os.path.join(stage, "usr", sub)
-            os.makedirs(ddir, exist_ok=True)
-            shutil.copytree(sdir, ddir, symlinks=False, dirs_exist_ok=True)
+            copy_tree(sdir, os.path.join(stage, sub))
+
+# Scripts name their interpreters, and Python its shell, by their paths in the Nix store: the
+# guest has them where the disk is mounted.
+STORE_PATH = re.compile(rb"/nix/store/[0-9a-z]{32}-[0-9A-Za-z+._?=-]+")
+for folder, _, names in os.walk(stage):
+    for path in (os.path.join(folder, name) for name in names):
+        if os.path.islink(path):
+            continue
+        with open(path, "rb") as f:
+            data = f.read()
+        if b"\0" in data or not STORE_PATH.search(data):
+            continue
+        with open(path, "wb") as f:
+            f.write(STORE_PATH.sub(mount_point.encode(), data))
 STAGE_PY
 
-    # Wire /usr/bin/node -> kwjs so all JS tools execute strictly on kwjs
-    if [ -f "$STAGE/usr/bin/kwjs" ] && [ ! -e "$STAGE/usr/bin/node" ]; then
-      ln -sf kwjs "$STAGE/usr/bin/node"
-    fi
-
-    # Symlink BusyBox applets ONLY as fallback where no real GNU/POSIX binary was installed
-    if [ -f "$STAGE/usr/bin/busybox" ]; then
-      for app in ${lib.concatMapStringsSep " " lib.escapeShellArg busyboxApplets}; do
-        if [ ! -e "$STAGE/usr/bin/$app" ] && [ ! -L "$STAGE/usr/bin/$app" ]; then
-          ln -sf busybox "$STAGE/usr/bin/$app"
-        fi
-      done
-    fi
-    if [ -e "$STAGE/usr/bin/bash" ] || [ -L "$STAGE/usr/bin/bash" ]; then
-      ln -sf /usr/bin/bash "$STAGE/bin/bash"
-    fi
-    if [ -e "$STAGE/usr/bin/sh" ] || [ -L "$STAGE/usr/bin/sh" ]; then
-      ln -sf /usr/bin/sh "$STAGE/bin/sh"
-    elif [ -f "$STAGE/usr/bin/busybox" ]; then
-      ln -sf /usr/bin/busybox "$STAGE/bin/sh"
+    # Wire bin/node -> kwjs so all JS tools execute strictly on kwjs
+    if [ -f "$STAGE/bin/kwjs" ] && [ ! -e "$STAGE/bin/node" ]; then
+      ln -sf kwjs "$STAGE/bin/node"
     fi
 
     # 2. Stage standalone wasm32-wasip1 programs (invoked via kwwasi)

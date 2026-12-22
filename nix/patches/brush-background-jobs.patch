@@ -1,0 +1,673 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rekernel contributors <noreply@example.com>
+Date: Tue, 22 Dec 2026 02:27:40 +0200
+Subject: [PATCH] Start background programs right away, and know their
+ processes
+
+`cmd &` ran in a task of the shell, so `$!` was empty, `wait PID` was not
+implemented, signals did not reach the job, and `sh -c 'server &'` lost the
+program when the shell exited.
+
+Start the programs of a background pipeline directly when it only runs
+programs. `$!` is then the ID of the last one, and `wait PID` gives the
+job's status, also after the job ended. Signal all processes of a job that
+has no process group of its own.
+---
+ brush-builtins/src/wait.rs                    |  14 +-
+ brush-core/src/expansion.rs                   |   8 +-
+ brush-core/src/interp.rs                      |  98 +++++++++--
+ brush-core/src/jobs.rs                        | 153 +++++++++++++++---
+ brush-core/src/shell.rs                       |   2 +-
+ brush-core/tests/kill_on_drop_tests.rs        |  26 +--
+ .../tests/cases/compat/background_jobs.yaml   |  43 ++++-
+ .../tests/cases/compat/builtins/wait.yaml     |   2 -
+ docs/reference/compatibility.md               |  12 +-
+ 9 files changed, 287 insertions(+), 71 deletions(-)
+
+diff --git a/brush-builtins/src/wait.rs b/brush-builtins/src/wait.rs
+index 3ee687b..509edec 100644
+--- a/brush-builtins/src/wait.rs
++++ b/brush-builtins/src/wait.rs
+@@ -65,7 +65,19 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for WaitCommand {
+                     }
+                 } else {
+                     // It's a process ID.
+-                    return error::unimp("wait with process IDs");
++                    let pid = brush_core::int_utils::parse(id.as_str(), 10)?;
++                    if let Some(exit_code) = context.shell.jobs_mut().wait_for_process(pid).await? {
++                        result = exit_code.into();
++                    } else {
++                        writeln!(
++                            context.stderr(),
++                            "{}: pid {} is not a child of this shell",
++                            context.command_name,
++                            id
++                        )?;
++
++                        result = ExecutionExitCode::NotFound.into();
++                    }
+                 }
+             }
+         } else {
+diff --git a/brush-core/src/expansion.rs b/brush-core/src/expansion.rs
+index f1f4e75..24aace6 100644
+--- a/brush-core/src/expansion.rs
++++ b/brush-core/src/expansion.rs
+@@ -2306,12 +2306,8 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
+                 Expansion::from(sys::process::id().to_string())
+             }
+             brush_parser::word::SpecialParameter::LastBackgroundProcessId => {
+-                if let Some(job) = self.shell.jobs().current_job()
+-                    && let Some(pid) = job.representative_pid()
+-                {
+-                    return Expansion::from(pid.to_string());
+-                }
+-                Expansion::from(String::new())
++                let pid = self.shell.jobs().last_background_pid();
++                Expansion::from(pid.map_or_else(String::new, |pid| pid.to_string()))
+             }
+             brush_parser::word::SpecialParameter::ShellName => Expansion::from(
+                 self.shell
+diff --git a/brush-core/src/interp.rs b/brush-core/src/interp.rs
+index 58e6397..48dee41 100644
+--- a/brush-core/src/interp.rs
++++ b/brush-core/src/interp.rs
+@@ -251,7 +251,7 @@ impl Execute for ast::CompoundList {
+             let run_async = matches!(sep, ast::SeparatorOperator::Async);
+ 
+             if run_async {
+-                let job = spawn_async_ao_list_in_task(ao_list, shell, params);
++                let job = start_background_ao_list(ao_list, shell, params).await;
+                 let job_formatted = job.to_pid_style_string();
+ 
+                 if shell.options().interactive && !shell.is_subshell() {
+@@ -293,39 +293,103 @@ fn spawn_compound_in_subshell<SE: extensions::ShellExtensions>(
+     })
+ }
+ 
+-fn spawn_async_ao_list_in_task<'a, SE: extensions::ShellExtensions>(
++/// Starts a list as a background job.
++///
++/// The programs of a pipeline that only runs programs are started right away. The job then has
++/// their process IDs, and they go on running if this shell exits first. Anything else runs in a
++/// task, whose processes aren't known here.
++async fn start_background_ao_list<'a, SE: extensions::ShellExtensions>(
+     ao_list: &ast::AndOrList,
+     shell: &'a mut Shell<SE>,
+     params: &ExecutionParameters,
+ ) -> &'a jobs::Job {
+-    // Clone the inputs.
+-    let mut cloned_shell = shell.clone();
+-    let mut cloned_params = params.clone();
+-    let cloned_ao_list = ao_list.clone();
++    // The job runs in a shell of its own, so only its status leaves it.
++    let mut job_shell = shell.clone();
++    let mut job_params = params.clone();
+ 
+     // Mark the child shell as not interactive; we don't want it messing with the terminal too much.
+-    cloned_shell.options_mut().interactive = false;
++    job_shell.options_mut().interactive = false;
+ 
+     // Redirect stdin to null, per spec.
+     if let Ok(null) = openfiles::null() {
+-        cloned_params.set_fd(openfiles::OpenFiles::STDIN_FD, null);
++        job_params.set_fd(openfiles::OpenFiles::STDIN_FD, null);
+     }
+ 
+-    // The job runs in a shell of its own, so only its status leaves it.
+-    let join_handle = shell.task_spawner().spawn(async move {
+-        let result = cloned_ao_list
+-            .execute(&mut cloned_shell, &cloned_params)
+-            .await;
+-        Ok(cloned_shell.end_subshell(result, || cloned_params.try_stderr(&cloned_shell)))
+-    });
++    let tasks = if runs_only_programs(ao_list, &job_shell, &job_params).await {
++        match spawn_pipeline_processes(&ao_list.first, &mut job_shell, &job_params).await {
++            Ok(spawned) => spawned.into_iter().map(jobs::JobTask::from).collect(),
++            // The job is over: nothing was started.
++            Err(error) => {
++                let stderr = || job_params.try_stderr(&job_shell);
++                let result = job_shell.end_subshell(Err(error), stderr);
++                vec![jobs::JobTask::from(ExecutionSpawnResult::from(result))]
++            }
++        }
++    } else {
++        let ao_list = ao_list.clone();
++        let task = shell.task_spawner().spawn(async move {
++            let result = ao_list.execute(&mut job_shell, &job_params).await;
++            Ok(job_shell.end_subshell(result, || job_params.try_stderr(&job_shell)))
++        });
++        vec![jobs::JobTask::Internal(task)]
++    };
+ 
+-    shell.jobs_mut().add_as_current(jobs::Job::new(
+-        [jobs::JobTask::Internal(join_handle)],
++    shell.jobs_mut().add_in_background(jobs::Job::new(
++        tasks,
+         ao_list.to_string(),
+         jobs::JobState::Running,
+     ))
+ }
+ 
++/// Returns whether a list is one pipeline, and each of its commands runs a program: not a
++/// builtin, a function, an alias, or a compound command, which run in the shell itself.
++async fn runs_only_programs<SE: extensions::ShellExtensions>(
++    ao_list: &ast::AndOrList,
++    shell: &Shell<SE>,
++    params: &ExecutionParameters,
++) -> bool {
++    let pipeline = &ao_list.first;
++    if !ao_list.additional.is_empty() || pipeline.bang || pipeline.timed.is_some() {
++        return false;
++    }
++
++    for command in &pipeline.seq {
++        let ast::Command::Simple(ast::SimpleCommand {
++            word_or_name: Some(name),
++            ..
++        }) = command
++        else {
++            return false;
++        };
++
++        // The name is expanded again when the command starts, so nothing that it does may count:
++        // it's expanded in a shell of its own, and not at all if it runs commands.
++        if name.value.contains("$(") || name.value.contains('`') || name.value.contains("${ ") {
++            return false;
++        }
++        let Ok(fields) =
++            expansion::full_expand_and_split_word(&mut shell.clone(), params, name).await
++        else {
++            return false;
++        };
++        let Some(name) = fields.first() else {
++            return false;
++        };
++
++        if (shell.options().expand_aliases && shell.aliases().contains_key(name))
++            || shell.funcs().get(name).is_some()
++            || shell
++                .builtins()
++                .get(name.as_str())
++                .is_some_and(builtins::Registration::is_enabled)
++        {
++            return false;
++        }
++    }
++
++    true
++}
++
+ #[async_trait::async_trait]
+ impl Execute for ast::AndOrList {
+     async fn execute(
+diff --git a/brush-core/src/jobs.rs b/brush-core/src/jobs.rs
+index 72cfe80..e01c719 100644
+--- a/brush-core/src/jobs.rs
++++ b/brush-core/src/jobs.rs
+@@ -1,7 +1,7 @@
+ //! Job management
+ 
+ use std::borrow::Cow;
+-use std::collections::VecDeque;
++use std::collections::{HashMap, VecDeque};
+ use std::fmt::Display;
+ 
+ use futures::FutureExt;
+@@ -9,6 +9,7 @@ use futures::FutureExt;
+ use crate::ExecutionResult;
+ use crate::error;
+ use crate::processes;
++use crate::results::{ExecutionExitCode, ExecutionSpawnResult};
+ use crate::sys;
+ use crate::tasks;
+ use crate::trace_categories;
+@@ -21,6 +22,10 @@ pub(crate) type JobResult = (Job, Result<ExecutionResult, error::Error>);
+ pub struct JobManager {
+     /// The jobs that are currently managed by the shell.
+     pub jobs: Vec<Job>,
++    /// The process ID that `$!` expands to.
++    last_background_pid: Option<sys::process::ProcessId>,
++    /// The statuses of jobs that ended and are no longer managed, by their processes.
++    ended_processes: HashMap<sys::process::ProcessId, ExecutionExitCode>,
+ }
+ 
+ /// Represents a task that is part of a job.
+@@ -31,6 +36,18 @@ pub enum JobTask {
+     Internal(tasks::TaskHandle<Result<ExecutionResult, error::Error>>),
+ }
+ 
++impl From<ExecutionSpawnResult> for JobTask {
++    fn from(spawned: ExecutionSpawnResult) -> Self {
++        match spawned {
++            ExecutionSpawnResult::StartedProcess(child) => Self::External(child),
++            ExecutionSpawnResult::StartedTask(task) => Self::Internal(task),
++            ExecutionSpawnResult::Completed(result) => Self::Internal(
++                tasks::TaskHandle::from_future(std::future::ready(Ok(Ok(result)))),
++            ),
++        }
++    }
++}
++
+ /// Represents the result of waiting on a job task.
+ pub enum JobTaskWaitResult {
+     /// The task has completed.
+@@ -82,6 +99,15 @@ impl JobManager {
+         Self::default()
+     }
+ 
++    /// Returns the job manager of a subshell: it has no jobs yet, but the same `$!`.
++    #[must_use]
++    pub fn for_subshell(&self) -> Self {
++        Self {
++            last_background_pid: self.last_background_pid,
++            ..Self::default()
++        }
++    }
++
+     /// Adds a job to the job manager and marks it as the current job;
+     /// returns an immutable reference to the job.
+     ///
+@@ -109,6 +135,55 @@ impl JobManager {
+         self.jobs.last().unwrap()
+     }
+ 
++    /// Adds a job that was started in the background, as the current job; `$!` is then the
++    /// process ID of its last process.
++    ///
++    /// # Arguments
++    ///
++    /// * `job` - The job to add.
++    pub fn add_in_background(&mut self, job: Job) -> &Job {
++        self.last_background_pid = job.pids.last().copied();
++        self.add_as_current(job)
++    }
++
++    /// Returns the process ID that `$!` expands to: that of the last process of the job most
++    /// recently started in the background. It stays when the job ends.
++    pub const fn last_background_pid(&self) -> Option<sys::process::ProcessId> {
++        self.last_background_pid
++    }
++
++    /// Waits for the job that a process belongs to. Returns its status, or `None` if the
++    /// process isn't one of a job's.
++    ///
++    /// # Arguments
++    ///
++    /// * `pid` - The ID of the process.
++    pub async fn wait_for_process(
++        &mut self,
++        pid: sys::process::ProcessId,
++    ) -> Result<Option<ExecutionExitCode>, error::Error> {
++        // The system may have given the ID of a process that ended to a newer one.
++        match self
++            .jobs
++            .iter_mut()
++            .rev()
++            .find(|job| job.pids.contains(&pid))
++        {
++            Some(job) => Ok(Some(job.wait().await?.exit_code)),
++            None => Ok(self.ended_processes.get(&pid).copied()),
++        }
++    }
++
++    /// Stops managing the job at an index, but keeps its status for its processes.
++    fn remove_ended(&mut self, index: usize) -> Job {
++        let job = self.jobs.remove(index);
++        if let Some(exit_code) = job.exit_code {
++            self.ended_processes
++                .extend(job.pids.iter().map(|pid| (*pid, exit_code)));
++        }
++        job
++    }
++
+     /// Returns the current job, if there is one.
+     pub fn current_job(&self) -> Option<&Job> {
+         self.jobs
+@@ -177,12 +252,11 @@ impl JobManager {
+         let mut i = 0;
+         while i != self.jobs.len() {
+             if let Some(result) = self.jobs[i].poll_done()? {
+-                let job = self.jobs.remove(i);
+-                results.push((job, result));
++                results.push((self.remove_ended(i), result));
+             } else if matches!(self.jobs[i].state, JobState::Done) {
+                 // TODO(jobs): This is a workaround to remove jobs that are done but for which we
+                 // don't know what happened.
+-                results.push((self.jobs.remove(i), Ok(ExecutionResult::success())));
++                results.push((self.remove_ended(i), Ok(ExecutionResult::success())));
+             } else {
+                 i += 1;
+             }
+@@ -197,7 +271,7 @@ impl JobManager {
+         let mut i = 0;
+         while i != self.jobs.len() {
+             if self.jobs[i].tasks.is_empty() {
+-                completed_jobs.push(self.jobs.remove(i));
++                completed_jobs.push(self.remove_ended(i));
+             } else {
+                 i += 1;
+             }
+@@ -254,9 +328,15 @@ impl Display for JobAnnotation {
+ 
+ /// Encapsulates a set of processes managed by the shell as a single unit.
+ pub struct Job {
+-    /// The tasks that make up the job.
++    /// The tasks that make up the job, without those that a wait found completed.
+     tasks: VecDeque<JobTask>,
+ 
++    /// The IDs of the job's processes, as far as they're known, in the order of its pipeline.
++    pids: Vec<sys::process::ProcessId>,
++
++    /// The status of the last task, once a wait found it completed.
++    exit_code: Option<ExecutionExitCode>,
++
+     /// The annotation of the job (e.g., current, previous).
+     annotation: JobAnnotation,
+ 
+@@ -292,9 +372,20 @@ impl Job {
+     where
+         I: IntoIterator<Item = JobTask>,
+     {
++        let tasks: VecDeque<_> = tasks.into_iter().collect();
++        let pids = tasks
++            .iter()
++            .filter_map(|task| match task {
++                JobTask::External(child) => child.pid(),
++                JobTask::Internal(_) => None,
++            })
++            .collect();
++
+         Self {
+             id: 0,
+-            tasks: tasks.into_iter().collect(),
++            tasks,
++            pids,
++            exit_code: None,
+             annotation: JobAnnotation::None,
+             command_line,
+             state,
+@@ -347,6 +438,12 @@ impl Job {
+             match task.poll() {
+                 Some(r) => {
+                     self.tasks.remove(0);
++                    if self.tasks.is_empty() {
++                        let exit_code = r
++                            .as_ref()
++                            .map_or_else(ExecutionExitCode::from, |r| r.exit_code);
++                        self.exit_code.get_or_insert(exit_code);
++                    }
+                     result = Some(r);
+                 }
+                 None => {
+@@ -362,14 +459,13 @@ impl Job {
+         Ok(result)
+     }
+ 
+-    /// Waits for the job to complete.
++    /// Waits for the job to complete. Its result is that of its last task, also when it was
++    /// waited for before.
+     pub async fn wait(&mut self) -> Result<ExecutionResult, error::Error> {
+-        let mut result = ExecutionResult::success();
+-
+         while let Some(task) = self.tasks.back_mut() {
+             match task.wait().await? {
+-                JobTaskWaitResult::Completed(execution_result) => {
+-                    result = execution_result;
++                JobTaskWaitResult::Completed(result) => {
++                    self.exit_code.get_or_insert(result.exit_code);
+                     self.tasks.pop_back();
+                 }
+                 JobTaskWaitResult::Stopped => {
+@@ -381,7 +477,9 @@ impl Job {
+ 
+         self.state = JobState::Done;
+ 
+-        Ok(result)
++        Ok(self
++            .exit_code
++            .map_or_else(ExecutionResult::success, ExecutionResult::from))
+     }
+ 
+     /// Moves the job to execute in the background.
+@@ -421,21 +519,34 @@ impl Job {
+     fn continue_processes(&self) -> Result<(), error::Error> {
+         if let Some(pgid) = self.own_process_group() {
+             sys::signal::continue_process_group(pgid)
+-        } else if let Some(pid) = self.representative_pid() {
+-            sys::signal::continue_process(pid)
+         } else {
+-            Err(error::ErrorKind::FailedToSendSignal.into())
++            self.signal_processes(sys::signal::continue_process)
++        }
++    }
++
++    /// Signals each of the job's processes that wasn't found completed.
++    fn signal_processes(
++        &self,
++        signal: impl Fn(sys::process::ProcessId) -> Result<(), error::Error>,
++    ) -> Result<(), error::Error> {
++        let mut result = Err(error::ErrorKind::FailedToSendSignal.into());
++        for task in &self.tasks {
++            if let JobTask::External(child) = task
++                && let Some(pid) = child.pid()
++            {
++                // One of them may have ended already.
++                result = signal(pid).or(result);
++            }
+         }
++        result
+     }
+ 
+     /// Checks whether the job can be signaled.
+     pub fn check_signalable(&self) -> Result<(), error::Error> {
+         if let Some(pgid) = self.own_process_group() {
+             sys::signal::check_process_group_signalable(pgid)
+-        } else if let Some(pid) = self.representative_pid() {
+-            sys::signal::check_signalable(pid)
+         } else {
+-            Err(error::ErrorKind::FailedToSendSignal.into())
++            self.signal_processes(sys::signal::check_signalable)
+         }
+     }
+ 
+@@ -448,10 +559,8 @@ impl Job {
+     pub fn kill(&mut self, signal: traps::TrapSignal) -> Result<(), error::Error> {
+         if let Some(pgid) = self.own_process_group() {
+             sys::signal::kill_process_group(pgid, signal)?;
+-        } else if let Some(pid) = self.representative_pid() {
+-            sys::signal::kill_process(pid, signal)?;
+         } else {
+-            return Err(error::ErrorKind::FailedToSendSignal.into());
++            self.signal_processes(|pid| sys::signal::kill_process(pid, signal))?;
+         }
+ 
+         // As bash does, continue a stopped job sent SIGTERM or SIGHUP, so that it acts on it;
+diff --git a/brush-core/src/shell.rs b/brush-core/src/shell.rs
+index 80f7514..8bdbec5 100644
+--- a/brush-core/src/shell.rs
++++ b/brush-core/src/shell.rs
+@@ -176,7 +176,7 @@ impl<SE: extensions::ShellExtensions> Clone for Shell<SE> {
+             env: self.env.clone(),
+             funcs: self.funcs.clone(),
+             options: self.options.clone(),
+-            jobs: jobs::JobManager::new(),
++            jobs: self.jobs.for_subshell(),
+             aliases: self.aliases.clone(),
+             last_exit_status: self.last_exit_status,
+             last_exit_status_change_count: self.last_exit_status_change_count,
+diff --git a/brush-core/tests/kill_on_drop_tests.rs b/brush-core/tests/kill_on_drop_tests.rs
+index b14b332..597d177 100644
+--- a/brush-core/tests/kill_on_drop_tests.rs
++++ b/brush-core/tests/kill_on_drop_tests.rs
+@@ -1,11 +1,11 @@
+ //! Integration tests for the opt-in `kill_external_commands_on_drop` option:
+ //! that a child outlives its shell by default, and is reaped when the option is set.
+ //!
+-//! Note: these tear down the whole runtime, not just the `Shell`. A backgrounded
+-//! command runs in a detached `tokio` task owning a *clone* of the shell; the
+-//! shell's job table holds only the task's `TaskHandle`, and dropping that
+-//! detaches rather than aborts. Dropping the tasks is what drops the `Child`,
+-//! where `kill_on_drop` takes effect.
++//! Note: these tear down the whole runtime, not just the `Shell`. The shell's job
++//! table holds the `Child` of a program started in the background, where
++//! `kill_on_drop` takes effect; but anything else in the background runs in a
++//! detached `tokio` task owning a *clone* of the shell, and dropping its
++//! `TaskHandle` detaches rather than aborts.
+ 
+ #![cfg(unix)]
+ #![cfg(test)]
+@@ -93,16 +93,16 @@ fn spawn_child_then_tear_down(kill_on_drop: bool) -> Result<u32> {
+                 .and_then(|contents| contents.trim().parse::<u32>().ok());
+             pid.is_some()
+         });
+-        pid.ok_or_else(|| anyhow::anyhow!("child never reported its pid"))
++        let pid = pid.ok_or_else(|| anyhow::anyhow!("child never reported its pid"))?;
++        assert!(
++            is_running(pid),
++            "child {pid} should be running before teardown"
++        );
++        Ok(pid)
+     })?;
+ 
+-    assert!(
+-        is_running(pid),
+-        "child {pid} should be running before teardown"
+-    );
+-
+-    // Tear everything down: this drops the task that owns the child, and with it
+-    // the `Child` handle that carries the kill-on-drop request.
++    // Tear everything down: what holds the `Child` handle, which carries the
++    // kill-on-drop request, went with the shell, or goes with the runtime's tasks.
+     drop(runtime);
+ 
+     Ok(pid)
+diff --git a/brush-shell/tests/cases/compat/background_jobs.yaml b/brush-shell/tests/cases/compat/background_jobs.yaml
+index a5040da..3f10e0e 100644
+--- a/brush-shell/tests/cases/compat/background_jobs.yaml
++++ b/brush-shell/tests/cases/compat/background_jobs.yaml
+@@ -89,7 +89,6 @@ cases:
+       wait
+ 
+   - name: "Kill a background pipeline by job spec"
+-    known_failure: true # TODO(jobs): a background job isn't tied to its processes, so `kill %1` fails, and the job runs to completion
+     ignore_stderr: true
+     stdin: |
+       sleep 3 | sleep 3 &
+@@ -98,14 +97,12 @@ cases:
+       echo "status: $?"
+ 
+   - name: "$! names the last background job's process"
+-    known_failure: true # TODO(jobs): a background job isn't tied to its processes, so `$!` is empty
+     stdin: |
+       sleep 0.1 &
+       if [ -n "$!" ] && kill -0 "$!"; then echo "running"; fi
+       wait
+ 
+   - name: "Background job started in a pipeline stage"
+-    known_failure: true # TODO(jobs): the background job's task holds the stage's standard output open, so the next stage waits for the job, though its program writes elsewhere
+     timeout_in_seconds: 2
+     stdin: |
+       { sleep 3 >/dev/null & } | cat
+@@ -143,13 +140,51 @@ cases:
+       echo "x=$x"
+ 
+   - name: "A program can signal a job by its $!"
+-    known_failure: true # Deliberate (docs/reference/signals.md, "Known differences"): a job's $! is an ID of the shell's own, which no process has
+     ignore_stderr: true
+     stdin: |
+       sleep 0.3 &
+       sh -c "kill -0 $!" && echo "signaled"
+       wait
+ 
++  - name: "wait for a process gives its status, also a second time"
++    stdin: |
++      sh -c 'exit 7' &
++      first=$!
++      sh -c 'exit 3' | sh -c 'exit 5' &
++      wait $first; echo "first: $?"
++      wait $!; echo "pipeline: $?"
++      wait $first; echo "first again: $?"
++
++  - name: "$! stays when the job ends, and in a subshell"
++    stdin: |
++      sleep 0 &
++      pid=$!
++      wait
++      [ "$!" = "$pid" ] && echo same
++      [ "$(echo $!)" = "$pid" ] && echo "same in a subshell"
++      : &
++      wait
++
++  - name: "A background program outlives the shell"
++    ignore_stderr: true
++    stdin: |
++      "$0" -c 'sh -c "sleep 0.2; touch done.txt" &' 2>/dev/null
++      sleep 0.6
++      ls
++
++  - name: "The words of a background command are expanded once"
++    stdin: |
++      cmd=(echo sleep); i=0
++      "${cmd[i++]}" $((i++)) $(echo hi >&2) &
++      wait
++      echo "i=$i"
++
++  - name: "A background command that isn't found"
++    ignore_stderr: true
++    stdin: |
++      no-such-program-here & wait %1
++      echo "status: $?"
++
+   # bash forks a subshell for a job of several commands; a signal to its $! ends the subshell
+   # and leaves the program it was running without it. brush's job signals its programs too.
+   - name: "A signal to a compound job's $! leaves its program running"
+diff --git a/brush-shell/tests/cases/compat/builtins/wait.yaml b/brush-shell/tests/cases/compat/builtins/wait.yaml
+index a2a90d0..97ba9dc 100644
+--- a/brush-shell/tests/cases/compat/builtins/wait.yaml
++++ b/brush-shell/tests/cases/compat/builtins/wait.yaml
+@@ -100,7 +100,6 @@ cases:
+       echo "status: $?"
+ 
+   - name: "wait for a process that isn't the shell's child"
+-    known_failure: true # TODO(signals): a job's shell code isn't a process to wait for or signal
+     ignore_stderr: true
+     stdin: |
+       wait 12345
+@@ -152,7 +151,6 @@ cases:
+ 
+   # The program notes each signal in a file; it's told to finish once it has noted one.
+   - name: "a job's program gets a signal sent to its $! once, and the job goes on"
+-    known_failure: true # TODO(signals): a job's shell code isn't a process to wait for or signal
+     stdin: |
+       sh -c 'trap "echo got >> got.txt" USR1; echo ready > ready; until [ -e go ]; do sleep 0.05; done' &
+       while [ ! -s ready ]; do sleep 0.05; done
+diff --git a/docs/reference/compatibility.md b/docs/reference/compatibility.md
+index 18bd4a2..ba74069 100644
+--- a/docs/reference/compatibility.md
++++ b/docs/reference/compatibility.md
+@@ -142,14 +142,16 @@ wait -n  # Wait for whichever finishes first
+ ### `$!` for Background Commands
+ 
+ Bash expands `$!` to the process ID of the most recent asynchronous command.
+-Brush currently does not reliably provide this value for background commands,
+-so scripts that start a job with `cmd &` and immediately use `$!` may see an
+-empty value.
++Brush does so when the command is a program, or a pipeline of programs. For a
++builtin, a function, a compound command, or a list with `&&` or `||`, which run
++in the shell's own process, `$!` is empty.
+ 
+ ```bash
+-# Not yet fully supported
+ sleep 10 &
+-kill "$!"
++kill "$!"   # Supported
++
++{ sleep 10; } &
++kill "$!"   # Not yet supported
+ ```
+ 
+ ### `BASH_COMMAND` Variable
+-- 
+2.54.0 (Apple Git-157)
+

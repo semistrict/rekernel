@@ -28,11 +28,40 @@ pub const LinkUnikernelOptions = struct {
     pgo_use: ?[]const u8 = null,
     wasm_ld_override: ?[]const u8 = null,
     clang_override: ?[]const u8 = null,
-    /// When true (used by `--target web`), bypass the native host-socket `uk_hnet`
-    /// fast-path on `connect`/`sendto`/`sendmsg` so outbound traffic flows cleanly
-    /// through the Linux TCP/IP stack (`kwnet` -> Wisp) instead of returning `-ENOSYS`.
-    disable_hnet: bool = false,
+    /// `--target web`, for a JavaScript host:
+    ///   - bypass the native host-socket `uk_hnet` fast-path on `connect`/`sendto`/`sendmsg` so
+    ///     outbound traffic flows cleanly through the Linux TCP/IP stack (`kwnet` -> Wisp)
+    ///     instead of returning `-ENOSYS`;
+    ///   - export what programs that the kernel loads from files import (`appendProgramAbi`).
+    web: bool = false,
 };
+
+/// Kernel symbols that a position-independent program imports besides `kw_sys_*`
+/// (`toolchain.zig`, link mode `pic`), and `kw_uk_trap`, which the host calls.
+const PROGRAM_ABI = [_][]const u8{
+    "__stack_pointer",
+    "kw_uk_tls",
+    "kw_uk_tls_get",
+    "kw_uk_tls_set",
+    "kw_uk_syscall",
+    "kw_uk_clone",
+    "kw_uk_unmap_exit",
+    "kw_uk_poll",
+    "kw_uk_preempt",
+    "kw_uk_trap",
+};
+
+/// Have the linked kernel offer programs its system calls, and a function table that the host
+/// extends with theirs (`unkernel/js/core/programs.ts`).
+fn appendProgramAbi(a: std.mem.Allocator, io: std.Io, argv: *std.ArrayList([]const u8), vmlinux_o: []const u8) !void {
+    try argv.appendSlice(a, &.{ "--export-table", "--growable-table" });
+    for (PROGRAM_ABI) |sym| try argv.append(a, try std.fmt.allocPrint(a, "--export={s}", .{sym}));
+    const object = try std.Io.Dir.cwd().readFileAlloc(io, vmlinux_o, a, .unlimited);
+    for ((try wasm_obj.inspectRelocatableObject(a, object)).defined_functions) |sym| {
+        if (std.mem.startsWith(u8, sym, "kw_sys_"))
+            try argv.append(a, try std.fmt.allocPrint(a, "--export={s}", .{sym}));
+    }
+}
 
 pub const LinkUnikernelResult = struct {
     wasm_path: []u8,
@@ -468,7 +497,7 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
     };
 
     var web_wrap_o: ?[]const u8 = null;
-    if (opts.disable_hnet) {
+    if (opts.web) {
         const wrap_c = try std.fmt.allocPrint(a, "{s}/web_kwnet_wrap.c", .{tmp});
         const wrap_o = try std.fmt.allocPrint(a, "{s}/web_kwnet_wrap.o", .{tmp});
         const wrap_src =
@@ -540,6 +569,7 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
             try f_argv.append(a, resolved);
         }
     }
+    if (opts.web) try appendProgramAbi(a, io, &f_argv, try std.fmt.allocPrint(a, "{s}/vmlinux.o", .{kernel_dir}));
     try f_argv.appendSlice(a, &.{ bundle_local, uctors_o });
     if (web_wrap_o) |wo| try f_argv.append(a, wo);
     try f_argv.appendSlice(a, kit_archives.items);
