@@ -17,6 +17,7 @@
 }:
 let
   lib = pkgs.lib;
+  llvmPkgs = pkgs.llvmPackages_22 or pkgs.llvmPackages_21 or pkgs.llvmPackages;
 in
 {
   name ? "rekernel-browser-tools",
@@ -109,6 +110,7 @@ pkgs.stdenv.mkDerivation {
     pkgs.e2fsprogs
     pkgs.gzip
     pkgs.python3
+    llvmPkgs.llvm
     rekernel
   ];
 
@@ -121,7 +123,7 @@ pkgs.stdenv.mkDerivation {
     #    relative symlinks AND deduplicating symlinkJoin absolute symlinks to the same
     #    real target binary (e.g. coreutils single-binary applets) into relative symlinks.
     python3 - "$STAGE" ${lib.escapeShellArg mountPoint} ${lib.concatMapStringsSep " " (p: lib.escapeShellArg "${p}") wasm64Packages} <<'STAGE_PY'
-import os, re, shutil, sys
+import os, re, shutil, subprocess, sys
 
 stage, mount_point = sys.argv[1:3]
 pkgs_dirs = sys.argv[3:]
@@ -182,7 +184,6 @@ def copy_tree(src, dst):
             os.symlink(os.readlink(s), d)
         elif os.path.exists(s):
             shutil.copy2(s, d)
-            os.chmod(d, os.stat(d).st_mode | 0o200)
 
 for pkg in pkgs_dirs:
     for sub in ("lib", "libexec", "share"):
@@ -190,6 +191,7 @@ for pkg in pkgs_dirs:
         if os.path.isdir(sdir):
             copy_tree(sdir, os.path.join(stage, sub))
 
+# Programs go without the names of their functions, which only debuggers read (120 MB of codex).
 # Scripts name their interpreters, and Python its shell, by their paths in the Nix store: the
 # guest has them where the disk is mounted.
 STORE_PATH = re.compile(rb"/nix/store/[0-9a-z]{32}-[0-9A-Za-z+._?=-]+")
@@ -197,8 +199,12 @@ for folder, _, names in os.walk(stage):
     for path in (os.path.join(folder, name) for name in names):
         if os.path.islink(path):
             continue
+        os.chmod(path, os.stat(path).st_mode | 0o200)
         with open(path, "rb") as f:
             data = f.read()
+        if data.startswith(b"\0asm"):
+            subprocess.run(["llvm-strip", "--strip-all", path], check=True)
+            continue
         if b"\0" in data or not STORE_PATH.search(data):
             continue
         with open(path, "wb") as f:
