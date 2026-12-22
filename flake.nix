@@ -153,6 +153,15 @@
             env.AWS_LC_SYS_CMAKE_BUILDER = "1";
           };
 
+          # The minimal Python, with the modules that programs expect. The one that helps to build it
+          # needs none of them.
+          python = distroPkgs.python3Minimal.override {
+            withOpenssl = true;
+            withSqlite = true;
+            withZlib = true;
+            __splices = { inherit (distroPkgs.python3Minimal) pythonOnBuildForHost; };
+          };
+
           gnuUserlandPackages = [
             distroPkgs.coreutils
             distroPkgs.gnugrep
@@ -175,7 +184,7 @@
             distroPkgs.binutils-unwrapped
             distroPkgs.vim
             distroPkgs.git
-            distroPkgs.python3Minimal
+            python
           ];
 
           gnuUserland = pkgs.symlinkJoin {

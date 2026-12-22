@@ -232,6 +232,8 @@ in
       export CROSS_COMPILE=""
     '';
     outputs = [ "out" ];
+    # Packages that ask for its headers by the name of that output (Python).
+    passthru = (old.passthru or { }) // { dev = final.openssl; };
     postInstall = "";
     postFixup = "";
     doCheck = false;
