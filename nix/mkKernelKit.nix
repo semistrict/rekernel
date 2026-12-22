@@ -28,7 +28,9 @@
 #   };
 {
   pkgs,
-  rekernel,
+  # scripts/apply-kernel-patches.py, and unkernel's kernel/patches/linux.
+  applyPatches,
+  kernelPatches,
 }:
 let
   lib = pkgs.lib;
@@ -115,10 +117,10 @@ pkgs.stdenv.mkDerivation {
   buildPhase = ''
     runHook preBuild
 
-    # Make source tree writable so rekernel + extra patches apply cleanly.
+    # Make source tree writable so our + extra patches apply cleanly.
     chmod -R u+w .
 
-    python3 "${rekernel}/share/rekernel/scripts/apply-kernel-patches.py" "$PWD" \
+    python3 ${applyPatches} "$PWD" --unkernel-patches ${kernelPatches} \
       ${lib.escapeShellArgs patchFlags}
 
     ${postPatch}

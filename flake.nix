@@ -51,6 +51,7 @@
             '';
           };
 
+          # Everything for the guest is compiled with this: it has only what it runs with.
           rekernel = pkgs.stdenv.mkDerivation {
             pname = "rekernel";
             version = "0.2.0";
@@ -62,8 +63,7 @@
                 || rel == "build.zig"
                 || rel == "build.zig.zon"
                 || pkgs.lib.hasPrefix "src" rel
-                || pkgs.lib.hasPrefix "runtime" rel
-                || pkgs.lib.hasPrefix "scripts" rel;
+                || pkgs.lib.hasPrefix "runtime" rel;
             };
             nativeBuildInputs = [ pkgs.zig ];
             dontConfigure = true;
@@ -74,13 +74,11 @@
               zig build -Doptimize=ReleaseSafe --prefix "$out"
             '';
             installPhase = ''
-              mkdir -p "$out/share/rekernel/runtime" "$out/share/rekernel/scripts" "$out/share/rekernel/wabt/wasm2c" "$out/share/rekernel/wabt/third_party" "$out/share/rekernel/unkernel/kernel/patches" "$out/share/licenses/rekernel"
+              mkdir -p "$out/share/rekernel/runtime" "$out/share/rekernel/wabt/wasm2c" "$out/share/rekernel/wabt/third_party" "$out/share/licenses/rekernel"
               cp LICENSE "$out/share/licenses/rekernel/LICENSE"
               cp -r runtime/* "$out/share/rekernel/runtime/"
-              cp -r scripts/* "$out/share/rekernel/scripts/"
               cp -r "${wabt}/wasm2c/"* "$out/share/rekernel/wabt/wasm2c/"
               cp -r "${wabt}/third_party/simde" "$out/share/rekernel/wabt/third_party/simde"
-              cp -r "${unkernelDir "kernel/patches/linux"}" "$out/share/rekernel/unkernel/kernel/patches/linux"
             '';
             meta = {
               description = "Nix-driven pure-Wasm64 SMP Linux 7.3 unikernel builder & real-disk container runtime";
@@ -224,7 +222,8 @@
 
           mkKernelKit = import ./nix/mkKernelKit.nix {
             inherit pkgs;
-            rekernel = pkgSet.rekernel;
+            applyPatches = ./scripts/apply-kernel-patches.py;
+            kernelPatches = unkernelDir "kernel/patches/linux";
           };
 
           mkBrowserToolsDisk = import ./nix/mkBrowserToolsDisk.nix {
