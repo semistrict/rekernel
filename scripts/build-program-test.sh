@@ -3,13 +3,14 @@
 # Copyright (C) 2026 rekernel contributors
 #
 # Build the kernel of unkernel/test/programs.test.ts, which tests native wasm64
-# programs run from files: its init is linked in, the program is in its initramfs.
+# programs run from files: its init is linked in, the programs are in its initramfs.
 #
 #   scripts/build-program-test.sh [OUT.wasm] [seal options, e.g. -O1]
 #   cd unkernel && UNKERNEL_TEST_PROGRAMS_KERNEL=OUT.wasm pnpm test:programs
 #
 #   REKERNEL_KIT          kernel kit (default: ~/.rekernel/kits/unikernel-smp)
 #   REKERNEL_PROGRAM_KIT  sysroot of programs (default: nix build .#programSysroot)
+#   REKERNEL_WASM_OPT     Binaryen's wasm-opt, for the program that uses fork() (default: from PATH)
 set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
@@ -24,12 +25,14 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$(dirname "$out")"
 
+program_cc() { # LINK_MODE ARGUMENT...
+	REKERNEL_LINK_MODE="$1" REKERNEL_KIT="$program_kit" "$rekernel" _toolchain cc -O2 "${@:2}"
+}
 # From a library: the linker has to find main() there.
-export REKERNEL_LINK_MODE=pic
-REKERNEL_KIT="$program_kit" "$rekernel" _toolchain cc -O2 -c "$repo/unkernel/test/programs/prog.c" -o "$tmp/prog.o"
+program_cc pic -c "$repo/unkernel/test/programs/prog.c" -o "$tmp/prog.o"
 "$rekernel" _toolchain ar rcs "$tmp/libprog.a" "$tmp/prog.o"
-REKERNEL_KIT="$program_kit" "$rekernel" _toolchain cc "$tmp/libprog.a" -o "$tmp/prog"
-unset REKERNEL_LINK_MODE
+program_cc pic "$tmp/libprog.a" -o "$tmp/prog"
+program_cc pic-fork "$repo/unkernel/test/programs/forks.c" -o "$tmp/forks"
 "$rekernel" seal --target web --kit "$kit" \
 	--app "init=$repo/unkernel/test/programs/init.c" --cmd init \
-	--asset "$tmp/prog:/bin/prog" --mem 256 "$@" -o "$out"
+	--asset "$tmp/prog:/bin/prog" --asset "$tmp/forks:/bin/forks" --mem 256 "$@" -o "$out"

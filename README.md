@@ -119,14 +119,22 @@ A kernel sealed with `--target web` also runs `wasm64` programs from its disks:
 and `kw_sys_*` exports, so a system call is a WebAssembly call, and starting a
 program that has run before takes a fraction of a millisecond. They are
 ordinary processes (threads, signals, pipes, `posix_spawn()` and `exec`), but as
-on a NOMMU system there is no `fork()`, and no protection between them.
+on a NOMMU system there is no protection between them.
 
 They have to be position-independent, which the toolchain makes them with
-`REKERNEL_LINK_MODE=pic`. In the flake:
+`REKERNEL_LINK_MODE=pic`. Programs that use `fork()` need `pic-fork` instead, for
+all of their C files: Binaryen's Asyncify then lets `fork()` save the call stack,
+which makes a program about a quarter larger, and slower where it computes (loops
+of GNU Bash take 1.4 times as long). The kernel copies all private memory of the
+program, and parent and child take turns at its addresses, on one CPU, until the
+child calls `exec`. So most programs do better with `posix_spawn()`, or with
+`vfork_call()` (`<vfork_call.h>`). In the flake:
 
-- `lib.<system>.mkDistroPkgs { }`: Nixpkgs built as such programs.
+- `lib.<system>.mkDistroPkgs { }`: Nixpkgs built as such programs. A package sets
+  `REKERNEL_LINK_MODE = "pic-fork"` in its environment to use `fork()`, as
+  `gnuBash` does (`nix/overlay.nix`).
 - `lib.<system>.mkRustWasm64`: Rust programs, with a patched `std` and crates.
-- `packages.<system>.{gnuUserland,brush,codex,guestTools}`: built with these;
+- `packages.<system>.{gnuUserland,codex,guestTools}`: built with these;
   `distroDisk` is an ext4 image of them.
 
 `unkernel/guest/src/rk_browser_init.c` is an init for such a guest.

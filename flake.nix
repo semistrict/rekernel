@@ -108,30 +108,6 @@
 
           distroPkgs = self.lib.${system}.mkDistroPkgs { };
 
-          brush = self.lib.${system}.mkRustWasm64 {
-            pname = "brush";
-            version = "0.5.0";
-            src = pkgs.fetchFromGitHub {
-              owner = "reubeno";
-              repo = "brush";
-              rev = "542727c603a8ba6ec71adc93f2c34957f8b678dc";
-              hash = "sha256-v9JK8FPr0qH+bTWvZr2rkUupvHcUfnMXynDr158IcXg=";
-            };
-            patches = [ ./nix/patches/brush-background-jobs.patch ];
-            cargoHash = "sha256-04g1hJl1ms0t1VNUAf77kTm3eJmE8Vt2JPqBmvRglc4=";
-            cargoBuildFlags = [
-              "--no-default-features"
-              "--features" "minimal,basic,vt"
-              "-p" "brush-shell"
-              "--bin" "brush"
-            ];
-            bins = [ "brush" ];
-            binSymlinks = {
-              bash = "brush";
-              sh = "brush";
-            };
-          };
-
           codex = self.lib.${system}.mkRustWasm64 {
             pname = "codex";
             version = "0.166.0";
@@ -163,6 +139,7 @@
           };
 
           gnuUserlandPackages = [
+            distroPkgs.gnuBash
             distroPkgs.coreutils
             distroPkgs.gnugrep
             distroPkgs.gnused
@@ -198,7 +175,6 @@
             name = "rekernel-wasm64-distro";
             sizeMiB = 512;
             wasm64Packages = gnuUserlandPackages ++ [
-              brush
               codex
               guestTools
             ];
@@ -208,7 +184,7 @@
           };
         in
         {
-          inherit rekernel toolchain wasm2c sysroot programSysroot gnuUserland brush codex guestTools distroDisk;
+          inherit rekernel toolchain wasm2c sysroot programSysroot gnuUserland codex guestTools distroDisk;
           default = rekernel;
         });
 

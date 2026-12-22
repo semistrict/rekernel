@@ -10,6 +10,7 @@ const std = @import("std");
 const c = std.c;
 const native = @import("native.zig");
 const wasm_obj = @import("wasm_obj.zig");
+const wasm_opt = @import("wasm_opt.zig");
 const wasm_pic = @import("wasm_pic.zig");
 
 const TARGET_TRIPLE = "wasm64-unknown-linux-musl";
@@ -24,14 +25,25 @@ const WASM_FEATURE_FLAGS = [_][]const u8{
     "-mexception-handling",
     "-mllvm",
     "-wasm-enable-sjlj",
-    "-mllvm",
-    "-wasm-use-legacy-eh=false",
 };
 
 /// For programs that the kernel loads at any address of its memory (link mode
 /// `pic`). Every symbol is the program's own, so no access needs a GOT, and its
 /// TLS block is at a fixed offset from the thread pointer (wasm_pic.zig).
 const PIC_FLAGS = [_][]const u8{ "-fPIE", "-ftls-model=local-exec" };
+
+/// What a program that uses fork() goes through (link mode `pic-fork`): Asyncify makes the
+/// functions from which fork() may be reached able to return early and to be entered again where
+/// they were (crt0_fork.c in the sysroot). Imports never unwind: the kernel is no part of it.
+const ASYNCIFY_ARGS = [_][]const u8{
+    "--asyncify",
+    "--pass-arg=asyncify-ignore-imports",
+    // It adds much that the usual optimizations take away again.
+    "-O2",
+    "--emit-exnref",
+    // Function names, for the engine's stack traces.
+    "--debuginfo",
+};
 
 /// A program imports the kernel's memory, whose maximum must not be above the one that the
 /// import declares. The program uses what the kernel gives it, so declare the most there can be.
@@ -46,6 +58,7 @@ const ALLOWED_KERNEL_UNDEFS = [_][]const u8{
     "kw_uk_current_tls",
     "kw_uk_poll",
     "kw_uk_exit_on_kstack",
+    "kw_uk_fork_stack",
     "kw_uk_unmap_exit",
     wasm_pic.preempt_import,
     "__stack_pointer",
@@ -66,6 +79,8 @@ const ALLOWED_KERNEL_UNDEFS = [_][]const u8{
 
 fn isAllowedKernelUndef(sym: []const u8) bool {
     if (std.mem.startsWith(u8, sym, "kw_sys_")) return true;
+    // crt0_fork.o's, which Asyncify replaces (`ASYNCIFY_ARGS`).
+    if (std.mem.startsWith(u8, sym, "asyncify_")) return true;
     for (ALLOWED_KERNEL_UNDEFS) |allowed| {
         if (std.mem.eql(u8, sym, allowed)) return true;
     }
@@ -78,6 +93,22 @@ const LinkMode = enum {
     relocatable,
     /// A position-independent program, which the kernel runs from a file, in the kernel's memory.
     pic,
+    /// Such a program that may call fork(). It is larger and slower for it.
+    @"pic-fork",
+
+    fn isPic(mode: LinkMode) bool {
+        return mode != .relocatable;
+    }
+
+    fn crt0(mode: LinkMode) []const u8 {
+        return if (mode == .@"pic-fork") "crt0_fork.o" else "crt0.o";
+    }
+
+    /// Which of the two encodings of exception handling (setjmp() uses it). Asyncify reads only
+    /// the legacy one, and then has it translated.
+    fn ehFlag(mode: LinkMode) []const u8 {
+        return if (mode == .@"pic-fork") "-wasm-use-legacy-eh=true" else "-wasm-use-legacy-eh=false";
+    }
 };
 
 const ToolchainEnv = struct {
@@ -87,6 +118,8 @@ const ToolchainEnv = struct {
     llvm_bin: []const u8,
     wasm_ld: []const u8,
     pkg_config: ?[]const u8,
+    /// REKERNEL_WASM_OPT. Only link mode `pic-fork` needs one, and looks for it otherwise.
+    wasm_opt: ?[]const u8,
     link_mode: LinkMode,
 };
 
@@ -137,7 +170,7 @@ fn resolveToolchainEnv(arena: std.mem.Allocator, io: std.Io, env_map: *const std
         const bad = getEnvOpt(env_map, "REKERNEL_LINK_MODE") orelse "";
         const msg = try std.fmt.allocPrint(
             arena,
-            "wasm64-unknown-linux-musl-cc: error: invalid REKERNEL_LINK_MODE '{s}' (expected 'relocatable' or 'pic')\n",
+            "wasm64-unknown-linux-musl-cc: error: invalid REKERNEL_LINK_MODE '{s}' (expected 'relocatable', 'pic' or 'pic-fork')\n",
             .{bad},
         );
         try std.Io.File.stderr().writeStreamingAll(io, msg);
@@ -151,6 +184,7 @@ fn resolveToolchainEnv(arena: std.mem.Allocator, io: std.Io, env_map: *const std
         .llvm_bin = llvm_bin,
         .wasm_ld = wasm_ld,
         .pkg_config = pkg_config,
+        .wasm_opt = getEnvOpt(env_map, "REKERNEL_WASM_OPT"),
         .link_mode = link_mode,
     };
 }
@@ -180,6 +214,17 @@ fn splitShellWords(arena: std.mem.Allocator, s: []const u8) ![]const []const u8 
         }
     }
     if (cur.items.len > 0) try out.append(arena, try cur.toOwnedSlice(arena));
+    return try out.toOwnedSlice(arena);
+}
+
+/// The flags that Nix's stdenv passes to compilers in the variable `name`. As its wrapper does,
+/// split them only at white space: quotes belong to the flags (`-DSYS_BASHRC="/etc/bashrc"`).
+fn nixFlags(arena: std.mem.Allocator, env_map: *const std.process.Environ.Map, comptime name: []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for ([_][]const u8{ name, name ++ "_FOR_TARGET" }) |variable| {
+        var words = std.mem.tokenizeAny(u8, getEnvOpt(env_map, variable) orelse "", " \t\r\n");
+        while (words.next()) |word| try out.append(arena, word);
+    }
     return try out.toOwnedSlice(arena);
 }
 
@@ -383,8 +428,8 @@ fn linkRelocatableOutput(
 
     const sysroot_lib_flag = try std.fmt.allocPrint(arena, "-L{s}/lib", .{tc.sysroot_dir});
 
-    const is_program = tc.link_mode != .relocatable and !relocatable and !nostdlib;
-    const crt0 = try std.fmt.allocPrint(arena, "{s}/lib/crt0.o", .{tc.sysroot_dir});
+    const is_program = tc.link_mode.isPic() and !relocatable and !nostdlib;
+    const crt0 = try std.fmt.allocPrint(arena, "{s}/lib/{s}", .{ tc.sysroot_dir, tc.link_mode.crt0() });
 
     var rand_buf: [6]u8 = undefined;
     io.random(&rand_buf);
@@ -550,8 +595,27 @@ fn linkRelocatableOutput(
             return rc3;
         }
         const linked = try std.Io.Dir.cwd().readFileAlloc(io, out_path, arena, .unlimited);
+        const forks = tc.link_mode == .@"pic-fork";
+        // Asyncify comes last: a poll must not switch tasks while the call stack is unwound.
         const program = try wasm_pic.finalizeProgram(arena, linked);
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = program.bytes });
+        if (forks) {
+            const wasm_opt_bin = native.findWasmOpt(arena, io, tc.wasm_opt) catch {
+                try std.Io.File.stderr().writeStreamingAll(io, "wasm64-unknown-linux-musl-ld: error: link mode pic-fork needs wasm-opt (REKERNEL_WASM_OPT)\n");
+                std.Io.Dir.cwd().deleteFile(io, out_path) catch {};
+                return 1;
+            };
+            var opt_argv: std.ArrayList([]const u8) = .empty;
+            try opt_argv.append(arena, wasm_opt_bin);
+            try opt_argv.appendSlice(arena, &wasm_opt.WASM_FEATURE_FLAGS);
+            try opt_argv.appendSlice(arena, &ASYNCIFY_ARGS);
+            try opt_argv.appendSlice(arena, &.{ out_path, "-o", out_path });
+            const rc4 = try runPassthrough(io, opt_argv.items, null);
+            if (rc4 != 0) {
+                std.Io.Dir.cwd().deleteFile(io, out_path) catch {};
+                return rc4;
+            }
+        }
     }
 
     // Mark executable so install scripts / configure checks see +x bit.
@@ -751,24 +815,16 @@ fn handleCc(
         try compile_flags.append(arena, a);
     }
 
-    // Honor Nix stdenv NIX_CFLAGS_COMPILE / NIX_LDFLAGS when invoked inside Nix builds.
-    const nix_cflags_raw = try std.fmt.allocPrint(arena, "{s} {s}", .{
-        getEnvOpt(env_map, "NIX_CFLAGS_COMPILE") orelse "",
-        getEnvOpt(env_map, "NIX_CFLAGS_COMPILE_FOR_TARGET") orelse "",
-    });
-    const nix_cflags_words = try splitShellWords(arena, nix_cflags_raw);
-    const nix_ldflags_raw = try std.fmt.allocPrint(arena, "{s} {s}", .{
-        getEnvOpt(env_map, "NIX_LDFLAGS") orelse "",
-        getEnvOpt(env_map, "NIX_LDFLAGS_FOR_TARGET") orelse "",
-    });
-    const nix_ld = try filterLinkerFlags(arena, try splitShellWords(arena, nix_ldflags_raw));
+    const nix_cflags_words = try nixFlags(arena, env_map, "NIX_CFLAGS_COMPILE");
+    const nix_ld = try filterLinkerFlags(arena, try nixFlags(arena, env_map, "NIX_LDFLAGS"));
 
     const res_dir = getClangResourceDir(arena, io, compiler);
 
     var base_flags: std.ArrayList([]const u8) = .empty;
     try base_flags.append(arena, "--target=" ++ CLANG_TARGET);
     try base_flags.appendSlice(arena, &WASM_FEATURE_FLAGS);
-    if (tc.link_mode == .pic) try base_flags.appendSlice(arena, &PIC_FLAGS);
+    try base_flags.appendSlice(arena, &.{ "-mllvm", tc.link_mode.ehFlag() });
+    if (tc.link_mode.isPic()) try base_flags.appendSlice(arena, &PIC_FLAGS);
     try base_flags.appendSlice(arena, &.{
         "-D__unkernel__=1",
         "-D__rekernel__=1",
@@ -1007,6 +1063,20 @@ test "filterLinkerFlags strips ELF-only flags and keeps library search flags" {
     try std.testing.expectEqualStrings("--no-whole-archive", flt.flags[4]);
 }
 
+test "nixFlags keeps quotes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env_map = std.process.Environ.Map.init(arena);
+    try env_map.put("NIX_CFLAGS_COMPILE", "-DSYS_BASHRC=\"/etc/bashrc\"\n  -O2 ");
+    try env_map.put("NIX_CFLAGS_COMPILE_FOR_TARGET", "-g");
+    const flags = try nixFlags(arena, &env_map, "NIX_CFLAGS_COMPILE");
+    try std.testing.expectEqual(3, flags.len);
+    try std.testing.expectEqualStrings("-DSYS_BASHRC=\"/etc/bashrc\"", flags[0]);
+    try std.testing.expectEqualStrings("-O2", flags[1]);
+    try std.testing.expectEqualStrings("-g", flags[2]);
+}
+
 test "isGnuMode follows the last -std" {
     try std.testing.expect(isGnuMode(&.{"-O2"}));
     try std.testing.expect(isGnuMode(&.{ "-std=c99", "-std=gnu11" }));
@@ -1028,5 +1098,6 @@ test "parseLinkMode accepts valid modes and rejects typos" {
     try std.testing.expectEqual(LinkMode.relocatable, try parseLinkMode(null));
     try std.testing.expectEqual(LinkMode.relocatable, try parseLinkMode("relocatable"));
     try std.testing.expectEqual(LinkMode.pic, try parseLinkMode("pic"));
+    try std.testing.expectEqual(LinkMode.@"pic-fork", try parseLinkMode("pic-fork"));
     try std.testing.expectError(error.InvalidLinkMode, parseLinkMode("standalne"));
 }

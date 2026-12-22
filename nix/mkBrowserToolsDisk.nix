@@ -129,12 +129,12 @@ stage, mount_point = sys.argv[1:3]
 pkgs_dirs = sys.argv[3:]
 bin_dir = os.path.join(stage, "bin")
 
-# Map realpath(src) -> staged filename in bin so multi-call binaries (coreutils, brush)
+# Map realpath(src) -> staged filename in bin so multi-call binaries (coreutils)
 # are copied once even when passed through pkgs.symlinkJoin.
 real_to_name = {}
 
 # First pass: stage real files (and symlink targets whose basename matches their realpath)
-# so canonical names like "coreutils" and "brush" claim the real binary first.
+# so canonical names like "coreutils" claim the real binary first.
 entries = []
 for pkg in pkgs_dirs:
     bdir = os.path.join(pkg, "bin")

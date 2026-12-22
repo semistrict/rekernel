@@ -44,7 +44,7 @@ emulation, and zero Node.js dependency.
 
 ## Layout
 
-- `flake.nix` — Nix flake (`packages.{rekernel,toolchain,wasm2c,sysroot,programSysroot,gnuUserland,brush,codex,guestTools,distroDisk}`, `overlays.wasm64`, `lib.{mkUnikernelPkgs,mkDistroPkgs,mkUnikernel,mkKernelKit,mkSysroot,mkRustWasm64,mkBrowserToolsDisk,mkWasiGoPackage,mkGuestTools}`, `devShells.default`)
+- `flake.nix` — Nix flake (`packages.{rekernel,toolchain,wasm2c,sysroot,programSysroot,gnuUserland,codex,guestTools,distroDisk}`, `overlays.wasm64`, `lib.{mkUnikernelPkgs,mkDistroPkgs,mkUnikernel,mkKernelKit,mkSysroot,mkRustWasm64,mkBrowserToolsDisk,mkWasiGoPackage,mkGuestTools}`, `devShells.default`)
 - `nix/pkgs.nix` — SMP `wasm64-unknown-linux-musl` Nixpkgs `crossSystem` powered by `rekernel _toolchain`
 - `nix/mkSysroot.nix` — musl + `compiler_rt` + `crt0` sysroot (`pic` for programs run from files)
 - `nix/mkRustWasm64.nix` — Rust programs run from files (patched `std` and crates: `examples/codex-wasm64/patches`)

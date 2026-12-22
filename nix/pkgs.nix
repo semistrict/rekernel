@@ -15,7 +15,8 @@
   clang ? null,
   llvmBin ? null,
   # "relocatable": objects to fuse into a unikernel. "pic": programs that the kernel runs
-  # from files; `kitDir` must have a `pic` sysroot then.
+  # from files; `kitDir` must have a `pic` sysroot then. A package whose programs call fork()
+  # sets REKERNEL_LINK_MODE to "pic-fork" for itself (`mayFork`, overlay.nix).
   linkMode ? "relocatable",
   extraOverlays ? [ ],
 }:
@@ -30,6 +31,7 @@ let
       pkgConfigBin = "${buildPackages.pkg-config-unwrapped}/bin/pkg-config";
       rekernelBin = "${rekernel}/bin/rekernel";
       kitStr = "${kitDir}";
+      wasmOptBin = "${buildPackages.binaryen}/bin/wasm-opt";
       wasmLdStr = if wasmLd != null then "${wasmLd}" else "${llvmPkgs.lld}/bin/wasm-ld";
 
       mkShim = mode: ''
@@ -40,7 +42,8 @@ let
         export REKERNEL_WASM_CLANG="${clangBin}"
         export REKERNEL_LLVM_BIN="${llvmToolsDir}"
         export REKERNEL_PKG_CONFIG="${pkgConfigBin}"
-        export REKERNEL_LINK_MODE="${linkMode}"
+        export REKERNEL_WASM_OPT="${wasmOptBin}"
+        export REKERNEL_LINK_MODE="''${REKERNEL_LINK_MODE:-${linkMode}}"
         exec "${rekernelBin}" _toolchain "${mode}" "$@"
         EOF
         chmod +x "$out/bin/${targetPrefix}${mode}"

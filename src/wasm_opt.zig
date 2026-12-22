@@ -56,7 +56,7 @@ pub const WebBundleResult = struct {
     wasm_bytes: u64,
 };
 
-const WASM_FEATURE_FLAGS = [_][]const u8{
+pub const WASM_FEATURE_FLAGS = [_][]const u8{
     "--enable-memory64",
     "--enable-threads",
     "--enable-bulk-memory",

@@ -48,6 +48,7 @@ const PROGRAM_ABI = [_][]const u8{
     "kw_uk_unmap_exit",
     "kw_uk_poll",
     "kw_uk_preempt",
+    "kw_uk_fork_stack",
     "kw_uk_trap",
 };
 

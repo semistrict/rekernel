@@ -17,6 +17,16 @@
 //     is at a constant offset from its thread pointer, which the kernel
 //     switches with the task (`kw_uk_tls`), so reads of `__tls_base` become
 //     `kw_uk_tls + offset`.
+//
+// A program that uses fork() (link mode `pic-fork`) goes through Binaryen's
+// Asyncify after this. It imports the functions that unwind its call stack and
+// wind it up again, which Asyncify then puts in it. Here that means:
+//
+//   - A tail call becomes a call and a return, as Asyncify knows only those.
+//
+//   - The functions that call those imports do not poll. Whether the program
+//     unwinds is state of its instance, which it shares with its children, so
+//     no other task may run then. (All others do nothing but unwind meanwhile.)
 
 const std = @import("std");
 
@@ -25,6 +35,9 @@ pub const thread_pointer_import = "kw_uk_tls";
 pub const tls_base_export = "__tls_base";
 pub const tls_size_export = "__tls_size";
 pub const tls_align_export = "__tls_align";
+
+/// The module that Asyncify's functions are imported from.
+const asyncify_module = "asyncify";
 
 /// Between two polls: iterations of the loops of one call of a function, and
 /// calls of functions that call others (a power of two).
@@ -162,7 +175,11 @@ const Writer = struct {
 };
 
 const op = struct {
+    const @"return" = 0x0f;
     const call = 0x10;
+    const call_indirect = 0x11;
+    const return_call = 0x12;
+    const return_call_indirect = 0x13;
     const drop = 0x1a;
     const local_get = 0x20;
     const local_tee = 0x22;
@@ -257,6 +274,7 @@ const Module = struct {
     /// Constant initialiser of each global the module defines, if it is one.
     global_values: std.ArrayList(?i64) = .empty,
     preempt_func: ?u32 = null,
+    asyncify_funcs: std.ArrayList(u32) = .empty,
     thread_pointer: ?u32 = null,
     tls_base: ?u32 = null,
     tls_align: ?u32 = null,
@@ -271,15 +289,16 @@ const Module = struct {
         }
     }
 
-    fn parseImports(m: *Module, r: *Reader) !void {
+    fn parseImports(m: *Module, gpa: std.mem.Allocator, r: *Reader) !void {
         var funcs: u32 = 0;
         for (0..try r.uleb(usize)) |_| {
-            _ = try r.name();
+            const module = try r.name();
             const field = try r.name();
             switch (@as(ExternalKind, @fromBackingInt(@intCast(try r.byte())))) {
                 .func => {
                     try r.skipLeb();
                     if (std.mem.eql(u8, field, preempt_import)) m.preempt_func = funcs;
+                    if (std.mem.eql(u8, module, asyncify_module)) try m.asyncify_funcs.append(gpa, funcs);
                     funcs += 1;
                 },
                 .table => {
@@ -355,8 +374,24 @@ fn writePoll(m: *const Module, code: *Writer) !void {
 }
 
 fn isCall(opcode: u8) bool {
-    // call, call_indirect, return_call, return_call_indirect
-    return opcode >= 0x10 and opcode <= 0x13;
+    return switch (opcode) {
+        op.call, op.call_indirect, op.return_call, op.return_call_indirect => true,
+        else => false,
+    };
+}
+
+fn drivesAsyncify(m: *const Module, code: []const u8) !bool {
+    if (m.asyncify_funcs.items.len == 0) return false;
+    var r: Reader = .{ .buf = code };
+    while (!r.atEnd()) {
+        const opcode = try r.byte();
+        const immediates = r;
+        try skipImmediates(&r, opcode);
+        if (opcode != op.call) continue;
+        var callee = immediates;
+        if (std.mem.indexOfScalar(u32, m.asyncify_funcs.items, try callee.uleb(u32)) != null) return true;
+    }
+    return false;
 }
 
 fn rewriteBody(gpa: std.mem.Allocator, m: *const Module, params: u32, body: []const u8, out: *Writer, stats: *Stats) !void {
@@ -373,6 +408,7 @@ fn rewriteBody(gpa: std.mem.Allocator, m: *const Module, params: u32, body: []co
 
     var code: Writer = .{ .gpa = gpa };
     defer code.out.deinit(gpa);
+    const polls = !try drivesAsyncify(m, body[r.pos..]);
     var has_loop = false;
     var has_call = false;
     while (!r.atEnd()) {
@@ -397,9 +433,15 @@ fn rewriteBody(gpa: std.mem.Allocator, m: *const Module, params: u32, body: []co
             continue;
         }
         try skipImmediates(&r, opcode);
-        try code.bytes(body[start..r.pos]);
         if (isCall(opcode)) has_call = true;
-        if (opcode != op.loop) continue;
+        if (m.asyncify_funcs.items.len > 0 and (opcode == op.return_call or opcode == op.return_call_indirect)) {
+            try code.bytes(&.{if (opcode == op.return_call) op.call else op.call_indirect});
+            try code.bytes(body[start + 1 .. r.pos]);
+            try code.bytes(&.{op.@"return"});
+            continue;
+        }
+        try code.bytes(body[start..r.pos]);
+        if (opcode != op.loop or !polls) continue;
 
         has_loop = true;
         stats.polled_loops += 1;
@@ -415,7 +457,7 @@ fn rewriteBody(gpa: std.mem.Allocator, m: *const Module, params: u32, body: []co
     try func.uleb(groups + @intFromBool(has_loop));
     try func.bytes(decls);
     if (has_loop) try func.bytes(&.{ 1, 0x7f }); // one i32
-    if (has_call) {
+    if (has_call and polls) {
         stats.polled_functions += 1;
         try func.bytes(&.{op.global_get});
         try func.uleb(m.callCounter());
@@ -474,7 +516,7 @@ pub fn finalizeProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
         var r: Reader = .{ .buf = payload };
         switch (id) {
             .type => try m.parseTypes(arena, &r),
-            .import => try m.parseImports(&r),
+            .import => try m.parseImports(arena, &r),
             .function => for (0..try r.uleb(usize)) |_| try m.func_types.append(arena, try r.uleb(u32)),
             .global => {
                 try m.parseGlobals(arena, &r);
@@ -521,13 +563,18 @@ const testing = std.testing;
 
 /// A module with one function (type () -> (), one i64 local) and the imports and exports the pass looks for.
 fn testModule(gpa: std.mem.Allocator, body: []const u8, tls_align: u8) ![]u8 {
+    return testModuleImporting(gpa, "\x02", "", body, tls_align);
+}
+
+/// The same with `count` imports, of which `more` come last.
+fn testModuleImporting(gpa: std.mem.Allocator, comptime count: []const u8, comptime more: []const u8, body: []const u8, tls_align: u8) ![]u8 {
     var w: Writer = .{ .gpa = gpa };
     errdefer w.out.deinit(gpa);
     try w.bytes("\x00asm\x01\x00\x00\x00");
     try w.section(.type, "\x02\x60\x00\x00\x60\x00\x01\x7e");
-    try w.section(.import, "\x02" ++
+    try w.section(.import, count ++
         "\x03env\x0dkw_uk_preempt\x00\x01" ++
-        "\x03env\x09kw_uk_tls\x03\x7e\x01");
+        "\x03env\x09kw_uk_tls\x03\x7e\x01" ++ more);
     try w.section(.function, "\x01\x00");
     // global 1: __tls_base (mut i64) = 0, global 2: __tls_align i64
     try w.section(.global, &[_]u8{ 2, 0x7e, 1, op.i64_const, 0, op.end, 0x7e, 0, op.i64_const, tls_align, op.end });
@@ -579,6 +626,28 @@ test "finalizeProgram polls the kernel in functions that call others" {
         op.drop,       op.end,        op.call,
         1,             op.end,
     }, .{ .polled_functions = 1 });
+}
+
+/// Function 1 is Asyncify's start_unwind, 2 the module's own.
+fn expectForkingBody(body: []const u8, want: []const u8) !void {
+    const gpa = testing.allocator;
+    const module = try testModuleImporting(gpa, "\x03", "\x08asyncify\x0cstart_unwind\x00\x00", body, 1);
+    defer gpa.free(module);
+    const res = try finalizeProgram(gpa, module);
+    defer gpa.free(res.bytes);
+    try testing.expectEqualSlices(u8, want, res.bytes[res.bytes.len - want.len ..]);
+}
+
+test "finalizeProgram takes tail calls out of a program that uses fork()" {
+    // block return_call 2 end; return_call_indirect (type 0) (table 0); end
+    const body = [_]u8{ 0x02, op.void_block, op.return_call, 2, op.end, op.return_call_indirect, 0, 0, op.end };
+    try expectForkingBody(&body, &.{ 0x02, op.void_block, op.call, 2, op.@"return", op.end, op.call_indirect, 0, 0, op.@"return", op.end });
+}
+
+test "finalizeProgram has no poll in a function that drives Asyncify" {
+    // loop call 1 call 2 br 0 end end, after its one i64 local
+    const body = [_]u8{ op.loop, op.void_block, op.call, 1, op.call, 2, 0x0c, 0, op.end, op.end };
+    try expectForkingBody(&body, &([_]u8{ 1, 1, 0x7e } ++ body));
 }
 
 test "finalizeProgram makes __tls_base relative to the thread pointer" {

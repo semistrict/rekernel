@@ -8,9 +8,13 @@ let
   lib = final.lib;
   buildPkgs = final.buildPackages;
 
-  # Programs that run from files (`linkMode`, pkgs.nix) have no fork(). Those that are fused into
-  # a native unikernel need it: what their children exec runs in the process that calls it.
-  withoutFork = lib.optionals ((final.rekernelLinkMode or "relocatable") == "pic");
+  # Programs that run from files (`linkMode`, pkgs.nix) have no fork(), unless they are linked
+  # for it, which makes all of a program slower: `mayFork` is the environment of a package that
+  # cannot do without. The others get by with vfork_call() (`withoutFork`). Those that are fused
+  # into a native unikernel need it: what their children exec runs in the process that calls it.
+  runFromFiles = (final.rekernelLinkMode or "relocatable") == "pic";
+  withoutFork = lib.optionals runFromFiles;
+  mayFork = lib.optionalAttrs runFromFiles { REKERNEL_LINK_MODE = "pic-fork"; };
 
   # Shared autoconf / gnulib cross-compilation cache answers for wasm64-unknown-linux-musl.
   gnuCrossConfigureFlags = [
@@ -130,6 +134,52 @@ in
     ln -s /bin/bash "$out/bin/bash"
   '';
   bash = final.bashNonInteractive;
+
+  # GNU Bash, as `bash` and `sh` of a guest. (`bash` is what other packages build against.)
+  gnuBash = (prev.bash.override {
+    # Its PATH is /usr/bin, ... and not empty.
+    forFHSEnv = true;
+  }).overrideAttrs (old: {
+    # Its own readline: that calls sigsetjmp(), which has to be compiled as for fork(), too.
+    buildInputs = [ final.ncurses ];
+    configureFlags = [
+      "--without-bash-malloc"
+      "--without-installed-readline"
+      "--disable-nls"
+      "bash_cv_termcap_lib=libncurses"
+      # What configure finds out by running programs.
+      "bash_cv_dev_fd=standard"
+      "bash_cv_dev_stdin=present"
+      "bash_cv_dup2_broken=no"
+      "bash_cv_fnmatch_equiv_fallback=no"
+      "bash_cv_func_ctype_nonascii=yes"
+      "bash_cv_func_sigsetjmp=present"
+      "bash_cv_func_strcoll_broken=no"
+      "bash_cv_getcwd_malloc=yes"
+      "bash_cv_getenv_redef=yes"
+      "bash_cv_job_control_missing=present"
+      "bash_cv_must_reinstall_sighandlers=no"
+      "bash_cv_opendir_not_robust=no"
+      "bash_cv_pgrp_pipe=no"
+      "bash_cv_printf_a_format=yes"
+      "bash_cv_sys_named_pipes=present"
+      "bash_cv_ulimit_maxfds=yes"
+      "bash_cv_unusable_rtsigs=no"
+      "bash_cv_wcontinued_broken=no"
+      "bash_cv_wexitstatus_offset=8"
+    ];
+    env = (old.env or { }) // mayFork;
+    outputs = [ "out" ];
+    separateDebugInfo = false;
+    installPhase = ''
+      runHook preInstall
+      install -D -m 0755 bash "$out/bin/bash"
+      ln -s bash "$out/bin/sh"
+      runHook postInstall
+    '';
+    postInstall = "";
+    postFixup = "";
+  });
 
   # ncurses: C libraries + tools (no C++ binding since sysroot is C/musl).
   ncurses = prev.ncurses.overrideAttrs (old: {
@@ -676,6 +726,11 @@ PYEOF
     singleBinary = "symlinks";
   }).overrideAttrs (old: {
     patches = (old.patches or [ ]) ++ withoutFork [ ./patches/coreutils-vfork-call.patch ];
+    # A process has all of its memory from the start. The static buffers of all tools were
+    # 2.5 MiB of it, in one piece.
+    postPatch = (old.postPatch or "") + ''
+      substituteInPlace src/ioblksize.h --replace-fail 'IO_BUFSIZE = 256 * 1024' 'IO_BUFSIZE = 64 * 1024'
+    '';
     buildInputs = [ ];
     nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ buildPkgs.python3 ];
     configureFlags = gnuCrossConfigureFlags ++ [
