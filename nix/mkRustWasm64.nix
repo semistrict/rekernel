@@ -202,6 +202,7 @@ EOF
     (
       cd "${cargoRoot}"
       cargo build \
+        -j "$NIX_BUILD_CORES" \
         --offline \
         --release \
         --config "$WORK/cargo-config.toml" \
