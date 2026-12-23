@@ -1,4 +1,4 @@
-import { createKernel, loadTailscale, serveJsPrograms, serveWasiPrograms, serveWasm64Programs, opfsAvailable, dataDiskInfo, encodeKwsparse, browserDirFs, pickHostDirectory, hostDirectoryPickerAvailable } from "./web.mjs";
+import { createKernel, loadTailscale, serveJsPrograms, serveWasiPrograms, opfsAvailable, dataDiskInfo, encodeKwsparse, browserDirFs, pickHostDirectory, hostDirectoryPickerAvailable } from "./web.mjs?v=6";
 
 const BASE_PREFIX = "/rekernel";
 const MAIN_ENTRY = "./assets/index-CpcPuO6o.js";
@@ -478,7 +478,7 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
     const DATA_DISK_NAME = "t3code-w64-data";
     const TOOLS_DISK_NAME = "rekernel-tools-w64";
     const DATA_DISK_VER = "v3-32g";
-    const TOOLS_DISK_VER = "v16";
+    const TOOLS_DISK_VER = "v20";
 
     setProgress("Checking OPFS storage", "Inspecting cached pure-wasm64 disks...", 16);
     const [dataInfo, toolsInfo] = await Promise.all([
@@ -488,7 +488,7 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
 
     const dataTemplate = (dataInfo.exists && dataInfo.complete && dataInfo.size)
       ? encodeKwsparse({ size: dataInfo.size, blockSize: 4096, blocks: [] })
-      : new Uint8Array(await (await origFetch("./data-template-32g.kwsparse.gz")).arrayBuffer());
+      : new Uint8Array(await (await origFetch("https://d7mini.semistrict.com/images/data-template-32g.kwsparse.gz")).arrayBuffer());
 
     let toolsTemplate;
     if (toolsInfo.exists && toolsInfo.complete && toolsInfo.size) {
@@ -497,8 +497,8 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
     } else {
       toolsTemplate = await fetchWithProgress(
         origFetch,
-        `./tools-wasm64.kwsparse.gz?v=${TOOLS_DISK_VER}`,
-        "Downloading pure-wasm64 toolchain (Codex, Python 3.14, Git, BusyBox)",
+        `https://d7mini.semistrict.com/images/tools-wasm64.kwsparse.gz?v=${TOOLS_DISK_VER}`,
+        "Downloading pure-wasm64 toolchain (Codex, Python 3.14, Git, GNU tools)",
         18,
         52,
       );
@@ -508,7 +508,7 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
     const tBoot0 = performance.now();
     const disks = [
       { kind: "data", backend: "opfs", name: DATA_DISK_NAME, version: DATA_DISK_VER, template: dataTemplate },
-      { kind: "http", url: new URL("./images/t3-server.img", location.href).href, readOnly: true, ignoreValidator: true },
+      { kind: "http", url: "https://d7mini.semistrict.com/images/t3-server.img", readOnly: true, ignoreValidator: true },
       { kind: "data", backend: "opfs", name: TOOLS_DISK_NAME, version: TOOLS_DISK_VER, template: toolsTemplate },
     ];
 
@@ -539,13 +539,13 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
     const tsEnabled = Boolean(tsCfg.enabled);
     const tsOnly = tsEnabled && Boolean(tsCfg.only);
 
-    const defaultWisp = new URL("./wisp/", location.href).href.replace(/^http/, "ws");
+    const defaultWisp = "wss://d7mini.semistrict.com/wisp/";
     const wispParam = params.get("wisp");
     const wispUrl = (wispParam === "0" || wispParam === "off" || tsOnly) ? null : (wispParam || defaultWisp);
     const kernelOpts = {
-      kernel: new URL("./rekernel-browser-wasm64.wasm?v=distro1", location.href),
-      memory: 128,
+      kernel: new URL("https://d7mini.semistrict.com/images/rekernel-browser-wasm64.wasm?v=mmu1"),
       worker: true,
+      cpus: Math.min(4, Math.max(1, (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 2)),
       disks,
     };
 
@@ -645,7 +645,6 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
 
     const jsSrv = serveJsPrograms(vm.vsock, { log: (m) => console.log("[kwjs]", m) });
     const wasiSrv = serveWasiPrograms(vm.vsock, { log: (m) => console.log("[kwwasi]", m) });
-    const w64Srv = serveWasm64Programs(vm.vsock, { log: (m) => console.log("[kwwasm64]", m) });
 
     // --- Host directory mounting over 9P2000.L (AF_VSOCK port 564) ---
     const HOST_BASE_KEY = "rekernel_host_mount_base";
@@ -730,7 +729,8 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
       const mountPath = opts.path
         ? normalizeGuestPath(opts.path)
         : resolveHostMountPath(handle.name, opts.baseDir);
-      const fs = browserDirFs(handle, { readOnly });
+      // Everything here runs as root, and git trusts only its own user's repositories.
+      const fs = browserDirFs(handle, { readOnly, uid: 0, gid: 0 });
       const mount = await vm.mount(mountPath, fs, { readOnly, inodes: "path" });
       const entry = { path: mountPath, name: handle.name || mountPath.split("/").pop(), readOnly, handle, mount };
       mountedHostDirs.set(mountPath, entry);
@@ -767,7 +767,7 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
     }
 
     window.__rekernel = {
-      vm, jsSrv, w64Srv, bootMs, hasOpfs, arch: "wasm64",
+      vm, jsSrv, bootMs, hasOpfs, arch: "wasm64",
       browserDirFs, pickHostDirectory, hostDirectoryPickerAvailable,
       mountHostFolder, unmountHostFolder, listHostMounts,
       tailscale: {

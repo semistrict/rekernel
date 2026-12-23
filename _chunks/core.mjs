@@ -15885,6 +15885,643 @@ var WasiHost = class {
 		};
 	}
 };
+const ENOENT = -2;
+const ENOEXEC = -8;
+const EAGAIN = -11;
+const ENOMEM = -12;
+const EINVAL = -22;
+const ENOSYS = -38;
+const SIGILL = 4;
+const SIGFPE = 8;
+const SIGSEGV = 11;
+const COMPILE_WAIT_MS = 8;
+const CACHE_MODULES = 64;
+const CACHE_BYTES = 256 << 20;
+const TABLE_CHUNK = 4096;
+const WASM_DYLINK_MEM_INFO = 1;
+const WASM_DYLINK_IMPORT_INFO = 4;
+const WASM_SYMBOL_BINDING_WEAK = 1;
+const ENTRY = "_rk_start";
+const RELOCATE = "__wasm_apply_data_relocs";
+const MMU_SECTION = "rekernel.mmu";
+const MMU_ABI_VERSION = 2;
+const MMU_INIT_DATA = "__rk_init_data";
+const MMU_CALL_CLONE = "_rk_call_clone";
+const MMU_CALL_SIGHANDLER = "_rk_call_sighandler";
+const MMU_CALL_SIGACTION = "_rk_call_sigaction";
+const WASM_PROG_MMU = 1;
+const MMU_PT_PAGES = 128;
+const MMU_VPN_COUNT = 1048576;
+const MMU_CHUNK_SHIFT = 14;
+function parseDylink(section) {
+	let pos = 0;
+	const uleb = () => {
+		let value = 0;
+		for (let scale = 1;; scale *= 128) {
+			const byte = section[pos++];
+			if (byte === void 0 || scale > 2 ** 49) throw new RangeError("dylink.0");
+			value += (byte & 127) * scale;
+			if (byte < 128) return value;
+		}
+	};
+	const align = (log2) => {
+		if (log2 > 31) throw new RangeError("dylink.0");
+		return 2 ** log2;
+	};
+	const name = () => {
+		const size = uleb();
+		return new TextDecoder().decode(section.subarray(pos, pos += size));
+	};
+	const info = {
+		memSize: 0,
+		memAlign: 1,
+		tableSize: 0,
+		tableAlign: 1,
+		weak: /* @__PURE__ */ new Set()
+	};
+	try {
+		while (pos < section.length) {
+			const type = uleb(), size = uleb(), end = pos + size;
+			if (type === WASM_DYLINK_MEM_INFO) {
+				info.memSize = uleb();
+				info.memAlign = align(uleb());
+				info.tableSize = uleb();
+				info.tableAlign = align(uleb());
+			} else if (type === WASM_DYLINK_IMPORT_INFO) for (let n = uleb(); n > 0; n--) {
+				name();
+				const field = name();
+				if (uleb() & WASM_SYMBOL_BINDING_WEAK) info.weak.add(field);
+			}
+			pos = end;
+		}
+		return info;
+	} catch {
+		return;
+	}
+}
+function missingSymbols(module, layout, has) {
+	const missing = {
+		env: {},
+		"GOT.func": {},
+		"GOT.mem": {}
+	};
+	const unknown = [];
+	for (const { module: from, name, kind } of WebAssembly.Module.imports(module)) {
+		if (from === "env" && has(name)) continue;
+		if (!layout.weak.has(name)) unknown.push(`${from}.${name}`);
+		else if (from === "env" && kind === "function") missing.env[name] = () => {
+			throw new WebAssembly.RuntimeError(`null function: ${name}`);
+		};
+		else if (from === "GOT.func" || from === "GOT.mem") missing[from][name] = new WebAssembly.Global({
+			value: "i64",
+			mutable: true
+		}, 0n);
+		else unknown.push(`${from}.${name}`);
+	}
+	if (unknown.length) throw new Error(`this kernel has no ${unknown.join(", ")}`);
+	return missing;
+}
+function trapSignal(e) {
+	const message = String(e?.message ?? "");
+	if (e instanceof WebAssembly.RuntimeError) {
+		if (/unreachable/i.test(message)) return SIGILL;
+		if (/divi|remainder|overflow|unrepresentable|out of range integer|integer conversion/i.test(message)) return SIGFPE;
+		return SIGSEGV;
+	}
+	if (e instanceof RangeError && /call stack/i.test(message)) return SIGSEGV;
+	if (e?.name === "InternalError" && /recursion/i.test(message)) return SIGSEGV;
+}
+var TableSlots = class {
+	#table;
+	#clear;
+	#free = [];
+	constructor(table) {
+		this.#table = table;
+		const { exports } = new WebAssembly.Instance(new WebAssembly.Module(CLEAR_SLOTS), { k: { t: table } });
+		this.#clear = exports.c;
+	}
+	alloc(count, align) {
+		for (let grown = false;; grown = true) {
+			for (const [i, range] of this.#free.entries()) {
+				const start = Math.ceil(range.start / align) * align;
+				const before = start - range.start, after = range.count - before - count;
+				if (after < 0) continue;
+				const rest = [{
+					start: range.start,
+					count: before
+				}, {
+					start: start + count,
+					count: after
+				}];
+				this.#free.splice(i, 1, ...rest.filter((r) => r.count));
+				return start;
+			}
+			if (grown) return void 0;
+			const more = Math.ceil((count + align) / TABLE_CHUNK) * TABLE_CHUNK;
+			try {
+				this.#insert(Number(this.#table.grow(BigInt(more))), more);
+			} catch {
+				return;
+			}
+		}
+	}
+	free(start, count) {
+		this.#clear(BigInt(start), BigInt(count));
+		this.#insert(start, count);
+	}
+	#insert(start, count) {
+		const free = this.#free;
+		let i = free.findIndex((r) => r.start > start);
+		if (i < 0) i = free.length;
+		const prev = free[i - 1], next = free[i];
+		if (prev && prev.start + prev.count === start) {
+			prev.count += count;
+			if (next && prev.start + prev.count === next.start) {
+				prev.count += next.count;
+				free.splice(i, 1);
+			}
+		} else if (next && start + count === next.start) {
+			next.start = start;
+			next.count += count;
+		} else free.splice(i, 0, {
+			start,
+			count
+		});
+	}
+};
+const CLEAR_SLOTS = new Uint8Array([
+	0,
+	97,
+	115,
+	109,
+	1,
+	0,
+	0,
+	0,
+	1,
+	6,
+	1,
+	96,
+	2,
+	126,
+	126,
+	0,
+	2,
+	9,
+	1,
+	1,
+	107,
+	1,
+	116,
+	1,
+	112,
+	4,
+	0,
+	3,
+	2,
+	1,
+	0,
+	7,
+	5,
+	1,
+	1,
+	99,
+	0,
+	0,
+	10,
+	13,
+	1,
+	11,
+	0,
+	32,
+	0,
+	208,
+	112,
+	32,
+	1,
+	252,
+	17,
+	0,
+	11
+]);
+var ProgramHost = class {
+	#opts;
+	#cache = /* @__PURE__ */ new Map();
+	#running = /* @__PURE__ */ new Map();
+	#nextHandle = 1;
+	#pts = /* @__PURE__ */ new Map();
+	#nextPt = 1;
+	#peers = /* @__PURE__ */ new Set();
+	#shared = /* @__PURE__ */ new Map();
+	#waiters = /* @__PURE__ */ new Map();
+	#env;
+	#slots;
+	#trap;
+	constructor(opts) {
+		this.#opts = opts;
+	}
+	#postPeer(peer, msg) {
+		try {
+			peer.post(msg);
+		} catch {
+			this.#peers.delete(peer);
+		}
+	}
+	addPeer(peer) {
+		this.#peers.add(peer);
+		for (const [id, p] of this.#shared) {
+			if (!p.module || !p.layout) continue;
+			this.#postPeer(peer, {
+				t: "mod",
+				id,
+				key: p.key,
+				size: p.size,
+				module: p.module,
+				layout: p.layout,
+				mmu: !!p.mmu
+			});
+		}
+	}
+	removePeer(peer) {
+		this.#peers.delete(peer);
+	}
+	onPeerMessage(msg, from) {
+		if (!msg || typeof msg !== "object") return;
+		if (msg.t === "mod") {
+			if (!(msg.module instanceof WebAssembly.Module)) return;
+			const program = {
+				key: msg.key,
+				size: msg.size,
+				status: 0,
+				module: msg.module,
+				layout: msg.layout,
+				mmu: msg.mmu
+			};
+			this.#shared.set(msg.id, program);
+			const ws = this.#waiters.get(msg.id);
+			if (ws) {
+				this.#waiters.delete(msg.id);
+				for (const resolve of ws) resolve(program);
+			}
+		} else if (msg.t === "drop") {
+			this.#shared.delete(msg.id);
+			const ws = this.#waiters.get(msg.id);
+			if (ws) {
+				this.#waiters.delete(msg.id);
+				for (const resolve of ws) resolve(void 0);
+			}
+		} else return;
+		for (const peer of Array.from(this.#peers)) if (peer !== from) this.#postPeer(peer, msg);
+	}
+	close() {
+		this.#peers.clear();
+		for (const ws of this.#waiters.values()) for (const resolve of ws) resolve(void 0);
+		this.#waiters.clear();
+		this.#shared.clear();
+	}
+	attach(kernel) {
+		const table = kernel.__indirect_function_table;
+		if (typeof kernel.kw_uk_trap !== "function" || !(table instanceof WebAssembly.Table)) return;
+		this.#slots = new TableSlots(table);
+		const env = {
+			...kernel,
+			memory: this.#opts.memory()
+		};
+		delete env.kw_uk_mmu_fault;
+		if (typeof kernel.kw_uk_mmu_fault_pfn === "function") env.kw_uk_mmu_fault = kernel.kw_uk_mmu_fault_pfn;
+		this.#env = env;
+		this.#trap = WebAssembly.promising(kernel.kw_uk_trap);
+	}
+	stackEnded(error, fatal) {
+		if (error === STACK_DROPPED) return;
+		const sig = trapSignal(error);
+		if (sig === void 0 || !this.#trap) return fatal(error);
+		this.#trap(sig).then(() => fatal(error), (e) => this.stackEnded(e, fatal));
+	}
+	imports() {
+		const u8 = () => new Uint8Array(this.#opts.memory().buffer);
+		const writeInfo = (ptr, p) => {
+			const v = new DataView(this.#opts.memory().buffer, Number(ptr), 24);
+			v.setBigUint64(0, BigInt(p.layout?.memSize ?? 0), true);
+			v.setBigUint64(8, BigInt(p.layout?.memAlign ?? 1), true);
+			v.setUint32(16, p.bytes && !p.compiling ? 0 : 1, true);
+			v.setUint32(20, p.mmu ? WASM_PROG_MMU : 0, true);
+		};
+		return {
+			wasm_program_open: (key, keyLen, size, info) => {
+				if (!this.#env) return ENOSYS;
+				const id = u8().slice(Number(key), Number(key) + Number(keyLen)).join();
+				let program = this.#cache.get(id);
+				if (!program) try {
+					program = {
+						key: id,
+						size: Number(size),
+						bytes: new Uint8Array(Number(size))
+					};
+				} catch {
+					return ENOMEM;
+				}
+				const handle = this.#nextHandle++;
+				this.#running.set(handle, { program });
+				writeInfo(info, program);
+				return handle;
+			},
+			wasm_program_write: (handle, offset, buf, len) => {
+				const bytes = this.#running.get(handle)?.program.bytes;
+				if (!bytes || Number(offset) + Number(len) > bytes.length) return EINVAL;
+				bytes.set(u8().subarray(Number(buf), Number(buf) + Number(len)), Number(offset));
+				return 0;
+			},
+			wasm_program_compile: new WebAssembly.Suspending((handle, info) => {
+				const program = this.#running.get(handle).program;
+				const done = () => {
+					if (program.status === void 0) return EAGAIN;
+					if (!program.status) writeInfo(info, program);
+					return program.status;
+				};
+				if (program.status !== void 0) return done();
+				program.compiling ??= this.#compile(program);
+				return Promise.race([program.compiling, new Promise((r) => setTimeout(r, COMPILE_WAIT_MS))]).then(done);
+			}),
+			wasm_program_start: new WebAssembly.Suspending((handle, memBase) => this.#start(this.#running.get(handle), memBase).catch((e) => {
+				this.#opts.log?.(`[host] cannot start a program: ${e?.message ?? e}`);
+				return BigInt(e instanceof RangeError ? ENOMEM : ENOEXEC);
+			})),
+			wasm_program_close: (handle) => {
+				const slots = this.#running.get(handle)?.slots;
+				this.#running.delete(handle);
+				if (slots) this.#slots.free(slots.start, slots.count);
+			},
+			wasm_program_clone: (parentHandle) => {
+				const parent = this.#running.get(parentHandle);
+				if (!parent?.program.module) return EINVAL;
+				const handle = this.#nextHandle++;
+				this.#running.set(handle, { program: parent.program });
+				return handle;
+			},
+			wasm_program_publish: (handle, shareId) => {
+				if (!this.#peers.size) return ENOSYS;
+				const p = this.#running.get(handle)?.program;
+				if (!p?.module || !p.layout) return EINVAL;
+				this.#shared.set(shareId, p);
+				const msg = {
+					t: "mod",
+					id: shareId,
+					key: p.key,
+					size: p.size,
+					module: p.module,
+					layout: p.layout,
+					mmu: !!p.mmu
+				};
+				for (const peer of Array.from(this.#peers)) this.#postPeer(peer, msg);
+				return 0;
+			},
+			wasm_program_import: new WebAssembly.Suspending((shareId) => {
+				if (!this.#env) return ENOSYS;
+				const bind = (p) => {
+					if (!p?.module || !p.layout) return ENOENT;
+					if (!p.missing) try {
+						p.missing = missingSymbols(p.module, p.layout, (name) => name in this.#env || name === "__memory_base" || name === "__table_base" || !!p.mmu && name === "pt");
+					} catch {
+						return ENOEXEC;
+					}
+					const handle = this.#nextHandle++;
+					this.#running.set(handle, { program: p });
+					return handle;
+				};
+				const existing = this.#shared.get(shareId);
+				if (existing) return bind(existing);
+				if (!this.#peers.size) return ENOSYS;
+				return new Promise((resolve) => {
+					const timer = setTimeout(() => {
+						const ws = this.#waiters.get(shareId);
+						if (ws) {
+							const i = ws.indexOf(onReady);
+							if (i >= 0) ws.splice(i, 1);
+							if (!ws.length) this.#waiters.delete(shareId);
+						}
+						resolve(ENOENT);
+					}, 5e3);
+					const onReady = (p) => {
+						clearTimeout(timer);
+						resolve(bind(p));
+					};
+					let ws = this.#waiters.get(shareId);
+					if (!ws) {
+						ws = [];
+						this.#waiters.set(shareId, ws);
+					}
+					ws.push(onReady);
+				});
+			}),
+			wasm_program_unpublish: (shareId) => {
+				this.#shared.delete(shareId);
+				const msg = {
+					t: "drop",
+					id: shareId
+				};
+				for (const peer of Array.from(this.#peers)) this.#postPeer(peer, msg);
+			},
+			wasm_program_start_mmu: (handle, ptHandle, memBase, exportsOut) => {
+				try {
+					return this.#startMmu(this.#running.get(handle), ptHandle, memBase, exportsOut);
+				} catch (e) {
+					this.#opts.log?.(`[host] cannot start an MMU program: ${e?.message ?? e}`);
+					return e instanceof RangeError ? ENOMEM : ENOEXEC;
+				}
+			},
+			wasm_mmu_create: () => {
+				try {
+					const memory = new WebAssembly.Memory({
+						initial: MMU_PT_PAGES,
+						maximum: MMU_PT_PAGES,
+						shared: true
+					});
+					const id = this.#nextPt++;
+					this.#pts.set(id, {
+						memory,
+						i32: new Int32Array(memory.buffer),
+						u32: new Uint32Array(memory.buffer),
+						rMaskLo: 0,
+						rMaskHi: 0,
+						wMaskLo: 0,
+						wMaskHi: 0
+					});
+					return id;
+				} catch {
+					return ENOMEM;
+				}
+			},
+			wasm_mmu_destroy: (ptHandle) => {
+				this.#pts.delete(ptHandle);
+			},
+			wasm_mmu_set_pte: (ptHandle, vpn, rEntry, wEntry) => {
+				const pt = this.#pts.get(ptHandle);
+				const idx = vpn >>> 0;
+				if (!pt || idx >= MMU_VPN_COUNT) return;
+				Atomics.store(pt.i32, idx, rEntry | 0);
+				Atomics.store(pt.i32, MMU_VPN_COUNT + idx, wEntry | 0);
+				const chunk = idx >>> MMU_CHUNK_SHIFT;
+				if (rEntry) {
+					if (chunk < 32) pt.rMaskLo |= 1 << chunk;
+					else pt.rMaskHi |= 1 << chunk - 32;
+				}
+				if (wEntry) {
+					if (chunk < 32) pt.wMaskLo |= 1 << chunk;
+					else pt.wMaskHi |= 1 << chunk - 32;
+				}
+			},
+			wasm_mmu_clear_range: (ptHandle, vpn, count, writeOnly) => {
+				const pt = this.#pts.get(ptHandle);
+				if (!pt) return;
+				const start = Math.min(vpn >>> 0, MMU_VPN_COUNT);
+				const end = count === 0 ? MMU_VPN_COUNT : Math.min(start + (count >>> 0), MMU_VPN_COUNT);
+				if (start >= end) return;
+				const c0 = start >>> MMU_CHUNK_SHIFT;
+				const c1 = end - 1 >>> MMU_CHUNK_SHIFT;
+				for (let c = c0; c <= c1; c++) {
+					const bit = 1 << (c & 31);
+					const cStart = c << MMU_CHUNK_SHIFT;
+					const cEnd = cStart + 16384;
+					const lo = Math.max(start, cStart);
+					const hi = Math.min(end, cEnd);
+					const full = lo === cStart && hi === cEnd;
+					if (!writeOnly) {
+						if (c < 32 ? (pt.rMaskLo & bit) !== 0 : (pt.rMaskHi & bit) !== 0) {
+							pt.u32.fill(0, lo, hi);
+							if (full) {
+								if (c < 32) pt.rMaskLo &= ~bit;
+								else pt.rMaskHi &= ~bit;
+							}
+						}
+					}
+					if (c < 32 ? (pt.wMaskLo & bit) !== 0 : (pt.wMaskHi & bit) !== 0) {
+						pt.u32.fill(0, MMU_VPN_COUNT + lo, MMU_VPN_COUNT + hi);
+						if (full) {
+							if (c < 32) pt.wMaskLo &= ~bit;
+							else pt.wMaskHi &= ~bit;
+						}
+					}
+				}
+			}
+		};
+	}
+	async #compile(program) {
+		this.#remember(program);
+		try {
+			const module = await WebAssembly.compile(program.bytes);
+			const section = WebAssembly.Module.customSections(module, "dylink.0")[0];
+			const layout = section && parseDylink(new Uint8Array(section));
+			if (!layout) throw new Error("it is not position-independent");
+			const mmuSecs = WebAssembly.Module.customSections(module, MMU_SECTION);
+			const mmu = mmuSecs.length > 0;
+			if (mmu) {
+				const ver = new Uint8Array(mmuSecs[0])[0] ?? 0;
+				if (ver !== MMU_ABI_VERSION) throw new Error(`unsupported MMU ABI version ${ver} (expected ${MMU_ABI_VERSION})`);
+				if (typeof this.#env?.kw_uk_mmu_fault_pfn !== "function") throw new Error("kernel does not support MMU ABI v2 (missing kw_uk_mmu_fault_pfn)");
+			}
+			const missing = missingSymbols(module, layout, (name) => name in this.#env || name === "__memory_base" || name === "__table_base" || mmu && name === "pt");
+			const exports = WebAssembly.Module.exports(module);
+			if (!exports.some((x) => x.name === ENTRY)) throw new Error(`it has no ${ENTRY}`);
+			if (mmu) {
+				for (const req of [
+					MMU_INIT_DATA,
+					MMU_CALL_CLONE,
+					MMU_CALL_SIGHANDLER,
+					MMU_CALL_SIGACTION
+				]) if (!exports.some((x) => x.name === req)) throw new Error(`MMU program has no ${req}`);
+			}
+			program.module = module;
+			program.layout = layout;
+			program.mmu = mmu;
+			program.missing = missing;
+			program.status = 0;
+		} catch (e) {
+			this.#opts.log?.(`[host] cannot run a program: ${e?.message ?? e}`);
+			program.status = ENOEXEC;
+			this.#cache.delete(program.key);
+		}
+		program.bytes = void 0;
+	}
+	#remember(program) {
+		const cache = this.#cache;
+		cache.set(program.key, program);
+		let bytes = 0;
+		for (const p of cache.values()) bytes += p.size;
+		for (const p of cache.values()) {
+			if (p === program || cache.size <= CACHE_MODULES && bytes <= CACHE_BYTES) break;
+			cache.delete(p.key);
+			bytes -= p.size;
+		}
+	}
+	async #start(running, memBase) {
+		const { program } = running;
+		if (this.#cache.delete(program.key)) this.#cache.set(program.key, program);
+		const { tableSize, tableAlign } = program.layout;
+		const count = tableSize + 1;
+		const start = this.#slots.alloc(count, tableAlign);
+		if (start === void 0) throw new RangeError("the function table is full");
+		running.slots = {
+			start,
+			count
+		};
+		const instance = await WebAssembly.instantiate(program.module, {
+			...program.missing,
+			env: {
+				...program.missing.env,
+				...this.#env,
+				__memory_base: new WebAssembly.Global({ value: "i64" }, memBase),
+				__table_base: new WebAssembly.Global({ value: "i64" }, BigInt(start))
+			}
+		});
+		instance.exports[RELOCATE]?.();
+		const entry = BigInt(start + tableSize);
+		this.#env.__indirect_function_table.set(entry, instance.exports[ENTRY]);
+		return entry;
+	}
+	#startMmu(running, ptHandle, memBase, exportsOut) {
+		const { program } = running;
+		const pt = this.#pts.get(ptHandle);
+		if (!pt || !program.mmu) return EINVAL;
+		const usp = this.#env?.kw_uk_usp;
+		if (!(usp instanceof WebAssembly.Global)) throw new Error("kernel has no kw_uk_usp");
+		if (typeof this.#env?.kw_uk_mmu_fault_pfn !== "function") throw new Error("kernel does not support MMU ABI v2 (missing kw_uk_mmu_fault_pfn)");
+		if (this.#cache.delete(program.key)) this.#cache.set(program.key, program);
+		const start = this.#slots.alloc(5, 1);
+		if (start === void 0) throw new RangeError("the function table is full");
+		running.slots = {
+			start,
+			count: 5
+		};
+		const tableBase = BigInt(Math.max(program.layout.tableAlign, 1));
+		const instance = new WebAssembly.Instance(program.module, {
+			...program.missing,
+			env: {
+				...program.missing.env,
+				...this.#env,
+				pt: pt.memory,
+				__stack_pointer: usp,
+				__memory_base: new WebAssembly.Global({ value: "i64" }, memBase),
+				__table_base: new WebAssembly.Global({ value: "i64" }, tableBase)
+			}
+		});
+		const ktable = this.#env.__indirect_function_table;
+		const names = [
+			ENTRY,
+			MMU_INIT_DATA,
+			MMU_CALL_CLONE,
+			MMU_CALL_SIGHANDLER,
+			MMU_CALL_SIGACTION
+		];
+		const dv = new DataView(this.#opts.memory().buffer, Number(exportsOut), 40);
+		for (let i = 0; i < names.length; i++) {
+			const slot = BigInt(start + i);
+			ktable.set(slot, instance.exports[names[i]]);
+			dv.setBigUint64(i * 8, slot, true);
+		}
+		return 0;
+	}
+};
 const MAX_CPUS = 16;
 var ConsoleOrder = class {
 	next = 0;
@@ -18589,6 +19226,7 @@ var Kernel = class Kernel {
 	block;
 	dax;
 	jit;
+	programs;
 	netRx;
 	display;
 	evdev;
@@ -18699,6 +19337,10 @@ var Kernel = class Kernel {
 			reason: limit
 		};
 		if (this.cpus > 1) this.initConsoleRing();
+		this.programs = new ProgramHost({
+			memory: () => this.memory,
+			log: this.log
+		});
 		this.jit = new JitHost({
 			enabled: opts.jit,
 			memory: () => this.memory,
@@ -18778,6 +19420,7 @@ var Kernel = class Kernel {
 			this.gpu = gpu;
 		}
 		this.exited.then(() => {
+			this.programs.close();
 			this.vsock.close();
 			this.shm.close();
 			this.dax.close();
@@ -18900,17 +19543,24 @@ var Kernel = class Kernel {
 			if (log) this.log(`[host] cannot start CPU ${cpu}: ${e?.message ?? e}`);
 			return;
 		}
+		const progPeer = { post: (m) => ep.post(m) };
+		this.programs.addPeer(progPeer);
 		const dropped = (msg) => {
 			if (this.abandoned.has(ep)) return true;
 			if (this.standby.get(cpu)?.ep !== ep) return false;
 			this.standby.delete(cpu);
 			this.abandoned.add(ep);
+			this.programs.removePeer(progPeer);
 			ep.terminate();
 			this.log(`[host] dropped the waiting thread of ${msg}`);
 			return true;
 		};
 		ep.listen({
 			message: (m) => {
+				if (m.t === "prog") {
+					this.programs.onPeerMessage(m.msg, progPeer);
+					return;
+				}
 				if (m.t !== "fatal" || !dropped(m.msg)) this.onCpuMessage(m);
 			},
 			error: (e) => {
@@ -19425,7 +20075,7 @@ var Kernel = class Kernel {
 				if (isNew) {
 					dropStack(k.resumers, next);
 					queueMicrotask(() => {
-						k.retFromFork(prev, next).then(() => k.fatal("task returned from ret_from_fork"), (e) => k.onTrap(e));
+						k.retFromFork(prev, next).then(() => k.fatal("task returned from ret_from_fork"), (e) => k.stackEnded(e));
 					});
 				} else {
 					const resume = k.resumers.get(next);
@@ -19452,6 +20102,7 @@ var Kernel = class Kernel {
 		Object.assign(unkernel, this.bluetooth.imports());
 		Object.assign(unkernel, this.usb.imports());
 		Object.assign(unkernel, this.jit.imports());
+		Object.assign(unkernel, this.programs.imports());
 		const imports = {
 			env: { memory: this.memory },
 			unkernel,
@@ -19470,8 +20121,10 @@ var Kernel = class Kernel {
 		if (missing.length) this.log(`[host] warning: unresolved imports: ${missing.join(", ")}`);
 		return imports;
 	}
+	stackEnded(e) {
+		this.programs.stackEnded(e, (error) => this.onTrap(error));
+	}
 	onTrap(e) {
-		if (e === STACK_DROPPED) return;
 		this.log(`[host] wasm trap: ${errorText(e)}`);
 		this.exit({
 			code: 254,
@@ -19616,6 +20269,7 @@ var Kernel = class Kernel {
 			if (this.ramBytes < minRam) throw new Error(`not enough guest RAM for DAX kernel (have ${this.ramBytes / 1048576} MiB, need at least ${Math.ceil(minRam / 1048576)} MiB)`);
 		}
 		this.jit.attach(ex);
+		this.programs.attach(ex);
 		if (this.dax.enabled) {
 			this.dax.attach(this.memory, this.ramBytes);
 			if (restore) {
@@ -19648,7 +20302,7 @@ var Kernel = class Kernel {
 		const start = WebAssembly.promising(ex[entry]);
 		this.bootTime = performance.now();
 		this.onStage("start");
-		start().then(() => this.fatal(`${entry} returned`), (e) => this.onTrap(e));
+		start().then(() => this.fatal(`${entry} returned`), (e) => this.stackEnded(e));
 		if (restore?.input.length) this.sendInput(restore.input.slice());
 		return this.exited;
 	}
@@ -35815,7 +36469,7 @@ function attachEventConn(conn, reader, payload, ctx) {
 	}
 	session.attachEvents(conn, reader);
 }
-function parseStart$1(payload, hostNowNs) {
+function parseStart(payload, hostNowNs) {
 	const dv = view(payload);
 	let at = 0;
 	const u16 = () => {
@@ -35883,7 +36537,7 @@ async function startSession(conn, reader, payload, ctx) {
 	const hostNow = hostClockNs();
 	let parsed;
 	try {
-		parsed = parseStart$1(payload, hostNow);
+		parsed = parseStart(payload, hostNow);
 	} catch (e) {
 		ctx.log(`[kwjs] bad START frame: ${e.message}`);
 		conn.reset();
@@ -36170,340 +36824,6 @@ var JsWorkerPool = class {
 		for (const w of [...this.#idle]) w.ep.terminate();
 	}
 };
-const WASM64_EXEC_PORT = 1025;
-const W64_CH_INITIAL = 262208;
-const W64_CH_MAX = 16777288;
-function w64ChannelRoom(sab, bytes) {
-	const need = 64 + bytes;
-	if (need > 16777288) return false;
-	if (sab.byteLength < need) {
-		let size = sab.byteLength;
-		while (size < need) size *= 2;
-		sab.grow(Math.min(size, W64_CH_MAX));
-	}
-	return sab.byteLength >= need;
-}
-const td = new TextDecoder();
-var FrameReader = class {
-	reader;
-	chunks = [];
-	total = 0;
-	constructor(readable) {
-		this.reader = readable.getReader();
-	}
-	async need(n) {
-		while (this.total < n) {
-			let r;
-			try {
-				r = await this.reader.read();
-			} catch {
-				return false;
-			}
-			if (r.done) return false;
-			this.chunks.push(r.value);
-			this.total += r.value.byteLength;
-		}
-		return true;
-	}
-	take(n) {
-		const out = new Uint8Array(n);
-		let off = 0;
-		while (off < n) {
-			const c = this.chunks[0];
-			const take = Math.min(n - off, c.byteLength);
-			out.set(c.subarray(0, take), off);
-			off += take;
-			if (take === c.byteLength) this.chunks.shift();
-			else this.chunks[0] = c.subarray(take);
-			this.total -= take;
-		}
-		return out;
-	}
-	async readFrame() {
-		if (!await this.need(8)) return null;
-		const hdr = this.take(8);
-		const dv = new DataView(hdr.buffer, hdr.byteOffset, 8);
-		const len = dv.getUint32(0, true);
-		const op = dv.getUint32(4, true);
-		if (len > 67108864) return null;
-		if (len === 0) return {
-			op,
-			payload: /* @__PURE__ */ new Uint8Array(0)
-		};
-		if (!await this.need(len)) return null;
-		return {
-			op,
-			payload: this.take(len)
-		};
-	}
-	cancel() {
-		this.reader.cancel().catch(() => {});
-	}
-};
-function sendFrame(writer, op, payload) {
-	const len = payload ? payload.byteLength : 0;
-	const frame = new Uint8Array(8 + len);
-	const dv = new DataView(frame.buffer);
-	dv.setUint32(0, len, true);
-	dv.setUint32(4, op, true);
-	if (payload && len > 0) frame.set(payload, 8);
-	writer.write(frame).catch(() => {});
-}
-function parseStart(buf) {
-	const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-	let off = 0;
-	const readU32 = () => {
-		const v = dv.getUint32(off, true);
-		off += 4;
-		return v;
-	};
-	const readU64 = () => {
-		const v = dv.getBigUint64(off, true);
-		off += 8;
-		return v;
-	};
-	const readStr = () => {
-		const n = readU32();
-		const s = td.decode(buf.subarray(off, off + n));
-		off += n;
-		return s;
-	};
-	const pid = readU32();
-	const path = readStr();
-	const fileSize = Number(readU64());
-	const mtimeNs = readU64();
-	const argc = readU32();
-	const argv = [];
-	for (let i = 0; i < argc; i++) argv.push(readStr());
-	const envc = readU32();
-	const envp = [];
-	for (let i = 0; i < envc; i++) envp.push(readStr());
-	return {
-		pid,
-		path,
-		fileSize,
-		mtimeNs,
-		argv,
-		envp
-	};
-}
-function serveWasm64ProgramsWith(vsock, opts) {
-	const port = opts.port ?? 1025;
-	const log = opts.log ?? (() => {});
-	const moduleCache = /* @__PURE__ */ new Map();
-	const activeWorkers = /* @__PURE__ */ new Set();
-	let nextProcId = 1;
-	let closed = false;
-	const listener = vsock.listen(port, (conn) => {
-		if (closed) {
-			conn.reset();
-			return;
-		}
-		handleConnection(conn).catch((e) => {
-			log(`kwwasm64: connection error: ${e instanceof Error ? e.message : String(e)}`);
-			try {
-				conn.reset();
-			} catch {}
-		});
-	});
-	async function handleConnection(conn) {
-		const reader = new FrameReader(conn.readable);
-		const writer = conn.writable.getWriter();
-		const startFrame = await reader.readFrame();
-		if (!startFrame || startFrame.op !== 1) {
-			conn.reset();
-			return;
-		}
-		const info = parseStart(startFrame.payload);
-		const cacheKey = `${info.path}:${info.fileSize}:${info.mtimeNs}`;
-		let modPromise = moduleCache.get(cacheKey);
-		if (modPromise) {
-			const rep = /* @__PURE__ */ new Uint8Array(4);
-			new DataView(rep.buffer).setUint32(0, 0, true);
-			sendFrame(writer, 2, rep);
-		} else {
-			const rep = /* @__PURE__ */ new Uint8Array(4);
-			new DataView(rep.buffer).setUint32(0, 1, true);
-			sendFrame(writer, 2, rep);
-			const parts = [];
-			let totalBytes = 0;
-			for (;;) {
-				const f = await reader.readFrame();
-				if (!f || f.op !== 3) {
-					conn.reset();
-					return;
-				}
-				if (f.payload.byteLength === 0) break;
-				parts.push(f.payload);
-				totalBytes += f.payload.byteLength;
-			}
-			const full = new Uint8Array(totalBytes);
-			let off = 0;
-			for (const p of parts) {
-				full.set(p, off);
-				off += p.byteLength;
-			}
-			modPromise = WebAssembly.compile(full);
-			moduleCache.set(cacheKey, modPromise);
-			modPromise.catch(() => moduleCache.delete(cacheKey));
-		}
-		const module = await modPromise;
-		const procId = nextProcId++;
-		let done = false;
-		const procWorkers = /* @__PURE__ */ new Set();
-		const pendingReplies = /* @__PURE__ */ new Map();
-		let nextSeq = 1;
-		const cleanup = (exitCode) => {
-			if (done) return;
-			done = true;
-			if (exitCode !== void 0) {
-				const b = /* @__PURE__ */ new Uint8Array(4);
-				new DataView(b.buffer).setInt32(0, exitCode, true);
-				try {
-					sendFrame(writer, 6, b);
-				} catch {}
-			}
-			for (const w of procWorkers) {
-				activeWorkers.delete(w);
-				try {
-					w.terminate();
-				} catch {}
-			}
-			procWorkers.clear();
-			for (const cb of pendingReplies.values()) cb(/* @__PURE__ */ new Uint8Array(0));
-			pendingReplies.clear();
-			try {
-				writer.close().catch(() => {});
-			} catch {}
-		};
-		(async () => {
-			for (;;) {
-				const f = await reader.readFrame();
-				if (!f) break;
-				if (f.op === 5 && f.payload.byteLength >= 4) {
-					const seq = new DataView(f.payload.buffer, f.payload.byteOffset, 4).getUint32(0, true);
-					const cb = pendingReplies.get(seq);
-					if (cb) {
-						pendingReplies.delete(seq);
-						cb(f.payload.subarray(4));
-					}
-				}
-			}
-			cleanup();
-		})();
-		const attachThreadChannel = (tid, sab) => {
-			const ctrl = new Int32Array(sab, 0, 16);
-			const loop = async () => {
-				let lastReq = Atomics.load(ctrl, 0);
-				while (!done) {
-					const cur = Atomics.load(ctrl, 0);
-					if (cur === lastReq) {
-						const wait = Atomics.waitAsync(ctrl, 0, lastReq);
-						if (wait.async) await wait.value;
-						continue;
-					}
-					lastReq = cur;
-					const len = Atomics.load(ctrl, 2);
-					const body = new Uint8Array(len);
-					body.set(new Uint8Array(sab, 64, len));
-					const seq = nextSeq++;
-					const wire = new Uint8Array(8 + len);
-					const wdv = new DataView(wire.buffer);
-					wdv.setUint32(0, seq, true);
-					wdv.setUint32(4, tid, true);
-					wire.set(body, 8);
-					const reply = await new Promise((resolve) => {
-						pendingReplies.set(seq, resolve);
-						sendFrame(writer, 4, wire);
-					});
-					if (done) break;
-					if (w64ChannelRoom(sab, reply.byteLength)) {
-						new Uint8Array(sab, 64, reply.byteLength).set(reply);
-						Atomics.store(ctrl, 2, reply.byteLength);
-					} else Atomics.store(ctrl, 2, 0);
-					Atomics.store(ctrl, 1, lastReq);
-					Atomics.notify(ctrl, 1, 1);
-				}
-			};
-			loop();
-		};
-		const spawnThread = (tid, extra) => {
-			const sab = new SharedArrayBuffer(W64_CH_INITIAL, { maxByteLength: W64_CH_MAX });
-			attachThreadChannel(tid, sab);
-			const ep = opts.spawn();
-			procWorkers.add(ep);
-			activeWorkers.add(ep);
-			ep.listen({
-				message: (m) => {
-					if (done) return;
-					if (m.type === "clone") spawnThread(m.childTid, {
-						memory: m.memory,
-						metaOff: m.metaOff,
-						fn: m.fn,
-						arg: m.arg,
-						stack: m.stack,
-						tls: m.tls,
-						ctid: m.ctid
-					});
-					else if (m.type === "exit") {
-						if (m.tid === 0 || m.group) cleanup(m.code);
-						else {
-							procWorkers.delete(ep);
-							activeWorkers.delete(ep);
-							try {
-								ep.terminate();
-							} catch {}
-						}
-					} else if (m.type === "log") log(`[w64:t${m.tid}] ${m.message}`);
-					else if (m.type === "error") {
-						log(`kwwasm64[${info.path}:tid=${m.tid}]: ${m.message}`);
-						if (m.tid === 0) cleanup(1);
-					}
-				},
-				error: (e) => {
-					log(`kwwasm64[${info.path}:tid=${tid}] worker error: ${String(e)}`);
-					if (tid === 0) cleanup(1);
-				},
-				exit: () => {
-					procWorkers.delete(ep);
-					activeWorkers.delete(ep);
-					if (tid === 0 && !done) cleanup(1);
-				}
-			});
-			ep.post({
-				type: "run",
-				id: procId,
-				tid,
-				pid: info.pid,
-				path: info.path,
-				module,
-				memory: extra?.memory,
-				metaOff: extra?.metaOff,
-				sab,
-				argv: info.argv,
-				envp: info.envp,
-				threadFn: extra?.fn,
-				threadArg: extra?.arg,
-				threadStack: extra?.stack,
-				threadTls: extra?.tls,
-				threadCtid: extra?.ctid
-			});
-		};
-		sendFrame(writer, 7);
-		spawnThread(0);
-	}
-	return {
-		port,
-		close() {
-			closed = true;
-			listener.close();
-			for (const w of activeWorkers) try {
-				w.terminate();
-			} catch {}
-			activeWorkers.clear();
-		}
-	};
-}
 new TextEncoder();
 new TextDecoder();
 new TextDecoder("utf-8", { fatal: true });
@@ -41458,4 +41778,4 @@ async function loadVkShader(wasm) {
 		return r;
 	} };
 }
-export { ABS_MAX, ABS_X, ABS_Y, ANSI, ATT_MTU, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BT_RX_WINDOW, BT_TX_WINDOW, BU, BaseDisk, BluetoothDevice, BluetoothHost, BootError, CAMERA_CODECS, CAMERA_FOURCC_H264, CAMERA_FOURCC_I420, CAMERA_FOURCC_NV12, CAMERA_FOURCC_YUYV, CAMERA_MAX_FRAME_BYTES, CAPTURE_MAX_S, CAPTURE_TARGET_S, CHUNK_CLOCK, CHUNK_QUEUE_BYTES, CHUNK_QUEUE_MAX, CMD_PORT, CameraChunkQueue, CameraFrameStore, CameraFramesReader, CameraFramesWriter, CameraHost, ChunkGate, ChunkRingReader, ChunkRingWriter, CommandError, Conn, ConsoleRouter, CowDisk, DAX_DEFAULT_BASE, DAX_F_RO, DAX_REQUIRED_IMPORTS, DAX_SECTION_SIZE, DAX_SUBSECTION_SIZE, DEFAULT_DISPLAY_SIZE, DEVICE_SPEC_VERSION, DOM_CODE_TO_LINUX, DRM_FORMATS, DT, DaxHost, Deframer, DiskInUseError, DisplayHost, DistroDisk, EV_ABS, EV_KEY, EV_REL, EV_SYN, FAKE_LOOPBACK_CHAR, FAKE_LOOPBACK_SERVICE, FOURCC_ARGB8888, FOURCC_XRGB8888, FS_DEFAULT_OWNER, F_DISCARD, F_FLUSH, F_RO, F_WRITE_ZEROES, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, FlushTracker, FsError, GATT_PROP_BROADCAST, GATT_PROP_EXTENDED, GATT_PROP_INDICATE, GATT_PROP_NOTIFY, GATT_PROP_READ, GATT_PROP_SIGNED_WRITE, GATT_PROP_WRITE, GATT_PROP_WRITE_NO_RESPONSE, GL_FORWARDER, GL_PORT, GattError, GlHost, H264Pattern, H264_PROFILES, H4Framer, H4StreamController, HOLD_CLOCK_LAG_MS, HTTP_MAX_HEADER_BYTES, HttpBase, IMPORTANT, INPUT_KEYBOARD, INPUT_MOUSE, INPUT_TABLET, IRQ_BT, IRQ_DAX, IRQ_SERIAL, IRQ_SYNC, IRQ_USB, InputHost, JS_EXEC_PORT, JitHost, KSTAMP, KWSPARSE_MAGIC, Kernel, KernelInstance, MAX_CPUS, MUX, MemoryDaxDisk, MemoryFs, MountError, NetStack, OPFS_EXTENT, OpfsDisk, PROFILE_ANON, PROFILE_UNKNOWN, PtyError, REL_WHEEL, REL_X, REL_Y, RemoteTunnel, SCAN_REPEAT_MS, SERIAL_MAX_PORTS, SHM_PAGE_SIZE, SNAPSHOT_COMMIT_TIMEOUT_MS, SOUND_FORMAT_S16_LE, SOUND_FORMAT_U8, SS, SerialDevice, SerialHost, ShmClient, ShmDevice, ShmError, ShmInPlace, ShmShareServer, SnapshotCommitError, SoundHost, SoundInQueue, SoundInRingReader, SoundInRingWriter, SoundRingReader, SoundRingWriter, SparseBase, StreamHost, TTY_DETACH_TIMEOUT, TTY_FEATURE_CONNECT, TTY_FEATURE_DETACH, TTY_FEATURE_PIPES, TTY_FEATURE_USER, TTY_PORT, TTY_SIGNALS, TTY_VERSION, TU, TUNNEL_MTU, TtyFrameParser, UNUSED, USB_DEFAULT_PORTS, USB_MAX_PORTS, USB_PROTECTED_CLASSES, UsbDevice, UsbHost, VA_PORT, VK_ERROR_FEATURE_NOT_PRESENT, VK_FEATURES, VK_MAX_FRAME, VK_MAX_OBJECTS, VK_PORT, VK_SUBGROUP_SIZE, VSOCK_GUEST_CID, VSOCK_HEADER_SIZE, VSOCK_HOST_CID, VaHost, VirtualLeController, VkDeviceLost, VkHost, VkRenderer, VkResultError, VsockDevice, VsockError, VsockHost, WASI_EXEC_PORT, WASM64_EXEC_PORT, WorkerKernel, ZERO_BLOCK, ZeroBase, advertisingData, alignDown, alignUp, attachPty, avccToAnnexB, blackFrame, bundledBoot, camera420, camera420Layout, cameraCompressed, cameraFourcc, cameraFrameBytes, cameraInitBits, cameraPixelFormat, canonicalUuid, checkJspi, checkSupport, computeVariant, connectGuest, constrainBaseline, convertPcm, coreDevices, createCameraFrames, createChunkRing, createKernelOn, createSoundInRing, createSoundRing, createTailscaleClient, decodeHeader, decodeKwsparse, decodeSerialConfig, decodeSnapshot, decodeVsockHeader, deriveSpeed, deviceAddress, dkey, domButtonToLinux, domCodeToLinux, download, effectiveExt, encodeKwsparse, encodeSerialConfig, encodeSnapshot, encodeTtyAttach, encodeTtyFrame, encodeTtyOpen, encodeTtyResize, encodeVsockPacket, execSubprocess, extendDevices, fakeDemoPeripheral, fetchOver, fetchRoutes, filterConfig, firstLine, floatToPcm, formatAddress, formatProfile, fragmentInputs, frame, frame$1, frameToPpm, gunzipIfNeeded, gzipBlob, h264Codec, h264Level, h4Length, inlineShm, ip4$1 as ip4, ip4str, isDiskSpec, isNetSpec, isWhole, isZeroBlock, jitFma, jitSimd, jitTail, jitWideMul, jsSharedChannelAvailable, kwsparseHeader, loadBytes, loadKernelModule, loadTailscale, loadVkShader, moduleIsMemory64, nalTypes, nalUnits, newStats, noGpu, parameterSets, parseAddress, parseConfig, patternSource, pcmToFloat32, pipelineVariant, policyBackend, probeDistro, pruneDeadBindings, randomControllerAddress, readDistroHeader, readKwsparse, readTexture, registerSqliteWasmBackend, relinkVertexOutputs, resolveTunnelName, rgbaTo, rgbaToI420, rgbaToNv12, rgbaToYuyv, serveJsProgramsWith, serveWasiProgramsWith, serveWasm64ProgramsWith, sharedMemoryAvailable, shortUuid, smpKernelFromBundle, snapshotCpuMismatch, snapshotDaxMismatch, snapshotDeviceMismatch, snapshotDiskMismatch, spawnPty, spawnSubprocess, symbolizeProfile, testPattern, vkDeviceDescriptor, wavHeader, wispBackend, withParameterSets, xrgbToRgba, yuv420To };
+export { ABS_MAX, ABS_X, ABS_Y, ANSI, ATT_MTU, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BT_RX_WINDOW, BT_TX_WINDOW, BU, BaseDisk, BluetoothDevice, BluetoothHost, BootError, CAMERA_CODECS, CAMERA_FOURCC_H264, CAMERA_FOURCC_I420, CAMERA_FOURCC_NV12, CAMERA_FOURCC_YUYV, CAMERA_MAX_FRAME_BYTES, CAPTURE_MAX_S, CAPTURE_TARGET_S, CHUNK_CLOCK, CHUNK_QUEUE_BYTES, CHUNK_QUEUE_MAX, CMD_PORT, CameraChunkQueue, CameraFrameStore, CameraFramesReader, CameraFramesWriter, CameraHost, ChunkGate, ChunkRingReader, ChunkRingWriter, CommandError, Conn, ConsoleRouter, CowDisk, DAX_DEFAULT_BASE, DAX_F_RO, DAX_REQUIRED_IMPORTS, DAX_SECTION_SIZE, DAX_SUBSECTION_SIZE, DEFAULT_DISPLAY_SIZE, DEVICE_SPEC_VERSION, DOM_CODE_TO_LINUX, DRM_FORMATS, DT, DaxHost, Deframer, DiskInUseError, DisplayHost, DistroDisk, EV_ABS, EV_KEY, EV_REL, EV_SYN, FAKE_LOOPBACK_CHAR, FAKE_LOOPBACK_SERVICE, FOURCC_ARGB8888, FOURCC_XRGB8888, FS_DEFAULT_OWNER, F_DISCARD, F_FLUSH, F_RO, F_WRITE_ZEROES, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, FlushTracker, FsError, GATT_PROP_BROADCAST, GATT_PROP_EXTENDED, GATT_PROP_INDICATE, GATT_PROP_NOTIFY, GATT_PROP_READ, GATT_PROP_SIGNED_WRITE, GATT_PROP_WRITE, GATT_PROP_WRITE_NO_RESPONSE, GL_FORWARDER, GL_PORT, GattError, GlHost, H264Pattern, H264_PROFILES, H4Framer, H4StreamController, HOLD_CLOCK_LAG_MS, HTTP_MAX_HEADER_BYTES, HttpBase, IMPORTANT, INPUT_KEYBOARD, INPUT_MOUSE, INPUT_TABLET, IRQ_BT, IRQ_DAX, IRQ_SERIAL, IRQ_SYNC, IRQ_USB, InputHost, JS_EXEC_PORT, JitHost, KSTAMP, KWSPARSE_MAGIC, Kernel, KernelInstance, MAX_CPUS, MUX, MemoryDaxDisk, MemoryFs, MountError, NetStack, OPFS_EXTENT, OpfsDisk, PROFILE_ANON, PROFILE_UNKNOWN, PtyError, REL_WHEEL, REL_X, REL_Y, RemoteTunnel, SCAN_REPEAT_MS, SERIAL_MAX_PORTS, SHM_PAGE_SIZE, SNAPSHOT_COMMIT_TIMEOUT_MS, SOUND_FORMAT_S16_LE, SOUND_FORMAT_U8, SS, SerialDevice, SerialHost, ShmClient, ShmDevice, ShmError, ShmInPlace, ShmShareServer, SnapshotCommitError, SoundHost, SoundInQueue, SoundInRingReader, SoundInRingWriter, SoundRingReader, SoundRingWriter, SparseBase, StreamHost, TTY_DETACH_TIMEOUT, TTY_FEATURE_CONNECT, TTY_FEATURE_DETACH, TTY_FEATURE_PIPES, TTY_FEATURE_USER, TTY_PORT, TTY_SIGNALS, TTY_VERSION, TU, TUNNEL_MTU, TtyFrameParser, UNUSED, USB_DEFAULT_PORTS, USB_MAX_PORTS, USB_PROTECTED_CLASSES, UsbDevice, UsbHost, VA_PORT, VK_ERROR_FEATURE_NOT_PRESENT, VK_FEATURES, VK_MAX_FRAME, VK_MAX_OBJECTS, VK_PORT, VK_SUBGROUP_SIZE, VSOCK_GUEST_CID, VSOCK_HEADER_SIZE, VSOCK_HOST_CID, VaHost, VirtualLeController, VkDeviceLost, VkHost, VkRenderer, VkResultError, VsockDevice, VsockError, VsockHost, WASI_EXEC_PORT, WorkerKernel, ZERO_BLOCK, ZeroBase, advertisingData, alignDown, alignUp, attachPty, avccToAnnexB, blackFrame, bundledBoot, camera420, camera420Layout, cameraCompressed, cameraFourcc, cameraFrameBytes, cameraInitBits, cameraPixelFormat, canonicalUuid, checkJspi, checkSupport, computeVariant, connectGuest, constrainBaseline, convertPcm, coreDevices, createCameraFrames, createChunkRing, createKernelOn, createSoundInRing, createSoundRing, createTailscaleClient, decodeHeader, decodeKwsparse, decodeSerialConfig, decodeSnapshot, decodeVsockHeader, deriveSpeed, deviceAddress, dkey, domButtonToLinux, domCodeToLinux, download, effectiveExt, encodeKwsparse, encodeSerialConfig, encodeSnapshot, encodeTtyAttach, encodeTtyFrame, encodeTtyOpen, encodeTtyResize, encodeVsockPacket, execSubprocess, extendDevices, fakeDemoPeripheral, fetchOver, fetchRoutes, filterConfig, firstLine, floatToPcm, formatAddress, formatProfile, fragmentInputs, frame, frame$1, frameToPpm, gunzipIfNeeded, gzipBlob, h264Codec, h264Level, h4Length, inlineShm, ip4$1 as ip4, ip4str, isDiskSpec, isNetSpec, isWhole, isZeroBlock, jitFma, jitSimd, jitTail, jitWideMul, jsSharedChannelAvailable, kwsparseHeader, loadBytes, loadKernelModule, loadTailscale, loadVkShader, moduleIsMemory64, nalTypes, nalUnits, newStats, noGpu, parameterSets, parseAddress, parseConfig, patternSource, pcmToFloat32, pipelineVariant, policyBackend, probeDistro, pruneDeadBindings, randomControllerAddress, readDistroHeader, readKwsparse, readTexture, registerSqliteWasmBackend, relinkVertexOutputs, resolveTunnelName, rgbaTo, rgbaToI420, rgbaToNv12, rgbaToYuyv, serveJsProgramsWith, serveWasiProgramsWith, sharedMemoryAvailable, shortUuid, smpKernelFromBundle, snapshotCpuMismatch, snapshotDaxMismatch, snapshotDeviceMismatch, snapshotDiskMismatch, spawnPty, spawnSubprocess, symbolizeProfile, testPattern, vkDeviceDescriptor, wavHeader, wispBackend, withParameterSets, xrgbToRgba, yuv420To };

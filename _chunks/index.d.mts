@@ -1147,6 +1147,59 @@ declare class ConsoleRingReader {
   /** Stop the loop (after a last take()). */
   stop(): void;
 }
+/** What a module asks of its loader (its "dylink.0" section). */
+interface DylinkInfo {
+  memSize: number;
+  /** In bytes. */
+  memAlign: number;
+  tableSize: number;
+  tableAlign: number;
+  /** Symbols that may be missing: their address is null then (`extern ... __attribute__((weak))`). */
+  weak: Set<string>;
+}
+interface ProgramHostOptions {
+  /** The kernel's memory, read at call time (boot may switch memory types). */
+  memory: () => WebAssembly.Memory;
+  log?: (msg: string) => void;
+}
+/** Cross-CPU program module sharing message (sent over Worker MessagePort, never BroadcastChannel). */
+type SharedProgMsg = {
+  t: "mod";
+  id: bigint;
+  key: string;
+  size: number;
+  module: WebAssembly.Module;
+  layout: DylinkInfo;
+  mmu: boolean;
+} | {
+  t: "drop";
+  id: bigint;
+};
+/** Bidirectional peer handle (CPU 0 <-> secondary CPU worker). */
+interface ProgPeer {
+  post(msg: SharedProgMsg): void;
+}
+declare class ProgramHost {
+  #private;
+  constructor(opts: ProgramHostOptions);
+  /** Register a connected CPU worker peer and replay live shared modules to it. */
+  addPeer(peer: ProgPeer): void;
+  /** Remove a disconnected CPU worker peer. */
+  removePeer(peer: ProgPeer): void;
+  /** Handle an incoming module-sharing message from a peer and relay to other peers (star hub on CPU 0). */
+  onPeerMessage(msg: SharedProgMsg, from: ProgPeer): void;
+  /** Release peers and wake any pending waiters when the VM or CPU stops. */
+  close(): void;
+  /** The kernel's instance, before it runs. */
+  attach(kernel: WebAssembly.Exports): void;
+  /**
+   * A stack of the kernel ended with `error`. If that was a program's
+   * doing, the kernel ends its process with a signal and schedules on;
+   * otherwise `fatal` ends the session.
+   */
+  stackEnded(error: unknown, fatal: (error: unknown) => void): void;
+  imports(): Record<string, unknown>;
+}
 /**
  * The most CPUs the SMP kernel runs on (NR_CPUS of
  * arch/wasm/configs/kw_smp.config): a kernel asked for more is offered
@@ -1261,6 +1314,9 @@ type CpuMessage = {
 } | {
   t: "trap";
   error: string;
+} | {
+  t: "prog";
+  msg: SharedProgMsg;
 };
 /** CPU 0's handle on a started CPU (Platform.spawnCpu). */
 interface CpuEndpoint {
@@ -1268,6 +1324,7 @@ interface CpuEndpoint {
     message: (msg: CpuMessage) => void;
     error: (e: unknown) => void;
   }): void;
+  post(msg: SharedProgMsg): void;
   terminate(): void;
 }
 /**
@@ -5749,6 +5806,8 @@ export declare class Kernel {
   dax: DaxHost;
   /** kwemu's JIT host (kw_host_jit_* imports); counters in jit.stats. */
   jit: JitHost;
+  /** Native wasm64 programs that this CPU runs (wasm_program_* imports). */
+  programs: ProgramHost;
   netRx: Uint8Array[];
   /** kwfb's host side: where the guest's pixels are, if anywhere. */
   display: DisplayHost;
@@ -6026,6 +6085,8 @@ export declare class Kernel {
   holdForCommit(w: SnapshotWaiter, snap: KernelSnapshot, durable: Promise<void>[], daxDone?: Promise<void> | null): Promise<number>;
   wake(): void;
   imports(): WebAssembly.Imports;
+  /** A stack of CPU 0 ended: a program's trap ends its process, any other the session. */
+  stackEnded(e: unknown): void;
   onTrap(e: unknown): void;
   /** A fixed-size memory of `pages` 64 KiB pages, 64-bit (BigInt sizes) or 32-bit, shared or not. */
   static newMemory(pages: number, memory64: boolean, shared?: boolean): WebAssembly.Memory;
@@ -10976,16 +11037,6 @@ export interface JsExecServer {
   close(): void;
 }
 export declare function jsSharedChannelAvailable(): boolean;
-/** Host vsock port kwwasm64 connects to. */
-export declare const WASM64_EXEC_PORT = 1025;
-export interface Wasm64ExecOptions {
-  port?: number;
-  log?: (msg: string) => void;
-}
-export interface Wasm64ExecServer {
-  readonly port: number;
-  close(): void;
-}
 export interface SqliteWasmDbHandle {
   exec(sql: string): void;
   prepare(sql: string): SqliteWasmStmtHandle;

@@ -4,6 +4,7 @@ self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim(
 self.addEventListener("fetch", (event) => {
   const req = event.request;
   if (req.cache === "only-if-cached" && req.mode !== "same-origin") return;
+  if (new URL(req.url).origin !== self.location.origin) return;
   event.respondWith(
     fetch(req).then((res) => {
       if (res.status === 0) return res;
