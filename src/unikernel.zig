@@ -551,6 +551,25 @@ pub fn patchSmpLinkerScript(a: std.mem.Allocator, lds_text: []const u8, cow_fork
     var cur: []const u8 = lds_text;
     var modified = false;
 
+    if (!cow_fork and std.mem.indexOf(u8, cur, "__uk_cow_start") != null) {
+        var out: std.ArrayList(u8) = .empty;
+        var it = std.mem.splitScalar(u8, cur, '\n');
+        var first = true;
+        while (it.next()) |line| {
+            const trimmed = std.mem.trim(u8, line, " \t\r");
+            if (std.mem.startsWith(u8, trimmed, "__uk_cow_start") and
+                std.mem.indexOfScalar(u8, trimmed, '=') != null)
+            {
+                modified = true;
+                continue;
+            }
+            if (!first) try out.append(a, '\n');
+            first = false;
+            try out.appendSlice(a, line);
+        }
+        cur = out.items;
+    }
+
     if (cow_fork and std.mem.indexOf(u8, cur, "__uk_cow_start") == null) {
         if (std.mem.indexOf(u8, cur, ".bss..uk_user")) |uk_pos| {
             if (std.mem.indexOfPos(u8, cur, uk_pos, "}")) |close_pos| {
@@ -631,4 +650,11 @@ test "patchSmpLinkerScript omits __uk_cow_start when cow_fork is disabled (--tar
     try std.testing.expect(std.mem.indexOf(u8, native_patched, "__uk_cow_start = .;") != null);
     try std.testing.expect(std.mem.indexOf(u8, native_patched, ".bss..uk_user") == null);
     try std.testing.expect(std.mem.indexOf(u8, native_patched, ".uk.user.data") != null);
+
+    // Preconfigured kit script that already defines __uk_cow_start must have that
+    // definition stripped under --target web (cow_fork = false) while keeping layout.
+    const web_from_cow = (try patchSmpLinkerScript(a, native_patched, false)) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, web_from_cow, "__uk_cow_start") == null);
+    try std.testing.expect(std.mem.indexOf(u8, web_from_cow, ".tdata :") != null);
+    try std.testing.expect(std.mem.indexOf(u8, web_from_cow, ".uk.user.data") != null);
 }

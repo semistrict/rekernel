@@ -26,11 +26,11 @@
     "unkernel": {
       "flake": false,
       "locked": {
-        "lastModified": 1798058523,
-        "narHash": "sha256-9q0j712sP61+NQFmHrhKD0hmD8slUs/q4pFvNWLJqzI=",
+        "lastModified": 1798058649,
+        "narHash": "sha256-ap4fLftjLVPBM+3Wrt6+e+jY2ZR5jHPjUBvyTimR3ts=",
         "owner": "semistrict",
         "repo": "unkernel",
-        "rev": "bf3ec1275c9cf1428fd74a072b350d9a23fae55b",
+        "rev": "61b0d0a6ac15a99f4ea7a598cbd390f2993c99b6",
         "type": "github"
       },
       "original": {

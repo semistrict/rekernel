@@ -3239,13 +3239,31 @@ test "instrumentProgram emits rekernel.mmu v2 PFN marker and i64 grouped PB loca
     // Custom section "rekernel.mmu" must carry ABI version 2 (PFN-encoded 32-bit PT).
     const marker_pos = std.mem.indexOf(u8, res.bytes, mmu_section_name) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u8, 2), res.bytes[marker_pos + mmu_section_name.len]);
+    // Extract the first defined function body (the grouped user function) from the Code section
+    // so we verify emitGroupInit itself emitted the PFN shift, i64 PB local, and i64.eqz guard.
+    var r: Reader = .{ .buf = res.bytes, .pos = 8 };
+    var first_body: ?[]const u8 = null;
+    while (!r.atEnd()) {
+        const sec_id = try r.byte();
+        const sec_len = try r.uleb(u32);
+        const sec_end = r.pos + sec_len;
+        if (sec_id == 10) {
+            const count = try r.uleb(u32);
+            try testing.expect(count >= 1);
+            const body_len = try r.uleb(u32);
+            first_body = try r.take(body_len);
+            break;
+        }
+        r.pos = sec_end;
+    }
+    const grouped_fn = first_body orelse return error.TestUnexpectedResult;
     // Must emit PFN shift sequence: i64.extend_i32_u; i64.const 12; i64.shl
     const pfn_shift_seq = [_]u8{ op.i64_extend_i32_u, op.i64_const, 12, op.i64_shl };
-    try testing.expect(std.mem.indexOf(u8, res.bytes, &pfn_shift_seq) != null);
+    try testing.expect(std.mem.indexOf(u8, grouped_fn, &pfn_shift_seq) != null);
     // Must emit i64 PB local declaration (1 x val_i64 after the 5 fixed temp groups) and i64.eqz guard.
     const pb_decl_seq = [_]u8{ 3, op.val_i64, 4, op.val_i32, 1, op.val_f32, 1, op.val_f64, 1, op.val_v128, 1, op.val_i64 };
-    try testing.expect(std.mem.indexOf(u8, res.bytes, &pb_decl_seq) != null);
-    try testing.expect(std.mem.indexOfScalar(u8, res.bytes, op.i64_eqz) != null);
+    try testing.expect(std.mem.indexOf(u8, grouped_fn, &pb_decl_seq) != null);
+    try testing.expect(std.mem.indexOfScalar(u8, grouped_fn, op.i64_eqz) != null);
 }
 
 test "planFunction does not wrap or crash on extreme i64 offsets" {
