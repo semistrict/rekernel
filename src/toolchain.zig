@@ -83,19 +83,23 @@ fn isAllowedKernelUndef(sym: []const u8) bool {
 const LinkMode = enum {
     /// An object with its libraries but not libc.a, for `rekernel seal` to fuse into a unikernel.
     relocatable,
-    /// A position-independent program, which the kernel runs from a file, in the kernel's memory.
-    /// Automatically instruments for `fork()` when the linked program reaches `fork()`.
+    /// A position-independent program, which the kernel runs from a file, in the kernel's memory
+    /// (without `fork()` instrumentation).
     pic,
-    /// Alias for `pic` (kept for compatibility).
+    /// Position-independent program with automatic `fork()` instrumentation.
     @"pic-fork",
-    /// Position-independent program with software MMU isolation (4 GiB virtual address space).
-    /// Automatically instruments for real copy-on-write `fork()` when the program reaches `fork()`.
+    /// Position-independent program with software MMU isolation (4 GiB virtual address space)
+    /// and automatic copy-on-write `fork()` instrumentation.
     @"pic-mmu",
     /// Alias for `pic-mmu` (kept for compatibility).
     @"pic-fork-mmu",
 
     fn isPic(mode: LinkMode) bool {
         return mode != .relocatable;
+    }
+
+    fn usesFork(mode: LinkMode) bool {
+        return mode == .@"pic-fork" or mode == .@"pic-mmu" or mode == .@"pic-fork-mmu";
     }
 
     fn usesMmu(mode: LinkMode) bool {
@@ -428,8 +432,8 @@ fn linkRelocatableOutput(
     const is_program = tc.link_mode.isPic() and !relocatable and !nostdlib;
     const crt0_plain = try std.fmt.allocPrint(arena, "{s}/lib/crt0.o", .{tc.sysroot_dir});
     const crt0_fork = try std.fmt.allocPrint(arena, "{s}/lib/crt0_fork.o", .{tc.sysroot_dir});
-    const has_crt0_fork = native.fileExists(io, crt0_fork);
-    const crt0 = if (has_crt0_fork) crt0_fork else crt0_plain;
+    const allow_fork = tc.link_mode.usesFork() and native.fileExists(io, crt0_fork);
+    const crt0 = if (allow_fork) crt0_fork else crt0_plain;
 
     var rand_buf: [6]u8 = undefined;
     io.random(&rand_buf);
@@ -599,9 +603,10 @@ fn linkRelocatableOutput(
         // Automatic fork() detection: with `--gc-sections`, `crt0_fork.o`'s `__uk_fork`
         // (and its `asyncify.start_unwind` import) survives ONLY if the program can
         // actually reach `fork()` / `_Fork()`. If not, re-link with plain `crt0.o` so
-        // non-forking programs pay zero fork/asyncify overhead.
-        const uses_fork = has_crt0_fork and try wasm_fork.importsStartUnwind(linked);
-        if (!uses_fork and has_crt0_fork) {
+        // non-forking programs pay zero fork/asyncify overhead. Plain `pic` mode
+        // (`allow_fork == false`) never runs `wasm_fork`.
+        const uses_fork = allow_fork and try wasm_fork.importsStartUnwind(linked);
+        if (!uses_fork and allow_fork) {
             final_argv.items[crt0_arg_idx] = crt0_plain;
             const rc4 = try runPassthrough(io, final_argv.items, null);
             if (rc4 != 0) {

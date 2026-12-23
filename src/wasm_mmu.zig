@@ -590,14 +590,17 @@ fn emitTranslateSinglePage(
     try code.byte(op.local_set);
     try code.uleb(loc_p);
     try code.byte(op.end);
-    // pa = i64.extend_i32_u(p | (i32.wrap_i64(A) & 0xfff))
+    // pa = (i64.extend_i32_u(pfn) << 12) | i64.extend_i32_u(i32.wrap_i64(A) & 0xfff)
     try code.byte(op.local_get);
     try code.uleb(loc_p);
+    try code.bytes(&.{ op.i64_extend_i32_u, op.i64_const });
+    try code.sleb(page_shift);
+    try code.byte(op.i64_shl);
     try code.byte(op.local_get);
     try code.uleb(loc_a);
     try code.bytes(&.{ op.i32_wrap_i64, op.i32_const });
     try code.sleb(page_mask);
-    try code.bytes(&.{ op.i32_and, op.i32_or, op.i64_extend_i32_u });
+    try code.bytes(&.{ op.i32_and, op.i64_extend_i32_u, op.i64_or });
 }
 
 /// Emit checked virtual address calculation: pops base `va` (i64), adds `offset`
@@ -1507,10 +1510,10 @@ fn planFunction(
     };
 }
 
-/// Emit speculative, non-faulting group initialization: sets `g.pb_local` (i32)
-/// to `pbase | (va32 & 0xfff)` if the entire `[base + lo, base + hi)` span is
-/// already mapped in `pt` within a single 4 KiB page and `< 4 GiB`, or `0`
-/// otherwise (never faults speculatively on unexecuted paths or cold pages).
+/// Emit speculative, non-faulting group initialization: sets `g.pb_local` (i64)
+/// to `(i64(pfn) << 12) | (va32 & 0xfff)` if the entire `[base + lo, base + hi)`
+/// span is already mapped in `pt` within a single 4 KiB page and `< 4 GiB`, or
+/// `0` otherwise (never faults speculatively on unexecuted paths or cold pages).
 fn emitGroupInit(
     code: *Writer,
     g: Group,
@@ -1528,7 +1531,7 @@ fn emitGroupInit(
         try code.uleb(loc_a);
     }
 
-    // p = pt[(va32 >> 12) << 2]
+    // pfn = pt[(va32 >> 12) << 2]
     try code.byte(op.local_get);
     try code.uleb(loc_a);
     try code.bytes(&.{ op.i32_wrap_i64, op.i32_const });
@@ -1538,17 +1541,20 @@ fn emitGroupInit(
     try code.byte(op.local_set);
     try code.uleb(loc_p);
 
-    // val_if_bad = 0; val_if_ok = p | (va32 & 0xfff);
-    // cond = (p == 0) | (va >> 32 != 0) | ((va32 & 0xfff) > 4096 - span)
-    // pb = select(0, p | (va32 & 0xfff), cond)
-    try code.bytes(&.{ op.i32_const, 0 });
+    // val_if_bad = 0i64; val_if_ok = (i64.extend_i32_u(pfn) << 12) | i64.extend_i32_u(va32 & 0xfff);
+    // cond = (pfn == 0) | (va >> 32 != 0) | ((va32 & 0xfff) > 4096 - span)
+    // pb = select(0i64, val_if_ok, cond)
+    try code.bytes(&.{ op.i64_const, 0 });
     try code.byte(op.local_get);
     try code.uleb(loc_p);
+    try code.bytes(&.{ op.i64_extend_i32_u, op.i64_const });
+    try code.sleb(page_shift);
+    try code.byte(op.i64_shl);
     try code.byte(op.local_get);
     try code.uleb(loc_a);
     try code.bytes(&.{ op.i32_wrap_i64, op.i32_const });
     try code.sleb(page_mask);
-    try code.bytes(&.{ op.i32_and, op.i32_or });
+    try code.bytes(&.{ op.i32_and, op.i64_extend_i32_u, op.i64_or });
 
     try code.byte(op.local_get);
     try code.uleb(loc_p);
@@ -1609,7 +1615,7 @@ fn emitGroupedOp(
     // if unlikely(PB == 0) { single-access fallback on evaluated va + memarg.offset } else { PB + delta }
     try code.byte(op.local_get);
     try code.uleb(g.pb_local);
-    try code.byte(op.i32_eqz);
+    try code.byte(op.i64_eqz);
     try emitIfUnlikely(code, hints, decls_len, blk_type);
     // Cold fallback: compact out-of-line call so hot code stays tiny & I-cache friendly.
     // Non-atomic Wasm alignment is only a hint, so every multi-byte fallback uses the
@@ -1659,10 +1665,9 @@ fn emitGroupedOp(
     }
     _ = loc_p;
     try code.byte(op.@"else");
-    // Hot path: 0 page-table lookups!
+    // Hot path: 0 page-table lookups! (pb_local is already full 64-bit PA.)
     try code.byte(op.local_get);
     try code.uleb(g.pb_local);
-    try code.byte(op.i64_extend_i32_u);
     if (is_store) {
         try code.byte(op.local_get);
         try code.uleb(loc_val);
@@ -2653,7 +2658,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
             try decls_w.bytes(&.{ 3, op.val_i64, 4, op.val_i32, 1, op.val_f32, 1, op.val_f64, 1, op.val_v128 });
             if (n_pb > 0) {
                 try decls_w.uleb(n_pb);
-                try decls_w.byte(op.val_i32);
+                try decls_w.byte(op.val_i64);
             }
             stats.functions_rewritten += 1;
         } else {
@@ -2869,7 +2874,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
                     }
                     try out.section(.custom, rs.payload);
                     if (!emitted_mmu_marker and std.mem.eql(u8, cn, "dylink.0")) {
-                        try out.customSection(mmu_section_name, &.{1});
+                        try out.customSection(mmu_section_name, &.{2});
                         emitted_mmu_marker = true;
                     }
                 } else {
@@ -2878,7 +2883,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
             },
             .type => {
                 if (!emitted_mmu_marker and !has_dylink) {
-                    try out.customSection(mmu_section_name, &.{1});
+                    try out.customSection(mmu_section_name, &.{2});
                     emitted_mmu_marker = true;
                 }
                 var tw: Writer = .{ .gpa = arena };
@@ -3191,4 +3196,22 @@ test "planFunction does not fold negative base offset with non-zero memarg offse
     const ops = try parseOps(arena, &body);
     const plan = try planFunction(arena, ops, &.{}, &.{}, &.{}, &.{}, &.{});
     try testing.expectEqual(@as(usize, 0), plan.groups.len);
+}
+
+test "instrumentProgram emits rekernel.mmu v2 PFN marker and i64 grouped PB locals" {
+    const gpa = testing.allocator;
+    const body = [_]u8{
+        op.local_get, 0, op.i32_load, 2, 0,
+        op.local_get, 0, op.i32_load, 2, 4,
+        op.i32_add,   op.end,
+    };
+    const mod = try buildMinimalPicModule(gpa, &body);
+    defer gpa.free(mod);
+
+    const res = try instrumentProgram(gpa, mod);
+    defer gpa.free(res.bytes);
+
+    // Custom section "rekernel.mmu" must carry ABI version 2 (PFN-encoded 32-bit PT).
+    const marker_pos = std.mem.indexOf(u8, res.bytes, mmu_section_name) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u8, 2), res.bytes[marker_pos + mmu_section_name.len]);
 }

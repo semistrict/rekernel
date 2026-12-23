@@ -173,7 +173,7 @@
 
           distroDisk = self.lib.${system}.mkBrowserToolsDisk {
             name = "rekernel-wasm64-distro";
-            sizeMiB = 512;
+            sizeMiB = 768;
             wasm64Packages = gnuUserlandPackages ++ [
               codex
               guestTools
