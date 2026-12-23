@@ -51,6 +51,8 @@ pkgs.stdenv.mkDerivation {
     runHook preBuild
 
     chmod -R u+w .
+    export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-cache"
+    export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local"
     MUSL_SRC="$PWD" OBJ="$TMPDIR/build" SYSROOT="$out/sysroot" PIC=${if pic then "1" else "0"} \
       CLANG="${clangBin}" AR="${arBin}" RANLIB="${ranlibBin}" ZIG="${pkgs.zig}/bin/zig" \
       JOBS="$NIX_BUILD_CORES" \

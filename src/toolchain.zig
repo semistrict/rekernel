@@ -10,8 +10,9 @@ const std = @import("std");
 const c = std.c;
 const native = @import("native.zig");
 const wasm_obj = @import("wasm_obj.zig");
-const wasm_opt = @import("wasm_opt.zig");
 const wasm_pic = @import("wasm_pic.zig");
+const wasm_fork = @import("wasm_fork.zig");
+const wasm_mmu = @import("wasm_mmu.zig");
 
 const TARGET_TRIPLE = "wasm64-unknown-linux-musl";
 const CLANG_TARGET = "wasm64-unknown-unknown";
@@ -32,19 +33,6 @@ const WASM_FEATURE_FLAGS = [_][]const u8{
 /// TLS block is at a fixed offset from the thread pointer (wasm_pic.zig).
 const PIC_FLAGS = [_][]const u8{ "-fPIE", "-ftls-model=local-exec" };
 
-/// What a program that uses fork() goes through (link mode `pic-fork`): Asyncify makes the
-/// functions from which fork() may be reached able to return early and to be entered again where
-/// they were (crt0_fork.c in the sysroot). Imports never unwind: the kernel is no part of it.
-const ASYNCIFY_ARGS = [_][]const u8{
-    "--asyncify",
-    "--pass-arg=asyncify-ignore-imports",
-    // It adds much that the usual optimizations take away again.
-    "-O2",
-    "--emit-exnref",
-    // Function names, for the engine's stack traces.
-    "--debuginfo",
-};
-
 /// A program imports the kernel's memory, whose maximum must not be above the one that the
 /// import declares. The program uses what the kernel gives it, so declare the most there can be.
 const PROGRAM_MAX_MEMORY = "17179869184"; // 16 GiB, the most that wasm-ld and the engines allow
@@ -60,6 +48,10 @@ const ALLOWED_KERNEL_UNDEFS = [_][]const u8{
     "kw_uk_exit_on_kstack",
     "kw_uk_fork_stack",
     "kw_uk_unmap_exit",
+    "asyncify_start_unwind",
+    "asyncify_stop_unwind",
+    "asyncify_start_rewind",
+    "asyncify_stop_rewind",
     wasm_pic.preempt_import,
     "__stack_pointer",
     "__indirect_function_table",
@@ -92,22 +84,30 @@ const LinkMode = enum {
     /// An object with its libraries but not libc.a, for `rekernel seal` to fuse into a unikernel.
     relocatable,
     /// A position-independent program, which the kernel runs from a file, in the kernel's memory.
+    /// Automatically instruments for `fork()` when the linked program reaches `fork()`.
     pic,
-    /// Such a program that may call fork(). It is larger and slower for it.
+    /// Alias for `pic` (kept for compatibility).
     @"pic-fork",
+    /// Position-independent program with software MMU isolation (4 GiB virtual address space).
+    /// Automatically instruments for real copy-on-write `fork()` when the program reaches `fork()`.
+    @"pic-mmu",
+    /// Alias for `pic-mmu` (kept for compatibility).
+    @"pic-fork-mmu",
 
     fn isPic(mode: LinkMode) bool {
         return mode != .relocatable;
     }
 
-    fn crt0(mode: LinkMode) []const u8 {
-        return if (mode == .@"pic-fork") "crt0_fork.o" else "crt0.o";
+    fn usesMmu(mode: LinkMode) bool {
+        return mode == .@"pic-mmu" or mode == .@"pic-fork-mmu";
     }
 
-    /// Which of the two encodings of exception handling (setjmp() uses it). Asyncify reads only
-    /// the legacy one, and then has it translated.
+    /// Standard modern Wasm exception handling (`try_table`) across all modes:
+    /// our pure-Zig `wasm_fork` pass handles `try_table` natively, so every `.o`
+    /// file and library shares one uniform compilation ABI.
     fn ehFlag(mode: LinkMode) []const u8 {
-        return if (mode == .@"pic-fork") "-wasm-use-legacy-eh=true" else "-wasm-use-legacy-eh=false";
+        _ = mode;
+        return "-wasm-use-legacy-eh=false";
     }
 };
 
@@ -118,8 +118,6 @@ const ToolchainEnv = struct {
     llvm_bin: []const u8,
     wasm_ld: []const u8,
     pkg_config: ?[]const u8,
-    /// REKERNEL_WASM_OPT. Only link mode `pic-fork` needs one, and looks for it otherwise.
-    wasm_opt: ?[]const u8,
     link_mode: LinkMode,
 };
 
@@ -170,7 +168,7 @@ fn resolveToolchainEnv(arena: std.mem.Allocator, io: std.Io, env_map: *const std
         const bad = getEnvOpt(env_map, "REKERNEL_LINK_MODE") orelse "";
         const msg = try std.fmt.allocPrint(
             arena,
-            "wasm64-unknown-linux-musl-cc: error: invalid REKERNEL_LINK_MODE '{s}' (expected 'relocatable', 'pic' or 'pic-fork')\n",
+            "wasm64-unknown-linux-musl-cc: error: invalid REKERNEL_LINK_MODE '{s}' (expected 'relocatable', 'pic', 'pic-fork', 'pic-mmu' or 'pic-fork-mmu')\n",
             .{bad},
         );
         try std.Io.File.stderr().writeStreamingAll(io, msg);
@@ -184,7 +182,6 @@ fn resolveToolchainEnv(arena: std.mem.Allocator, io: std.Io, env_map: *const std
         .llvm_bin = llvm_bin,
         .wasm_ld = wasm_ld,
         .pkg_config = pkg_config,
-        .wasm_opt = getEnvOpt(env_map, "REKERNEL_WASM_OPT"),
         .link_mode = link_mode,
     };
 }
@@ -429,7 +426,10 @@ fn linkRelocatableOutput(
     const sysroot_lib_flag = try std.fmt.allocPrint(arena, "-L{s}/lib", .{tc.sysroot_dir});
 
     const is_program = tc.link_mode.isPic() and !relocatable and !nostdlib;
-    const crt0 = try std.fmt.allocPrint(arena, "{s}/lib/{s}", .{ tc.sysroot_dir, tc.link_mode.crt0() });
+    const crt0_plain = try std.fmt.allocPrint(arena, "{s}/lib/crt0.o", .{tc.sysroot_dir});
+    const crt0_fork = try std.fmt.allocPrint(arena, "{s}/lib/crt0_fork.o", .{tc.sysroot_dir});
+    const has_crt0_fork = native.fileExists(io, crt0_fork);
+    const crt0 = if (has_crt0_fork) crt0_fork else crt0_plain;
 
     var rand_buf: [6]u8 = undefined;
     io.random(&rand_buf);
@@ -582,6 +582,7 @@ fn linkRelocatableOutput(
         } else {
             try final_argv.append(arena, try std.fmt.allocPrint(arena, "--allow-undefined-file={s}", .{syms_path}));
         }
+        const crt0_arg_idx = final_argv.items.len;
         try final_argv.append(arena, crt0);
         try final_argv.append(arena, reloc_path);
         try final_argv.append(arena, sysroot_lib_flag);
@@ -594,28 +595,36 @@ fn linkRelocatableOutput(
             std.Io.Dir.cwd().deleteFile(io, out_path) catch {};
             return rc3;
         }
-        const linked = try std.Io.Dir.cwd().readFileAlloc(io, out_path, arena, .unlimited);
-        const forks = tc.link_mode == .@"pic-fork";
-        // Asyncify comes last: a poll must not switch tasks while the call stack is unwound.
-        const program = try wasm_pic.finalizeProgram(arena, linked);
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = program.bytes });
-        if (forks) {
-            const wasm_opt_bin = native.findWasmOpt(arena, io, tc.wasm_opt) catch {
-                try std.Io.File.stderr().writeStreamingAll(io, "wasm64-unknown-linux-musl-ld: error: link mode pic-fork needs wasm-opt (REKERNEL_WASM_OPT)\n");
-                std.Io.Dir.cwd().deleteFile(io, out_path) catch {};
-                return 1;
-            };
-            var opt_argv: std.ArrayList([]const u8) = .empty;
-            try opt_argv.append(arena, wasm_opt_bin);
-            try opt_argv.appendSlice(arena, &wasm_opt.WASM_FEATURE_FLAGS);
-            try opt_argv.appendSlice(arena, &ASYNCIFY_ARGS);
-            try opt_argv.appendSlice(arena, &.{ out_path, "-o", out_path });
-            const rc4 = try runPassthrough(io, opt_argv.items, null);
+        var linked = try std.Io.Dir.cwd().readFileAlloc(io, out_path, arena, .unlimited);
+        // Automatic fork() detection: with `--gc-sections`, `crt0_fork.o`'s `__uk_fork`
+        // (and its `asyncify.start_unwind` import) survives ONLY if the program can
+        // actually reach `fork()` / `_Fork()`. If not, re-link with plain `crt0.o` so
+        // non-forking programs pay zero fork/asyncify overhead.
+        const uses_fork = has_crt0_fork and try wasm_fork.importsStartUnwind(linked);
+        if (!uses_fork and has_crt0_fork) {
+            final_argv.items[crt0_arg_idx] = crt0_plain;
+            const rc4 = try runPassthrough(io, final_argv.items, null);
             if (rc4 != 0) {
                 std.Io.Dir.cwd().deleteFile(io, out_path) catch {};
                 return rc4;
             }
+            linked = try std.Io.Dir.cwd().readFileAlloc(io, out_path, arena, .unlimited);
         }
+        const mmu = tc.link_mode.usesMmu();
+        // Fork unwind/rewind comes after wasm_pic (a poll must not switch tasks while unwound)
+        // and before wasm_mmu (so wasm_mmu translates the 10 push/pop helpers once instead of
+        // per call site).
+        const program = try wasm_pic.finalizeProgram(arena, linked);
+        var final_bytes: []const u8 = program.bytes;
+        if (uses_fork) {
+            const fork_res = try wasm_fork.instrumentProgram(arena, final_bytes);
+            final_bytes = fork_res.bytes;
+        }
+        if (mmu) {
+            const mmu_res = try wasm_mmu.instrumentProgram(arena, final_bytes);
+            final_bytes = mmu_res.bytes;
+        }
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = final_bytes });
     }
 
     // Mark executable so install scripts / configure checks see +x bit.

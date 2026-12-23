@@ -8,14 +8,6 @@ let
   lib = final.lib;
   buildPkgs = final.buildPackages;
 
-  # Programs that run from files (`linkMode`, pkgs.nix) have no fork(), unless they are linked
-  # for it, which makes all of a program slower: `mayFork` is the environment of a package that
-  # cannot do without. The others get by with vfork_call() (`withoutFork`). Those that are fused
-  # into a native unikernel need it: what their children exec runs in the process that calls it.
-  runFromFiles = (final.rekernelLinkMode or "relocatable") == "pic";
-  withoutFork = lib.optionals runFromFiles;
-  mayFork = lib.optionalAttrs runFromFiles { REKERNEL_LINK_MODE = "pic-fork"; };
-
   # Shared autoconf / gnulib cross-compilation cache answers for wasm64-unknown-linux-musl.
   gnuCrossConfigureFlags = [
     "ac_cv_func_malloc_0_nonnull=yes"
@@ -168,7 +160,6 @@ in
       "bash_cv_wcontinued_broken=no"
       "bash_cv_wexitstatus_offset=8"
     ];
-    env = (old.env or { }) // mayFork;
     outputs = [ "out" ];
     separateDebugInfo = false;
     installPhase = ''
@@ -338,7 +329,6 @@ in
 
   # CPython 3 minimal (static musl build).
   python3Minimal = prev.python3Minimal.overrideAttrs (old: {
-    patches = (old.patches or [ ]) ++ withoutFork [ ./patches/python3-vfork-call.patch ];
     postInstall = builtins.replaceStrings [ "rm -R " "rm $out" ] [ "rm -rf " "rm -f $out" ] (old.postInstall or "");
     allowedReferences = null;
     disallowedReferences = [ ];
@@ -543,13 +533,11 @@ PYEOF
     doInstallCheck = false;
   });
 
-  # Vim: `:!`, filters and system() need no fork() with the patch and USE_POSIX_SPAWN. Jobs, channels and
-  # terminal windows would, and are off.
+  # Vim: uses real upstream fork() for `:!`, filters, and system().
   vim = (prev.vim.override {
     pixman = null;
     gettext = null;
   }).overrideAttrs (old: {
-    patches = (old.patches or [ ]) ++ [ ./patches/vim-spawn.patch ];
     configureFlags =
       (lib.filter (f: f != "--enable-nls") old.configureFlags)
       ++ [
@@ -568,9 +556,6 @@ PYEOF
         "--disable-libsodium"
         "--disable-pixman"
       ];
-    env = (old.env or { }) // {
-      NIX_CFLAGS_COMPILE = toString ([ (old.env.NIX_CFLAGS_COMPILE or "") ] ++ withoutFork [ "-DUSE_POSIX_SPAWN" ]);
-    };
     # Where the runtime files are in the guest, not in the Nix store.
     makeFlags = [
       "VIMRCLOC=/usr/share/vim"
@@ -648,7 +633,6 @@ PYEOF
     runtimeShellPackage = null;
     gettext = buildPkgs.gettext;
   }).overrideAttrs (old: {
-    patches = (old.patches or [ ]) ++ withoutFork [ ./patches/git-vfork-call.patch ];
     configureFlags = [
       "--without-expat"
       "--without-iconv"
@@ -725,7 +709,6 @@ PYEOF
     selinuxSupport = false;
     singleBinary = "symlinks";
   }).overrideAttrs (old: {
-    patches = (old.patches or [ ]) ++ withoutFork [ ./patches/coreutils-vfork-call.patch ];
     # A process has all of its memory from the start. The static buffers of all tools were
     # 2.5 MiB of it, in one piece.
     postPatch = (old.postPatch or "") + ''
@@ -856,7 +839,6 @@ PYEOF
   gawk = (prev.gawk.override {
     interactive = false;
   }).overrideAttrs (old: {
-    patches = (old.patches or [ ]) ++ withoutFork [ ./patches/gawk-vfork-call.patch ];
     buildInputs = [ ];
     configureFlags = gnuCrossConfigureFlags ++ [
       "--disable-nls"
@@ -953,7 +935,6 @@ PYEOF
 
   # GNU tar (pure wasm64).
   gnutar = prev.gnutar.overrideAttrs (old: {
-    patches = (old.patches or [ ]) ++ withoutFork [ ./patches/gnutar-vfork-call.patch ];
     buildInputs = [ ];
     configureFlags = gnuCrossConfigureFlags ++ [
       "--disable-nls"
@@ -1019,94 +1000,9 @@ PYEOF
     doInstallCheck = false;
   });
 
-  # GNU findutils (find + xargs patched to use fork-free posix_spawnp on wasm64).
+  # GNU findutils (pure wasm64, unpatched upstream fork()).
   findutils = prev.findutils.overrideAttrs (old: {
     buildInputs = [ ];
-    nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ buildPkgs.python3 ];
-    postPatch = (old.postPatch or "") + ''
-      python3 - xargs/xargs.c find/exec.c <<'PYEOF'
-import sys
-
-xp, fp = sys.argv[1], sys.argv[2]
-
-spawn_hdr = (
-    "#include <spawn.h>\n"
-    "int posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *, const char *);\n"
-    "int posix_spawn_file_actions_addfchdir_np(posix_spawn_file_actions_t *, int);\n"
-)
-
-xs = open(xp).read()
-if "__wasm64__" not in xs:
-    needle = "while ((child = fork ()) < 0 && errno == EAGAIN && procs_executing)"
-    assert needle in xs, "could not find fork() in xargs.c"
-    inject = """#ifdef __wasm64__
-      {
-        extern char **environ;
-        posix_spawn_file_actions_t fa;
-        int sp_err;
-        posix_spawn_file_actions_init (&fa);
-        if (!open_tty && !keep_stdin)
-          posix_spawn_file_actions_addopen (&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-        if (bc_args_exceed_testing_limit (argv))
-          sp_err = E2BIG;
-        else
-          sp_err = posix_spawnp (&child, argv[0], &fa, NULL, argv, environ);
-        posix_spawn_file_actions_destroy (&fa);
-        close (fd[0]);
-        close (fd[1]);
-        if (sp_err != 0)
-          {
-            if (sp_err == E2BIG)
-              return 0;
-            error (0, sp_err, "%s", argv[0]);
-            exit (sp_err == ENOENT ? XARGS_EXIT_COMMAND_NOT_FOUND : XARGS_EXIT_COMMAND_CANNOT_BE_RUN);
-          }
-        add_proc (child);
-        return 1;
-      }
-#endif
-      """ + needle
-    open(xp, "w").write(spawn_hdr + xs.replace(needle, inject, 1))
-
-fs = open(fp).read()
-if "__wasm64__" not in fs:
-    needle = "  child_pid = fork ();"
-    end_needle = "  while (waitpid (child_pid, &(execp->last_child_status), 0) == (pid_t) -1)"
-    i0 = fs.index(needle)
-    i1 = fs.index(end_needle, i0)
-    orig = fs[i0:i1]
-    repl = """#ifdef __wasm64__
-  {
-    extern char **environ;
-    posix_spawn_file_actions_t fa;
-    int sp_err;
-    posix_spawn_file_actions_init (&fa);
-    if (execp->close_stdin)
-      posix_spawn_file_actions_addopen (&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-    if (execp->wd_for_exec)
-      {
-        if (execp->wd_for_exec->desc >= 0)
-          posix_spawn_file_actions_addfchdir_np (&fa, execp->wd_for_exec->desc);
-        else if (execp->wd_for_exec->name)
-          posix_spawn_file_actions_addchdir_np (&fa, execp->wd_for_exec->name);
-      }
-    if (bc_args_exceed_testing_limit (argv))
-      sp_err = E2BIG;
-    else
-      sp_err = posix_spawnp (&child_pid, argv[0], &fa, NULL, argv, environ);
-    posix_spawn_file_actions_destroy (&fa);
-    if (sp_err != 0)
-      {
-        error (0, sp_err, "%s", safely_quote_err_filename (0, argv[0]));
-        state.exit_status = EXIT_FAILURE;
-        return 0;
-      }
-  }
-#else
-""" + orig + "#endif\n\n"
-    open(fp, "w").write(spawn_hdr + fs[:i0] + repl + fs[i1:])
-PYEOF
-    '';
     configureFlags = gnuCrossConfigureFlags ++ [
       "--disable-nls"
       "--without-selinux"
@@ -1155,6 +1051,9 @@ PYEOF
       chmod 0755 "$out/bin/make"
       runHook postInstall
     '';
+    postInstall = "";
+    preFixup = "";
+    postFixup = "";
     outputs = [ "out" ];
     doCheck = false;
     doInstallCheck = false;

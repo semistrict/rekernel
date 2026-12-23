@@ -1,0 +1,3194 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 rekernel contributors
+// Post-link software MMU pass over a position-independent wasm64 program
+// (`wasm-ld -pie`, after `wasm_pic.zig` and optional Asyncify).
+//
+// Each MMU-protected process runs in its own isolated 4 GiB virtual address
+// space (4 KiB pages, matching Linux PAGE_SHIFT=12) backed by a host-allocated
+// 8 MiB shared 32-bit WebAssembly.Memory imported as `env.pt` (memory 1):
+//   - [0x000000, 0x400000): pt_read[vpn]  -> 4 KiB-aligned physical page base (u32), 0 = fault
+//   - [0x400000, 0x800000): pt_write[vpn] -> 4 KiB-aligned physical page base (u32), 0 = fault/CoW
+//
+// Misses (or virtual addresses >= 4 GiB) call `env.kw_uk_mmu_fault(va, write)`
+// into the Linux kernel, which runs `handle_mm_fault()` (demand paging, CoW
+// copy, or SIGSEGV) and returns the physical page base.
+//
+// To keep overhead low (~1.2-1.4x):
+//   - Every injected fault/straddle `if` is annotated unlikely (0) in the
+//     `"metadata.code.branch_hint"` custom section immediately before Code,
+//     so V8 TurboFan moves cold calls and spills out of hot loops.
+//   - Multiple accesses to the same base local within a single-page span are
+//     grouped into one translated physical base local (`PB`), hoisted across
+//     pure loops and preserved across MMU-pure callees.
+//   - Function pointers live in a private internal `table 0` (CFI isolation +
+//     identical indices across `fork()`), with tiny exported trampolines for
+//     kernel callbacks (`_rk_call_clone`, `_rk_call_sighandler`, `_rk_call_sigaction`).
+//   - Section 8 (`start`) and active data segments are deferred into an
+//     exported `__rk_init_data()` so `exec()` populates `.data` through the
+//     MMU and `fork()` skips re-initialization completely.
+
+const std = @import("std");
+
+pub const mmu_section_name = "rekernel.mmu";
+pub const mmu_fault_import = "kw_uk_mmu_fault";
+pub const pt_memory_import = "pt";
+pub const init_data_export = "__rk_init_data";
+pub const call_clone_export = "_rk_call_clone";
+pub const call_sighandler_export = "_rk_call_sighandler";
+pub const call_sigaction_export = "_rk_call_sigaction";
+
+const page_shift: u32 = 12;
+const page_size: u32 = 1 << page_shift;
+const page_mask: u32 = page_size - 1;
+const pt_write_offset: u32 = 4 * 1024 * 1024; // 4 MiB = 1M u32 entries
+const pt_mem_pages: u32 = 128; // 128 * 64 KiB = 8 MiB
+const max_group_span: u32 = 2048;
+
+pub const Stats = struct {
+    functions_rewritten: usize = 0,
+    single_accesses: usize = 0,
+    grouped_accesses: usize = 0,
+    groups_created: usize = 0,
+    cross_page_guarded: usize = 0,
+    bulk_ops: usize = 0,
+    atomic_ops: usize = 0,
+    branch_hints: usize = 0,
+};
+
+pub const Result = struct {
+    bytes: []u8,
+    stats: Stats,
+};
+
+const Section = enum(u8) {
+    custom = 0,
+    type = 1,
+    import = 2,
+    function = 3,
+    table = 4,
+    memory = 5,
+    global = 6,
+    @"export" = 7,
+    start = 8,
+    element = 9,
+    code = 10,
+    data = 11,
+    datacount = 12,
+    tag = 13,
+    _,
+};
+
+const ExternalKind = enum(u8) { func = 0, table = 1, memory = 2, global = 3, tag = 4, _ };
+
+const Reader = struct {
+    buf: []const u8,
+    pos: usize = 0,
+
+    fn atEnd(r: *const Reader) bool {
+        return r.pos >= r.buf.len;
+    }
+
+    fn byte(r: *Reader) !u8 {
+        if (r.pos >= r.buf.len) return error.TruncatedWasm;
+        defer r.pos += 1;
+        return r.buf[r.pos];
+    }
+
+    fn take(r: *Reader, n: usize) ![]const u8 {
+        if (n > r.buf.len - r.pos) return error.TruncatedWasm;
+        defer r.pos += n;
+        return r.buf[r.pos..][0..n];
+    }
+
+    fn uleb(r: *Reader, comptime T: type) !T {
+        var v: u64 = 0;
+        var shift: u32 = 0;
+        while (true) : (shift += 7) {
+            const b = try r.byte();
+            if (shift >= 64) return error.Leb128Overflow;
+            v |= @as(u64, b & 0x7f) << @intCast(shift);
+            if (b & 0x80 == 0) break;
+        }
+        return std.math.cast(T, v) orelse error.Leb128Overflow;
+    }
+
+    fn sleb64(r: *Reader) !i64 {
+        var v: u64 = 0;
+        var shift: u32 = 0;
+        while (true) {
+            const b = try r.byte();
+            if (shift >= 64) return error.Leb128Overflow;
+            v |= @as(u64, b & 0x7f) << @intCast(shift);
+            shift += 7;
+            if (b & 0x80 != 0) continue;
+            if (shift < 64 and b & 0x40 != 0) v |= ~@as(u64, 0) << @intCast(shift);
+            return @bitCast(v);
+        }
+    }
+
+    fn skipLeb(r: *Reader) !void {
+        while (try r.byte() & 0x80 != 0) {}
+    }
+
+    fn name(r: *Reader) ![]const u8 {
+        return r.take(try r.uleb(usize));
+    }
+
+    fn skipLimits(r: *Reader) !void {
+        const flags = try r.byte();
+        try r.skipLeb();
+        if (flags & 0x01 != 0) try r.skipLeb();
+    }
+
+    const MemArg = struct {
+        align_log2: u32,
+        mem_idx: u32,
+        offset: u64,
+    };
+
+    fn memarg(r: *Reader) !MemArg {
+        const raw_align = try r.uleb(u32);
+        const mem_idx: u32 = if (raw_align & 0x40 != 0) try r.uleb(u32) else 0;
+        const offset = try r.uleb(u64);
+        return .{ .align_log2 = raw_align & 0x3f, .mem_idx = mem_idx, .offset = offset };
+    }
+};
+
+const Writer = struct {
+    gpa: std.mem.Allocator,
+    out: std.ArrayList(u8) = .empty,
+
+    fn byte(w: *Writer, b: u8) !void {
+        try w.out.append(w.gpa, b);
+    }
+
+    fn bytes(w: *Writer, b: []const u8) !void {
+        try w.out.appendSlice(w.gpa, b);
+    }
+
+    fn uleb(w: *Writer, value: u64) !void {
+        var v = value;
+        while (true) {
+            const low: u8 = @intCast(v & 0x7f);
+            v >>= 7;
+            try w.out.append(w.gpa, if (v != 0) low | 0x80 else low);
+            if (v == 0) return;
+        }
+    }
+
+    fn sleb(w: *Writer, value: i64) !void {
+        var v = value;
+        while (true) {
+            const low: u8 = @intCast(v & 0x7f);
+            v >>= 7;
+            const done = (v == 0 and low & 0x40 == 0) or (v == -1 and low & 0x40 != 0);
+            try w.out.append(w.gpa, if (done) low else low | 0x80);
+            if (done) return;
+        }
+    }
+
+    fn name(w: *Writer, s: []const u8) !void {
+        try w.uleb(s.len);
+        try w.bytes(s);
+    }
+
+    fn section(w: *Writer, id: Section, payload: []const u8) !void {
+        try w.byte(@backingInt(id));
+        try w.uleb(payload.len);
+        try w.bytes(payload);
+    }
+
+    fn customSection(w: *Writer, sec_name: []const u8, body: []const u8) !void {
+        var payload: Writer = .{ .gpa = w.gpa };
+        defer payload.out.deinit(w.gpa);
+        try payload.name(sec_name);
+        try payload.bytes(body);
+        try w.section(.custom, payload.out.items);
+    }
+
+    fn memarg(w: *Writer, align_log2: u32, mem_idx: u32, offset: u64) !void {
+        if (mem_idx == 0) {
+            try w.uleb(align_log2);
+        } else {
+            try w.uleb(align_log2 | 0x40);
+            try w.uleb(mem_idx);
+        }
+        try w.uleb(offset);
+    }
+};
+
+const op = struct {
+    const @"unreachable" = 0x00;
+    const block = 0x02;
+    const loop = 0x03;
+    const @"if" = 0x04;
+    const @"else" = 0x05;
+    const end = 0x0b;
+    const br = 0x0c;
+    const br_if = 0x0d;
+    const @"return" = 0x0f;
+    const call = 0x10;
+    const call_indirect = 0x11;
+    const return_call = 0x12;
+    const return_call_indirect = 0x13;
+    const drop = 0x1a;
+    const select = 0x1b;
+    const local_get = 0x20;
+    const local_set = 0x21;
+    const local_tee = 0x22;
+    const global_get = 0x23;
+    const global_set = 0x24;
+    const i32_load = 0x28;
+    const i64_load = 0x29;
+    const i32_load8_u = 0x2d;
+    const i32_store = 0x36;
+    const i64_store = 0x37;
+    const i32_store8 = 0x3a;
+    const i32_const = 0x41;
+    const i64_const = 0x42;
+    const i32_eqz = 0x45;
+    const i32_eq = 0x46;
+    const i32_ne = 0x47;
+    const i32_lt_u = 0x49;
+    const i32_gt_u = 0x4b;
+    const i32_le_u = 0x4d;
+    const i32_ge_u = 0x4f;
+    const i64_eqz = 0x50;
+    const i64_lt_u = 0x54;
+    const i64_gt_u = 0x56;
+    const i64_le_u = 0x58;
+    const i64_ge_u = 0x5a;
+    const i32_add = 0x6a;
+    const i32_sub = 0x6b;
+    const i32_mul = 0x6c;
+    const i32_and = 0x71;
+    const i32_or = 0x72;
+    const i32_shl = 0x74;
+    const i32_shr_u = 0x76;
+    const i64_add = 0x7c;
+    const i64_sub = 0x7d;
+    const i64_and = 0x83;
+    const i64_or = 0x84;
+    const i64_shl = 0x86;
+    const i64_shr_u = 0x88;
+    const i32_wrap_i64 = 0xa7;
+    const i64_extend_i32_u = 0xad;
+    const f32_reinterpret_i32 = 0xbe;
+    const f64_reinterpret_i64 = 0xbf;
+    const i32_reinterpret_f32 = 0xbc;
+    const i64_reinterpret_f64 = 0xbd;
+    const i32_extend8_s = 0xc0;
+    const i32_extend16_s = 0xc1;
+    const i64_extend8_s = 0xc2;
+    const i64_extend16_s = 0xc3;
+    const i64_extend32_s = 0xc4;
+    const ref_func = 0xd2;
+    const void_block = 0x40;
+    const val_i32 = 0x7f;
+    const val_i64 = 0x7e;
+    const val_f32 = 0x7d;
+    const val_f64 = 0x7c;
+    const val_v128 = 0x7b;
+    const funcref = 0x70;
+};
+
+const FuncType = struct {
+    params: []const u8,
+    results: []const u8,
+};
+
+const DylinkInfo = struct {
+    mem_size: u64 = 0,
+    mem_align: u64 = 1,
+    table_size: u64 = 0,
+    table_align: u64 = 1,
+};
+
+fn parseDylink(payload: []const u8) !DylinkInfo {
+    var r: Reader = .{ .buf = payload };
+    var info: DylinkInfo = .{};
+    while (!r.atEnd()) {
+        const sub_type = try r.uleb(u32);
+        const sub_size = try r.uleb(usize);
+        const sub_end = r.pos + sub_size;
+        if (sub_end > payload.len) return error.TruncatedWasm;
+        if (sub_type == 1) { // WASM_DYLINK_MEM_INFO
+            info.mem_size = try r.uleb(u64);
+            const ma = try r.uleb(u6);
+            info.mem_align = @as(u64, 1) << ma;
+            info.table_size = try r.uleb(u64);
+            const ta = try r.uleb(u6);
+            info.table_align = @as(u64, 1) << ta;
+        }
+        r.pos = sub_end;
+    }
+    return info;
+}
+
+const RawSection = struct {
+    id: Section,
+    payload: []const u8,
+    custom_name: ?[]const u8 = null,
+    custom_body: []const u8 = &.{},
+};
+
+const ActiveDataSeg = struct {
+    seg_idx: u32,
+    offset_expr: []const u8, // expr bytes without trailing 0x0b
+    data_len: u32,
+};
+
+const HINT_LIKELY_BIT: u32 = 1 << 31;
+
+const BranchHintEntry = struct {
+    func_idx: u32,
+    offsets: []const u32, // low 31 bits = byte offset in body; bit 31 = likely (1) vs unlikely (0)
+};
+
+const ParsedOp = struct {
+    start: usize,
+    end: usize,
+    opcode: u8,
+    subop: u32 = 0,
+    imm_u64: u64 = 0,
+    imm_u32: u32 = 0,
+    imm_s64: i64 = 0,
+    mem: Reader.MemArg = .{ .align_log2 = 0, .mem_idx = 0, .offset = 0 },
+    lane: u8 = 0,
+};
+
+fn parseOps(arena: std.mem.Allocator, code: []const u8) ![]ParsedOp {
+    var list: std.ArrayList(ParsedOp) = .empty;
+    var r: Reader = .{ .buf = code };
+    while (!r.atEnd()) {
+        const start = r.pos;
+        const c = try r.byte();
+        var item: ParsedOp = .{ .start = start, .end = 0, .opcode = c };
+        switch (c) {
+            0x02, 0x03, 0x04, 0x06 => item.imm_s64 = try r.sleb64(),
+            0x07, 0x08, 0x09, 0x0c, 0x0d, 0x18, 0x10, 0x12, 0xd2, 0x20...0x26, 0x3f, 0x40 => {
+                item.imm_u32 = try r.uleb(u32);
+            },
+            0x00, 0x01, 0x05, 0x0a, 0x0b, 0x0f, 0x19, 0x1a, 0x1b, 0xd1 => {},
+            0x0e => {
+                const n = try r.uleb(usize);
+                for (0..n + 1) |_| try r.skipLeb();
+            },
+            0x11, 0x13 => {
+                item.imm_u32 = try r.uleb(u32);
+                try r.skipLeb();
+            },
+            0x1c => {
+                const n = try r.uleb(usize);
+                for (0..n) |_| try r.skipLeb();
+            },
+            0x1f => {
+                try r.skipLeb();
+                const n = try r.uleb(usize);
+                for (0..n) |_| {
+                    const kind = try r.byte();
+                    if (kind > 3) return error.UnknownWasmInstruction;
+                    if (kind < 2) try r.skipLeb();
+                    try r.skipLeb();
+                }
+            },
+            0x28...0x3e => item.mem = try r.memarg(),
+            0x41 => item.imm_s64 = try r.sleb64(),
+            0x42 => item.imm_s64 = try r.sleb64(),
+            0xd0 => try r.skipLeb(),
+            0x43 => _ = try r.take(4),
+            0x44 => _ = try r.take(8),
+            0x45...0xc4 => {},
+            0xfc => {
+                const k = try r.uleb(u32);
+                item.subop = k;
+                switch (k) {
+                    0...7 => {},
+                    8 => { // memory.init seg_idx mem_idx
+                        item.imm_u32 = try r.uleb(u32);
+                        item.imm_u64 = try r.uleb(u32);
+                    },
+                    10 => { // memory.copy dst_mem src_mem
+                        item.imm_u32 = try r.uleb(u32);
+                        item.imm_u64 = try r.uleb(u32);
+                    },
+                    11 => { // memory.fill mem_idx
+                        item.imm_u32 = try r.uleb(u32);
+                    },
+                    9, 13, 15, 16, 17 => try r.skipLeb(),
+                    12, 14 => {
+                        try r.skipLeb();
+                        try r.skipLeb();
+                    },
+                    else => return error.UnknownWasmInstruction,
+                }
+            },
+            0xfd => {
+                const k = try r.uleb(u32);
+                item.subop = k;
+                switch (k) {
+                    0...11, 92, 93 => item.mem = try r.memarg(),
+                    12, 13 => _ = try r.take(16),
+                    21...34 => item.lane = try r.byte(),
+                    84...91 => {
+                        item.mem = try r.memarg();
+                        item.lane = try r.byte();
+                    },
+                    else => {},
+                }
+            },
+            0xfe => {
+                const k = try r.uleb(u32);
+                item.subop = k;
+                switch (k) {
+                    0x03 => _ = try r.byte(),
+                    0x00...0x02, 0x10...0x4e => item.mem = try r.memarg(),
+                    else => return error.UnknownWasmInstruction,
+                }
+            },
+            else => return error.UnknownWasmInstruction,
+        }
+        item.end = r.pos;
+        try list.append(arena, item);
+    }
+    return list.toOwnedSlice(arena);
+}
+
+fn scalarAccessSize(opcode: u8) u32 {
+    return switch (opcode) {
+        0x2c, 0x2d, 0x30, 0x31, 0x3a, 0x3c => 1,
+        0x2e, 0x2f, 0x32, 0x33, 0x3b, 0x3d => 2,
+        0x28, 0x2a, 0x34, 0x35, 0x36, 0x38, 0x3e => 4,
+        0x29, 0x2b, 0x37, 0x39 => 8,
+        else => 0,
+    };
+}
+
+fn natAlignLog2(size: u32) u32 {
+    return switch (size) {
+        1 => 0,
+        2 => 1,
+        4 => 2,
+        8 => 3,
+        16 => 4,
+        else => 0,
+    };
+}
+
+fn simdAccessSize(subop: u32) u32 {
+    return switch (subop) {
+        0, 11 => 16,
+        1...6, 10, 93 => 8,
+        7 => 1,
+        8 => 2,
+        9, 92 => 4,
+        84, 88 => 1,
+        85, 89 => 2,
+        86, 90 => 4,
+        87, 91 => 8,
+        else => 0,
+    };
+}
+
+fn isSimdMemOp(subop: u32) bool {
+    return subop <= 11 or (subop >= 84 and subop <= 93);
+}
+
+fn isSimdStore(subop: u32) bool {
+    return subop == 11 or (subop >= 88 and subop <= 91);
+}
+
+fn storeValTypeIndex(opcode: u8) usize {
+    return switch (opcode) {
+        0x36, 0x3a, 0x3b => 0, // i32
+        0x37, 0x3c, 0x3d, 0x3e => 1, // i64
+        0x38 => 2, // f32
+        0x39 => 3, // f64
+        else => 4, // v128
+    };
+}
+
+fn isAtomicStoreOrRmw(subop: u32) bool {
+    return subop >= 0x17;
+}
+
+fn atomicValIsI64(subop: u32) bool {
+    if (subop == 0x02) return true; // wait64
+    if (subop >= 0x17 and subop <= 0x1d) {
+        return subop == 0x18 or subop == 0x1b or subop == 0x1c or subop == 0x1d;
+    }
+    if (subop >= 0x1e and subop <= 0x47) {
+        const rem = (subop - 0x1e) % 7;
+        return rem == 1 or rem == 4 or rem == 5 or rem == 6;
+    }
+    if (subop >= 0x48 and subop <= 0x4e) {
+        const rem = subop - 0x48;
+        return rem == 1 or rem == 4 or rem == 5 or rem == 6;
+    }
+    return false;
+}
+
+const Helpers = struct {
+    f_fault: u32,
+    f_init_data: u32,
+    f_call_clone: u32,
+    f_call_sighandler: u32,
+    f_call_sigaction: u32,
+    f_memcpy: u32,
+    f_memset: u32,
+    f_load16_u: u32,
+    f_load32: u32,
+    f_load64: u32,
+    f_load128: u32,
+    f_store16: u32,
+    f_store32: u32,
+    f_store64: u32,
+    f_store128: u32,
+    f_xlate_r: u32,
+    f_xlate_w: u32,
+    t_clone: u32,
+    t_sighandler: u32,
+    t_sigaction: u32,
+};
+
+fn emitIfUnlikely(code: *Writer, hints: *std.ArrayList(u32), decls_len: usize, block_type: u8) !void {
+    try hints.append(code.gpa, @intCast(decls_len + code.out.items.len));
+    try code.bytes(&.{ op.@"if", block_type });
+}
+
+/// Emit `va` (in local `loc_a`) -> physical address (i64) on stack, for a
+/// guaranteed single-page access (size == 1 or naturally aligned or inside a
+/// verified page).
+fn emitTranslateSinglePage(
+    code: *Writer,
+    hints: *std.ArrayList(u32),
+    decls_len: usize,
+    f_fault: u32,
+    loc_a: u32,
+    loc_p: u32,
+    write: bool,
+) !void {
+    // p = pt[(i32.wrap_i64(A) >> 12) << 2]
+    try code.byte(op.local_get);
+    try code.uleb(loc_a);
+    try code.bytes(&.{ op.i32_wrap_i64, op.i32_const });
+    try code.sleb(page_shift);
+    try code.bytes(&.{ op.i32_shr_u, op.i32_const, 2, op.i32_shl, op.i32_load });
+    try code.memarg(2, 1, if (write) pt_write_offset else 0);
+    try code.byte(op.local_tee);
+    try code.uleb(loc_p);
+    // fault if unlikely((p == 0) | (i32.wrap_i64(A >> 32) != 0))
+    try code.byte(op.i32_eqz);
+    try code.byte(op.local_get);
+    try code.uleb(loc_a);
+    try code.bytes(&.{ op.i64_const, 32, op.i64_shr_u, op.i32_wrap_i64, op.i32_or });
+    try emitIfUnlikely(code, hints, decls_len, op.void_block);
+    try code.byte(op.local_get);
+    try code.uleb(loc_a);
+    try code.bytes(&.{ op.i32_const, @intFromBool(write), op.call });
+    try code.uleb(f_fault);
+    try code.byte(op.local_set);
+    try code.uleb(loc_p);
+    try code.byte(op.end);
+    // pa = i64.extend_i32_u(p | (i32.wrap_i64(A) & 0xfff))
+    try code.byte(op.local_get);
+    try code.uleb(loc_p);
+    try code.byte(op.local_get);
+    try code.uleb(loc_a);
+    try code.bytes(&.{ op.i32_wrap_i64, op.i32_const });
+    try code.sleb(page_mask);
+    try code.bytes(&.{ op.i32_and, op.i32_or, op.i64_extend_i32_u });
+}
+
+/// Emit checked virtual address calculation: pops base `va` (i64), adds `offset`
+/// (detecting 64-bit wraparound by setting bit 63 if overflow), stores into `loc_a`.
+fn emitVaAddOffset(code: *Writer, loc_a: u32, offset: u64) !void {
+    if (offset == 0) {
+        try code.byte(op.local_set);
+        try code.uleb(loc_a);
+        return;
+    }
+    // Check if va + offset overflows 64-bit or va >= 4 GiB:
+    // Save base in loc_a; res = loc_a + offset;
+    // If loc_a >= 4 GiB, force high bit on in loc_a so (loc_a >> 32) != 0 triggers SIGSEGV!
+    // Simple branchless: hi_mask = loc_a & 0xFFFF_FFFF_0000_0000; loc_a = (loc_a + offset) | hi_mask
+    // Wait: if offset < 4 GiB and loc_a < 4 GiB, (loc_a + offset) can be >= 4 GiB (bit 32 set -> caught!).
+    // If loc_a >= 4 GiB, hi_mask != 0, so ((loc_a + offset) | hi_mask) has high bits != 0 -> ALWAYS caught!
+    try code.byte(op.local_tee);
+    try code.uleb(loc_a);
+    try code.byte(op.i64_const);
+    try code.sleb(@bitCast(offset));
+    try code.byte(op.i64_add);
+    try code.byte(op.local_get);
+    try code.uleb(loc_a);
+    try code.byte(op.i64_const);
+    try code.sleb(@bitCast(@as(u64, 0xFFFF_FFFF_0000_0000)));
+    try code.bytes(&.{ op.i64_and, op.i64_or, op.local_set });
+    try code.uleb(loc_a);
+}
+
+/// Emit cross-page scalar load from virtual address in `loc_a`. Leaves loaded value on stack.
+fn emitCrossPageScalarLoad(code: *Writer, h: *const Helpers, opcode: u8, loc_a: u32) !void {
+    try code.byte(op.local_get);
+    try code.uleb(loc_a);
+    switch (opcode) {
+        0x2e => { // i32.load16_s
+            try code.byte(op.call);
+            try code.uleb(h.f_load16_u);
+            try code.byte(op.i32_extend16_s);
+        },
+        0x2f => { // i32.load16_u
+            try code.byte(op.call);
+            try code.uleb(h.f_load16_u);
+        },
+        0x32 => { // i64.load16_s
+            try code.byte(op.call);
+            try code.uleb(h.f_load16_u);
+            try code.bytes(&.{ op.i64_extend_i32_u, op.i64_extend16_s });
+        },
+        0x33 => { // i64.load16_u
+            try code.byte(op.call);
+            try code.uleb(h.f_load16_u);
+            try code.byte(op.i64_extend_i32_u);
+        },
+        0x28 => { // i32.load
+            try code.byte(op.call);
+            try code.uleb(h.f_load32);
+        },
+        0x2a => { // f32.load
+            try code.byte(op.call);
+            try code.uleb(h.f_load32);
+            try code.byte(op.f32_reinterpret_i32);
+        },
+        0x34 => { // i64.load32_s
+            try code.byte(op.call);
+            try code.uleb(h.f_load32);
+            try code.bytes(&.{ op.i64_extend_i32_u, op.i64_extend32_s });
+        },
+        0x35 => { // i64.load32_u
+            try code.byte(op.call);
+            try code.uleb(h.f_load32);
+            try code.byte(op.i64_extend_i32_u);
+        },
+        0x29 => { // i64.load
+            try code.byte(op.call);
+            try code.uleb(h.f_load64);
+        },
+        0x2b => { // f64.load
+            try code.byte(op.call);
+            try code.uleb(h.f_load64);
+            try code.byte(op.f64_reinterpret_i64);
+        },
+        else => return error.UnknownWasmInstruction,
+    }
+}
+
+/// Emit cross-page scalar store of value in `loc_val` to virtual address in `loc_a`.
+fn emitCrossPageScalarStore(code: *Writer, h: *const Helpers, opcode: u8, loc_a: u32, loc_val: u32) !void {
+    try code.byte(op.local_get);
+    try code.uleb(loc_a);
+    try code.byte(op.local_get);
+    try code.uleb(loc_val);
+    switch (opcode) {
+        0x3b => { // i32.store16
+            try code.byte(op.call);
+            try code.uleb(h.f_store16);
+        },
+        0x3d => { // i64.store16
+            try code.bytes(&.{ op.i32_wrap_i64, op.call });
+            try code.uleb(h.f_store16);
+        },
+        0x36 => { // i32.store
+            try code.byte(op.call);
+            try code.uleb(h.f_store32);
+        },
+        0x38 => { // f32.store
+            try code.bytes(&.{ op.i32_reinterpret_f32, op.call });
+            try code.uleb(h.f_store32);
+        },
+        0x3e => { // i64.store32
+            try code.bytes(&.{ op.i32_wrap_i64, op.call });
+            try code.uleb(h.f_store32);
+        },
+        0x37 => { // i64.store
+            try code.byte(op.call);
+            try code.uleb(h.f_store64);
+        },
+        0x39 => { // f64.store
+            try code.bytes(&.{ op.i64_reinterpret_f64, op.call });
+            try code.uleb(h.f_store64);
+        },
+        else => return error.UnknownWasmInstruction,
+    }
+}
+
+/// Emit cross-page SIMD load (subop 0..10, 92, 93) from `loc_a`. Leaves v128 on stack.
+fn emitCrossPageSimdLoad(code: *Writer, h: *const Helpers, subop: u32, loc_a: u32) !void {
+    try code.byte(op.local_get);
+    try code.uleb(loc_a);
+    switch (subop) {
+        0 => { // v128.load
+            try code.byte(op.call);
+            try code.uleb(h.f_load128);
+        },
+        1...6 => { // v128.load8x8_s/u, 16x4_s/u, 32x2_s/u: load 64 bits -> i64x2.splat -> widen_low
+            try code.byte(op.call);
+            try code.uleb(h.f_load64);
+            // Put 64-bit value in low 64 bits of v128 via i64x2.splat (0xfd 18)
+            try code.byte(0xfd);
+            try code.uleb(18);
+            // Widen low half:
+            // 1: 8x8_s -> i16x8.extend_low_i8x16_s (0xfd 135)
+            // 2: 8x8_u -> i16x8.extend_low_i8x16_u (0xfd 137)
+            // 3: 16x4_s -> i32x4.extend_low_i16x8_s (0xfd 167)
+            // 4: 16x4_u -> i32x4.extend_low_i16x8_u (0xfd 169)
+            // 5: 32x2_s -> i64x2.extend_low_i32x4_s (0xfd 199)
+            // 6: 32x2_u -> i64x2.extend_low_i32x4_u (0xfd 201)
+            const widen: u32 = switch (subop) {
+                1 => 135,
+                2 => 137,
+                3 => 167,
+                4 => 169,
+                5 => 199,
+                6 => 201,
+                else => unreachable,
+            };
+            try code.byte(0xfd);
+            try code.uleb(widen);
+        },
+        8 => { // v128.load16_splat
+            try code.byte(op.call);
+            try code.uleb(h.f_load16_u);
+            try code.byte(0xfd);
+            try code.uleb(16); // i16x8.splat
+        },
+        9 => { // v128.load32_splat
+            try code.byte(op.call);
+            try code.uleb(h.f_load32);
+            try code.byte(0xfd);
+            try code.uleb(17); // i32x4.splat
+        },
+        10 => { // v128.load64_splat
+            try code.byte(op.call);
+            try code.uleb(h.f_load64);
+            try code.byte(0xfd);
+            try code.uleb(18); // i64x2.splat
+        },
+        92 => { // v128.load32_zero
+            try code.byte(op.call);
+            try code.uleb(h.f_load32);
+            // v128.const 0; i32x4.replace_lane 0 (wait: order is (v128, i32)!)
+            // Use i32 -> i64_u -> replace_lane on zero vec: we need v128 on stack first, so use shift or local?
+            // Simpler: i32 -> i64.extend_i32_u -> i64x2.splat -> shuffle [0..7, 16..23] with zero!
+            try code.byte(op.i64_extend_i32_u);
+            try code.byte(0xfd);
+            try code.uleb(18); // i64x2.splat
+            try code.bytes(&.{ 0xfd, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }); // v128.const 0
+            try code.bytes(&.{ 0xfd, 13, 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23 }); // i8x16.shuffle
+        },
+        93 => { // v128.load64_zero
+            try code.byte(op.call);
+            try code.uleb(h.f_load64);
+            try code.byte(0xfd);
+            try code.uleb(18); // i64x2.splat
+            try code.bytes(&.{ 0xfd, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+            try code.bytes(&.{ 0xfd, 13, 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23 });
+        },
+        else => return error.UnknownWasmInstruction,
+    }
+}
+
+fn scalarLoadResultType(opcode: u8) u8 {
+    return switch (opcode) {
+        0x28, 0x2c, 0x2d, 0x2e, 0x2f => op.val_i32,
+        0x29, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35 => op.val_i64,
+        0x2a => op.val_f32,
+        0x2b => op.val_f64,
+        else => op.val_i32,
+    };
+}
+
+/// Emit a complete single scalar load/store (handles both aligned and unaligned cross-page!).
+/// On entry: stack has `va` (for load) or `va, val` (for store).
+fn emitSingleScalarOp(
+    code: *Writer,
+    hints: *std.ArrayList(u32),
+    decls_len: usize,
+    h: *const Helpers,
+    item: ParsedOp,
+    loc_a: u32,
+    loc_p: u32,
+    val_locs: [5]u32,
+    stats: *Stats,
+) !void {
+    const is_store = item.opcode >= 0x36;
+    const size = scalarAccessSize(item.opcode);
+    // Non-atomic Wasm alignment is only a hint; any multi-byte access may cross a 4 KiB page.
+    const need_cross = size > 1;
+    const loc_val = if (is_store) val_locs[storeValTypeIndex(item.opcode)] else 0;
+
+    if (is_store) {
+        try code.byte(op.local_set);
+        try code.uleb(loc_val);
+    }
+    try emitVaAddOffset(code, loc_a, item.mem.offset);
+
+    if (!need_cross) {
+        try emitTranslateSinglePage(code, hints, decls_len, h.f_fault, loc_a, loc_p, is_store);
+        if (is_store) {
+            try code.byte(op.local_get);
+            try code.uleb(loc_val);
+        }
+        try code.byte(item.opcode);
+        try code.memarg(item.mem.align_log2, 0, 0);
+        return;
+    }
+
+    stats.cross_page_guarded += 1;
+    // Unaligned access (size > 1): check if (va32 & 0xfff) > 4096 - size (cross-page!)
+    try code.byte(op.local_get);
+    try code.uleb(loc_a);
+    try code.bytes(&.{ op.i32_wrap_i64, op.i32_const });
+    try code.sleb(page_mask);
+    try code.bytes(&.{ op.i32_and, op.i32_const });
+    try code.sleb(page_size - size);
+    try code.byte(op.i32_gt_u);
+    const blk_type: u8 = if (is_store) op.void_block else scalarLoadResultType(item.opcode);
+    try emitIfUnlikely(code, hints, decls_len, blk_type);
+    if (is_store) {
+        try emitCrossPageScalarStore(code, h, item.opcode, loc_a, loc_val);
+    } else {
+        try emitCrossPageScalarLoad(code, h, item.opcode, loc_a);
+    }
+    try code.byte(op.@"else");
+    try emitTranslateSinglePage(code, hints, decls_len, h.f_fault, loc_a, loc_p, is_store);
+    if (is_store) {
+        try code.byte(op.local_get);
+        try code.uleb(loc_val);
+    }
+    try code.byte(item.opcode);
+    try code.memarg(item.mem.align_log2, 0, 0);
+    try code.byte(op.end);
+}
+
+/// Emit a complete single SIMD load/store (0xfd 0..11, 84..93).
+fn emitSingleSimdOp(
+    code: *Writer,
+    hints: *std.ArrayList(u32),
+    decls_len: usize,
+    h: *const Helpers,
+    item: ParsedOp,
+    loc_a: u32,
+    loc_p: u32,
+    loc_v128: u32,
+    stats: *Stats,
+) !void {
+    const k = item.subop;
+    const is_store = isSimdStore(k);
+    const is_lane = k >= 84 and k <= 91;
+    const size = simdAccessSize(k);
+    // Non-atomic Wasm alignment is only a hint; any multi-byte SIMD access may cross a 4 KiB page.
+    const need_cross = size > 1;
+
+    if (is_store or is_lane) {
+        // Stack has (va, v128) for both store and load_lane/store_lane!
+        try code.byte(op.local_set);
+        try code.uleb(loc_v128);
+    }
+    try emitVaAddOffset(code, loc_a, item.mem.offset);
+
+    if (!need_cross) {
+        try emitTranslateSinglePage(code, hints, decls_len, h.f_fault, loc_a, loc_p, is_store);
+        if (is_store or is_lane) {
+            try code.byte(op.local_get);
+            try code.uleb(loc_v128);
+        }
+        try code.byte(0xfd);
+        try code.uleb(k);
+        try code.memarg(item.mem.align_log2, 0, 0);
+        if (is_lane) try code.byte(item.lane);
+        return;
+    }
+
+    stats.cross_page_guarded += 1;
+    try code.byte(op.local_get);
+    try code.uleb(loc_a);
+    try code.bytes(&.{ op.i32_wrap_i64, op.i32_const });
+    try code.sleb(page_mask);
+    try code.bytes(&.{ op.i32_and, op.i32_const });
+    try code.sleb(page_size - size);
+    try code.byte(op.i32_gt_u);
+    const blk_type: u8 = if (is_store) op.void_block else op.val_v128;
+    try emitIfUnlikely(code, hints, decls_len, blk_type);
+    if (k == 11) { // v128.store
+        try code.byte(op.local_get);
+        try code.uleb(loc_a);
+        try code.byte(op.local_get);
+        try code.uleb(loc_v128);
+        try code.byte(op.call);
+        try code.uleb(h.f_store128);
+    } else if (k >= 84 and k <= 87) { // v128.load{8,16,32,64}_lane
+        try code.byte(op.local_get);
+        try code.uleb(loc_v128);
+        try code.byte(op.local_get);
+        try code.uleb(loc_a);
+        switch (k) {
+            85 => {
+                try code.byte(op.call);
+                try code.uleb(h.f_load16_u);
+                try code.byte(0xfd);
+                try code.uleb(26); // i16x8.replace_lane
+            },
+            86 => {
+                try code.byte(op.call);
+                try code.uleb(h.f_load32);
+                try code.byte(0xfd);
+                try code.uleb(28); // i32x4.replace_lane
+            },
+            87 => {
+                try code.byte(op.call);
+                try code.uleb(h.f_load64);
+                try code.byte(0xfd);
+                try code.uleb(30); // i64x2.replace_lane
+            },
+            else => unreachable,
+        }
+        try code.byte(item.lane);
+    } else if (k >= 88 and k <= 91) { // v128.store{8,16,32,64}_lane
+        try code.byte(op.local_get);
+        try code.uleb(loc_a);
+        try code.byte(op.local_get);
+        try code.uleb(loc_v128);
+        switch (k) {
+            89 => {
+                try code.byte(0xfd);
+                try code.uleb(25); // i16x8.extract_lane_u
+                try code.byte(item.lane);
+                try code.byte(op.call);
+                try code.uleb(h.f_store16);
+            },
+            90 => {
+                try code.byte(0xfd);
+                try code.uleb(27); // i32x4.extract_lane
+                try code.byte(item.lane);
+                try code.byte(op.call);
+                try code.uleb(h.f_store32);
+            },
+            91 => {
+                try code.byte(0xfd);
+                try code.uleb(29); // i64x2.extract_lane
+                try code.byte(item.lane);
+                try code.byte(op.call);
+                try code.uleb(h.f_store64);
+            },
+            else => unreachable,
+        }
+    } else {
+        try emitCrossPageSimdLoad(code, h, k, loc_a);
+    }
+    try code.byte(op.@"else");
+    try emitTranslateSinglePage(code, hints, decls_len, h.f_fault, loc_a, loc_p, is_store);
+    if (is_store or is_lane) {
+        try code.byte(op.local_get);
+        try code.uleb(loc_v128);
+    }
+    try code.byte(0xfd);
+    try code.uleb(k);
+    try code.memarg(item.mem.align_log2, 0, 0);
+    if (is_lane) try code.byte(item.lane);
+    try code.byte(op.end);
+}
+
+// ---------------------------------------------------------------------------
+// Group analysis (affine base-local tracking & pure-loop hoisting)
+// ---------------------------------------------------------------------------
+
+const BaseExpr = struct {
+    local: u32,
+    offset: i64,
+    ok: bool = true,
+};
+
+const Group = struct {
+    base_local: u32,
+    write: bool,
+    lo: i64,
+    hi: i64,
+    count: u32 = 1,
+    hoisted: bool = false,
+    pb_local: u32 = 0,
+};
+
+const SiteKind = enum {
+    single,
+    group_first,
+    group_next,
+};
+
+const SitePlan = struct {
+    kind: SiteKind,
+    group_idx: u32 = 0,
+    offset: i64 = 0,
+};
+
+fn isBinarySimple(c: u8) bool {
+    return (c >= 0x46 and c <= 0x4f) or (c >= 0x51 and c <= 0x66) or
+        (c >= 0x6a and c <= 0x78) or (c >= 0x7c and c <= 0x8a) or
+        (c >= 0x92 and c <= 0x98) or (c >= 0xa0 and c <= 0xa6);
+}
+
+fn isUnarySimple(c: u8) bool {
+    return c == 0x45 or c == 0x50 or (c >= 0x67 and c <= 0x69) or
+        (c >= 0x79 and c <= 0x7b) or (c >= 0x8b and c <= 0x91) or
+        (c >= 0x99 and c <= 0x9f) or (c >= 0xa7 and c <= 0xc4) or
+        c == 0xd1;
+}
+
+fn isGroupableOp(item: ParsedOp) bool {
+    if (item.opcode >= 0x28 and item.opcode <= 0x3e) return true;
+    if (item.opcode == 0xfd and (item.subop == 0 or item.subop == 11)) return true;
+    return false;
+}
+
+fn opIsWrite(item: ParsedOp) bool {
+    if (item.opcode >= 0x36 and item.opcode <= 0x3e) return true;
+    if (item.opcode == 0xfd and item.subop == 11) return true;
+    return false;
+}
+
+/// True if `item` may write to guest linear memory (and therefore trigger a CoW
+/// fault that relocates a shared page to a new physical frame, invalidating any
+/// cached read-only page-table translation).
+fn opMayWriteMemory(item: ParsedOp) bool {
+    if (item.opcode >= 0x36 and item.opcode <= 0x3e) return true;
+    if (item.opcode == 0xfd and isSimdStore(item.subop)) return true;
+    if (item.opcode == 0xfc and (item.subop == 8 or item.subop == 10 or item.subop == 11)) return true;
+    if (item.opcode == 0xfe and isAtomicStoreOrRmw(item.subop)) return true;
+    return false;
+}
+
+fn opSize(item: ParsedOp) u32 {
+    if (item.opcode >= 0x28 and item.opcode <= 0x3e) return scalarAccessSize(item.opcode);
+    if (item.opcode == 0xfd) return simdAccessSize(item.subop);
+    return 0;
+}
+
+const FuncPlan = struct {
+    sites: []?SitePlan,
+    groups: []Group,
+    before_loop: std.AutoHashMapUnmanaged(usize, std.ArrayList(u32)) = .empty,
+};
+
+fn planFunction(
+    arena: std.mem.Allocator,
+    ops: []const ParsedOp,
+    imp_types: []const u32,
+    def_types: []const u32,
+    all_types: []const FuncType,
+    pure_defs: []const bool,
+    no_write_defs: []const bool,
+) !FuncPlan {
+    const n_ops = ops.len;
+    const exprs = try arena.alloc(?BaseExpr, n_ops);
+    @memset(exprs, null);
+
+    // 1. Abstract-interpret value stack to find (base_local + const_offset) addresses,
+    //    and mark ok=false if base_local was overwritten between address push and store.
+    var vstk: std.ArrayList(?BaseExpr) = .empty;
+    for (ops, 0..) |item, idx| {
+        const c = item.opcode;
+        switch (c) {
+            0x20 => try vstk.append(arena, .{ .local = item.imm_u32, .offset = 0 }), // local.get
+            0x21 => { // local.set
+                if (vstk.items.len > 0) _ = vstk.pop();
+                for (vstk.items) |*slot| {
+                    if (slot.*) |*be| {
+                        if (be.local == item.imm_u32) be.ok = false;
+                    }
+                }
+            },
+            0x22 => { // local.tee
+                if (vstk.items.len > 0) {
+                    _ = vstk.pop();
+                    for (vstk.items) |*slot| {
+                        if (slot.*) |*be| {
+                            if (be.local == item.imm_u32) be.ok = false;
+                        }
+                    }
+                    // After local.tee X, the value remaining on the stack IS local X (offset 0),
+                    // NOT the pre-overwrite expression (which may have referenced old X + offset).
+                    try vstk.append(arena, .{ .local = item.imm_u32, .offset = 0, .ok = true });
+                }
+            },
+            0x42 => try vstk.append(arena, .{ .local = std.math.maxInt(u32), .offset = item.imm_s64 }), // i64.const sentinel
+            0x7c, 0x7d => { // i64.add / i64.sub
+                if (vstk.items.len >= 2) {
+                    const b_expr = vstk.pop().?;
+                    const a_expr = vstk.pop().?;
+                    var res: ?BaseExpr = null;
+                    if (a_expr != null and b_expr != null) {
+                        const ae = a_expr.?;
+                        const be = b_expr.?;
+                        if (ae.local != std.math.maxInt(u32) and be.local == std.math.maxInt(u32)) {
+                            const sum = if (c == 0x7c) @addWithOverflow(ae.offset, be.offset) else @subWithOverflow(ae.offset, be.offset);
+                            if (sum[1] == 0) res = .{ .local = ae.local, .offset = sum[0], .ok = ae.ok };
+                        } else if (c == 0x7c and ae.local == std.math.maxInt(u32) and be.local != std.math.maxInt(u32)) {
+                            const sum = @addWithOverflow(ae.offset, be.offset);
+                            if (sum[1] == 0) res = .{ .local = be.local, .offset = sum[0], .ok = be.ok };
+                        }
+                    }
+                    try vstk.append(arena, res);
+                } else vstk.clearRetainingCapacity();
+            },
+            0x28...0x35 => { // scalar load
+                const top = if (vstk.items.len > 0) vstk.pop().? else null;
+                if (top) |be| {
+                    if (be.local != std.math.maxInt(u32) and be.ok and (be.offset >= 0 or item.mem.offset == 0)) {
+                        if (item.mem.offset <= @as(u64, std.math.maxInt(i64))) {
+                            const sum = @addWithOverflow(be.offset, @as(i64, @intCast(item.mem.offset)));
+                            if (sum[1] == 0) exprs[idx] = .{ .local = be.local, .offset = sum[0], .ok = true };
+                        }
+                    }
+                }
+                try vstk.append(arena, null);
+            },
+            0x36...0x3e => { // scalar store: stack is [addr, val]
+                if (vstk.items.len >= 2) {
+                    _ = vstk.pop();
+                    const addr_e = vstk.pop().?;
+                    if (addr_e) |be| {
+                        if (be.local != std.math.maxInt(u32) and be.ok and (be.offset >= 0 or item.mem.offset == 0)) {
+                            if (item.mem.offset <= @as(u64, std.math.maxInt(i64))) {
+                                const sum = @addWithOverflow(be.offset, @as(i64, @intCast(item.mem.offset)));
+                                if (sum[1] == 0) exprs[idx] = .{ .local = be.local, .offset = sum[0], .ok = true };
+                            }
+                        }
+                    }
+                } else vstk.clearRetainingCapacity();
+            },
+            0xfd => {
+                if (item.subop == 0) { // v128.load
+                    const top = if (vstk.items.len > 0) vstk.pop().? else null;
+                    if (top) |be| {
+                        if (be.local != std.math.maxInt(u32) and be.ok and (be.offset >= 0 or item.mem.offset == 0)) {
+                            if (item.mem.offset <= @as(u64, std.math.maxInt(i64))) {
+                                const sum = @addWithOverflow(be.offset, @as(i64, @intCast(item.mem.offset)));
+                                if (sum[1] == 0) exprs[idx] = .{ .local = be.local, .offset = sum[0], .ok = true };
+                            }
+                        }
+                    }
+                    try vstk.append(arena, null);
+                } else if (item.subop == 11) { // v128.store
+                    if (vstk.items.len >= 2) {
+                        _ = vstk.pop();
+                        const addr_e = vstk.pop().?;
+                        if (addr_e) |be| {
+                            if (be.local != std.math.maxInt(u32) and be.ok and (be.offset >= 0 or item.mem.offset == 0)) {
+                                if (item.mem.offset <= @as(u64, std.math.maxInt(i64))) {
+                                    const sum = @addWithOverflow(be.offset, @as(i64, @intCast(item.mem.offset)));
+                                    if (sum[1] == 0) exprs[idx] = .{ .local = be.local, .offset = sum[0], .ok = true };
+                                }
+                            }
+                        }
+                    } else vstk.clearRetainingCapacity();
+                } else {
+                    vstk.clearRetainingCapacity();
+                }
+            },
+            0x23, 0x41, 0x43, 0x44, 0xd0, 0xd2, 0x3f => try vstk.append(arena, null),
+            0x1a, 0x24 => {
+                if (vstk.items.len > 0) _ = vstk.pop();
+            },
+            0x1b, 0x1c => {
+                if (vstk.items.len >= 3) {
+                    _ = vstk.pop();
+                    _ = vstk.pop();
+                    _ = vstk.pop();
+                    try vstk.append(arena, null);
+                } else vstk.clearRetainingCapacity();
+            },
+            0x10 => {
+                const fidx = item.imm_u32;
+                const tidx = if (fidx < imp_types.len) imp_types[fidx] else def_types[fidx - imp_types.len];
+                const ft = all_types[tidx];
+                if (vstk.items.len >= ft.params.len) {
+                    vstk.items.len -= ft.params.len;
+                    for (0..ft.results.len) |_| try vstk.append(arena, null);
+                } else vstk.clearRetainingCapacity();
+            },
+            0x11 => {
+                const ft = all_types[item.imm_u32];
+                if (vstk.items.len >= ft.params.len + 1) {
+                    vstk.items.len -= ft.params.len + 1;
+                    for (0..ft.results.len) |_| try vstk.append(arena, null);
+                } else vstk.clearRetainingCapacity();
+            },
+            else => {
+                if (isBinarySimple(c)) {
+                    if (vstk.items.len >= 2) {
+                        _ = vstk.pop();
+                        _ = vstk.pop();
+                        try vstk.append(arena, null);
+                    } else vstk.clearRetainingCapacity();
+                } else if (isUnarySimple(c)) {
+                    if (vstk.items.len >= 1) {
+                        vstk.items[vstk.items.len - 1] = null;
+                    }
+                } else if (c != 0x01) {
+                    vstk.clearRetainingCapacity();
+                }
+            },
+        }
+    }
+
+    // 2. Summarize each loop's sets, calls, writes, and accesses for invariant hoisting.
+    const LoopKey = struct { local: u32, write: bool };
+    const Span = struct { lo: i64, hi: i64 };
+    const LoopInfo = struct {
+        has_impure_call: bool = false,
+        has_write: bool = false,
+        sets: std.AutoHashMapUnmanaged(u32, void) = .empty,
+        acc: std.AutoHashMapUnmanaged(LoopKey, Span) = .empty,
+    };
+    var loop_map: std.AutoHashMapUnmanaged(usize, LoopInfo) = .empty;
+    var active_loops: std.ArrayList(usize) = .empty;
+    var blk_is_loop: std.ArrayList(bool) = .empty;
+
+    for (ops, 0..) |item, idx| {
+        const c = item.opcode;
+        if (c == 0x02 or c == 0x03 or c == 0x04 or c == 0x06 or c == 0x1f) {
+            try blk_is_loop.append(arena, c == 0x03);
+            if (c == 0x03) {
+                try loop_map.put(arena, idx, .{});
+                try active_loops.append(arena, idx);
+            }
+        } else if (c == 0x0b or c == 0x18) {
+            if (blk_is_loop.items.len > 0) {
+                if (blk_is_loop.pop().?) _ = active_loops.pop();
+            }
+        } else if (c == 0x21 or c == 0x22) {
+            for (active_loops.items) |lidx| {
+                try loop_map.getPtr(lidx).?.sets.put(arena, item.imm_u32, {});
+            }
+        } else if (c == 0x10 or c == 0x11 or c == 0x12 or c == 0x13) {
+            const impure = if (c == 0x10 or c == 0x12)
+                (item.imm_u32 < imp_types.len or !pure_defs[item.imm_u32 - imp_types.len])
+            else
+                true;
+            const may_write = impure or !no_write_defs[item.imm_u32 - imp_types.len];
+            if (impure) {
+                for (active_loops.items) |lidx| {
+                    const li = loop_map.getPtr(lidx).?;
+                    li.has_impure_call = true;
+                    li.has_write = true;
+                }
+            } else if (may_write) {
+                for (active_loops.items) |lidx| loop_map.getPtr(lidx).?.has_write = true;
+            }
+        } else if (isGroupableOp(item)) {
+            const w = opIsWrite(item);
+            if (w) {
+                for (active_loops.items) |lidx| loop_map.getPtr(lidx).?.has_write = true;
+            }
+            if (exprs[idx]) |be| {
+                const sz: i64 = @intCast(opSize(item));
+                for (active_loops.items) |lidx| {
+                    const li = loop_map.getPtr(lidx).?;
+                    const gop = try li.acc.getOrPut(arena, .{ .local = be.local, .write = w });
+                    if (!gop.found_existing) {
+                        gop.value_ptr.* = .{ .lo = be.offset, .hi = be.offset +% sz };
+                    } else {
+                        gop.value_ptr.lo = @min(gop.value_ptr.lo, be.offset);
+                        gop.value_ptr.hi = @max(gop.value_ptr.hi, be.offset +% sz);
+                    }
+                }
+            }
+        } else if (opMayWriteMemory(item)) {
+            for (active_loops.items) |lidx| loop_map.getPtr(lidx).?.has_write = true;
+        }
+    }
+
+    // 3. Forward flow-sensitive grouping within blocks and across pure loops/calls.
+    //    Write groups (checking pt_write != 0) are CoW-stable because writable pages
+    //    cannot relocate without a syscall (impure call). Read-only groups may point
+    //    at a CoW-shared page, so any intervening write (or write-capable callee)
+    //    invalidates all read-only groups.
+    const sites = try arena.alloc(?SitePlan, n_ops);
+    @memset(sites, null);
+    var groups: std.ArrayList(Group) = .empty;
+    var before_loop: std.AutoHashMapUnmanaged(usize, std.ArrayList(u32)) = .empty;
+
+    const AvailKey = struct { local: u32, write: bool };
+    const Frame = struct {
+        snap: std.AutoHashMapUnmanaged(AvailKey, u32) = .empty,
+        dead_locals: std.AutoHashMapUnmanaged(u32, void) = .empty,
+        kill_reads: bool = false,
+        kill_all: bool = false,
+    };
+    var avail: std.AutoHashMapUnmanaged(AvailKey, u32) = .empty;
+    var fstk: std.ArrayList(Frame) = .empty;
+    var to_kill: std.ArrayList(AvailKey) = .empty;
+
+    const killReads = struct {
+        fn run(
+            a: std.mem.Allocator,
+            av: *std.AutoHashMapUnmanaged(AvailKey, u32),
+            fs: *std.ArrayList(Frame),
+            scratch: *std.ArrayList(AvailKey),
+        ) !void {
+            scratch.clearRetainingCapacity();
+            var kit = av.keyIterator();
+            while (kit.next()) |kp| {
+                if (!kp.write) try scratch.append(a, kp.*);
+            }
+            for (scratch.items) |k| _ = av.remove(k);
+            for (fs.items) |*fr| fr.kill_reads = true;
+        }
+    }.run;
+
+    for (ops, 0..) |item, idx| {
+        const c = item.opcode;
+        if (isGroupableOp(item)) {
+            const w = opIsWrite(item);
+            if (w) try killReads(arena, &avail, &fstk, &to_kill);
+            const sz: i64 = @intCast(opSize(item));
+            if (exprs[idx]) |be| {
+                // Check existing group for (be.local, w), or if !w also check (be.local, true) (write implies read!)
+                const existing_idx: ?u32 = avail.get(.{ .local = be.local, .write = w }) orelse
+                    (if (!w) avail.get(.{ .local = be.local, .write = true }) else null);
+                var joined = false;
+                if (existing_idx) |gidx| {
+                    const g = &groups.items[gidx];
+                    const nlo = @min(g.lo, be.offset);
+                    const nhi = @max(g.hi, be.offset +% sz);
+                    const fits = nhi > nlo and (nhi - nlo) <= max_group_span and (!g.hoisted or (be.offset >= g.lo and be.offset +% sz <= g.hi));
+                    if (fits) {
+                        if (!g.hoisted) {
+                            g.lo = nlo;
+                            g.hi = nhi;
+                        }
+                        g.count += 1;
+                        sites[idx] = .{ .kind = .group_next, .group_idx = gidx, .offset = be.offset };
+                        joined = true;
+                    }
+                }
+                if (!joined) {
+                    const gidx: u32 = @intCast(groups.items.len);
+                    try groups.append(arena, .{
+                        .base_local = be.local,
+                        .write = w,
+                        .lo = be.offset,
+                        .hi = be.offset +% sz,
+                        .count = 1,
+                        .hoisted = false,
+                    });
+                    try avail.put(arena, .{ .local = be.local, .write = w }, gidx);
+                    sites[idx] = .{ .kind = .group_first, .group_idx = gidx, .offset = be.offset };
+                }
+            } else {
+                sites[idx] = .{ .kind = .single };
+            }
+        } else if (opMayWriteMemory(item)) {
+            try killReads(arena, &avail, &fstk, &to_kill);
+        } else if (c == 0x21 or c == 0x22) {
+            _ = avail.remove(.{ .local = item.imm_u32, .write = false });
+            _ = avail.remove(.{ .local = item.imm_u32, .write = true });
+            for (fstk.items) |*fr| try fr.dead_locals.put(arena, item.imm_u32, {});
+        } else if (c == 0x10 or c == 0x11 or c == 0x12 or c == 0x13) {
+            const impure = if (c == 0x10 or c == 0x12)
+                (item.imm_u32 < imp_types.len or !pure_defs[item.imm_u32 - imp_types.len])
+            else
+                true;
+            if (impure) {
+                avail.clearRetainingCapacity();
+                for (fstk.items) |*fr| fr.kill_all = true;
+            } else if (!no_write_defs[item.imm_u32 - imp_types.len]) {
+                try killReads(arena, &avail, &fstk, &to_kill);
+            }
+        } else if (c == 0x02 or c == 0x03 or c == 0x04 or c == 0x06 or c == 0x1f) {
+            if (c == 0x03) {
+                const li = loop_map.get(idx).?;
+                if (li.has_impure_call) {
+                    avail.clearRetainingCapacity();
+                    for (fstk.items) |*fr| fr.kill_all = true;
+                } else {
+                    if (li.has_write) {
+                        try killReads(arena, &avail, &fstk, &to_kill);
+                    }
+                    // Kill any local modified inside the loop.
+                    var sit = li.sets.keyIterator();
+                    while (sit.next()) |loc_ptr| {
+                        _ = avail.remove(.{ .local = loc_ptr.*, .write = false });
+                        _ = avail.remove(.{ .local = loc_ptr.*, .write = true });
+                        for (fstk.items) |*fr| try fr.dead_locals.put(arena, loc_ptr.*, {});
+                    }
+                    // Hoist invariant base pointers accessed in the loop with lo >= 0 and span <= max_group_span.
+                    var ait = li.acc.iterator();
+                    while (ait.next()) |entry| {
+                        const lk = entry.key_ptr.*;
+                        const sp = entry.value_ptr.*;
+                        if (li.sets.contains(lk.local)) continue;
+                        if (sp.lo < 0 or sp.hi <= sp.lo or (sp.hi - sp.lo) > max_group_span) continue;
+                        if (avail.contains(.{ .local = lk.local, .write = lk.write })) continue;
+                        if (!lk.write and avail.contains(.{ .local = lk.local, .write = true })) continue;
+                        // Merge read+write if both exist for the same invariant local.
+                        var lo = sp.lo;
+                        var hi = sp.hi;
+                        var w = lk.write;
+                        if (!w) {
+                            if (li.acc.get(.{ .local = lk.local, .write = true })) |wsp| {
+                                const mlo = @min(lo, wsp.lo);
+                                const mhi = @max(hi, wsp.hi);
+                                if (mlo >= 0 and mhi > mlo and (mhi - mlo) <= max_group_span) {
+                                    lo = mlo;
+                                    hi = mhi;
+                                    w = true;
+                                }
+                            }
+                        }
+                        // Never hoist a read-only translation across a loop that may write (CoW relocation).
+                        if (li.has_write and !w) continue;
+                        if (avail.contains(.{ .local = lk.local, .write = w })) continue;
+                        const gidx: u32 = @intCast(groups.items.len);
+                        try groups.append(arena, .{
+                            .base_local = lk.local,
+                            .write = w,
+                            .lo = lo,
+                            .hi = hi,
+                            .count = 2, // force PB allocation
+                            .hoisted = true,
+                        });
+                        try avail.put(arena, .{ .local = lk.local, .write = w }, gidx);
+                        const bl = try before_loop.getOrPut(arena, idx);
+                        if (!bl.found_existing) bl.value_ptr.* = .empty;
+                        try bl.value_ptr.append(arena, gidx);
+                    }
+                }
+            }
+            var fr: Frame = .{};
+            fr.snap = try avail.clone(arena);
+            try fstk.append(arena, fr);
+        } else if (c == 0x05) { // else
+            if (fstk.items.len > 0) {
+                avail.clearRetainingCapacity();
+                avail = try fstk.items[fstk.items.len - 1].snap.clone(arena);
+            }
+        } else if (c == 0x07 or c == 0x19) { // catch
+            avail.clearRetainingCapacity();
+        } else if (c == 0x0b or c == 0x18) { // end
+            if (fstk.items.len > 0) {
+                const fr = fstk.pop().?;
+                avail.clearRetainingCapacity();
+                if (!fr.kill_all) {
+                    var it = fr.snap.iterator();
+                    while (it.next()) |e| {
+                        if (!fr.dead_locals.contains(e.key_ptr.local) and !(fr.kill_reads and !e.key_ptr.write)) {
+                            try avail.put(arena, e.key_ptr.*, e.value_ptr.*);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Demote single-use groups back to `.single`!
+    for (sites) |*maybe_s| {
+        if (maybe_s.*) |*s| {
+            if (s.kind == .group_first and groups.items[s.group_idx].count < 2) {
+                s.kind = .single;
+            }
+        }
+    }
+
+    return .{
+        .sites = sites,
+        .groups = groups.items,
+        .before_loop = before_loop,
+    };
+}
+
+/// Emit speculative, non-faulting group initialization: sets `g.pb_local` (i32)
+/// to `pbase | (va32 & 0xfff)` if the entire `[base + lo, base + hi)` span is
+/// already mapped in `pt` within a single 4 KiB page and `< 4 GiB`, or `0`
+/// otherwise (never faults speculatively on unexecuted paths or cold pages).
+fn emitGroupInit(
+    code: *Writer,
+    g: Group,
+    loc_a: u32,
+    loc_p: u32,
+) !void {
+    const span: u32 = @intCast(g.hi - g.lo);
+    // loc_a = base_local + lo (preserving high bits if base_local >= 4 GiB!)
+    try code.byte(op.local_get);
+    try code.uleb(g.base_local);
+    if (g.lo != 0) {
+        try emitVaAddOffset(code, loc_a, @bitCast(g.lo));
+    } else {
+        try code.byte(op.local_set);
+        try code.uleb(loc_a);
+    }
+
+    // p = pt[(va32 >> 12) << 2]
+    try code.byte(op.local_get);
+    try code.uleb(loc_a);
+    try code.bytes(&.{ op.i32_wrap_i64, op.i32_const });
+    try code.sleb(page_shift);
+    try code.bytes(&.{ op.i32_shr_u, op.i32_const, 2, op.i32_shl, op.i32_load });
+    try code.memarg(2, 1, if (g.write) pt_write_offset else 0);
+    try code.byte(op.local_set);
+    try code.uleb(loc_p);
+
+    // val_if_bad = 0; val_if_ok = p | (va32 & 0xfff);
+    // cond = (p == 0) | (va >> 32 != 0) | ((va32 & 0xfff) > 4096 - span)
+    // pb = select(0, p | (va32 & 0xfff), cond)
+    try code.bytes(&.{ op.i32_const, 0 });
+    try code.byte(op.local_get);
+    try code.uleb(loc_p);
+    try code.byte(op.local_get);
+    try code.uleb(loc_a);
+    try code.bytes(&.{ op.i32_wrap_i64, op.i32_const });
+    try code.sleb(page_mask);
+    try code.bytes(&.{ op.i32_and, op.i32_or });
+
+    try code.byte(op.local_get);
+    try code.uleb(loc_p);
+    try code.byte(op.i32_eqz);
+    try code.byte(op.local_get);
+    try code.uleb(loc_a);
+    try code.bytes(&.{ op.i64_const, 32, op.i64_shr_u, op.i32_wrap_i64, op.i32_or });
+    if (span > 1) {
+        try code.byte(op.local_get);
+        try code.uleb(loc_a);
+        try code.bytes(&.{ op.i32_wrap_i64, op.i32_const });
+        try code.sleb(page_mask);
+        try code.bytes(&.{ op.i32_and, op.i32_const });
+        try code.sleb(page_size - span);
+        try code.bytes(&.{ op.i32_gt_u, op.i32_or });
+    }
+    try code.bytes(&.{ op.select, op.local_set });
+    try code.uleb(g.pb_local);
+}
+
+/// Emit a grouped scalar or SIMD load/store using `g.pb_local` (falling back
+/// cleanly if `g.pb_local == 0` because the struct straddled a 4 KiB page).
+fn emitGroupedOp(
+    code: *Writer,
+    hints: *std.ArrayList(u32),
+    decls_len: usize,
+    h: *const Helpers,
+    item: ParsedOp,
+    g: Group,
+    site_offset: i64,
+    loc_a: u32,
+    loc_p: u32,
+    val_locs: [5]u32,
+    stats: *Stats,
+) !void {
+    const is_simd = item.opcode == 0xfd;
+    const is_store = if (is_simd) item.subop == 11 else item.opcode >= 0x36;
+    const loc_val = if (is_store) val_locs[if (is_simd) 4 else storeValTypeIndex(item.opcode)] else 0;
+    const delta: u32 = @intCast(site_offset - g.lo);
+
+    // Pop stack operands: (va) for load, or (va, val) for store.
+    // Keep the evaluated address operand in loc_a so the PB==0 cold fallback
+    // preserves any explicit wrapping i64.add/i64.sub arithmetic on base_local.
+    if (is_store) {
+        try code.byte(op.local_set);
+        try code.uleb(loc_val);
+    }
+    try code.byte(op.local_set);
+    try code.uleb(loc_a);
+
+    const blk_type: u8 = if (is_store)
+        op.void_block
+    else if (is_simd)
+        op.val_v128
+    else
+        scalarLoadResultType(item.opcode);
+
+    // if unlikely(PB == 0) { single-access fallback on evaluated va + memarg.offset } else { PB + delta }
+    try code.byte(op.local_get);
+    try code.uleb(g.pb_local);
+    try code.byte(op.i32_eqz);
+    try emitIfUnlikely(code, hints, decls_len, blk_type);
+    // Cold fallback: compact out-of-line call so hot code stays tiny & I-cache friendly.
+    // Non-atomic Wasm alignment is only a hint, so every multi-byte fallback uses the
+    // page-crossing-safe helper.
+    const size = if (is_simd) simdAccessSize(item.subop) else scalarAccessSize(item.opcode);
+    const need_cross = size > 1;
+    if (item.mem.offset != 0) {
+        try code.byte(op.local_get);
+        try code.uleb(loc_a);
+        try emitVaAddOffset(code, loc_a, item.mem.offset);
+    }
+    if (need_cross) {
+        stats.cross_page_guarded += 1;
+        if (is_simd) {
+            if (is_store) {
+                try code.byte(op.local_get);
+                try code.uleb(loc_a);
+                try code.byte(op.local_get);
+                try code.uleb(loc_val);
+                try code.byte(op.call);
+                try code.uleb(h.f_store128);
+            } else {
+                try emitCrossPageSimdLoad(code, h, item.subop, loc_a);
+            }
+        } else if (is_store) {
+            try emitCrossPageScalarStore(code, h, item.opcode, loc_a, loc_val);
+        } else {
+            try emitCrossPageScalarLoad(code, h, item.opcode, loc_a);
+        }
+    } else {
+        try code.byte(op.local_get);
+        try code.uleb(loc_a);
+        try code.byte(op.call);
+        try code.uleb(if (is_store) h.f_xlate_w else h.f_xlate_r);
+        if (is_store) {
+            try code.byte(op.local_get);
+            try code.uleb(loc_val);
+        }
+        if (is_simd) {
+            try code.byte(0xfd);
+            try code.uleb(item.subop);
+            try code.memarg(item.mem.align_log2, 0, 0);
+        } else {
+            try code.byte(item.opcode);
+            try code.memarg(item.mem.align_log2, 0, 0);
+        }
+    }
+    _ = loc_p;
+    try code.byte(op.@"else");
+    // Hot path: 0 page-table lookups!
+    try code.byte(op.local_get);
+    try code.uleb(g.pb_local);
+    try code.byte(op.i64_extend_i32_u);
+    if (is_store) {
+        try code.byte(op.local_get);
+        try code.uleb(loc_val);
+    }
+    if (is_simd) {
+        try code.byte(0xfd);
+        try code.uleb(item.subop);
+        try code.memarg(item.mem.align_log2, 0, delta);
+    } else {
+        try code.byte(item.opcode);
+        try code.memarg(item.mem.align_log2, 0, delta);
+    }
+    try code.byte(op.end);
+}
+
+/// Emit MMU-translated `memory.init seg_idx` inline (page-chunked loop).
+/// Stack on entry: [dst: i64, src_off: i32, len: i32] -> [].
+fn emitMemoryInit(
+    code: *Writer,
+    hints: *std.ArrayList(u32),
+    decls_len: usize,
+    h: *const Helpers,
+    seg_idx: u32,
+    loc_dst: u32,
+    loc_p: u32,
+    loc_src: u32,
+    loc_len: u32,
+    loc_chunk: u32,
+) !void {
+    try code.byte(op.local_set);
+    try code.uleb(loc_len);
+    try code.byte(op.local_set);
+    try code.uleb(loc_src);
+    try code.byte(op.local_set);
+    try code.uleb(loc_dst);
+
+    // block $done { loop $lp {
+    //   br_if $done (loc_len == 0)
+    //   chunk = min(loc_len, 4096 - (dst & 0xfff))
+    //   pa = translate_write(dst)
+    //   memory.init seg_idx 0 (pa, src, chunk)
+    //   dst += chunk; src += chunk; len -= chunk;
+    //   br $lp
+    // }}
+    try code.bytes(&.{ op.block, op.void_block, op.loop, op.void_block });
+    try code.byte(op.local_get);
+    try code.uleb(loc_len);
+    try code.bytes(&.{ op.i32_eqz, op.br_if, 1 });
+    // avail = 4096 - (i32.wrap_i64(dst) & 0xfff)
+    try code.byte(op.i32_const);
+    try code.sleb(page_size);
+    try code.byte(op.local_get);
+    try code.uleb(loc_dst);
+    try code.bytes(&.{ op.i32_wrap_i64, op.i32_const });
+    try code.sleb(page_mask);
+    try code.bytes(&.{ op.i32_and, op.i32_sub, op.local_tee });
+    try code.uleb(loc_chunk);
+    // if (len < chunk) chunk = len
+    try code.byte(op.local_get);
+    try code.uleb(loc_len);
+    try code.byte(op.i32_gt_u);
+    try code.bytes(&.{ op.@"if", op.void_block, op.local_get });
+    try code.uleb(loc_len);
+    try code.byte(op.local_set);
+    try code.uleb(loc_chunk);
+    try code.byte(op.end);
+
+    try emitTranslateSinglePage(code, hints, decls_len, h.f_fault, loc_dst, loc_p, true);
+    try code.byte(op.local_get);
+    try code.uleb(loc_src);
+    try code.byte(op.local_get);
+    try code.uleb(loc_chunk);
+    try code.bytes(&.{ 0xfc, 8 });
+    try code.uleb(seg_idx);
+    try code.byte(0); // mem 0
+
+    // Advance dst, src, len
+    try code.byte(op.local_get);
+    try code.uleb(loc_dst);
+    try code.byte(op.local_get);
+    try code.uleb(loc_chunk);
+    try code.bytes(&.{ op.i64_extend_i32_u, op.i64_add, op.local_set });
+    try code.uleb(loc_dst);
+
+    try code.byte(op.local_get);
+    try code.uleb(loc_src);
+    try code.byte(op.local_get);
+    try code.uleb(loc_chunk);
+    try code.bytes(&.{ op.i32_add, op.local_set });
+    try code.uleb(loc_src);
+
+    try code.byte(op.local_get);
+    try code.uleb(loc_len);
+    try code.byte(op.local_get);
+    try code.uleb(loc_chunk);
+    try code.bytes(&.{ op.i32_sub, op.local_set });
+    try code.uleb(loc_len);
+
+    try code.bytes(&.{ op.br, 0, op.end, op.end });
+}
+
+/// Emit MMU-translated atomic op (0xfe). Atomics are naturally aligned per spec.
+fn emitAtomicOp(
+    code: *Writer,
+    hints: *std.ArrayList(u32),
+    decls_len: usize,
+    h: *const Helpers,
+    item: ParsedOp,
+    loc_a: u32,
+    loc_p: u32,
+    loc_i32a: u32,
+    loc_i32b: u32,
+    loc_i64a: u32,
+    loc_i64b: u32,
+) !void {
+    const k = item.subop;
+    if (k == 0x03) { // atomic.fence
+        try code.bytes(&.{ 0xfe, 0x03, 0x00 });
+        return;
+    }
+    const is_write = isAtomicStoreOrRmw(k);
+    if (k == 0x00) { // memory.atomic.notify(addr: i64, count: i32) -> i32
+        try code.byte(op.local_set);
+        try code.uleb(loc_i32a);
+        try emitVaAddOffset(code, loc_a, item.mem.offset);
+        try emitTranslateSinglePage(code, hints, decls_len, h.f_fault, loc_a, loc_p, false);
+        try code.byte(op.local_get);
+        try code.uleb(loc_i32a);
+    } else if (k == 0x01) { // wait32(addr: i64, expected: i32, timeout: i64) -> i32
+        try code.byte(op.local_set);
+        try code.uleb(loc_i64a);
+        try code.byte(op.local_set);
+        try code.uleb(loc_i32a);
+        try emitVaAddOffset(code, loc_a, item.mem.offset);
+        try emitTranslateSinglePage(code, hints, decls_len, h.f_fault, loc_a, loc_p, false);
+        try code.byte(op.local_get);
+        try code.uleb(loc_i32a);
+        try code.byte(op.local_get);
+        try code.uleb(loc_i64a);
+    } else if (k == 0x02) { // wait64(addr: i64, expected: i64, timeout: i64) -> i32
+        try code.byte(op.local_set);
+        try code.uleb(loc_i64b);
+        try code.byte(op.local_set);
+        try code.uleb(loc_i64a);
+        try emitVaAddOffset(code, loc_a, item.mem.offset);
+        try emitTranslateSinglePage(code, hints, decls_len, h.f_fault, loc_a, loc_p, false);
+        try code.byte(op.local_get);
+        try code.uleb(loc_i64a);
+        try code.byte(op.local_get);
+        try code.uleb(loc_i64b);
+    } else if (k >= 0x10 and k <= 0x16) { // atomic loads (addr: i64) -> val
+        try emitVaAddOffset(code, loc_a, item.mem.offset);
+        try emitTranslateSinglePage(code, hints, decls_len, h.f_fault, loc_a, loc_p, false);
+    } else if (k >= 0x17 and k <= 0x47) { // atomic store / RMW (addr: i64, val)
+        if (atomicValIsI64(k)) {
+            try code.byte(op.local_set);
+            try code.uleb(loc_i64a);
+            try emitVaAddOffset(code, loc_a, item.mem.offset);
+            try emitTranslateSinglePage(code, hints, decls_len, h.f_fault, loc_a, loc_p, is_write);
+            try code.byte(op.local_get);
+            try code.uleb(loc_i64a);
+        } else {
+            try code.byte(op.local_set);
+            try code.uleb(loc_i32a);
+            try emitVaAddOffset(code, loc_a, item.mem.offset);
+            try emitTranslateSinglePage(code, hints, decls_len, h.f_fault, loc_a, loc_p, is_write);
+            try code.byte(op.local_get);
+            try code.uleb(loc_i32a);
+        }
+    } else if (k >= 0x48 and k <= 0x4e) { // cmpxchg (addr: i64, expected, replacement)
+        if (atomicValIsI64(k)) {
+            try code.byte(op.local_set);
+            try code.uleb(loc_i64b);
+            try code.byte(op.local_set);
+            try code.uleb(loc_i64a);
+            try emitVaAddOffset(code, loc_a, item.mem.offset);
+            try emitTranslateSinglePage(code, hints, decls_len, h.f_fault, loc_a, loc_p, true);
+            try code.byte(op.local_get);
+            try code.uleb(loc_i64a);
+            try code.byte(op.local_get);
+            try code.uleb(loc_i64b);
+        } else {
+            try code.byte(op.local_set);
+            try code.uleb(loc_i32b);
+            try code.byte(op.local_set);
+            try code.uleb(loc_i32a);
+            try emitVaAddOffset(code, loc_a, item.mem.offset);
+            try emitTranslateSinglePage(code, hints, decls_len, h.f_fault, loc_a, loc_p, true);
+            try code.byte(op.local_get);
+            try code.uleb(loc_i32a);
+            try code.byte(op.local_get);
+            try code.uleb(loc_i32b);
+        }
+    } else {
+        return error.UnknownWasmInstruction;
+    }
+    try code.byte(0xfe);
+    try code.uleb(k);
+    try code.memarg(item.mem.align_log2, 0, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Built-in MMU helper function bodies
+// ---------------------------------------------------------------------------
+
+fn buildHelperBody(gpa: std.mem.Allocator, decls: []const u8, instrs: []const u8) ![]u8 {
+    var w: Writer = .{ .gpa = gpa };
+    errdefer w.out.deinit(gpa);
+    try w.bytes(decls);
+    try w.bytes(instrs);
+    try w.byte(op.end);
+    return w.out.toOwnedSlice(gpa);
+}
+
+fn buildInitDataHelper(
+    arena: std.mem.Allocator,
+    h: *const Helpers,
+    orig_start_shifted: ?u32,
+    apply_relocs_shifted: ?u32,
+    active_segs: []const ActiveDataSeg,
+    hints_out: *std.ArrayList(u32),
+) ![]u8 {
+    // locals: 0: i64 dst, 1: i32 p, 2: i32 src, 3: i32 len, 4: i32 chunk
+    const decls: []const u8 = if (active_segs.len > 0) &.{ 2, 1, op.val_i64, 4, op.val_i32 } else &.{0};
+    var code: Writer = .{ .gpa = arena };
+    // Per Wasm instantiation semantics, initialize active data segments and drop
+    // them BEFORE invoking the original start function (e.g. __wasm_apply_global_relocs),
+    // and then invoke __wasm_apply_data_relocs (which reads GOT globals set by start).
+    for (active_segs) |seg| {
+        try code.bytes(seg.offset_expr); // pushes i64 dst
+        try code.bytes(&.{ op.i32_const, 0 }); // src_off = 0
+        try code.byte(op.i32_const);
+        try code.sleb(seg.data_len);
+        try emitMemoryInit(&code, hints_out, decls.len, h, seg.seg_idx, 0, 1, 2, 3, 4);
+        // Drop converted active segment after initialization to match active-segment lifetime.
+        try code.bytes(&.{ 0xfc, 9 });
+        try code.uleb(seg.seg_idx);
+    }
+    if (orig_start_shifted) |sf| {
+        try code.byte(op.call);
+        try code.uleb(sf);
+    }
+    if (apply_relocs_shifted) |rf| {
+        try code.byte(op.call);
+        try code.uleb(rf);
+    }
+    return buildHelperBody(arena, decls, code.out.items);
+}
+
+fn buildXlateHelper(arena: std.mem.Allocator, f_fault: u32, is_write: bool) ![]u8 {
+    // params: 0: va (i64) -> (pa: i64)
+    // locals: 1: p (i32)
+    const decls = [_]u8{ 1, 1, op.val_i32 };
+    var c: Writer = .{ .gpa = arena };
+    var dummy_hints: std.ArrayList(u32) = .empty;
+    try emitTranslateSinglePage(&c, &dummy_hints, decls.len, f_fault, 0, 1, is_write);
+    return buildHelperBody(arena, &decls, c.out.items);
+}
+
+fn buildLoadBytesHelper(arena: std.mem.Allocator, f_fault: u32, nbytes: u32, ret_i64: bool) ![]u8 {
+    // params: 0: va (i64)
+    // locals: 1: a (i64), 2: p (i32), 3: i (i32), 4: acc (i64 if ret_i64 else i32)
+    const decls = [_]u8{ 3, 1, op.val_i64, 2, op.val_i32, 1, if (ret_i64) op.val_i64 else op.val_i32 };
+    var c: Writer = .{ .gpa = arena };
+    var dummy_hints: std.ArrayList(u32) = .empty;
+    // block $done { loop $lp {
+    //   br_if $done (i >= nbytes)
+    //   a = va + i64(i)
+    //   b = i32.load8_u(translate_read(a))
+    //   acc |= (b << (i * 8))
+    //   i += 1; br $lp
+    // }} return acc
+    try c.bytes(&.{ op.block, op.void_block, op.loop, op.void_block });
+    try c.bytes(&.{ op.local_get, 3, op.i32_const });
+    try c.sleb(nbytes);
+    try c.bytes(&.{ op.i32_ge_u, op.br_if, 1 });
+
+    try c.bytes(&.{ op.local_get, 0, op.local_get, 3, op.i64_extend_i32_u, op.i64_add, op.local_set, 1 });
+    try emitTranslateSinglePage(&c, &dummy_hints, decls.len, f_fault, 1, 2, false);
+    try c.byte(op.i32_load8_u);
+    try c.memarg(0, 0, 0);
+    if (ret_i64) {
+        try c.bytes(&.{ op.i64_extend_i32_u, op.local_get, 3, op.i32_const, 3, op.i32_shl, op.i64_extend_i32_u, op.i64_shl });
+        try c.bytes(&.{ op.local_get, 4, op.i64_or, op.local_set, 4 });
+    } else {
+        try c.bytes(&.{ op.local_get, 3, op.i32_const, 3, op.i32_shl, op.i32_shl });
+        try c.bytes(&.{ op.local_get, 4, op.i32_or, op.local_set, 4 });
+    }
+    try c.bytes(&.{ op.local_get, 3, op.i32_const, 1, op.i32_add, op.local_set, 3, op.br, 0, op.end, op.end });
+    try c.bytes(&.{ op.local_get, 4 });
+    return buildHelperBody(arena, &decls, c.out.items);
+}
+
+fn buildLoad128Helper(arena: std.mem.Allocator, f_load64: u32) ![]u8 {
+    // params: 0: va (i64) -> v128
+    const decls = [_]u8{0};
+    var c: Writer = .{ .gpa = arena };
+    try c.bytes(&.{ 0xfd, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }); // v128.const 0
+    try c.bytes(&.{ op.local_get, 0, op.call });
+    try c.uleb(f_load64);
+    try c.bytes(&.{ 0xfd, 30, 0 }); // i64x2.replace_lane 0
+    try c.bytes(&.{ op.local_get, 0, op.i64_const, 8, op.i64_add, op.call });
+    try c.uleb(f_load64);
+    try c.bytes(&.{ 0xfd, 30, 1 }); // i64x2.replace_lane 1
+    return buildHelperBody(arena, &decls, c.out.items);
+}
+
+fn buildStoreBytesHelper(arena: std.mem.Allocator, f_fault: u32, nbytes: u32, val_i64: bool) ![]u8 {
+    // params: 0: va (i64), 1: val (i64 or i32)
+    // locals: 2: a (i64), 3: p (i32), 4: i (i32)
+    const decls = [_]u8{ 2, 1, op.val_i64, 2, op.val_i32 };
+    var c: Writer = .{ .gpa = arena };
+    var dummy_hints: std.ArrayList(u32) = .empty;
+    try c.bytes(&.{ op.block, op.void_block, op.loop, op.void_block });
+    try c.bytes(&.{ op.local_get, 4, op.i32_const });
+    try c.sleb(nbytes);
+    try c.bytes(&.{ op.i32_ge_u, op.br_if, 1 });
+
+    try c.bytes(&.{ op.local_get, 0, op.local_get, 4, op.i64_extend_i32_u, op.i64_add, op.local_set, 2 });
+    try emitTranslateSinglePage(&c, &dummy_hints, decls.len, f_fault, 2, 3, true);
+    if (val_i64) {
+        try c.bytes(&.{ op.local_get, 1, op.local_get, 4, op.i32_const, 3, op.i32_shl, op.i64_extend_i32_u, op.i64_shr_u, op.i32_wrap_i64 });
+    } else {
+        try c.bytes(&.{ op.local_get, 1, op.local_get, 4, op.i32_const, 3, op.i32_shl, op.i32_shr_u });
+    }
+    try c.byte(op.i32_store8);
+    try c.memarg(0, 0, 0);
+    try c.bytes(&.{ op.local_get, 4, op.i32_const, 1, op.i32_add, op.local_set, 4, op.br, 0, op.end, op.end });
+    return buildHelperBody(arena, &decls, c.out.items);
+}
+
+fn buildStore128Helper(arena: std.mem.Allocator, f_store64: u32) ![]u8 {
+    // params: 0: va (i64), 1: val (v128)
+    const decls = [_]u8{0};
+    var c: Writer = .{ .gpa = arena };
+    try c.bytes(&.{ op.local_get, 0, op.local_get, 1, 0xfd, 29, 0, op.call }); // i64x2.extract_lane 0
+    try c.uleb(f_store64);
+    try c.bytes(&.{ op.local_get, 0, op.i64_const, 8, op.i64_add, op.local_get, 1, 0xfd, 29, 1, op.call });
+    try c.uleb(f_store64);
+    return buildHelperBody(arena, &decls, c.out.items);
+}
+
+fn buildMemsetHelper(arena: std.mem.Allocator, f_fault: u32) ![]u8 {
+    // params: 0: dst (i64), 1: val (i32), 2: len (i64)
+    // locals: 3: p (i32), 4: chunk (i64)
+    const decls = [_]u8{ 2, 1, op.val_i32, 1, op.val_i64 };
+    var c: Writer = .{ .gpa = arena };
+    var dummy_hints: std.ArrayList(u32) = .empty;
+    try c.bytes(&.{ op.block, op.void_block, op.loop, op.void_block });
+    try c.bytes(&.{ op.local_get, 2, op.i64_eqz, op.br_if, 1 });
+    // chunk = min(len, 4096 - (dst & 0xfff))
+    try c.byte(op.i64_const);
+    try c.sleb(page_size);
+    try c.bytes(&.{ op.local_get, 0, op.i64_const });
+    try c.sleb(page_mask);
+    try c.bytes(&.{ op.i64_and, op.i64_sub, op.local_tee, 4 });
+    try c.bytes(&.{ op.local_get, 2, op.i64_gt_u, op.@"if", op.void_block, op.local_get, 2, op.local_set, 4, op.end });
+    try emitTranslateSinglePage(&c, &dummy_hints, decls.len, f_fault, 0, 3, true);
+    try c.bytes(&.{ op.local_get, 1, op.local_get, 4, 0xfc, 11, 0 }); // memory.fill 0
+    try c.bytes(&.{ op.local_get, 0, op.local_get, 4, op.i64_add, op.local_set, 0 });
+    try c.bytes(&.{ op.local_get, 2, op.local_get, 4, op.i64_sub, op.local_set, 2, op.br, 0, op.end, op.end });
+    return buildHelperBody(arena, &decls, c.out.items);
+}
+
+fn buildMemcpyHelper(arena: std.mem.Allocator, f_fault: u32) ![]u8 {
+    // params: 0: dst (i64), 1: src (i64), 2: len (i64)
+    // locals: 3: p (i32), 4: chunk (i64), 5: tmp (i64), 6: pa_dst (i64)
+    // Wasm memory.copy has memmove (overlap-safe) semantics!
+    // If dst <= src or dst >= src + len: forward page-chunked copy.
+    // Else: backward page-chunked copy from the ends!
+    const decls = [_]u8{ 2, 1, op.val_i32, 3, op.val_i64 };
+    var c: Writer = .{ .gpa = arena };
+    var dummy_hints: std.ArrayList(u32) = .empty;
+
+    // Early out if len == 0 or dst == src (still must check? No, 0-byte copy does nothing!)
+    try c.bytes(&.{ op.local_get, 2, op.i64_eqz, op.@"if", op.void_block, op.@"return", op.end });
+
+    // if (dst > src && dst - src < len) { backward copy } else { forward copy }
+    try c.bytes(&.{ op.local_get, 0, op.local_get, 1, op.i64_gt_u, op.@"if", op.void_block });
+    try c.bytes(&.{ op.local_get, 0, op.local_get, 1, op.i64_sub, op.local_get, 2, op.i64_lt_u, op.@"if", op.void_block });
+    // Backward loop:
+    // dst += len; src += len;
+    // while (len > 0) {
+    //   d_avail = ((dst - 1) & 0xfff) + 1
+    //   s_avail = ((src - 1) & 0xfff) + 1
+    //   chunk = min(len, d_avail, s_avail)
+    //   dst -= chunk; src -= chunk; len -= chunk;
+    //   pa_dst = translate_write(dst); pa_src = translate_read(src);
+    //   memory.copy 0 0 (pa_dst, pa_src, chunk)
+    // }
+    try c.bytes(&.{ op.local_get, 0, op.local_get, 2, op.i64_add, op.local_set, 0 });
+    try c.bytes(&.{ op.local_get, 1, op.local_get, 2, op.i64_add, op.local_set, 1 });
+    try c.bytes(&.{ op.block, op.void_block, op.loop, op.void_block });
+    try c.bytes(&.{ op.local_get, 2, op.i64_eqz, op.br_if, 1 });
+    // chunk = ((dst - 1) & 0xfff) + 1
+    try c.bytes(&.{ op.local_get, 0, op.i64_const, 1, op.i64_sub, op.i64_const });
+    try c.sleb(page_mask);
+    try c.bytes(&.{ op.i64_and, op.i64_const, 1, op.i64_add, op.local_set, 4 });
+    // tmp = ((src - 1) & 0xfff) + 1; if (tmp < chunk) chunk = tmp
+    try c.bytes(&.{ op.local_get, 1, op.i64_const, 1, op.i64_sub, op.i64_const });
+    try c.sleb(page_mask);
+    try c.bytes(&.{ op.i64_and, op.i64_const, 1, op.i64_add, op.local_tee, 5 });
+    try c.bytes(&.{ op.local_get, 4, op.i64_lt_u, op.@"if", op.void_block, op.local_get, 5, op.local_set, 4, op.end });
+    // if (len < chunk) chunk = len
+    try c.bytes(&.{ op.local_get, 2, op.local_get, 4, op.i64_lt_u, op.@"if", op.void_block, op.local_get, 2, op.local_set, 4, op.end });
+    try c.bytes(&.{ op.local_get, 0, op.local_get, 4, op.i64_sub, op.local_set, 0 });
+    try c.bytes(&.{ op.local_get, 1, op.local_get, 4, op.i64_sub, op.local_set, 1 });
+    try c.bytes(&.{ op.local_get, 2, op.local_get, 4, op.i64_sub, op.local_set, 2 });
+    try emitTranslateSinglePage(&c, &dummy_hints, decls.len, f_fault, 0, 3, true);
+    try c.bytes(&.{ op.local_set, 6 });
+    try c.bytes(&.{ op.local_get, 6 });
+    try emitTranslateSinglePage(&c, &dummy_hints, decls.len, f_fault, 1, 3, false);
+    try c.bytes(&.{ op.local_get, 4, 0xfc, 10, 0, 0, op.br, 0, op.end, op.end, op.@"return", op.end, op.end });
+
+    // Forward loop:
+    try c.bytes(&.{ op.block, op.void_block, op.loop, op.void_block });
+    try c.bytes(&.{ op.local_get, 2, op.i64_eqz, op.br_if, 1 });
+    // chunk = 4096 - (dst & 0xfff)
+    try c.byte(op.i64_const);
+    try c.sleb(page_size);
+    try c.bytes(&.{ op.local_get, 0, op.i64_const });
+    try c.sleb(page_mask);
+    try c.bytes(&.{ op.i64_and, op.i64_sub, op.local_set, 4 });
+    // tmp = 4096 - (src & 0xfff); if (tmp < chunk) chunk = tmp
+    try c.byte(op.i64_const);
+    try c.sleb(page_size);
+    try c.bytes(&.{ op.local_get, 1, op.i64_const });
+    try c.sleb(page_mask);
+    try c.bytes(&.{ op.i64_and, op.i64_sub, op.local_tee, 5 });
+    try c.bytes(&.{ op.local_get, 4, op.i64_lt_u, op.@"if", op.void_block, op.local_get, 5, op.local_set, 4, op.end });
+    // if (len < chunk) chunk = len
+    try c.bytes(&.{ op.local_get, 2, op.local_get, 4, op.i64_lt_u, op.@"if", op.void_block, op.local_get, 2, op.local_set, 4, op.end });
+    try emitTranslateSinglePage(&c, &dummy_hints, decls.len, f_fault, 0, 3, true);
+    try c.bytes(&.{ op.local_set, 6 });
+    try c.bytes(&.{ op.local_get, 6 });
+    try emitTranslateSinglePage(&c, &dummy_hints, decls.len, f_fault, 1, 3, false);
+    try c.bytes(&.{ op.local_get, 4, 0xfc, 10, 0, 0 });
+    try c.bytes(&.{ op.local_get, 0, op.local_get, 4, op.i64_add, op.local_set, 0 });
+    try c.bytes(&.{ op.local_get, 1, op.local_get, 4, op.i64_add, op.local_set, 1 });
+    try c.bytes(&.{ op.local_get, 2, op.local_get, 4, op.i64_sub, op.local_set, 2, op.br, 0, op.end, op.end });
+    return buildHelperBody(arena, &decls, c.out.items);
+}
+
+// ---------------------------------------------------------------------------
+// Section rewriters (elem, global, name, data)
+// ---------------------------------------------------------------------------
+
+fn shiftFuncIdx(idx: u32, orig_nimpf: u32) u32 {
+    return if (idx >= orig_nimpf) idx + 1 else idx;
+}
+
+fn rewriteConstExprShiftFuncs(r: *Reader, out: *Writer, orig_nimpf: u32) !void {
+    while (true) {
+        const start = r.pos;
+        const c = try r.byte();
+        if (c == op.end) {
+            try out.byte(op.end);
+            return;
+        }
+        if (c == op.ref_func) {
+            const fi = try r.uleb(u32);
+            try out.byte(op.ref_func);
+            try out.uleb(shiftFuncIdx(fi, orig_nimpf));
+            continue;
+        }
+        switch (c) {
+            0x23, 0x41, 0x42, 0xd0 => try r.skipLeb(),
+            0x43 => _ = try r.take(4),
+            0x44 => _ = try r.take(8),
+            0x6a, 0x6b, 0x6c, 0x7c, 0x7d, 0x7e => {},
+            0xfd => {
+                const k = try r.uleb(u32);
+                if (k == 12) _ = try r.take(16);
+            },
+            else => return error.UnsupportedWasmConstExpr,
+        }
+        try out.bytes(r.buf[start..r.pos]);
+    }
+}
+
+fn rewriteGlobalSection(arena: std.mem.Allocator, payload: []const u8, orig_nimpf: u32) ![]u8 {
+    var r: Reader = .{ .buf = payload };
+    var w: Writer = .{ .gpa = arena };
+    const n = try r.uleb(u32);
+    try w.uleb(n);
+    for (0..n) |_| {
+        try w.byte(try r.byte()); // valtype
+        try w.byte(try r.byte()); // mutability
+        try rewriteConstExprShiftFuncs(&r, &w, orig_nimpf);
+    }
+    return w.out.toOwnedSlice(arena);
+}
+
+fn rewriteElemSection(arena: std.mem.Allocator, payload: []const u8, orig_nimpf: u32) ![]u8 {
+    var r: Reader = .{ .buf = payload };
+    var w: Writer = .{ .gpa = arena };
+    const count = try r.uleb(u32);
+    try w.uleb(count);
+    for (0..count) |_| {
+        const flags = try r.uleb(u32);
+        try w.uleb(flags);
+        if (flags & 1 == 0) {
+            // Active segment
+            if (flags & 2 != 0) try w.uleb(try r.uleb(u32)); // tableidx
+            try rewriteConstExprShiftFuncs(&r, &w, orig_nimpf); // offset expr
+        }
+        if (flags & 3 != 0) {
+            // elemkind or reftype
+            try w.byte(try r.byte());
+        }
+        const n = try r.uleb(u32);
+        try w.uleb(n);
+        if (flags & 4 == 0) {
+            // vector of funcidx
+            for (0..n) |_| {
+                try w.uleb(shiftFuncIdx(try r.uleb(u32), orig_nimpf));
+            }
+        } else {
+            // vector of expr
+            for (0..n) |_| {
+                try rewriteConstExprShiftFuncs(&r, &w, orig_nimpf);
+            }
+        }
+    }
+    return w.out.toOwnedSlice(arena);
+}
+
+fn rewriteNameSection(arena: std.mem.Allocator, body: []const u8, orig_nimpf: u32) ![]u8 {
+    var r: Reader = .{ .buf = body };
+    var w: Writer = .{ .gpa = arena };
+    while (!r.atEnd()) {
+        const sub_id = try r.byte();
+        const sub_len = try r.uleb(usize);
+        const sub_data = try r.take(sub_len);
+        if (sub_id == 1) { // function names
+            var sr: Reader = .{ .buf = sub_data };
+            var sw: Writer = .{ .gpa = arena };
+            const n = try sr.uleb(u32);
+            try sw.uleb(n);
+            for (0..n) |_| {
+                const idx = try sr.uleb(u32);
+                const nm = try sr.name();
+                try sw.uleb(shiftFuncIdx(idx, orig_nimpf));
+                try sw.name(nm);
+            }
+            try w.byte(sub_id);
+            try w.uleb(sw.out.items.len);
+            try w.bytes(sw.out.items);
+        } else if (sub_id == 2) { // local names: drop since we append locals
+            continue;
+        } else {
+            try w.byte(sub_id);
+            try w.uleb(sub_data.len);
+            try w.bytes(sub_data);
+        }
+    }
+    return w.out.toOwnedSlice(arena);
+}
+
+fn rewriteDataSection(
+    arena: std.mem.Allocator,
+    payload: []const u8,
+    orig_nimpf: u32,
+    active_segs: *std.ArrayList(ActiveDataSeg),
+) !struct { bytes: []u8, seg_count: u32 } {
+    var r: Reader = .{ .buf = payload };
+    var w: Writer = .{ .gpa = arena };
+    const count = try r.uleb(u32);
+    try w.uleb(count);
+    for (0..count) |i| {
+        const mode = try r.uleb(u32);
+        if (mode == 0 or mode == 2) {
+            if (mode == 2) _ = try r.uleb(u32); // memidx
+            var expr_w: Writer = .{ .gpa = arena };
+            try rewriteConstExprShiftFuncs(&r, &expr_w, orig_nimpf);
+            // Strip trailing 0x0b
+            const expr_no_end = expr_w.out.items[0 .. expr_w.out.items.len - 1];
+            const data_len = try r.uleb(u32);
+            const data = try r.take(data_len);
+            try active_segs.append(arena, .{
+                .seg_idx = @intCast(i),
+                .offset_expr = expr_no_end,
+                .data_len = data_len,
+            });
+            // Emit as passive (mode = 1)
+            try w.uleb(1);
+            try w.uleb(data_len);
+            try w.bytes(data);
+        } else if (mode == 1) {
+            const data_len = try r.uleb(u32);
+            const data = try r.take(data_len);
+            try w.uleb(1);
+            try w.uleb(data_len);
+            try w.bytes(data);
+        } else {
+            return error.UnsupportedWasmDataSegment;
+        }
+    }
+    return .{ .bytes = try w.out.toOwnedSlice(arena), .seg_count = count };
+}
+
+fn buildBranchHintSection(arena: std.mem.Allocator, entries: []const BranchHintEntry) ![]u8 {
+    var w: Writer = .{ .gpa = arena };
+    try w.uleb(entries.len);
+    for (entries) |e| {
+        try w.uleb(e.func_idx);
+        try w.uleb(e.offsets.len);
+        for (e.offsets) |packed_off| {
+            try w.uleb(packed_off & ~HINT_LIKELY_BIT);
+            try w.byte(1); // 1 byte hint value
+            try w.byte(if ((packed_off & HINT_LIKELY_BIT) != 0) 1 else 0);
+        }
+    }
+    return w.out.toOwnedSlice(arena);
+}
+
+fn parseIncomingBranchHints(
+    arena: std.mem.Allocator,
+    body: []const u8,
+    orig_nimpf: u32,
+    n_orig_defs: usize,
+) ![][]u32 {
+    const out = try arena.alloc([]u32, n_orig_defs);
+    @memset(out, &.{});
+    var r: Reader = .{ .buf = body };
+    const nfuncs = try r.uleb(u32);
+    for (0..nfuncs) |_| {
+        const fidx = try r.uleb(u32);
+        const nh = try r.uleb(u32);
+        var list: std.ArrayList(u32) = .empty;
+        for (0..nh) |_| {
+            const off = try r.uleb(u32);
+            const hlen = try r.uleb(usize);
+            const hbytes = try r.take(hlen);
+            if (hlen == 1 and fidx >= orig_nimpf and fidx - orig_nimpf < n_orig_defs) {
+                const packed_v: u32 = off | (if (hbytes[0] != 0) HINT_LIKELY_BIT else 0);
+                try list.append(arena, packed_v);
+            }
+        }
+        if (fidx >= orig_nimpf and fidx - orig_nimpf < n_orig_defs) {
+            out[fidx - orig_nimpf] = try list.toOwnedSlice(arena);
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Main entry point
+// ---------------------------------------------------------------------------
+
+/// Rewrite a linked PIC wasm64 program (after `wasm_pic` and optional Asyncify)
+/// to run inside an isolated 4 GiB software-MMU virtual address space.
+/// The caller owns `Result.bytes`.
+pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
+    if (wasm.len < 8 or !std.mem.eql(u8, wasm[0..8], "\x00asm\x01\x00\x00\x00"))
+        return error.InvalidWasmMagic;
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Parse all top-level sections.
+    var raw_secs: std.ArrayList(RawSection) = .empty;
+    var sr: Reader = .{ .buf = wasm, .pos = 8 };
+    while (!sr.atEnd()) {
+        const id: Section = @fromBackingInt(@intCast(try sr.byte()));
+        const payload = try sr.take(try sr.uleb(usize));
+        var rs: RawSection = .{ .id = id, .payload = payload };
+        if (id == .custom) {
+            var cr: Reader = .{ .buf = payload };
+            rs.custom_name = try cr.name();
+            rs.custom_body = payload[cr.pos..];
+        }
+        try raw_secs.append(arena, rs);
+    }
+
+    // 2. Inspect dylink.0, types, imports, function types, exports, start.
+    var dylink: DylinkInfo = .{};
+    var has_dylink = false;
+    var types: std.ArrayList(FuncType) = .empty;
+    var imp_func_types: std.ArrayList(u32) = .empty;
+    var def_func_types: std.ArrayList(u32) = .empty;
+    var orig_start: ?u32 = null;
+    var apply_relocs_orig: ?u32 = null;
+    var has_table_import = false;
+    var table_import_flags: u8 = 0x05; // default table64 with max
+    var orig_data_count: ?u32 = null;
+
+    for (raw_secs.items) |rs| {
+        var r: Reader = .{ .buf = rs.payload };
+        switch (rs.id) {
+            .custom => {
+                if (rs.custom_name) |cn| {
+                    if (std.mem.eql(u8, cn, "dylink.0")) {
+                        dylink = try parseDylink(rs.custom_body);
+                        has_dylink = true;
+                    }
+                }
+            },
+            .type => {
+                const n = try r.uleb(u32);
+                for (0..n) |_| {
+                    if (try r.byte() != 0x60) return error.UnsupportedWasmType;
+                    const np = try r.uleb(usize);
+                    const params = try r.take(np);
+                    const nr = try r.uleb(usize);
+                    const results = try r.take(nr);
+                    try types.append(arena, .{ .params = params, .results = results });
+                }
+            },
+            .import => {
+                const n = try r.uleb(u32);
+                for (0..n) |_| {
+                    const mod = try r.name();
+                    const field = try r.name();
+                    const kind: ExternalKind = @fromBackingInt(@intCast(try r.byte()));
+                    switch (kind) {
+                        .func => try imp_func_types.append(arena, try r.uleb(u32)),
+                        .table => {
+                            _ = try r.byte(); // reftype
+                            const lflags = try r.byte();
+                            try r.skipLeb();
+                            if (lflags & 1 != 0) try r.skipLeb();
+                            if (std.mem.eql(u8, mod, "env") and std.mem.eql(u8, field, "__indirect_function_table")) {
+                                has_table_import = true;
+                                table_import_flags = (lflags & 0x04) | 0x01; // preserve table64 bit + has_max
+                            }
+                        },
+                        .memory => try r.skipLimits(),
+                        .global => {
+                            try r.skipLeb();
+                            _ = try r.byte();
+                        },
+                        .tag => {
+                            _ = try r.byte();
+                            try r.skipLeb();
+                        },
+                        _ => return error.UnsupportedWasmImport,
+                    }
+                }
+            },
+            .function => {
+                const n = try r.uleb(u32);
+                for (0..n) |_| try def_func_types.append(arena, try r.uleb(u32));
+            },
+            .@"export" => {
+                const n = try r.uleb(u32);
+                for (0..n) |_| {
+                    const nm = try r.name();
+                    const kind: ExternalKind = @fromBackingInt(@intCast(try r.byte()));
+                    const idx = try r.uleb(u32);
+                    if (kind == .func and std.mem.eql(u8, nm, "__wasm_apply_data_relocs")) {
+                        apply_relocs_orig = idx;
+                    }
+                }
+            },
+            .start => orig_start = try r.uleb(u32),
+            .datacount => orig_data_count = try r.uleb(u32),
+            else => {},
+        }
+    }
+
+    const orig_nimpf: u32 = @intCast(imp_func_types.items.len);
+    const n_orig_defs: u32 = @intCast(def_func_types.items.len);
+
+    // 3. Ensure helper function types exist.
+    const ensureType = struct {
+        fn f(a: std.mem.Allocator, list: *std.ArrayList(FuncType), p: []const u8, res: []const u8) !u32 {
+            for (list.items, 0..) |ft, i| {
+                if (std.mem.eql(u8, ft.params, p) and std.mem.eql(u8, ft.results, res)) return @intCast(i);
+            }
+            const idx: u32 = @intCast(list.items.len);
+            try list.append(a, .{ .params = p, .results = res });
+            return idx;
+        }
+    }.f;
+
+    const t_fault = try ensureType(arena, &types, &.{ op.val_i64, op.val_i32 }, &.{op.val_i32});
+    const t_void = try ensureType(arena, &types, &.{}, &.{});
+    const t_clone = try ensureType(arena, &types, &.{op.val_i64}, &.{op.val_i32});
+    const t_call_clone = try ensureType(arena, &types, &.{ op.val_i64, op.val_i64 }, &.{op.val_i32});
+    const t_sighandler = try ensureType(arena, &types, &.{op.val_i32}, &.{});
+    const t_call_sighandler = try ensureType(arena, &types, &.{ op.val_i64, op.val_i32 }, &.{});
+    const t_sigaction = try ensureType(arena, &types, &.{ op.val_i32, op.val_i64, op.val_i64 }, &.{});
+    const t_call_sigaction = try ensureType(arena, &types, &.{ op.val_i64, op.val_i32, op.val_i64, op.val_i64 }, &.{});
+    const t_memcpy = try ensureType(arena, &types, &.{ op.val_i64, op.val_i64, op.val_i64 }, &.{});
+    const t_memset = try ensureType(arena, &types, &.{ op.val_i64, op.val_i32, op.val_i64 }, &.{});
+    const t_load_i32 = try ensureType(arena, &types, &.{op.val_i64}, &.{op.val_i32});
+    const t_load_i64 = try ensureType(arena, &types, &.{op.val_i64}, &.{op.val_i64});
+    const t_load_v128 = try ensureType(arena, &types, &.{op.val_i64}, &.{op.val_v128});
+    const t_store_i32 = try ensureType(arena, &types, &.{ op.val_i64, op.val_i32 }, &.{});
+    const t_store_i64 = try ensureType(arena, &types, &.{ op.val_i64, op.val_i64 }, &.{});
+    const t_store_v128 = try ensureType(arena, &types, &.{ op.val_i64, op.val_v128 }, &.{});
+
+    // Helper function indices (after all orig imports + 1 new fault import + all orig defs).
+    const new_nimpf = orig_nimpf + 1;
+    const hbase = new_nimpf + n_orig_defs;
+    const h: Helpers = .{
+        .f_fault = orig_nimpf,
+        .f_init_data = hbase + 0,
+        .f_call_clone = hbase + 1,
+        .f_call_sighandler = hbase + 2,
+        .f_call_sigaction = hbase + 3,
+        .f_memcpy = hbase + 4,
+        .f_memset = hbase + 5,
+        .f_load16_u = hbase + 6,
+        .f_load32 = hbase + 7,
+        .f_load64 = hbase + 8,
+        .f_load128 = hbase + 9,
+        .f_store16 = hbase + 10,
+        .f_store32 = hbase + 11,
+        .f_store64 = hbase + 12,
+        .f_store128 = hbase + 13,
+        .f_xlate_r = hbase + 14,
+        .f_xlate_w = hbase + 15,
+        .t_clone = t_clone,
+        .t_sighandler = t_sighandler,
+        .t_sigaction = t_sigaction,
+    };
+    const helper_types = [_]u32{
+        t_void,            t_call_clone,  t_call_sighandler, t_call_sigaction,
+        t_memcpy,          t_memset,      t_load_i32,        t_load_i32,
+        t_load_i64,        t_load_v128,   t_store_i32,       t_store_i32,
+        t_store_i64,       t_store_v128,  t_load_i64,        t_load_i64,
+    };
+
+    // 4. Parse original code bodies & compute MMU-purity fixed point.
+    var orig_bodies_decls = try arena.alloc([]const u8, n_orig_defs);
+    var orig_bodies_decls_full_len = try arena.alloc(usize, n_orig_defs);
+    var orig_bodies_groups = try arena.alloc(u32, n_orig_defs);
+    var orig_bodies_nlocals = try arena.alloc(u32, n_orig_defs);
+    var orig_bodies_ops = try arena.alloc([]ParsedOp, n_orig_defs);
+    var orig_bodies_code = try arena.alloc([]const u8, n_orig_defs);
+    var found_code = false;
+    var in_hints: [][]u32 = try arena.alloc([]u32, n_orig_defs);
+    @memset(in_hints, &.{});
+
+    for (raw_secs.items) |rs| {
+        if (rs.id == .custom) {
+            if (rs.custom_name) |cn| {
+                if (std.mem.eql(u8, cn, "metadata.code.branch_hint")) {
+                    in_hints = parseIncomingBranchHints(arena, rs.custom_body, orig_nimpf, n_orig_defs) catch in_hints;
+                }
+            }
+            continue;
+        }
+        if (rs.id != .code) continue;
+        found_code = true;
+        var r: Reader = .{ .buf = rs.payload };
+        const n = try r.uleb(u32);
+        if (n != n_orig_defs) return error.MalformedWasmCode;
+        for (0..n) |fi| {
+            const blen = try r.uleb(usize);
+            const body = try r.take(blen);
+            var br: Reader = .{ .buf = body };
+            const ngroups = try br.uleb(u32);
+            const dstart = br.pos;
+            var nloc: u32 = 0;
+            for (0..ngroups) |_| {
+                nloc += try br.uleb(u32);
+                _ = try br.byte();
+            }
+            orig_bodies_groups[fi] = ngroups;
+            orig_bodies_decls[fi] = body[dstart..br.pos];
+            orig_bodies_decls_full_len[fi] = br.pos;
+            orig_bodies_nlocals[fi] = nloc;
+            orig_bodies_code[fi] = body[br.pos..];
+            orig_bodies_ops[fi] = try parseOps(arena, orig_bodies_code[fi]);
+        }
+    }
+    if (!found_code and n_orig_defs > 0) return error.MalformedWasmCode;
+
+    // Call-graph MMU-purity and read-only fixed points:
+    //   pure_defs[fi]     = cannot invoke imported/indirect calls (safe for write groups).
+    //   no_write_defs[fi] = pure_defs[fi] AND performs no memory writes (safe for read groups).
+    const pure_defs = try arena.alloc(bool, n_orig_defs);
+    const no_write_defs = try arena.alloc(bool, n_orig_defs);
+    var callees = try arena.alloc(std.ArrayList(u32), n_orig_defs);
+    for (0..n_orig_defs) |fi| {
+        pure_defs[fi] = true;
+        no_write_defs[fi] = true;
+        callees[fi] = .empty;
+        for (orig_bodies_ops[fi]) |item| {
+            if (opMayWriteMemory(item)) {
+                no_write_defs[fi] = false;
+            }
+            if (item.opcode == op.call_indirect or item.opcode == op.return_call_indirect) {
+                pure_defs[fi] = false;
+                no_write_defs[fi] = false;
+            } else if (item.opcode == op.call or item.opcode == op.return_call) {
+                if (item.imm_u32 < orig_nimpf) {
+                    pure_defs[fi] = false;
+                    no_write_defs[fi] = false;
+                } else {
+                    try callees[fi].append(arena, item.imm_u32 - orig_nimpf);
+                }
+            }
+        }
+    }
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (0..n_orig_defs) |fi| {
+            if (!pure_defs[fi] and !no_write_defs[fi]) continue;
+            for (callees[fi].items) |callee_def| {
+                if (pure_defs[fi] and !pure_defs[callee_def]) {
+                    pure_defs[fi] = false;
+                    changed = true;
+                }
+                if (no_write_defs[fi] and !no_write_defs[callee_def]) {
+                    no_write_defs[fi] = false;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // 5. Rewrite data section early so we know active_segs before building __rk_init_data!
+    var active_segs: std.ArrayList(ActiveDataSeg) = .empty;
+    var rewritten_data_sec: ?[]u8 = null;
+    var data_seg_count: u32 = orig_data_count orelse 0;
+    for (raw_secs.items) |rs| {
+        if (rs.id == .data) {
+            const res = try rewriteDataSection(arena, rs.payload, orig_nimpf, &active_segs);
+            rewritten_data_sec = res.bytes;
+            data_seg_count = res.seg_count;
+        }
+    }
+
+    // 6. Rewrite every original function body and collect branch hints!
+    var stats: Stats = .{};
+    var code_sec_w: Writer = .{ .gpa = arena };
+    try code_sec_w.uleb(n_orig_defs + helper_types.len);
+    var all_hints: std.ArrayList(BranchHintEntry) = .empty;
+
+    for (0..n_orig_defs) |fi| {
+        const ops = orig_bodies_ops[fi];
+        const orig_code = orig_bodies_code[fi];
+        const nparams: u32 = @intCast(types.items[def_func_types.items[fi]].params.len);
+
+        const plan = try planFunction(arena, ops, imp_func_types.items, def_func_types.items, types.items, pure_defs, no_write_defs);
+
+        // Allocate PB locals for multi-use groups.
+        const temp_base = nparams + orig_bodies_nlocals[fi];
+        // Fixed temps (10 locals):
+        //   +0: A (i64), +1: I64A (i64), +2: I64B (i64)
+        //   +3: P (i32), +4: I32A (i32), +5: I32B (i32), +6: I32C (i32)
+        //   +7: F32T (f32), +8: F64T (f64), +9: V128T (v128)
+        const loc_a = temp_base + 0;
+        const loc_i64a = temp_base + 1;
+        const loc_i64b = temp_base + 2;
+        const loc_p = temp_base + 3;
+        const loc_i32a = temp_base + 4;
+        const loc_i32b = temp_base + 5;
+        const loc_i32c = temp_base + 6;
+        const loc_f32 = temp_base + 7;
+        const loc_f64 = temp_base + 8;
+        const loc_v128 = temp_base + 9;
+        const val_locs = [5]u32{ loc_i32a, loc_i64a, loc_f32, loc_f64, loc_v128 };
+
+        var n_pb: u32 = 0;
+        for (plan.groups) |*g| {
+            if (g.count >= 2) {
+                g.pb_local = temp_base + 10 + n_pb;
+                n_pb += 1;
+                stats.groups_created += 1;
+            }
+        }
+
+        // Check if this function has ANY memory op at all.
+        var has_mem_op = false;
+        for (ops) |item| {
+            if ((item.opcode >= 0x28 and item.opcode <= 0x3e) or
+                (item.opcode == 0xfc and (item.subop == 8 or item.subop == 10 or item.subop == 11)) or
+                (item.opcode == 0xfd and isSimdMemOp(item.subop)) or
+                (item.opcode == 0xfe and item.subop != 0x03))
+            {
+                has_mem_op = true;
+                break;
+            }
+        }
+
+        var decls_w: Writer = .{ .gpa = arena };
+        if (has_mem_op) {
+            const extra_groups: u32 = if (n_pb > 0) 6 else 5;
+            try decls_w.uleb(orig_bodies_groups[fi] + extra_groups);
+            try decls_w.bytes(orig_bodies_decls[fi]);
+            try decls_w.bytes(&.{ 3, op.val_i64, 4, op.val_i32, 1, op.val_f32, 1, op.val_f64, 1, op.val_v128 });
+            if (n_pb > 0) {
+                try decls_w.uleb(n_pb);
+                try decls_w.byte(op.val_i32);
+            }
+            stats.functions_rewritten += 1;
+        } else {
+            try decls_w.uleb(orig_bodies_groups[fi]);
+            try decls_w.bytes(orig_bodies_decls[fi]);
+        }
+        const decls_len = decls_w.out.items.len;
+
+        var fcode: Writer = .{ .gpa = arena };
+        var fhints: std.ArrayList(u32) = .empty;
+        const fi_in_hints = in_hints[fi];
+        var in_hi: usize = 0;
+        const orig_dlen = orig_bodies_decls_full_len[fi];
+
+        for (ops, 0..) |item, idx| {
+            // Emit any hoisted loop group inits right before the `loop` instruction!
+            if (plan.before_loop.get(idx)) |glist| {
+                for (glist.items) |gidx| {
+                    try emitGroupInit(&fcode, plan.groups[gidx], loc_a, loc_p);
+                }
+            }
+
+            // Forward incoming branch hints (e.g. from wasm_fork) at exact rewritten offset!
+            if (in_hi < fi_in_hints.len) {
+                const orig_off: u32 = @intCast(orig_dlen + item.start);
+                while (in_hi < fi_in_hints.len and (fi_in_hints[in_hi] & ~HINT_LIKELY_BIT) < orig_off) : (in_hi += 1) {}
+                if (in_hi < fi_in_hints.len and (fi_in_hints[in_hi] & ~HINT_LIKELY_BIT) == orig_off) {
+                    const out_off: u32 = @intCast(decls_len + fcode.out.items.len);
+                    try fhints.append(arena, out_off | (fi_in_hints[in_hi] & HINT_LIKELY_BIT));
+                    in_hi += 1;
+                }
+            }
+
+            const c = item.opcode;
+            if (c == op.call or c == op.return_call or c == op.ref_func) {
+                try fcode.byte(c);
+                try fcode.uleb(shiftFuncIdx(item.imm_u32, orig_nimpf));
+            } else if (plan.sites[idx]) |sp| {
+                switch (sp.kind) {
+                    .single => {
+                        stats.single_accesses += 1;
+                        if (c == 0xfd) {
+                            try emitSingleSimdOp(&fcode, &fhints, decls_len, &h, item, loc_a, loc_p, loc_v128, &stats);
+                        } else {
+                            try emitSingleScalarOp(&fcode, &fhints, decls_len, &h, item, loc_a, loc_p, val_locs, &stats);
+                        }
+                    },
+                    .group_first => {
+                        stats.grouped_accesses += 1;
+                        const g = plan.groups[sp.group_idx];
+                        // Note: we must initialize the group BEFORE the op consumes (va[, val])!
+                        // For a store, stack currently has [va, val]; for load, [va].
+                        // emitGroupInit does not touch stack, so it's 100% stack-neutral!
+                        try emitGroupInit(&fcode, g, loc_a, loc_p);
+                        try emitGroupedOp(&fcode, &fhints, decls_len, &h, item, g, sp.offset, loc_a, loc_p, val_locs, &stats);
+                    },
+                    .group_next => {
+                        stats.grouped_accesses += 1;
+                        const g = plan.groups[sp.group_idx];
+                        try emitGroupedOp(&fcode, &fhints, decls_len, &h, item, g, sp.offset, loc_a, loc_p, val_locs, &stats);
+                    },
+                }
+            } else if (c == 0xfd and isSimdMemOp(item.subop)) {
+                stats.single_accesses += 1;
+                try emitSingleSimdOp(&fcode, &fhints, decls_len, &h, item, loc_a, loc_p, loc_v128, &stats);
+            } else if (c == 0xfc and item.subop == 10) { // memory.copy
+                stats.bulk_ops += 1;
+                try fcode.byte(op.call);
+                try fcode.uleb(h.f_memcpy);
+            } else if (c == 0xfc and item.subop == 11) { // memory.fill
+                stats.bulk_ops += 1;
+                try fcode.byte(op.call);
+                try fcode.uleb(h.f_memset);
+            } else if (c == 0xfc and item.subop == 8) { // memory.init
+                stats.bulk_ops += 1;
+                try emitMemoryInit(&fcode, &fhints, decls_len, &h, item.imm_u32, loc_a, loc_p, loc_i32a, loc_i32b, loc_i32c);
+            } else if (c == 0xfe) { // atomics
+                stats.atomic_ops += 1;
+                try emitAtomicOp(&fcode, &fhints, decls_len, &h, item, loc_a, loc_p, loc_i32a, loc_i32b, loc_i64a, loc_i64b);
+            } else {
+                try fcode.bytes(orig_code[item.start..item.end]);
+            }
+        }
+
+        const total_len = decls_w.out.items.len + fcode.out.items.len;
+        try code_sec_w.uleb(total_len);
+        try code_sec_w.bytes(decls_w.out.items);
+        try code_sec_w.bytes(fcode.out.items);
+
+        if (fhints.items.len > 0) {
+            stats.branch_hints += fhints.items.len;
+            try all_hints.append(arena, .{
+                .func_idx = new_nimpf + @as(u32, @intCast(fi)),
+                .offsets = try fhints.toOwnedSlice(arena),
+            });
+        }
+    }
+
+    // 7. Append helper function bodies!
+    var init_hints: std.ArrayList(u32) = .empty;
+    const orig_start_shifted = if (orig_start) |sf| shiftFuncIdx(sf, orig_nimpf) else null;
+    const apply_relocs_shifted = if (apply_relocs_orig) |rf| shiftFuncIdx(rf, orig_nimpf) else null;
+    const b_init_data = try buildInitDataHelper(arena, &h, orig_start_shifted, apply_relocs_shifted, active_segs.items, &init_hints);
+    if (init_hints.items.len > 0) {
+        stats.branch_hints += init_hints.items.len;
+        try all_hints.append(arena, .{ .func_idx = h.f_init_data, .offsets = try init_hints.toOwnedSlice(arena) });
+    }
+
+    // _rk_call_clone(fn_idx: i64, arg: i64) -> i32
+    var cw1: Writer = .{ .gpa = arena };
+    try cw1.bytes(&.{ op.local_get, 1, op.local_get, 0, op.call_indirect });
+    try cw1.uleb(h.t_clone);
+    try cw1.byte(0);
+    const b_call_clone = try buildHelperBody(arena, &.{0}, cw1.out.items);
+
+    // _rk_call_sighandler(fn_idx: i64, sig: i32) -> ()
+    var cw2: Writer = .{ .gpa = arena };
+    try cw2.bytes(&.{ op.local_get, 1, op.local_get, 0, op.call_indirect });
+    try cw2.uleb(h.t_sighandler);
+    try cw2.byte(0);
+    const b_call_sighandler = try buildHelperBody(arena, &.{0}, cw2.out.items);
+
+    // _rk_call_sigaction(fn_idx: i64, sig: i32, info: i64, uc: i64) -> ()
+    var cw3: Writer = .{ .gpa = arena };
+    try cw3.bytes(&.{ op.local_get, 1, op.local_get, 2, op.local_get, 3, op.local_get, 0, op.call_indirect });
+    try cw3.uleb(h.t_sigaction);
+    try cw3.byte(0);
+    const b_call_sigaction = try buildHelperBody(arena, &.{0}, cw3.out.items);
+
+    const helper_bodies = [_][]const u8{
+        b_init_data,
+        b_call_clone,
+        b_call_sighandler,
+        b_call_sigaction,
+        try buildMemcpyHelper(arena, h.f_fault),
+        try buildMemsetHelper(arena, h.f_fault),
+        try buildLoadBytesHelper(arena, h.f_fault, 2, false),
+        try buildLoadBytesHelper(arena, h.f_fault, 4, false),
+        try buildLoadBytesHelper(arena, h.f_fault, 8, true),
+        try buildLoad128Helper(arena, h.f_load64),
+        try buildStoreBytesHelper(arena, h.f_fault, 2, false),
+        try buildStoreBytesHelper(arena, h.f_fault, 4, false),
+        try buildStoreBytesHelper(arena, h.f_fault, 8, true),
+        try buildStore128Helper(arena, h.f_store64),
+        try buildXlateHelper(arena, h.f_fault, false),
+        try buildXlateHelper(arena, h.f_fault, true),
+    };
+    for (helper_bodies) |hb| {
+        try code_sec_w.uleb(hb.len);
+        try code_sec_w.bytes(hb);
+    }
+
+    // 8. Assemble output module in valid Wasm section order!
+    var out: Writer = .{ .gpa = gpa };
+    errdefer out.out.deinit(gpa);
+    try out.bytes("\x00asm\x01\x00\x00\x00");
+
+    // Emit dylink.0 first (if present), followed immediately by "rekernel.mmu" custom section.
+    var emitted_mmu_marker = false;
+    var emitted_table = false;
+    var emitted_datacount = false;
+
+    const emitPrivateTable = struct {
+        fn f(a: std.mem.Allocator, o: *Writer, dl: DylinkInfo, tflags: u8, existing_payload: ?[]const u8) !void {
+            var tw: Writer = .{ .gpa = a };
+            const tbase: u64 = @max(dl.table_align, 1);
+            const tsize: u64 = tbase + dl.table_size;
+            if (existing_payload) |ep| {
+                var tr: Reader = .{ .buf = ep };
+                const old_n = try tr.uleb(u32);
+                try tw.uleb(old_n + 1);
+                try tw.bytes(&.{ op.funcref, tflags });
+                try tw.uleb(tsize);
+                try tw.uleb(tsize);
+                try tw.bytes(ep[tr.pos..]);
+            } else {
+                try tw.uleb(1);
+                try tw.bytes(&.{ op.funcref, tflags });
+                try tw.uleb(tsize);
+                try tw.uleb(tsize);
+            }
+            try o.section(.table, tw.out.items);
+        }
+    }.f;
+
+    for (raw_secs.items) |rs| {
+        // Insert private table section right after function section (before memory/global/export) if module had no Section 4.
+        if (has_table_import and !emitted_table and @backingInt(rs.id) > @backingInt(Section.table)) {
+            try emitPrivateTable(arena, &out, dylink, table_import_flags, null);
+            emitted_table = true;
+        }
+        // Insert datacount before code if active segments were converted and module lacked Section 12.
+        if (!emitted_datacount and rs.id == .code and (orig_data_count != null or active_segs.items.len > 0)) {
+            var dcw: Writer = .{ .gpa = arena };
+            try dcw.uleb(data_seg_count);
+            try out.section(.datacount, dcw.out.items);
+            emitted_datacount = true;
+        }
+        // Insert metadata.code.branch_hint IMMEDIATELY before Section 10 (code)!
+        if (rs.id == .code and all_hints.items.len > 0) {
+            const bh = try buildBranchHintSection(arena, all_hints.items);
+            try out.customSection("metadata.code.branch_hint", bh);
+        }
+
+        switch (rs.id) {
+            .custom => {
+                if (rs.custom_name) |cn| {
+                    if (std.mem.eql(u8, cn, "metadata.code.branch_hint")) continue;
+                    if (std.mem.eql(u8, cn, "name")) {
+                        const nb = try rewriteNameSection(arena, rs.custom_body, orig_nimpf);
+                        try out.customSection("name", nb);
+                        continue;
+                    }
+                    try out.section(.custom, rs.payload);
+                    if (!emitted_mmu_marker and std.mem.eql(u8, cn, "dylink.0")) {
+                        try out.customSection(mmu_section_name, &.{1});
+                        emitted_mmu_marker = true;
+                    }
+                } else {
+                    try out.section(.custom, rs.payload);
+                }
+            },
+            .type => {
+                if (!emitted_mmu_marker and !has_dylink) {
+                    try out.customSection(mmu_section_name, &.{1});
+                    emitted_mmu_marker = true;
+                }
+                var tw: Writer = .{ .gpa = arena };
+                try tw.uleb(types.items.len);
+                for (types.items) |ft| {
+                    try tw.byte(0x60);
+                    try tw.uleb(ft.params.len);
+                    try tw.bytes(ft.params);
+                    try tw.uleb(ft.results.len);
+                    try tw.bytes(ft.results);
+                }
+                try out.section(.type, tw.out.items);
+            },
+            .import => {
+                var r: Reader = .{ .buf = rs.payload };
+                var iw: Writer = .{ .gpa = arena };
+                var kept: Writer = .{ .gpa = arena };
+                const n = try r.uleb(u32);
+                var kept_count: u32 = 0;
+                for (0..n) |_| {
+                    const start = r.pos;
+                    const mod = try r.name();
+                    const field = try r.name();
+                    const kind: ExternalKind = @fromBackingInt(@intCast(try r.byte()));
+                    switch (kind) {
+                        .func => try r.skipLeb(),
+                        .table => {
+                            try r.skipLeb();
+                            try r.skipLimits();
+                        },
+                        .memory => try r.skipLimits(),
+                        .global => {
+                            try r.skipLeb();
+                            _ = try r.byte();
+                        },
+                        .tag => {
+                            _ = try r.byte();
+                            try r.skipLeb();
+                        },
+                        _ => return error.UnsupportedWasmImport,
+                    }
+                    if (kind == .table and std.mem.eql(u8, mod, "env") and std.mem.eql(u8, field, "__indirect_function_table")) {
+                        continue;
+                    }
+                    try kept.bytes(rs.payload[start..r.pos]);
+                    kept_count += 1;
+                }
+                // Append env.pt (memory 1: 8 MiB shared memory32) and env.kw_uk_mmu_fault (func).
+                try kept.name("env");
+                try kept.name(pt_memory_import);
+                try kept.bytes(&.{ @backingInt(ExternalKind.memory), 0x03 }); // shared + has_max (32-bit)
+                try kept.uleb(pt_mem_pages);
+                try kept.uleb(pt_mem_pages);
+                kept_count += 1;
+
+                try kept.name("env");
+                try kept.name(mmu_fault_import);
+                try kept.byte(@backingInt(ExternalKind.func));
+                try kept.uleb(t_fault);
+                kept_count += 1;
+
+                try iw.uleb(kept_count);
+                try iw.bytes(kept.out.items);
+                try out.section(.import, iw.out.items);
+            },
+            .function => {
+                var fw: Writer = .{ .gpa = arena };
+                try fw.uleb(n_orig_defs + helper_types.len);
+                for (def_func_types.items) |ti| try fw.uleb(ti);
+                for (helper_types) |ti| try fw.uleb(ti);
+                try out.section(.function, fw.out.items);
+            },
+            .table => {
+                if (has_table_import) {
+                    try emitPrivateTable(arena, &out, dylink, table_import_flags, rs.payload);
+                    emitted_table = true;
+                } else {
+                    try out.section(.table, rs.payload);
+                }
+            },
+            .global => {
+                const gb = try rewriteGlobalSection(arena, rs.payload, orig_nimpf);
+                try out.section(.global, gb);
+            },
+            .@"export" => {
+                var r: Reader = .{ .buf = rs.payload };
+                var ew: Writer = .{ .gpa = arena };
+                var entries: Writer = .{ .gpa = arena };
+                const n = try r.uleb(u32);
+                var count: u32 = 0;
+                for (0..n) |_| {
+                    const nm = try r.name();
+                    const kind: ExternalKind = @fromBackingInt(@intCast(try r.byte()));
+                    const idx = try r.uleb(u32);
+                    // Drop __wasm_apply_data_relocs export: __rk_init_data calls it!
+                    if (kind == .func and std.mem.eql(u8, nm, "__wasm_apply_data_relocs")) continue;
+                    try entries.name(nm);
+                    try entries.byte(@backingInt(kind));
+                    try entries.uleb(if (kind == .func) shiftFuncIdx(idx, orig_nimpf) else idx);
+                    count += 1;
+                }
+                const extra_exports = [_]struct { name: []const u8, idx: u32 }{
+                    .{ .name = init_data_export, .idx = h.f_init_data },
+                    .{ .name = call_clone_export, .idx = h.f_call_clone },
+                    .{ .name = call_sighandler_export, .idx = h.f_call_sighandler },
+                    .{ .name = call_sigaction_export, .idx = h.f_call_sigaction },
+                };
+                for (extra_exports) |ex| {
+                    try entries.name(ex.name);
+                    try entries.byte(@backingInt(ExternalKind.func));
+                    try entries.uleb(ex.idx);
+                    count += 1;
+                }
+                try ew.uleb(count);
+                try ew.bytes(entries.out.items);
+                try out.section(.@"export", ew.out.items);
+            },
+            .start => {
+                // Removed: deferred into __rk_init_data!
+            },
+            .element => {
+                const eb = try rewriteElemSection(arena, rs.payload, orig_nimpf);
+                try out.section(.element, eb);
+            },
+            .datacount => {
+                // Emitted right before code section above.
+            },
+            .code => {
+                try out.section(.code, code_sec_w.out.items);
+            },
+            .data => {
+                try out.section(.data, rewritten_data_sec.?);
+            },
+            else => try out.section(rs.id, rs.payload),
+        }
+    }
+
+    return .{ .bytes = try out.out.toOwnedSlice(gpa), .stats = stats };
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+fn buildMinimalPicModule(gpa: std.mem.Allocator, body: []const u8) ![]u8 {
+    var w: Writer = .{ .gpa = gpa };
+    errdefer w.out.deinit(gpa);
+    try w.bytes("\x00asm\x01\x00\x00\x00");
+    // dylink.0: mem_size=64, mem_align=16(4), table_size=2, table_align=1(0)
+    try w.customSection("dylink.0", &.{ 1, 4, 64, 4, 2, 0 });
+    // type 0: (i64) -> (i32), type 1: () -> ()
+    try w.section(.type, "\x02\x60\x01\x7e\x01\x7f\x60\x00\x00");
+    // imports: env.memory (mem64 shared), env.__indirect_function_table (table64), env.__memory_base, env.__table_base, env.kw_uk_preempt
+    var imp: Writer = .{ .gpa = gpa };
+    defer imp.out.deinit(gpa);
+    try imp.uleb(5);
+    try imp.name("env");
+    try imp.name("memory");
+    try imp.bytes(&.{ 2, 0x07, 1, 16 }); // shared + has_max + mem64
+    try imp.name("env");
+    try imp.name("__indirect_function_table");
+    try imp.bytes(&.{ 1, 0x70, 0x04, 0 }); // table64
+    try imp.name("env");
+    try imp.name("__memory_base");
+    try imp.bytes(&.{ 3, 0x7e, 0 });
+    try imp.name("env");
+    try imp.name("__table_base");
+    try imp.bytes(&.{ 3, 0x7e, 0 });
+    try imp.name("env");
+    try imp.name("kw_uk_preempt");
+    try imp.bytes(&.{ 0, 1 });
+    try w.section(.import, imp.out.items);
+
+    // 1 defined func (idx 1): type 0
+    try w.section(.function, "\x01\x00");
+    // export _rk_start = func 1
+    try w.section(.@"export", "\x01\x09_rk_start\x00\x01");
+    // elem: active table 0 at global.get 1 (__table_base), func [1]
+    try w.section(.element, "\x01\x00\x23\x01\x0b\x01\x01");
+    // code: 1 body
+    var cw: Writer = .{ .gpa = gpa };
+    defer cw.out.deinit(gpa);
+    try cw.uleb(1);
+    try cw.uleb(body.len + 1);
+    try cw.byte(0); // 0 local decls
+    try cw.bytes(body);
+    try w.section(.code, cw.out.items);
+    // data: 1 active segment at global.get 0 (__memory_base) with 4 bytes
+    try w.section(.data, "\x01\x00\x23\x00\x0b\x04ABCD");
+    return w.out.toOwnedSlice(gpa);
+}
+
+test "instrumentProgram adds pt memory, fault import, private table, branch hints, and translates loads" {
+    const gpa = testing.allocator;
+    // local.get 0; i32.load align=2 offset=0; local.get 0; i32.load align=2 offset=4; i32.add; end
+    const body = [_]u8{
+        op.local_get, 0, op.i32_load, 2, 0,
+        op.local_get, 0, op.i32_load, 2, 4,
+        op.i32_add,   op.end,
+    };
+    const mod = try buildMinimalPicModule(gpa, &body);
+    defer gpa.free(mod);
+
+    const res = try instrumentProgram(gpa, mod);
+    defer gpa.free(res.bytes);
+
+    try testing.expectEqual(@as(usize, 1), res.stats.functions_rewritten);
+    try testing.expectEqual(@as(usize, 1), res.stats.groups_created);
+    try testing.expectEqual(@as(usize, 2), res.stats.grouped_accesses);
+    try testing.expect(res.stats.branch_hints > 0);
+    try testing.expect(std.mem.indexOf(u8, res.bytes, mmu_section_name) != null);
+    try testing.expect(std.mem.indexOf(u8, res.bytes, mmu_fault_import) != null);
+    try testing.expect(std.mem.indexOf(u8, res.bytes, init_data_export) != null);
+    try testing.expect(std.mem.indexOf(u8, res.bytes, call_clone_export) != null);
+    try testing.expect(std.mem.indexOf(u8, res.bytes, "metadata.code.branch_hint") != null);
+    try testing.expect(std.mem.indexOf(u8, res.bytes, "__indirect_function_table") == null);
+}
+
+test "instrumentProgram handles unaligned loads, bulk memory, and atomics" {
+    const gpa = testing.allocator;
+    // Unaligned i64.load (align=0), memory.fill, atomic i32.load, return 0
+    const body = [_]u8{
+        op.local_get, 0, op.i64_load, 0, 0, op.drop,
+        op.local_get, 0, op.i32_const, 0, op.i64_const, 8, 0xfc, 11, 0,
+        op.local_get, 0, 0xfe, 0x10, 2, 0,
+        op.end,
+    };
+    const mod = try buildMinimalPicModule(gpa, &body);
+    defer gpa.free(mod);
+
+    const res = try instrumentProgram(gpa, mod);
+    defer gpa.free(res.bytes);
+
+    try testing.expectEqual(@as(usize, 1), res.stats.cross_page_guarded);
+    try testing.expectEqual(@as(usize, 1), res.stats.bulk_ops);
+    try testing.expectEqual(@as(usize, 1), res.stats.atomic_ops);
+}
+
+test "planFunction resets base offset after self-updating local.tee" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // local.get 0; i64.const -200 (0xb8 0x7e); i64.add; local.tee 0;
+    // i64.load align=3 offset=112; drop;
+    // local.get 0; i32.load8_u align=0 offset=50; end
+    const body = [_]u8{
+        op.local_get, 0, op.i64_const, 0xb8, 0x7e, op.i64_add, op.local_tee, 0,
+        op.i64_load,  3, 112,          op.drop,
+        op.local_get, 0, op.i32_load8_u, 0, 50,
+        op.end,
+    };
+    const ops = try parseOps(arena, &body);
+    const plan = try planFunction(arena, ops, &.{}, &.{}, &.{}, &.{}, &.{});
+    try testing.expectEqual(@as(usize, 1), plan.groups.len);
+    try testing.expectEqual(@as(u32, 0), plan.groups[0].base_local);
+    try testing.expectEqual(@as(i64, 50), plan.groups[0].lo);
+    try testing.expectEqual(@as(i64, 120), plan.groups[0].hi);
+    try testing.expectEqual(@as(u32, 2), plan.groups[0].count);
+}
+
+test "planFunction invalidates read groups across intervening writes (CoW safety)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Load from local 0 (+0), store to local 1 (+0) (may CoW-relocate local 0's page!),
+    // then load again from local 0 (+0). The two reads MUST NOT share a read group.
+    const body = [_]u8{
+        op.local_get, 0, op.i32_load, 2, 0, op.drop,
+        op.local_get, 1, op.i32_const, 42, op.i32_store, 2, 0,
+        op.local_get, 0, op.i32_load, 2, 0,
+        op.end,
+    };
+    const ops = try parseOps(arena, &body);
+    const plan = try planFunction(arena, ops, &.{}, &.{}, &.{}, &.{}, &.{});
+    for (plan.groups) |g| {
+        try testing.expectEqual(@as(u32, 1), g.count);
+    }
+}
+
+test "instrumentProgram guards naturally-aligned single multi-byte loads against page crossing" {
+    const gpa = testing.allocator;
+    // Single i32.load with align=2 (natural alignment hint, NOT a guarantee in Wasm!).
+    const body = [_]u8{
+        op.local_get, 0, op.i32_load, 2, 0, op.end,
+    };
+    const mod = try buildMinimalPicModule(gpa, &body);
+    defer gpa.free(mod);
+
+    const res = try instrumentProgram(gpa, mod);
+    defer gpa.free(res.bytes);
+
+    try testing.expectEqual(@as(usize, 1), res.stats.cross_page_guarded);
+}
+
+test "planFunction does not fold negative base offset with non-zero memarg offset" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // (local.get 0 - 16) with memarg offset 16 must NOT fold to offset 0 (would hide 64-bit overflow trap).
+    const body = [_]u8{
+        op.local_get, 0, op.i64_const, 16, op.i64_sub, op.i32_load, 2, 16, op.drop,
+        op.local_get, 0, op.i64_const, 16, op.i64_sub, op.i32_load, 2, 20,
+        op.end,
+    };
+    const ops = try parseOps(arena, &body);
+    const plan = try planFunction(arena, ops, &.{}, &.{}, &.{}, &.{}, &.{});
+    try testing.expectEqual(@as(usize, 0), plan.groups.len);
+}

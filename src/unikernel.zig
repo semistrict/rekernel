@@ -52,11 +52,17 @@ const PROGRAM_ABI = [_][]const u8{
     "kw_uk_trap",
 };
 
+const PROGRAM_ABI_OPTIONAL = [_][]const u8{
+    "kw_uk_usp",
+    "kw_uk_mmu_fault",
+};
+
 /// Have the linked kernel offer programs its system calls, and a function table that the host
 /// extends with theirs (`unkernel/js/core/programs.ts`).
 fn appendProgramAbi(a: std.mem.Allocator, io: std.Io, argv: *std.ArrayList([]const u8), vmlinux_o: []const u8) !void {
     try argv.appendSlice(a, &.{ "--export-table", "--growable-table" });
     for (PROGRAM_ABI) |sym| try argv.append(a, try std.fmt.allocPrint(a, "--export={s}", .{sym}));
+    for (PROGRAM_ABI_OPTIONAL) |sym| try argv.append(a, try std.fmt.allocPrint(a, "--export-if-defined={s}", .{sym}));
     const object = try std.Io.Dir.cwd().readFileAlloc(io, vmlinux_o, a, .unlimited);
     for ((try wasm_obj.inspectRelocatableObject(a, object)).defined_functions) |sym| {
         if (std.mem.startsWith(u8, sym, "kw_sys_"))

@@ -204,14 +204,15 @@
               kitDir = pkgSet.sysroot;
             } // args);
 
-          # The same, but with programs that the kernel runs from files.
+          # The same, but with programs that the kernel runs from files
+          # (software-MMU isolated with automatic CoW fork() detection).
           mkDistroPkgs = args:
             import ./nix/pkgs.nix ({
               inherit nixpkgs;
               rekernel = pkgSet.toolchain;
               localSystem = system;
               kitDir = pkgSet.programSysroot;
-              linkMode = "pic";
+              linkMode = "pic-mmu";
             } // args);
 
           mkUnikernel = import ./nix/mkUnikernel.nix {
