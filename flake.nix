@@ -34,7 +34,7 @@
 
           wasm2c = pkgs.stdenv.mkDerivation {
             pname = "rekernel-wasm2c";
-            version = "1.0.36-rekernel";
+            version = "1.0.42-rekernel";
             src = wabt;
             nativeBuildInputs = [ pkgs.cmake pkgs.ninja pkgs.python3 ];
             cmakeFlags = [

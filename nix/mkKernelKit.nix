@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 rekernel contributors
 #
-# Declarative Nix builder for custom pure-Wasm64 SMP + XFS FS-DAX guest Linux 7.3
+# Declarative Nix builder for custom pure-Wasm64 SMP + XFS FS-DAX guest Linux 7.4
 # kernel kits (`vmlinux.o` + optional sysroot/uctors copied from `baseKitDir`).
 #
 # Downstream projects can apply arbitrary guest kernel `.patch` files and Kconfig
@@ -9,7 +9,7 @@
 #
 #   customKit = rekernel.lib.${system}.mkKernelKit {
 #     name = "my-custom-kernel-kit";
-#     linuxSrc = ./vendor/linux-wasm;        # Linux 7.3 tree with unkernel arch/wasm
+#     linuxSrc = ./vendor/linux-wasm;        # Linux 7.4 tree with unkernel arch/wasm
 #     baseKitDir = ./vendor/unikernel-smp;   # optional: reuse sysroot/ and uctors.o
 #     extraPatches = [
 #       ./kernel-patches/0001-my-block-dev.patch
@@ -38,7 +38,7 @@ let
 in
 {
   name ? "rekernel-kernel-kit",
-  # Linux 7.3 source tree (with arch/wasm already applied, e.g. unkernel's patched Linux tree).
+  # Linux 7.4 source tree (with arch/wasm already applied, e.g. unkernel's patched Linux tree).
   linuxSrc,
   # Optional base kit directory providing `sysroot/`, `uctors.o`, etc. to link into `$out`.
   baseKitDir ? null,
@@ -94,7 +94,7 @@ let
 in
 pkgs.stdenv.mkDerivation {
   pname = name;
-  version = "7.3-wasm64-smp";
+  version = "7.4-wasm64-smp";
   src = linuxSrc;
 
   nativeBuildInputs = [
