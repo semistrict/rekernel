@@ -3,7 +3,7 @@
 # Copyright (C) 2026 rekernel contributors
 """Apply unkernel SMP/FS-DAX kernel patches + downstream --extra-patch / --extra-config.
 
-All base guest Linux 7.3 patches live directly in the `unkernel` submodule
+All base guest Linux 7.4 patches live directly in the `unkernel` submodule
 (`unkernel/kernel/patches/linux/`). This helper applies any missing SMP/DAX
 patches idempotently and layers downstream `--extra-patch` and `--extra-config`
 overrides onto `arch/wasm/configs/kw_unikernel_smp_defconfig`.
@@ -68,9 +68,9 @@ def validate_patch_hunks(patch_file: str) -> None:
 
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(
-        description="Apply unkernel SMP/DAX Linux 7.3 patches + optional custom patches/Kconfig."
+        description="Apply unkernel SMP/DAX Linux 7.4 patches + optional custom patches/Kconfig."
     )
-    ap.add_argument("linux_dir", help="Path to Linux 7.3 arch/wasm source tree")
+    ap.add_argument("linux_dir", help="Path to Linux 7.4 source tree with semistrict/unkernel base series applied")
     ap.add_argument(
         "--unkernel-patches",
         default=None,

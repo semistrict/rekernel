@@ -7,7 +7,7 @@ and our patched [`wabt` (`wasm2c`)](https://github.com/semistrict/wabt).
 
 While upstream [unkernel](https://github.com/pithings/unkernel) compiles Linux
 7.x to WebAssembly and emulates unmodified `aarch64` userspace binaries inside
-it, `rekernel` fuses **unkernel's Linux 7.3 `arch/wasm` kernel** together with
+it, `rekernel` fuses **unkernel's Linux 7.4 `arch/wasm` kernel** together with
 **pure-Wasm64 userspace applications** into a single AOT-compiled,
 multi-process SMP, sandboxed native binary (an **unkernel unikernel**) — using
 **Nix** as the declarative build interface and a native **Zig 0.17.1** CLI
@@ -16,7 +16,7 @@ multi-process SMP, sandboxed native binary (an **unkernel unikernel**) — using
 ### Key Properties
 
 - **Full macOS & Linux support:** Native first-class support for both **macOS
-  (`arm64`)** and **Linux (`amd64` and `arm64`)** — same Linux 7.3 guest, same
+  (`arm64`)** and **Linux (`amd64` and `arm64`)** — same Linux 7.4 guest, same
   persistent real-disk & FS-DAX storage, same multi-process SMP, and same
   unconditional sandboxing (macOS Seatbelt / Linux `seccomp-bpf`) across both
   platforms.
@@ -37,7 +37,7 @@ multi-process SMP, sandboxed native binary (an **unkernel unikernel**) — using
 ### Limitations
 
 - **No RWX / no installing new binaries after seal:** Because the entire guest
-  (Linux 7.3 + userspace) is AOT-compiled with zero JIT and strict no-RWX code
+  (Linux 7.4 + userspace) is AOT-compiled with zero JIT and strict no-RWX code
   execution, you cannot install or execute new compiled binaries inside a
   running container after sealing. Include every required binary declaratively
   at build time (`apps = [ ... ]` in Nix or `--app` in `rekernel seal`), or run
@@ -145,7 +145,7 @@ By default, `rekernel run` and `rekernel mkdisk` back container storage with
 **host-file FS-DAX** (`/dev/kwdax0`, mounted with XFS `-o dax=always`) using a
 pure-Zig XFS v5 materializer (embedded sparse 64 MiB XFS v5 template stamped
 with a fresh random UUID + label + Castagnoli CRC32C and grown online inside the
-Linux 7.3 guest via `XFS_IOC_FSGROWFSDATA`) — zero `mkfs.xfs` / `xfsprogs`
+Linux 7.4 guest via `XFS_IOC_FSGROWFSDATA`) — zero `mkfs.xfs` / `xfsprogs`
 dependency on macOS or Linux — so guests bypass the Linux page cache and share
 physical host pages across concurrent processes with zero per-process RAM
 duplication. Pass `--fs ext4`/`--fs ext2` for ext images or `--root-mode blk` to
@@ -274,13 +274,13 @@ core counts, and host ISAs (**macOS `arm64` ↔ Linux `amd64`**).
 
 ## Custom Guest Kernel Patches (`mkKernelKit` / `patch-kernel`)
 
-Downstream projects can apply custom guest Linux 7.3 patches and Kconfig
+Downstream projects can apply custom guest Linux 7.4 patches and Kconfig
 overrides declaratively in Nix without modifying `rekernel`:
 
 ```nix
 customKit = rekernel.lib.${system}.mkKernelKit {
   name = "custom-kernel-kit";
-  linuxSrc = ./path/to/linux-7.3-wasm;
+  linuxSrc = ./path/to/linux-7.4-wasm;
   baseKitDir = /path/to/unikernel-smp; # reuses sysroot/ and uctors.o
   extraPatches = [
     ./kernel-patches/0001-custom-driver.patch
@@ -302,7 +302,7 @@ packages.${system}.default = rekernel.lib.${system}.mkUnikernel {
 Or directly from the CLI against a local Linux source tree:
 
 ```sh
-rekernel patch-kernel /path/to/linux-7.3-wasm \
+rekernel patch-kernel /path/to/linux-7.4-wasm \
   --extra-patch ./kernel-patches/ \
   --extra-config CONFIG_MY_DRIVER=y \
   --extra-config ./kernel-patches/extra.config
@@ -396,7 +396,7 @@ See [test/FUZZING.md](test/FUZZING.md):
 zig build test                                            # unit tests + fuzz corpus replay
 zig build fuzz --fuzz=50K                                 # coverage-guided Zig parser/codec/wire fuzzers
 python3 scripts/fuzz-toolchain.py --phase wasm-exec       # direct full-Wasm64 -> seal (O0/O3/LTO/PGO) -> execute
-python3 scripts/fuzz-toolchain.py --phase all --kit "$KIT" # full E2E including C synthesis & Linux 7.3 adversarial harness
+python3 scripts/fuzz-toolchain.py --phase all --kit "$KIT" # full E2E including C synthesis & Linux 7.4 adversarial harness
 ```
 
 ## Security Model

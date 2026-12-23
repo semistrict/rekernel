@@ -2,7 +2,7 @@
 # Copyright (C) 2026 rekernel contributors
 #
 # Hermetic Nix builder for the pure-Wasm64 SMP musl sysroot + compiler-rt +
-# Linux 7.3 UAPI headers (the recipe is unkernel/unikernel/musl/build-sysroot.sh).
+# Linux 7.4 UAPI headers (the recipe is unkernel/unikernel/musl/build-sysroot.sh).
 # Produces a self-contained Nix store kit directory (`$out/sysroot`, `$out/uapi-headers`)
 # usable directly by `mkDistroPkgs` (with `pic`) and `mkUnikernelPkgs` (without it),
 # with zero impure host paths.
@@ -58,7 +58,7 @@ pkgs.stdenv.mkDerivation {
       JOBS="$NIX_BUILD_CORES" \
       bash "${unikernel}/musl/build-sysroot.sh"
 
-    # Expose arch-neutral Linux 7.3 UAPI headers (never host x86_64 asm/ headers).
+    # Expose arch-neutral Linux 7.4 UAPI headers (never host x86_64 asm/ headers).
     # wasm64 uses the generic 64-bit little-endian Linux ABI (asm/* -> asm-generic/*
     # with __BITS_PER_LONG=64 and little_endian byteorder).
     mkdir -p "$out/uapi-headers/include"

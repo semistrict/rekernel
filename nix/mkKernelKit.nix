@@ -9,7 +9,7 @@
 #
 #   customKit = rekernel.lib.${system}.mkKernelKit {
 #     name = "my-custom-kernel-kit";
-#     linuxSrc = ./vendor/linux-wasm;        # Linux 7.4 tree with unkernel arch/wasm
+#     linuxSrc = ./vendor/linux-wasm;        # Linux 7.4 tree with semistrict/unkernel base series applied (through CONFIG_KW_UNIKERNEL)
 #     baseKitDir = ./vendor/unikernel-smp;   # optional: reuse sysroot/ and uctors.o
 #     extraPatches = [
 #       ./kernel-patches/0001-my-block-dev.patch
@@ -38,7 +38,9 @@ let
 in
 {
   name ? "rekernel-kernel-kit",
-  # Linux 7.4 source tree (with arch/wasm already applied, e.g. unkernel's patched Linux tree).
+  # Linux 7.4 source tree with semistrict/unkernel's base series already applied
+  # (arch/wasm, DAX/SPARSEMEM, and CONFIG_KW_UNIKERNEL through wasm-add-kw_fs_hardened_defconfig.patch;
+  # apply-kernel-patches.py layers only the `wasm-unikernel-*` patches and `extraPatches` on top).
   linuxSrc,
   # Optional base kit directory providing `sysroot/`, `uctors.o`, etc. to link into `$out`.
   baseKitDir ? null,

@@ -73,7 +73,7 @@ Check every item below against its upstream before declaring anything up to date
    - Export the updated patch queue with `git format-patch --no-signature --zero-commit --no-stat --no-numbered` and rewrite `series`; `git add` any renamed/new patch files so Nix flakes include them.
    - Update `version`, `rev`, `hash`, and refresh `cargoHash` via `nix build .#codex`, then run a full `nix build .#codex` on hotbed to confirm the wasm64 binary compiles and links.
 3. **Zig & CI:** check `ziglang.org/download/index.json` and update `build.zig.zon`, `.github/workflows/ci.yml`, and `.hotbed/steps/10-toolchain.sh` if a newer stable Zig exists; bump GitHub Action majors (e.g. `actions/checkout`) in `.github/workflows/ci.yml`.
-4. **Linux version metadata:** when `unkernel` bumps `LINUX_BASE`, update `version` in `nix/mkKernelKit.nix` and the macOS fallback `LINUX_VERSION_CODE` / `LINUX_VERSION_PATCHLEVEL` in `nix/mkSysroot.nix`.
+4. **Linux version metadata:** when `unkernel` bumps `LINUX_BASE`, update `version` in `nix/mkKernelKit.nix`, the macOS fallback `LINUX_VERSION_CODE` / `LINUX_VERSION_PATCHLEVEL` in `nix/mkSysroot.nix`, and Linux version strings in `flake.nix`, `scripts/apply-kernel-patches.py`, `README.md`, and `AGENTS.md`.
 
 **Done when:** every changed pin compiles cleanly via Nix on hotbed.
 

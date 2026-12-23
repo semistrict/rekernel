@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 rekernel contributors
 #
-# Declarative Nix builder for pure-Wasm64 SMP sandboxed Linux 7.3 unikernels.
+# Declarative Nix builder for pure-Wasm64 SMP sandboxed Linux 7.4 unikernels.
 #
 # Example:
 #   rekernel.lib.${system}.mkUnikernel {

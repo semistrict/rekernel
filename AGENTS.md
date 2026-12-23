@@ -1,6 +1,6 @@
 # AGENTS.md
 
-`rekernel` is a **Nix-driven** pure-Wasm64 Linux 7.3 unikernel builder and
+`rekernel` is a **Nix-driven** pure-Wasm64 Linux 7.4 unikernel builder and
 real-disk persistent container runtime for **macOS** and **Linux**, powered by a
 native **Zig 0.17.1** CLI (`rekernel`), our patched [`wabt/`](wabt/) `wasm2c`
 compiler, and [`unkernel/`](unkernel/) — zero Docker/VM daemon, zero ARM
@@ -18,7 +18,7 @@ emulation, and zero Node.js dependency.
    - `lib.<system>.mkUnikernel`: declarative Nix builder (`name`, `kitDir`,
      `apps`, `assets`, `env`, `ports`, `entrypoint`, `cmd`, `memoryMiB`, `opt`)
      that writes a JSON manifest and invokes `rekernel seal` to fuse apps +
-     Linux 7.3 SMP COW-fork kernel + `wasm2c` AOT into a standalone native
+     Linux 7.4 SMP COW-fork kernel + `wasm2c` AOT into a standalone native
      Mach-O/ELF binary (or static `.a` library).
    - `lib.<system>.mkKernelKit`: declarative Nix guest kernel builder accepting
      `linuxSrc`, optional `baseKitDir`, `extraPatches` (files or directories
@@ -36,7 +36,7 @@ emulation, and zero Node.js dependency.
      (`--vsock-fd`) so multiple `rekernel exec` calls enter the live running
      container against its real disk.
 3. **Single Security Model: Wasm SFI + Process-Split SMP COW `fork()` + OS Sandbox:**
-   - Compiles Linux 7.3 + pure-Wasm64 userspace via `wasm2c` AOT (Wasm
+   - Compiles Linux 7.4 + pure-Wasm64 userspace via `wasm2c` AOT (Wasm
      linear-memory SFI + typed CFI + zero JIT) with one host OS process per
      vCPU/guest process over `MAP_SHARED` linear memory + `MAP_PRIVATE` COW
      userland globals, unconditionally wrapped in macOS Seatbelt or Linux

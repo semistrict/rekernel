@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 rekernel contributors
 {
-  description = "rekernel — Nix-driven pure-Wasm64 SMP Linux 7.3 unikernel builder & real-disk container runtime";
+  description = "rekernel — Nix-driven pure-Wasm64 SMP Linux 7.4 unikernel builder & real-disk container runtime";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -82,7 +82,7 @@
               cp -r "${wabt}/third_party/simde" "$out/share/rekernel/wabt/third_party/simde"
             '';
             meta = {
-              description = "Nix-driven pure-Wasm64 SMP Linux 7.3 unikernel builder & real-disk container runtime";
+              description = "Nix-driven pure-Wasm64 SMP Linux 7.4 unikernel builder & real-disk container runtime";
               license = pkgs.lib.licenses.gpl2Plus;
               mainProgram = "rekernel";
             };
