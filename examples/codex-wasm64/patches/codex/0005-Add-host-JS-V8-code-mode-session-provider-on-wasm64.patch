@@ -414,7 +414,7 @@ index 13ebf1d..b0d322f 100644
  #[path = "code_mode_host_tests.rs"]
  mod tests;
 diff --git a/codex-rs/core/src/thread_manager.rs b/codex-rs/core/src/thread_manager.rs
-index 24ca762..e57a3ae 100644
+index 617ce27..35e1a7e 100644
 --- a/codex-rs/core/src/thread_manager.rs
 +++ b/codex-rs/core/src/thread_manager.rs
 @@ -1047,6 +1047,11 @@ impl ThreadManager {

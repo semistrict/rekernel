@@ -6,7 +6,7 @@ Subject: [PATCH] Drop embedded V8 code-mode crates from workspace
 Remove rusty_v8 and code-mode-{host,runtime}/v8-poc workspace members so codex-rs builds cleanly on pure wasm64 without embedding V8.
 
 diff --git a/codex-rs/Cargo.toml b/codex-rs/Cargo.toml
-index 44f6c5d..3a69469 100644
+index befcebb..2c684cf 100644
 --- a/codex-rs/Cargo.toml
 +++ b/codex-rs/Cargo.toml
 @@ -29,9 +29,7 @@ members = [

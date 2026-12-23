@@ -1,8 +1,7 @@
 0001-Drop-embedded-V8-code-mode-crates-from-workspace.patch
 0002-Use-rustls-instead-of-native-tls-openssl-sys-on-wasm.patch
 0003-Fix-linux-sandbox-statfs-and-statx-types-for-wasm64-.patch
-0004-Set-codex-rs-workspace-version-to-0.166.0-for-releas.patch
-0005-Support-REKERNEL_FETCH_PROXY-HTTP-gateway-and-SSE-mo.patch
-0006-Add-host-JS-V8-code-mode-session-provider-on-wasm64.patch
+0004-Support-REKERNEL_FETCH_PROXY-HTTP-gateway-and-SSE-mo.patch
+0005-Add-host-JS-V8-code-mode-session-provider-on-wasm64.patch
+0006-Leave-the-PowerShell-grammar-out-on-wasm64.patch
 0007-Update-Cargo.lock-for-the-changed-dependencies.patch
-0008-Leave-the-PowerShell-grammar-out-on-wasm64.patch

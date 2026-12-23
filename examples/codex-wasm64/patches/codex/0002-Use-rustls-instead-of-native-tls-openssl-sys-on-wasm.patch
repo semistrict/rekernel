@@ -6,7 +6,7 @@ Subject: [PATCH] Use rustls instead of native-tls/openssl-sys on wasm64
 Switch reqwest to rustls-tls, gate native-tls under cfg(not(target_arch = "wasm64")), and scope Windows-only mxc-sdk under cfg(windows).
 
 diff --git a/codex-rs/Cargo.toml b/codex-rs/Cargo.toml
-index 3a69469..b0467b2 100644
+index 2c684cf..0d16bee 100644
 --- a/codex-rs/Cargo.toml
 +++ b/codex-rs/Cargo.toml
 @@ -491,7 +491,7 @@ regex = "1.12.3"

@@ -6,10 +6,10 @@ Subject: [PATCH] Support REKERNEL_FETCH_PROXY HTTP gateway and SSE mode on
 
 
 diff --git a/codex-rs/core/src/client.rs b/codex-rs/core/src/client.rs
-index 55c3ed2..5e0395d 100644
+index 7cb964e..96aede7 100644
 --- a/codex-rs/core/src/client.rs
 +++ b/codex-rs/core/src/client.rs
-@@ -1577,6 +1577,9 @@ impl ModelClient {
+@@ -1572,6 +1572,9 @@ impl ModelClient {
      }
  
      fn active_websocket_generation(&self) -> Option<u64> {

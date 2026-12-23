@@ -18,8 +18,8 @@ let
   ranlibBin = "${llvmPkgs.llvm}/bin/llvm-ranlib";
 
   muslSrc = pkgs.fetchurl {
-    url = "https://musl.libc.org/releases/musl-1.2.5.tar.gz";
-    sha256 = "a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4";
+    url = "https://musl.libc.org/releases/musl-1.2.6.tar.gz";
+    hash = "sha256-1YX9O2E8ZhUfwySejtRPdwIMtebB5jWmFtP5+CRgUSo=";
   };
 in
 {
@@ -31,7 +31,7 @@ in
 }:
 pkgs.stdenv.mkDerivation {
   pname = name;
-  version = "1.2.5-wasm64";
+  version = "1.2.6-wasm64";
   src = muslSrc;
 
   nativeBuildInputs = [

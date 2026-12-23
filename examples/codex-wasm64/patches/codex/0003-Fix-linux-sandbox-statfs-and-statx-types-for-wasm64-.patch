@@ -19,10 +19,10 @@ index ea0abbc..aca8bc5 100644
          } else {
              SocketFilesystem::Other
 diff --git a/codex-rs/linux-sandbox/src/helper_mounts.rs b/codex-rs/linux-sandbox/src/helper_mounts.rs
-index a0185bb..66774a4 100644
+index 3cbe959..397dcbc 100644
 --- a/codex-rs/linux-sandbox/src/helper_mounts.rs
 +++ b/codex-rs/linux-sandbox/src/helper_mounts.rs
-@@ -297,11 +297,11 @@ impl VerifiedMounts {
+@@ -283,11 +283,11 @@ impl VerifiedMounts {
                      permissions,
                      read_only: required,
                  } => {
@@ -36,7 +36,7 @@ index a0185bb..66774a4 100644
              };
              if !matches {
                  return Err(io::Error::other("unexpected filesystem helper mount"));
-@@ -317,7 +317,7 @@ impl VerifiedMounts {
+@@ -303,7 +303,7 @@ impl VerifiedMounts {
              let stat = statx(
                  rustix::fs::CWD,
                  path,

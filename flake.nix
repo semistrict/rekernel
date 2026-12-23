@@ -110,19 +110,19 @@
 
           codex = self.lib.${system}.mkRustWasm64 {
             pname = "codex";
-            version = "0.166.0";
+            version = "0.180.0";
             src = pkgs.fetchFromGitHub {
               owner = "openai";
               repo = "codex";
-              rev = "ad29dc197acc3e38c27f01969b6826214825e188";
-              hash = "sha256-HI72vuaoAasR/nAq3ckfbleoKZ7V5auVpnaEv9KR4ds=";
+              rev = "cc8ab2ea5654c15673ca3095fee461c88429a0c3";
+              hash = "sha256-IrqQhxqJkGYSq58Ve0Tm8qFMx3lUIv/nmCOewzOuFM4=";
             };
             patches =
               let queue = ./examples/codex-wasm64/patches/codex; in
               map (name: queue + "/${name}")
                 (pkgs.lib.filter (name: name != "") (pkgs.lib.splitString "\n" (builtins.readFile (queue + "/series"))));
             cargoRoot = "codex-rs";
-            cargoHash = "sha256-riMa7wwDRYy9OEpmn7rMLIHVGpd0AcBCl0J0ib2A1BM=";
+            cargoHash = "sha256-HxXuTtyHqKRqdNA0xrWYJi3XlVxj4KK2R7KBLaGHy3U=";
             cargoBuildFlags = [ "-p" "codex-cli" "--bin" "codex" ];
             # aws-lc-sys
             extraNativeBuildInputs = [ pkgs.cmake ];
