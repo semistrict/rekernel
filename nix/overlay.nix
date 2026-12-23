@@ -449,9 +449,8 @@ h = h.replace(
 sh.write_text(h)
 PYEOF
     '';
-    env = {
+    env = (builtins.removeAttrs (old.env or { }) [ "NIX_CFLAGS_COMPILE" ]) // {
       CFLAGS = "-O2 -fdata-sections -ffunction-sections";
-      NIX_CFLAGS_COMPILE = "-UUSE_PRIVATE_ENCODING_FUNCS";
     };
     configureFlags = [
       "--sysconfdir=/etc"
@@ -1100,7 +1099,7 @@ PYEOF
     doInstallCheck = false;
   });
 
-  # GNU make (pure wasm64).
+  # GNU make (pure wasm64; uses upstream default posix_spawn on musl).
   gnumake = (prev.gnumake.override {
     guileSupport = false;
   }).overrideAttrs (old: {

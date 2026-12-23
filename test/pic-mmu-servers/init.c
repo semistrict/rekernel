@@ -125,15 +125,26 @@ int main(void)
 		close(fd);
 	}
 
-	const char *run_arg = strstr(cmdline, "run=");
 	char script[256] = "/opt/w64/share/server-tests/test-postgres.sh";
-	if (run_arg) {
-		run_arg += 4;
-		size_t len = strcspn(run_arg, " \t\r\n");
-		if (len > 0 && len < sizeof(script)) {
-			memcpy(script, run_arg, len);
-			script[len] = '\0';
+	const char *p = cmdline;
+	while (*p) {
+		while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+			p++;
+		if (!*p)
+			break;
+		size_t tok_len = strcspn(p, " \t\r\n");
+		if (tok_len >= 4 && strncmp(p, "run=", 4) == 0) {
+			size_t val_len = tok_len - 4;
+			if (val_len == 0 || val_len >= sizeof(script)) {
+				printf("init: invalid run= length (%zu)\n", val_len);
+				fflush(stdout);
+				return 1;
+			}
+			memcpy(script, p + 4, val_len);
+			script[val_len] = '\0';
+			break;
 		}
+		p += tok_len;
 	}
 
 	char *argv[] = { "/bin/bash", script, NULL };

@@ -11,7 +11,7 @@ PGLOG=/tmp/pg.log
 rm -rf "$PGDATA" "$PGLOG"
 
 echo "=== PostgreSQL 17 4-CPU pic-mmu test ==="
-CPUS=$(grep -c '^processor' /proc/cpuinfo || echo 1)
+CPUS=$(grep -c '^processor' /proc/cpuinfo || true)
 echo "online cpus: $CPUS"
 if [ "$CPUS" -lt 2 ]; then
   echo "not ok postgres_smp_cpus: expected SMP (>1 CPU), got $CPUS"

@@ -28,9 +28,14 @@ mkdir -p "$out_dir"
 #    git, GNU make, and core GNU shell utilities plus the test scripts.
 tmp_nix="$(mktemp "${TMPDIR:-/tmp}/rekernel-server-test-disk.XXXXXX.nix")"
 trap 'rm -f "$tmp_nix"' EXIT
+flake_ref="path:$repo"
+if [ -e "$repo/.git" ]; then
+	flake_ref="git+file://$repo"
+fi
+
 cat > "$tmp_nix" <<EOF
 let
-  f = builtins.getFlake "path:$repo";
+  f = builtins.getFlake "$flake_ref";
   system = builtins.currentSystem;
   d = f.lib.\${system}.mkDistroPkgs { };
 in
