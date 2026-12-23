@@ -171,12 +171,17 @@
 
           guestTools = self.lib.${system}.mkGuestTools { pkgsWasm64 = distroPkgs; };
 
+          postgresql_17 = distroPkgs.postgresql_17;
+          redis = distroPkgs.redis;
+
           distroDisk = self.lib.${system}.mkBrowserToolsDisk {
             name = "rekernel-wasm64-distro";
-            sizeMiB = 768;
+            sizeMiB = 896;
             wasm64Packages = gnuUserlandPackages ++ [
               codex
               guestTools
+              postgresql_17
+              redis
             ];
             extraFiles = {
               "/etc/ssl/certs/ca-certificates.crt" = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
@@ -184,7 +189,7 @@
           };
         in
         {
-          inherit rekernel toolchain wasm2c sysroot programSysroot gnuUserland codex guestTools distroDisk;
+          inherit rekernel toolchain wasm2c sysroot programSysroot gnuUserland codex guestTools postgresql_17 redis distroDisk;
           default = rekernel;
         });
 

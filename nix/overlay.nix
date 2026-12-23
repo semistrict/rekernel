@@ -132,7 +132,7 @@ in
     # Its PATH is /usr/bin, ... and not empty.
     forFHSEnv = true;
   }).overrideAttrs (old: {
-    # Its own readline: that calls sigsetjmp(), which has to be compiled as for fork(), too.
+    # Use bash's built-in readline to keep it self-contained without a separate readline package.
     buildInputs = [ final.ncurses ];
     configureFlags = [
       "--without-bash-malloc"
@@ -336,9 +336,9 @@ in
     doInstallCheck = false;
   });
 
-  # Multi-process SMP PostgreSQL 17 (pure wasm64 userspace, Process-Split COW fork()).
-  # Uses real MAP_SHARED anonymous mmap() for shared memory so postmaster, checkpointer,
-  # bgwriter, walwriter, and forked worker backends share shared_buffers and LWLocks!
+  # Multi-process SMP PostgreSQL 17 (pure wasm64 userspace, CoW fork() + MAP_SHARED + futexes).
+  # Runs postmaster, checkpointer, bgwriter, walwriter, and forked worker backends
+  # sharing shared_buffers and LWLocks across CPUs.
   postgresql_17 = (prev.postgresql_17.override {
     icuSupport = false;
     gssSupport = false;
@@ -349,18 +349,33 @@ in
     pythonSupport = false;
     tclSupport = false;
     nlsSupport = false;
-    lz4Support = false;
-    zstdSupport = false;
-    uringSupport = false;
+    jitSupport = false;
     openssl = null;
     libxml2 = null;
     libxslt = null;
     readline = null;
     zlib = null;
+    lz4 = null;
+    zstd = null;
+    libuuid = null;
   }).overrideAttrs (old: {
-    nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ buildPkgs.python3 ];
-    postPatch = (old.postPatch or "") + ''
+    buildInputs = [ ];
+    nativeBuildInputs = [
+      buildPkgs.bison
+      buildPkgs.flex
+      buildPkgs.perl
+      buildPkgs.pkg-config
+      buildPkgs.python3
+      buildPkgs.tzdata.bin
+    ];
+    patches = lib.filter (p: lib.hasInfix "musl" (toString p)) (old.patches or [ ]);
+    postPatch = ''
       sed -i 's/wasm32/wasm32 | wasm64/g' config/config.sub || true
+      # Static-only wasm64 toolchain: skip shared library (.so) builds in Makefile.shlib / libpq,
+      # and keep public encoding symbols in static libpq.a (see PG commit b6c7cfac88).
+      sed -i 's/^all-lib: all-shared-lib/all-lib:/' src/Makefile.shlib
+      sed -i 's/^all: all-lib libpq-refs-stamp/all: all-static-lib/' src/interfaces/libpq/Makefile
+      sed -i 's/-DUSE_PRIVATE_ENCODING_FUNCS//g' src/bin/initdb/Makefile src/common/Makefile
       python3 - <<'PYEOF'
 from pathlib import Path
 
@@ -381,6 +396,33 @@ mn = Path("src/backend/main/main.c")
 m = mn.read_text()
 m = m.replace("check_root(progname);", "#ifndef __wasm__\n\tcheck_root(progname);\n#endif", 1)
 mn.write_text(m)
+
+for rel in ("src/bin/initdb/initdb.c", "src/bin/pg_ctl/pg_ctl.c"):
+    p = Path(rel)
+    t = p.read_text()
+    assert "#ifndef WIN32\n\tif (geteuid() == 0)" in t, f"root check not found in {rel}"
+    t = t.replace("#ifndef WIN32\n\tif (geteuid() == 0)", "#if !defined(WIN32) && !defined(__wasm__)\n\tif (geteuid() == 0)", 1)
+    p.write_text(t)
+
+# Static wasm64 has no dlopen() for $libdir/dict_snowball.so or $libdir/plpgsql.so.
+# Default text search config to built-in "simple" so parallel workers and GUC restore succeed.
+idb = Path("src/bin/initdb/initdb.c")
+it = idb.read_text()
+for call in ("setup_run_file(cmdfd, dictionary_file);", "load_plpgsql(cmdfd);"):
+    assert call in it, f"{call} not found in initdb.c"
+    it = it.replace(call, f"#ifndef __wasm__\n\t{call}\n#endif", 1)
+ts_needle = "default_text_search_config = find_matching_ts_config(lc_ctype);"
+assert ts_needle in it, "setup_text_search needle not found in initdb.c"
+it = it.replace(
+    ts_needle,
+    '#ifdef __wasm__\n\t\tdefault_text_search_config = "simple";\n#else\n\t\t' + ts_needle + "\n#endif",
+    1,
+)
+idb.write_text(it)
+PYEOF
+    '' + lib.optionalString ((final.rekernelLinkMode or "relocatable") == "relocatable") ''
+      python3 - <<'PYEOF'
+from pathlib import Path
 
 sh = Path("src/backend/port/sysv_shmem.c")
 h = sh.read_text()
@@ -407,13 +449,23 @@ h = h.replace(
 sh.write_text(h)
 PYEOF
     '';
-    configureFlags = (old.configureFlags or [ ]) ++ [
-      "--with-system-tzdata=/usr/share/zoneinfo"
+    env = {
+      CFLAGS = "-O2 -fdata-sections -ffunction-sections";
+      NIX_CFLAGS_COMPILE = "-UUSE_PRIVATE_ENCODING_FUNCS";
+    };
+    configureFlags = [
+      "--sysconfdir=/etc"
+      "--datadir=${placeholder "out"}/share/postgresql"
       "--without-icu"
       "--without-readline"
       "--without-zlib"
+      "--without-lz4"
+      "--without-zstd"
       "--without-openssl"
+      "--without-libxml"
+      "--without-libxslt"
       "--disable-rpath"
+      "ZIC=${buildPkgs.tzdata.bin}/bin/zic"
       "pgac_cv_snprintf_long_long_int_modifier=ll"
       "pgac_cv_snprintf_size_t_support=yes"
     ];
@@ -423,7 +475,13 @@ PYEOF
       make -j$NIX_BUILD_CORES -C src/port all
       make -j$NIX_BUILD_CORES -C src/common all
       make -j$NIX_BUILD_CORES -C src/backend postgres
+      make -j$NIX_BUILD_CORES -C src/interfaces/libpq libpq.a
+      make -j$NIX_BUILD_CORES -C src/fe_utils all
       make -j$NIX_BUILD_CORES -C src/bin/initdb initdb
+      make -j$NIX_BUILD_CORES -C src/bin/pg_ctl pg_ctl
+      make -j$NIX_BUILD_CORES -C src/bin/psql psql
+      make -j$NIX_BUILD_CORES -C src/bin/scripts pg_isready
+      make -j$NIX_BUILD_CORES -C src/backend/snowball snowball_create.sql
       runHook postBuild
     '';
     installPhase = ''
@@ -431,28 +489,45 @@ PYEOF
       mkdir -p "$out/bin" "$out/share/postgresql"
       cp src/backend/postgres "$out/bin/postgres"
       cp src/bin/initdb/initdb "$out/bin/initdb"
-      cp -r src/backend/catalog/*.bki src/backend/catalog/*.sql src/backend/utils/misc/*.sample src/backend/utils/misc/postgresql.conf.sample "$out/share/postgresql/" 2>/dev/null || true
-      cp -r src/timezone/data "$out/share/postgresql/timezone" 2>/dev/null || true
+      cp src/bin/pg_ctl/pg_ctl "$out/bin/pg_ctl"
+      cp src/bin/psql/psql "$out/bin/psql"
+      cp src/bin/scripts/pg_isready "$out/bin/pg_isready"
+      make -C src/backend/catalog install-data datadir="$out/share/postgresql"
+      make -C src/backend/tsearch install-data datadir="$out/share/postgresql"
+      make -C src/backend/utils install-data datadir="$out/share/postgresql"
+      cp src/include/catalog/postgres.bki src/include/catalog/system_constraints.sql "$out/share/postgresql/"
+      cp src/backend/libpq/pg_hba.conf.sample src/backend/libpq/pg_ident.conf.sample \
+         src/backend/utils/misc/postgresql.conf.sample "$out/share/postgresql/"
+      cp src/backend/snowball/snowball_create.sql "$out/share/postgresql/"
+      make -C src/timezone install datadir="$out/share/postgresql"
       runHook postInstall
     '';
     outputs = [ "out" ];
+    outputChecks = { };
+    separateDebugInfo = false;
+    meta = (old.meta or { }) // { broken = false; };
+    postInstall = "";
+    preFixup = "";
+    postFixup = "";
     doCheck = false;
     doInstallCheck = false;
   });
 
-  # Redis 8: pure wasm64 userspace with COW fork() BGSAVE and multi-FD host epoll/kqueue.
+  # Redis 8: pure wasm64 userspace with CoW fork() BGSAVE and multi-FD epoll/kqueue.
   redis = (prev.redis.override {
     withSystemd = false;
     useSystemJemalloc = false;
+    tlsSupport = false;
   }).overrideAttrs (old: {
     postPatch = (old.postPatch or "") + ''
       # LLVM 22 MCWasmStreamer does not implement local common symbols (.comm); use weak linkage.
       sed -i 's/__attribute__((__common__))/__attribute__((weak))/g; s/__attribute__((common))/__attribute__((weak))/g' src/redismodule.h
       sed -i 's/__attribute__ ((__common__))/__attribute__((weak))/g; s/__attribute__ ((common))/__attribute__((weak))/g' src/redismodule.h
-      # Build only static libxxhash.a (wasm64 unikernels link statically, no .so),
+      # Build only static libxxhash.a (wasm64 links statically, no .so),
       # and avoid xxhash.h picking Clang's <arm_neon.h> on wasm_simd128 via __has_include.
       sed -i 's/cd xxhash && $(MAKE) lib /cd xxhash \&\& $(MAKE) libxxhash.a /' deps/Makefile
       sed -i 's/defined(__wasm_simd128__) && XXH_HAS_INCLUDE(<arm_neon.h>)/0/' deps/xxhash/xxhash.h
+    '' + lib.optionalString ((final.rekernelLinkMode or "relocatable") == "relocatable") ''
       # unkernel lld/wasm --script appends .<uid> to output sections, preventing .tdata TLS matching.
       find src modules -name '*.c' -o -name '*.h' | xargs sed -i 's/\b__thread\b//g; s/\b_Thread_local\b//g'
     '';
@@ -651,11 +726,8 @@ PYEOF
       "NO_EXPAT=YesPlease"
       "NO_ICONV=YesPlease"
       "NO_REGEX=YesPlease"
-      "NO_MMAP=YesPlease"
       "NO_PTHREADS="
       "NO_RUST=YesPlease"
-      # daemonize() needs fork(): maintenance runs in the foreground.
-      "NO_POSIX_GOODIES=YesPlease"
       # Find libexec/ and share/ next to the binary, wherever that is mounted.
       "RUNTIME_PREFIX=YesPlease"
       "PROCFS_EXECUTABLE_PATH=/proc/self/exe"
@@ -1028,14 +1100,13 @@ PYEOF
     doInstallCheck = false;
   });
 
-  # GNU make (fork-free posix_spawn).
+  # GNU make (pure wasm64).
   gnumake = (prev.gnumake.override {
     guileSupport = false;
   }).overrideAttrs (old: {
     configureFlags = gnuCrossConfigureFlags ++ [
       "--disable-nls"
       "--without-guile"
-      "--enable-posix-spawn"
     ];
     env = (old.env or { }) // { NIX_CFLAGS_COMPILE = "-O2 -Wno-error"; };
     buildPhase = ''
