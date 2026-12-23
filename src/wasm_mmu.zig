@@ -6,12 +6,13 @@
 // Each MMU-protected process runs in its own isolated 4 GiB virtual address
 // space (4 KiB pages, matching Linux PAGE_SHIFT=12) backed by a host-allocated
 // 8 MiB shared 32-bit WebAssembly.Memory imported as `env.pt` (memory 1):
-//   - [0x000000, 0x400000): pt_read[vpn]  -> 4 KiB-aligned physical page base (u32), 0 = fault
-//   - [0x400000, 0x800000): pt_write[vpn] -> 4 KiB-aligned physical page base (u32), 0 = fault/CoW
+//   - [0x000000, 0x400000): pt_read[vpn]  -> 32-bit physical page frame number (PFN = pa >> 12), 0 = fault
+//   - [0x400000, 0x800000): pt_write[vpn] -> 32-bit physical page frame number (PFN = pa >> 12), 0 = fault/CoW
+//   (32-bit PFNs address up to 2^32 * 4 KiB = 16 TiB of physical/FS-DAX memory.)
 //
 // Misses (or virtual addresses >= 4 GiB) call `env.kw_uk_mmu_fault(va, write)`
 // into the Linux kernel, which runs `handle_mm_fault()` (demand paging, CoW
-// copy, or SIGSEGV) and returns the physical page base.
+// copy, or SIGSEGV) and returns the 32-bit PFN.
 //
 // To keep overhead low (~1.2-1.4x):
 //   - Every injected fault/straddle `if` is annotated unlikely (0) in the
@@ -603,20 +604,27 @@ fn emitTranslateSinglePage(
     try code.bytes(&.{ op.i32_and, op.i64_extend_i32_u, op.i64_or });
 }
 
-/// Emit checked virtual address calculation: pops base `va` (i64), adds `offset`
-/// (detecting 64-bit wraparound by setting bit 63 if overflow), stores into `loc_a`.
+/// Emit checked virtual address calculation for an unsigned Wasm memarg `offset`:
+/// pops base `va` (i64), adds `offset` (forcing high bits nonzero if either `va`
+/// or `offset` is >= 4 GiB so wraparound cannot land in < 4 GiB), stores into `loc_a`.
 fn emitVaAddOffset(code: *Writer, loc_a: u32, offset: u64) !void {
     if (offset == 0) {
         try code.byte(op.local_set);
         try code.uleb(loc_a);
         return;
     }
-    // Check if va + offset overflows 64-bit or va >= 4 GiB:
-    // Save base in loc_a; res = loc_a + offset;
-    // If loc_a >= 4 GiB, force high bit on in loc_a so (loc_a >> 32) != 0 triggers SIGSEGV!
-    // Simple branchless: hi_mask = loc_a & 0xFFFF_FFFF_0000_0000; loc_a = (loc_a + offset) | hi_mask
-    // Wait: if offset < 4 GiB and loc_a < 4 GiB, (loc_a + offset) can be >= 4 GiB (bit 32 set -> caught!).
-    // If loc_a >= 4 GiB, hi_mask != 0, so ((loc_a + offset) | hi_mask) has high bits != 0 -> ALWAYS caught!
+    if (offset >= 0x1_0000_0000) {
+        // Unsigned memarg >= 4 GiB is always out of the 4 GiB virtual address space;
+        // force bit 32 on so (loc_a >> 32) != 0 traps in kw_uk_mmu_fault().
+        try code.byte(op.i64_const);
+        try code.sleb(@bitCast(@as(u64, 0x1_0000_0000)));
+        try code.bytes(&.{ op.i64_or, op.local_set });
+        try code.uleb(loc_a);
+        return;
+    }
+    // Both offset < 4 GiB and base checked:
+    // If loc_a < 4 GiB, (loc_a + offset) cannot wrap 64-bit; if >= 4 GiB, bit 32 is set.
+    // If loc_a >= 4 GiB, hi_mask != 0 so ((loc_a + offset) | hi_mask) keeps high bits != 0.
     try code.byte(op.local_tee);
     try code.uleb(loc_a);
     try code.byte(op.i64_const);
@@ -1295,14 +1303,18 @@ fn planFunction(
             }
             if (exprs[idx]) |be| {
                 const sz: i64 = @intCast(opSize(item));
-                for (active_loops.items) |lidx| {
-                    const li = loop_map.getPtr(lidx).?;
-                    const gop = try li.acc.getOrPut(arena, .{ .local = be.local, .write = w });
-                    if (!gop.found_existing) {
-                        gop.value_ptr.* = .{ .lo = be.offset, .hi = be.offset +% sz };
-                    } else {
-                        gop.value_ptr.lo = @min(gop.value_ptr.lo, be.offset);
-                        gop.value_ptr.hi = @max(gop.value_ptr.hi, be.offset +% sz);
+                const end_ov = @addWithOverflow(be.offset, sz);
+                if (end_ov[1] == 0) {
+                    const end_off = end_ov[0];
+                    for (active_loops.items) |lidx| {
+                        const li = loop_map.getPtr(lidx).?;
+                        const gop = try li.acc.getOrPut(arena, .{ .local = be.local, .write = w });
+                        if (!gop.found_existing) {
+                            gop.value_ptr.* = .{ .lo = be.offset, .hi = end_off };
+                        } else {
+                            gop.value_ptr.lo = @min(gop.value_ptr.lo, be.offset);
+                            gop.value_ptr.hi = @max(gop.value_ptr.hi, end_off);
+                        }
                     }
                 }
             }
@@ -1356,37 +1368,44 @@ fn planFunction(
             if (w) try killReads(arena, &avail, &fstk, &to_kill);
             const sz: i64 = @intCast(opSize(item));
             if (exprs[idx]) |be| {
-                // Check existing group for (be.local, w), or if !w also check (be.local, true) (write implies read!)
-                const existing_idx: ?u32 = avail.get(.{ .local = be.local, .write = w }) orelse
-                    (if (!w) avail.get(.{ .local = be.local, .write = true }) else null);
-                var joined = false;
-                if (existing_idx) |gidx| {
-                    const g = &groups.items[gidx];
-                    const nlo = @min(g.lo, be.offset);
-                    const nhi = @max(g.hi, be.offset +% sz);
-                    const fits = nhi > nlo and (nhi - nlo) <= max_group_span and (!g.hoisted or (be.offset >= g.lo and be.offset +% sz <= g.hi));
-                    if (fits) {
-                        if (!g.hoisted) {
-                            g.lo = nlo;
-                            g.hi = nhi;
+                const end_ov = @addWithOverflow(be.offset, sz);
+                if (end_ov[1] != 0) {
+                    sites[idx] = .{ .kind = .single };
+                } else {
+                    const end_off = end_ov[0];
+                    // Check existing group for (be.local, w), or if !w also check (be.local, true) (write implies read!)
+                    const existing_idx: ?u32 = avail.get(.{ .local = be.local, .write = w }) orelse
+                        (if (!w) avail.get(.{ .local = be.local, .write = true }) else null);
+                    var joined = false;
+                    if (existing_idx) |gidx| {
+                        const g = &groups.items[gidx];
+                        const nlo = @min(g.lo, be.offset);
+                        const nhi = @max(g.hi, end_off);
+                        const span_ov = @subWithOverflow(nhi, nlo);
+                        const fits = span_ov[1] == 0 and span_ov[0] > 0 and span_ov[0] <= max_group_span and (!g.hoisted or (be.offset >= g.lo and end_off <= g.hi));
+                        if (fits) {
+                            if (!g.hoisted) {
+                                g.lo = nlo;
+                                g.hi = nhi;
+                            }
+                            g.count += 1;
+                            sites[idx] = .{ .kind = .group_next, .group_idx = gidx, .offset = be.offset };
+                            joined = true;
                         }
-                        g.count += 1;
-                        sites[idx] = .{ .kind = .group_next, .group_idx = gidx, .offset = be.offset };
-                        joined = true;
                     }
-                }
-                if (!joined) {
-                    const gidx: u32 = @intCast(groups.items.len);
-                    try groups.append(arena, .{
-                        .base_local = be.local,
-                        .write = w,
-                        .lo = be.offset,
-                        .hi = be.offset +% sz,
-                        .count = 1,
-                        .hoisted = false,
-                    });
-                    try avail.put(arena, .{ .local = be.local, .write = w }, gidx);
-                    sites[idx] = .{ .kind = .group_first, .group_idx = gidx, .offset = be.offset };
+                    if (!joined) {
+                        const gidx: u32 = @intCast(groups.items.len);
+                        try groups.append(arena, .{
+                            .base_local = be.local,
+                            .write = w,
+                            .lo = be.offset,
+                            .hi = end_off,
+                            .count = 1,
+                            .hoisted = false,
+                        });
+                        try avail.put(arena, .{ .local = be.local, .write = w }, gidx);
+                        sites[idx] = .{ .kind = .group_first, .group_idx = gidx, .offset = be.offset };
+                    }
                 }
             } else {
                 sites[idx] = .{ .kind = .single };
@@ -1521,11 +1540,17 @@ fn emitGroupInit(
     loc_p: u32,
 ) !void {
     const span: u32 = @intCast(g.hi - g.lo);
-    // loc_a = base_local + lo (preserving high bits if base_local >= 4 GiB!)
+    // loc_a = base_local + g.lo (signed folded i64 arithmetic; preserve high bits if g.lo > 0)
     try code.byte(op.local_get);
     try code.uleb(g.base_local);
-    if (g.lo != 0) {
-        try emitVaAddOffset(code, loc_a, @bitCast(g.lo));
+    if (g.lo > 0) {
+        try emitVaAddOffset(code, loc_a, @intCast(g.lo));
+    } else if (g.lo < 0) {
+        // Signed negative folded offset (only valid when memarg.offset == 0): plain i64.add.
+        try code.byte(op.i64_const);
+        try code.sleb(g.lo);
+        try code.bytes(&.{ op.i64_add, op.local_set });
+        try code.uleb(loc_a);
     } else {
         try code.byte(op.local_set);
         try code.uleb(loc_a);
@@ -3214,4 +3239,28 @@ test "instrumentProgram emits rekernel.mmu v2 PFN marker and i64 grouped PB loca
     // Custom section "rekernel.mmu" must carry ABI version 2 (PFN-encoded 32-bit PT).
     const marker_pos = std.mem.indexOf(u8, res.bytes, mmu_section_name) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u8, 2), res.bytes[marker_pos + mmu_section_name.len]);
+    // Must emit PFN shift sequence: i64.extend_i32_u; i64.const 12; i64.shl
+    const pfn_shift_seq = [_]u8{ op.i64_extend_i32_u, op.i64_const, 12, op.i64_shl };
+    try testing.expect(std.mem.indexOf(u8, res.bytes, &pfn_shift_seq) != null);
+    // Must emit i64 PB local declaration (1 x val_i64 after the 5 fixed temp groups) and i64.eqz guard.
+    const pb_decl_seq = [_]u8{ 3, op.val_i64, 4, op.val_i32, 1, op.val_f32, 1, op.val_f64, 1, op.val_v128, 1, op.val_i64 };
+    try testing.expect(std.mem.indexOf(u8, res.bytes, &pb_decl_seq) != null);
+    try testing.expect(std.mem.indexOfScalar(u8, res.bytes, op.i64_eqz) != null);
+}
+
+test "planFunction does not wrap or crash on extreme i64 offsets" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // local.get 0; i32.load 0; drop; local.get 0; i64.const maxInt(i64); i64.add; i32.load 0; end
+    var w: Writer = .{ .gpa = arena };
+    try w.bytes(&.{ op.local_get, 0, op.i32_load, 2, 0, op.drop, op.local_get, 0, op.i64_const });
+    try w.sleb(std.math.maxInt(i64));
+    try w.bytes(&.{ op.i64_add, op.i32_load, 2, 0, op.end });
+    const ops = try parseOps(arena, w.out.items);
+    const plan = try planFunction(arena, ops, &.{}, &.{}, &.{}, &.{}, &.{});
+    for (plan.groups) |g| {
+        try testing.expect(g.count < 2);
+    }
 }

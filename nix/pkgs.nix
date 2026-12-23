@@ -15,8 +15,9 @@
   clang ? null,
   llvmBin ? null,
   # "relocatable": objects to fuse into a unikernel.
-  # "pic" / "pic-mmu": programs that the kernel runs from files (`kitDir` must have a
-  # `pic` sysroot). Both modes automatically detect and instrument `fork()` at link time.
+  # "pic": plain position-independent programs without fork() instrumentation (`kitDir` needs `pic` sysroot).
+  # "pic-fork" / "pic-mmu" / "pic-fork-mmu": auto-detect and instrument `fork()` at link time;
+  # "pic-mmu" / "pic-fork-mmu" also add software-MMU isolation + CoW fork().
   linkMode ? "relocatable",
   extraOverlays ? [ ],
 }:

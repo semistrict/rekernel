@@ -5872,6 +5872,25 @@ export fn w2c_unkernel_wasm_program_start(_: *W2cUnkernel, _: u32, _: u64) callc
     return -KW_ENOSYS;
 }
 export fn w2c_unkernel_wasm_program_close(_: *W2cUnkernel, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_program_clone(_: *W2cUnkernel, _: u32) callconv(.c) i32 {
+    return -KW_ENOSYS;
+}
+export fn w2c_unkernel_wasm_program_publish(_: *W2cUnkernel, _: u32, _: u64) callconv(.c) i32 {
+    return -KW_ENOSYS;
+}
+export fn w2c_unkernel_wasm_program_import(_: *W2cUnkernel, _: u64) callconv(.c) i32 {
+    return -KW_ENOSYS;
+}
+export fn w2c_unkernel_wasm_program_unpublish(_: *W2cUnkernel, _: u64) callconv(.c) void {}
+export fn w2c_unkernel_wasm_program_start_mmu(_: *W2cUnkernel, _: u32, _: u32, _: u64, _: u64) callconv(.c) i32 {
+    return -KW_ENOSYS;
+}
+export fn w2c_unkernel_wasm_mmu_create(_: *W2cUnkernel) callconv(.c) i32 {
+    return -KW_ENOSYS;
+}
+export fn w2c_unkernel_wasm_mmu_destroy(_: *W2cUnkernel, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_mmu_set_pte(_: *W2cUnkernel, _: u32, _: u32, _: u32, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_mmu_clear_range(_: *W2cUnkernel, _: u32, _: u32, _: u32, _: u32) callconv(.c) void {}
 
 export fn w2c_unkernel_wasm_exec_spawn(
     uk: *W2cUnkernel,

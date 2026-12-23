@@ -353,6 +353,7 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
             .lto = opts.lto,
             .pgo_use = opts.pgo_use,
             .wasm_ld_override = opts.wasm_ld,
+            .disable_cow_fork = (opts.target == .web),
             .clang_override = opts.wasm_clang,
             .web = (opts.target == .web),
         });
