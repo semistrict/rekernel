@@ -1058,4 +1058,18 @@ PYEOF
     doCheck = false;
     doInstallCheck = false;
   });
+
+  # procps-ng 4.0.7: pids_oldproc_open() calls va_arg(vl, int*) unconditionally
+  # even when procps_pids_get/reap call it with zero varargs (UB; NULL va_list on wasm64).
+  procps = prev.procps.overrideAttrs (old: {
+    postPatch = (old.postPatch or "") + ''
+      substituteInPlace library/pids.c \
+        --replace-fail \
+          'int *ids;' \
+          'int *ids = NULL;' \
+        --replace-fail \
+          'ids = va_arg(vl, int*);' \
+          'if (flags & (PROC_PID | PROC_UID)) ids = va_arg(vl, int*);'
+    '';
+  });
 }
