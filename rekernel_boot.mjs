@@ -1,4 +1,4 @@
-import { createKernel, loadTailscale, serveJsPrograms, serveWasiPrograms, opfsAvailable, dataDiskInfo, encodeKwsparse, browserDirFs, pickHostDirectory, hostDirectoryPickerAvailable } from "./web.mjs?v=8";
+import { createKernel, loadTailscale, serveJsPrograms, serveWasiPrograms, opfsAvailable, dataDiskInfo, encodeKwsparse, browserDirFs, pickHostDirectory, hostDirectoryPickerAvailable } from "./web.mjs?v=9";
 
 const BASE_PREFIX = "/rekernel";
 const MAIN_ENTRY = "./assets/index-CpcPuO6o.js";
@@ -717,7 +717,7 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
       await vm.stop?.({ code: 0, reason: "taken over during boot" }).catch(() => {});
       return;
     }
-    if (diskInUseError && toolsInfo.exists && toolsInfo.complete) {
+    if (diskInUseError) {
       await vm.stop?.({ code: 1, reason: "OPFS disk in use" }).catch(() => {});
       throw new Error("Already open in another tab (OPFS disk lock held). Close the other tab on this site and reload.");
     }
