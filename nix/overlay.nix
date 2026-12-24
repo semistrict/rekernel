@@ -544,7 +544,7 @@ PYEOF
       "PREFIX=${placeholder "out"}"
       "REDIS_CFLAGS=-Wno-error"
     ];
-    buildFlags = [ "redis-server" "redis-cli" ];
+    buildFlags = [ "-C" "src" "redis-server" "redis-cli" ];
     installPhase = ''
       runHook preInstall
       mkdir -p "$out/bin"
@@ -1393,6 +1393,7 @@ PYEOF
       (lib.filter (f: f != "-Dd_gnulibc=define") (old.configureFlags or [ ]))
       ++ [
         "--disable-mod=re"
+        "-Doptimize=-Os"
         "-Ud_gnulibc"
         "-Duserelocatableinc"
         "-Dcharsize=1"

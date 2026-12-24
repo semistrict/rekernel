@@ -47,9 +47,14 @@ const max_group_span: u32 = 2048;
 const max_live_pbs: usize = 32;
 const max_hoisted_per_loop: usize = 3;
 /// Functions larger than this (or `__wasm_apply_data_relocs`) use compact helper
-/// calls so huge generated functions (e.g. Rust/codex reloc tables) never exceed
-/// V8's 7,654,321-byte per-function limit.
-const compact_func_threshold: usize = 1024 * 1024;
+/// calls so huge generated functions (e.g. Rust/codex reloc tables, PostgreSQL
+/// parsers/executors) stay well below V8's per-function limit and `mmu-verify.ts`'s
+/// live snapshot/work budgets.
+const compact_func_threshold: usize = 64 * 1024;
+/// Functions with at least this many original locals also use compact helper
+/// calls so large state-machine / `wasm_fork` functions avoid emitting inline
+/// `PB`/epoch snapshots that multiply by deep control-flow nesting in `mmu-verify.ts`.
+const compact_locals_threshold: u32 = 256;
 /// Pad cold helpers past V8's default `--wasm-inlining-max-size=500` so TurboFan
 /// never inlines cold fault/cross-page loops into hot functions.
 const noinline_pad_nops: usize = 520;
@@ -1504,7 +1509,19 @@ fn planFunction(
                     if (a_expr != null and b_expr != null) {
                         const ae = a_expr.?;
                         const be = b_expr.?;
-                        if (ae.local != const_sentinel and be.local == const_sentinel) {
+                        if (ae.local == mem_base_sentinel) {
+                            // Match mmu-verify.ts: only `mem_base_plus + non_neg_const < max_static_fast_offset`
+                            // (with `__memory_base` on the left and non-negative constant on the right).
+                            if (c == 0x7c and be.local == const_sentinel and be.offset >= 0) {
+                                const sum = @addWithOverflow(ae.offset, be.offset);
+                                if (sum[1] == 0 and sum[0] >= 0 and @as(u64, @intCast(sum[0])) < max_static_fast_offset) {
+                                    res = .{ .local = mem_base_sentinel, .offset = sum[0], .ok = ae.ok, .from_sp = ae.from_sp };
+                                }
+                            }
+                        } else if (be.local == mem_base_sentinel) {
+                            // `const + __memory_base` is not tracked as `mem_base_plus` by mmu-verify.ts.
+                            res = null;
+                        } else if (ae.local != const_sentinel and be.local == const_sentinel) {
                             const sum = if (c == 0x7c) @addWithOverflow(ae.offset, be.offset) else @subWithOverflow(ae.offset, be.offset);
                             if (sum[1] == 0) res = .{ .local = ae.local, .offset = sum[0], .ok = ae.ok, .from_sp = ae.from_sp };
                         } else if (c == 0x7c and ae.local == const_sentinel and be.local != const_sentinel) {
@@ -3312,7 +3329,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
         const ops = try parseOps(fn_arena, orig_code);
         const nparams: u32 = @intCast(types.items[def_func_types.items[fi]].params.len);
         const is_apply_relocs = apply_relocs_orig != null and (orig_nimpf + @as(u32, @intCast(fi))) == apply_relocs_orig.?;
-        const compact = module_compact or is_apply_relocs or orig_code.len >= compact_func_threshold;
+        const compact = module_compact or is_apply_relocs or orig_code.len >= compact_func_threshold or orig_bodies_nlocals[fi] >= compact_locals_threshold;
 
         // Check if this function has ANY memory op at all.
         var has_mem_op = false;
@@ -4191,4 +4208,30 @@ test "instrumentProgram uses static fast path for single __memory_base + K acces
     try testing.expectEqual(@as(usize, 1), res.stats.static_fast_accesses);
     // Static single-page access elides cross-page guard completely!
     try testing.expectEqual(@as(usize, 0), res.stats.cross_page_guarded);
+}
+
+test "instrumentProgram skips static fast path for const + __memory_base and __memory_base - const" {
+    const gpa = testing.allocator;
+    // Commuted add: `i64.const 16; global.get 0 (__memory_base); i64.add; i32.load 0`
+    // Must NOT use static_page_off because mmu-verify.ts only tracks `mem_base_plus + const`.
+    const commuted_body = [_]u8{
+        op.i64_const, 16, op.global_get, 0, op.i64_add, op.i32_load, 2, 0, op.end,
+    };
+    const mod1 = try buildMinimalPicModule(gpa, &commuted_body);
+    defer gpa.free(mod1);
+    const res1 = try instrumentProgram(gpa, mod1);
+    defer gpa.free(res1.bytes);
+    try testing.expectEqual(@as(usize, 0), res1.stats.static_fast_accesses);
+    try testing.expectEqual(@as(usize, 1), res1.stats.cross_page_guarded);
+
+    // Subtraction: `global.get 0 (__memory_base); i64.const 16; i64.sub; i32.load 0`
+    const sub_body = [_]u8{
+        op.global_get, 0, op.i64_const, 16, op.i64_sub, op.i32_load, 2, 0, op.end,
+    };
+    const mod2 = try buildMinimalPicModule(gpa, &sub_body);
+    defer gpa.free(mod2);
+    const res2 = try instrumentProgram(gpa, mod2);
+    defer gpa.free(res2.bytes);
+    try testing.expectEqual(@as(usize, 0), res2.stats.static_fast_accesses);
+    try testing.expectEqual(@as(usize, 1), res2.stats.cross_page_guarded);
 }
