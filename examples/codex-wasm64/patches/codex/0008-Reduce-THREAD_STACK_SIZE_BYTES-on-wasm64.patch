@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rekernel <rekernel@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 04:40:00 +0200
+Subject: [PATCH] Reduce THREAD_STACK_SIZE_BYTES under 2 MiB on wasm64
+
+On wasm64, return addresses and non-address-taken Wasm locals live on the
+host Wasm engine stack rather than the linear-memory shadow stack. With
+musl guard + TLS overhead, a 16 MiB thread stack exceeds 16 MiB and forces
+an order:13 (32 MiB) contiguous physical allocation for every tokio worker
+and blocking pool thread, causing ENOMEM -> SIGABRT once page cache
+fragments RAM. Keeping the stack at 1920 KiB fits comfortably inside
+order:9 (2 MiB).
+
+diff --git a/codex-rs/async-utils/src/lib.rs b/codex-rs/async-utils/src/lib.rs
+index 1111111..2222222 100644
+--- a/codex-rs/async-utils/src/lib.rs
++++ b/codex-rs/async-utils/src/lib.rs
+@@ -7,6 +7,13 @@ use tokio_util::sync::CancellationToken;
+ 
+ /// Stack budget for threads that poll Codex async work.
++/// On wasm64, return addresses and Wasm locals live on the host engine stack;
++/// keep the linear-memory shadow stack under 2 MiB (order:9) including musl
++/// guard/TLS so tokio worker/blocking threads never require 32 MiB (order:13)
++/// contiguous allocations.
++#[cfg(target_arch = "wasm64")]
++pub const THREAD_STACK_SIZE_BYTES: usize = 1920 * 1024;
++#[cfg(not(target_arch = "wasm64"))]
+ pub const THREAD_STACK_SIZE_BYTES: usize = 16 * 1024 * 1024;
+ 
+ #[derive(Debug, PartialEq, Eq)]
+ pub enum CancelErr {

@@ -85,16 +85,22 @@ const LinkKitJson = struct {
     lds: []const u8,
     flags: []const []const u8,
     inputs: []const []const u8,
-    cow_fork: bool = false,
+    cow_fork: ?bool = null,
 };
 
-fn findWasmClang(arena: std.mem.Allocator, io: std.Io, repo_root: []const u8, override: ?[]const u8) ![]const u8 {
+fn resolveCowFork(kit_cow_fork: ?bool, is_smp: bool, disable_cow_fork: bool) bool {
+    if (disable_cow_fork) return false;
+    return kit_cow_fork orelse is_smp;
+}
+
+fn findWasmClang(arena: std.mem.Allocator, io: std.Io, repo_root: []const u8, kit_dir: []const u8, override: ?[]const u8) ![]const u8 {
     if (override) |p| return p;
     if (c.getenv("REKERNEL_WASM_CLANG")) |env_p| {
         const s = std.mem.span(env_p);
         if (s.len > 0) return try arena.dupe(u8, s);
     }
     const cands = [_][]const u8{
+        try std.fmt.allocPrint(arena, "{s}/bin/clang", .{kit_dir}),
         try std.fmt.allocPrint(arena, "{s}/unkernel/vendor/toolchain/bin/clang", .{repo_root}),
         "/usr/lib/llvm-22/bin/clang",
         "/usr/lib/llvm-21/bin/clang",
@@ -236,9 +242,9 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
         }
     }
 
-    const cow_fork = kit.cow_fork and !opts.disable_cow_fork;
+    const cow_fork = resolveCowFork(kit.cow_fork, is_smp, opts.disable_cow_fork);
 
-    const clang = try findWasmClang(a, io, opts.repo_root, opts.clang_override);
+    const clang = try findWasmClang(a, io, opts.repo_root, kit_dir, opts.clang_override);
     const wasm_ld = try findWasmLd(a, io, opts.repo_root, kit_dir, opts.wasm_ld_override);
 
     var rand_buf: [6]u8 = undefined;
@@ -579,10 +585,14 @@ pub fn patchSmpLinkerScript(a: std.mem.Allocator, lds_text: []const u8, cow_fork
         }
         if (std.mem.indexOf(u8, cur, "\n _end = .;")) |end_pos| {
             const needle = "\n _end = .;";
+            const tdata_line: []const u8 = if (std.mem.indexOf(u8, cur, ".tdata :") == null)
+                "\n .tdata : { *(.tdata .tdata.* .tbss .tbss.*) }"
+            else
+                "";
             cur = try std.fmt.allocPrint(
                 a,
-                "{s}\n .tdata : {{ *(.tdata .tdata.* .tbss .tbss.*) }}\n . = ALIGN(65536);\n __uk_cow_start = .;\n .uk.user.data : AT(ADDR(.uk.user.data) - 0) {{ *(.uk.user.data .uk.user.data.* .data.uk_*) }}\n .uk.user.bss  : AT(ADDR(.uk.user.bss)  - 0) {{ *(.uk.user.bss  .uk.user.bss.*) }}\n . = ALIGN(65536);\n _end = .;{s}",
-                .{ cur[0..end_pos], cur[end_pos + needle.len ..] },
+                "{s}{s}\n . = ALIGN(65536);\n __uk_cow_start = .;\n .uk.user.data : AT(ADDR(.uk.user.data) - 0) {{ *(.uk.user.data .uk.user.data.* .data.uk_*) }}\n .uk.user.bss  : AT(ADDR(.uk.user.bss)  - 0) {{ *(.uk.user.bss  .uk.user.bss.*) }}\n . = ALIGN(65536);\n _end = .;{s}",
+                .{ cur[0..end_pos], tdata_line, cur[end_pos + needle.len ..] },
             );
             modified = true;
         }
@@ -602,25 +612,40 @@ pub fn patchSmpLinkerScript(a: std.mem.Allocator, lds_text: []const u8, cow_fork
         }
     }
 
-    if (std.mem.indexOf(u8, cur, ".uk.user.data") != null and
-        (std.mem.indexOf(u8, cur, " .tdata .tdata.*") != null or
-        std.mem.indexOf(u8, cur, " .tbss  .tbss.*") != null or
-        std.mem.indexOf(u8, cur, " .tbss .tbss.*") != null))
-    {
-        const s1 = try std.mem.replaceOwned(u8, a, cur, " .tdata .tdata.*", "");
-        const s2 = try std.mem.replaceOwned(u8, a, s1, " .tbss  .tbss.*", "");
-        const s3 = try std.mem.replaceOwned(u8, a, s2, " .tbss .tbss.*", "");
-        cur = if (std.mem.indexOf(u8, s3, ".tdata :") == null)
-            try std.mem.replaceOwned(
-                u8,
-                a,
-                s3,
-                "__uk_cow_start = .;",
-                ".tdata : { *(.tdata .tdata.* .tbss .tbss.*) }\n __uk_cow_start = .;",
-            )
-        else
-            s3;
-        modified = true;
+    if (std.mem.indexOf(u8, cur, ".uk.user.") != null) {
+        var cleaned: std.ArrayList(u8) = .empty;
+        var it = std.mem.splitScalar(u8, cur, '\n');
+        var first = true;
+        var stripped_tls = false;
+        while (it.next()) |line| {
+            var out_line = line;
+            if (std.mem.indexOf(u8, line, ".uk.user.") != null and
+                (std.mem.indexOf(u8, line, " .tdata .tdata.*") != null or
+                std.mem.indexOf(u8, line, " .tbss  .tbss.*") != null or
+                std.mem.indexOf(u8, line, " .tbss .tbss.*") != null))
+            {
+                const s1 = try std.mem.replaceOwned(u8, a, out_line, " .tdata .tdata.*", "");
+                const s2 = try std.mem.replaceOwned(u8, a, s1, " .tbss  .tbss.*", "");
+                out_line = try std.mem.replaceOwned(u8, a, s2, " .tbss .tbss.*", "");
+                stripped_tls = true;
+            }
+            if (!first) try cleaned.append(a, '\n');
+            first = false;
+            try cleaned.appendSlice(a, out_line);
+        }
+        if (stripped_tls) {
+            cur = if (std.mem.indexOf(u8, cleaned.items, ".tdata :") == null)
+                try std.mem.replaceOwned(
+                    u8,
+                    a,
+                    cleaned.items,
+                    "__uk_cow_start = .;",
+                    ".tdata : { *(.tdata .tdata.* .tbss .tbss.*) }\n __uk_cow_start = .;",
+                )
+            else
+                cleaned.items;
+            modified = true;
+        }
     }
 
     if (!modified) return null;
@@ -644,17 +669,42 @@ test "patchSmpLinkerScript omits __uk_cow_start when cow_fork is disabled (--tar
     const web_patched = try patchSmpLinkerScript(a, sample_lds, false);
     try std.testing.expect(web_patched == null);
 
-    // Native process-split COW host passes cow_fork = true: must inject __uk_cow_start
-    // and strip the pre-__uk_cow_start .bss..uk_user catch-all.
+    // Native process-split COW host passes cow_fork = true: must inject __uk_cow_start,
+    // preserve .tbss inside .tdata, and strip the pre-__uk_cow_start .bss..uk_user catch-all.
     const native_patched = (try patchSmpLinkerScript(a, sample_lds, true)) orelse return error.TestUnexpectedResult;
     try std.testing.expect(std.mem.indexOf(u8, native_patched, "__uk_cow_start = .;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, native_patched, ".tdata : { *(.tdata .tdata.* .tbss .tbss.*) }") != null);
     try std.testing.expect(std.mem.indexOf(u8, native_patched, ".bss..uk_user") == null);
     try std.testing.expect(std.mem.indexOf(u8, native_patched, ".uk.user.data") != null);
 
     // Preconfigured kit script that already defines __uk_cow_start must have that
-    // definition stripped under --target web (cow_fork = false) while keeping layout.
+    // definition stripped under --target web (cow_fork = false) while keeping layout & .tbss.
     const web_from_cow = (try patchSmpLinkerScript(a, native_patched, false)) orelse return error.TestUnexpectedResult;
     try std.testing.expect(std.mem.indexOf(u8, web_from_cow, "__uk_cow_start") == null);
-    try std.testing.expect(std.mem.indexOf(u8, web_from_cow, ".tdata :") != null);
+    try std.testing.expect(std.mem.indexOf(u8, web_from_cow, ".tdata : { *(.tdata .tdata.* .tbss .tbss.*) }") != null);
     try std.testing.expect(std.mem.indexOf(u8, web_from_cow, ".uk.user.data") != null);
+
+    // Scripts that already define .tdata (like unkernel/kernel/build.sh kits) must
+    // not get a duplicate .tdata output section when injecting __uk_cow_start.
+    const pre_tdata_lds =
+        \\SECTIONS {
+        \\ .bss..uk_user : { *(.uk.user.bss) }
+        \\ . = ALIGN(16); .tdata : AT(ADDR(.tdata) - 0) { *(.tdata .tdata.*) }
+        \\ . = ALIGN(16); .tbss : AT(ADDR(.tbss) - 0) { *(.tbss .tbss.*) }
+        \\ _end = .;
+        \\}
+    ;
+    const pre_tdata_patched = (try patchSmpLinkerScript(a, pre_tdata_lds, true)) orelse return error.TestUnexpectedResult;
+    const first_tdata = std.mem.indexOf(u8, pre_tdata_patched, ".tdata :").?;
+    try std.testing.expect(std.mem.indexOfPos(u8, pre_tdata_patched, first_tdata + 1, ".tdata :") == null);
+    try std.testing.expect(std.mem.indexOf(u8, pre_tdata_patched, "__uk_cow_start = .;") != null);
+}
+
+test "resolveCowFork enables COW fork by default for native SMP kits and disables on web" {
+    try std.testing.expect(resolveCowFork(null, true, false));
+    try std.testing.expect(!resolveCowFork(null, false, false));
+    try std.testing.expect(!resolveCowFork(null, true, true));
+    try std.testing.expect(!resolveCowFork(true, true, true));
+    try std.testing.expect(!resolveCowFork(false, true, false));
+    try std.testing.expect(resolveCowFork(true, true, false));
 }
