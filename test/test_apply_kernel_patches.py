@@ -210,6 +210,42 @@ class ApplyKernelPatchesTest(unittest.TestCase):
             self.assertIn("already applied: wasm-unikernel-z.patch", res2.stdout)
             self.assertIn("already applied: a-extra.patch", res2.stdout)
 
+    def test_applied_independent_extra_does_not_suppress_missing_kernel_patch(self) -> None:
+        """An already-applied independent extra patch must not skip missing earlier kernel patches."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            linux = root / "linux"
+            linux.mkdir()
+            (linux / "kernel.txt").write_text("orig-kernel\n", encoding="utf-8")
+            (linux / "extra.txt").write_text("already-extra\n", encoding="utf-8")
+
+            p_kern = root / "wasm-unikernel-a.patch"
+            p_extra = root / "extra-b.patch"
+            p_kern.write_text(
+                "--- a/kernel.txt\n+++ b/kernel.txt\n@@ -1 +1 @@\n-orig-kernel\n+patched-kernel\n",
+                encoding="utf-8",
+            )
+            p_extra.write_text(
+                "--- a/extra.txt\n+++ b/extra.txt\n@@ -1 +1 @@\n-orig-extra\n+already-extra\n",
+                encoding="utf-8",
+            )
+
+            akp.apply_series(str(linux), [str(p_kern), str(p_extra)])
+            self.assertEqual((linux / "kernel.txt").read_text(encoding="utf-8"), "patched-kernel\n")
+            self.assertEqual((linux / "extra.txt").read_text(encoding="utf-8"), "already-extra\n")
+
+    def test_validate_patch_hunks_catches_extra_deleted_dashes_without_file_header(self) -> None:
+        """An extra deletion line starting with '--- ' without a following '+++ ' is a count mismatch."""
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "undercount-dashes.patch"
+            bad.write_text(
+                "--- a/doc.txt\n+++ b/doc.txt\n@@ -1 +1 @@\n-a\n+b\n--- stray deleted separator\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(SystemExit) as ctx:
+                akp.validate_patch_hunks(str(bad))
+            self.assertIn("line count mismatch", str(ctx.exception))
+
     def test_real_unkernel_series_is_non_alphabetical_and_valid(self) -> None:
         uk_dir = REPO_ROOT / "unkernel" / "kernel" / "patches" / "linux"
         if not (uk_dir / "series").is_file():

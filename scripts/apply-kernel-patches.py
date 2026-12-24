@@ -19,7 +19,6 @@ import sys
 HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 POST_HUNK_PREFIXES = (
     "diff --git ",
-    "--- ",
     "index ",
     "old mode ",
     "new mode ",
@@ -31,6 +30,15 @@ POST_HUNK_PREFIXES = (
     "GIT binary patch",
     "Binary files ",
 )
+
+
+def _is_post_hunk_boundary(lines: list[str], idx: int) -> bool:
+    line = lines[idx]
+    if line == "-- " or line.startswith(POST_HUNK_PREFIXES):
+        return True
+    if line.startswith("--- ") and idx + 1 < len(lines) and lines[idx + 1].startswith("+++ "):
+        return True
+    return False
 
 
 def unikernel_patches(patches_dir: str) -> list[str]:
@@ -68,12 +76,11 @@ def validate_patch_hunks(patch_file: str) -> None:
             if HUNK_HEADER_RE.match(line) or line.startswith("diff --git "):
                 break
             if got_old >= want_old and got_new >= want_new:
-                if line == "-- " or line.startswith(POST_HUNK_PREFIXES):
+                if _is_post_hunk_boundary(lines, i):
                     break
                 if line == "" and (
                     i + 1 >= len(lines)
-                    or lines[i + 1] == "-- "
-                    or lines[i + 1].startswith(POST_HUNK_PREFIXES)
+                    or _is_post_hunk_boundary(lines, i + 1)
                     or HUNK_HEADER_RE.match(lines[i + 1])
                 ):
                     break
@@ -201,18 +208,26 @@ def is_applied(linux_dir: str, patch_file: str) -> bool:
     return run_patch(linux_dir, patch_file, "--dry-run", "-R", **quiet)
 
 
+def can_apply_forward(linux_dir: str, patch_file: str) -> bool:
+    quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    return run_patch(linux_dir, patch_file, "--dry-run", **quiet)
+
+
 def apply_series(linux_dir: str, patches: list[str]) -> None:
     """Apply the patches that the tree does not have yet.
 
-    A patch may change what an earlier one added, which then no longer looks
-    applied: the last one that does tells how far the tree is.
+    A later patch may change what an earlier one added, so the earlier one no
+    longer reverse-applies cleanly. Only treat an earlier patch as superseded
+    by a later already-applied patch when it also cannot apply forward cleanly,
+    so an independent downstream extra patch already in the base tree never
+    suppresses missing earlier kernel patches.
     """
     for p in patches:
         validate_patch_hunks(p)
     done = next((i for i in range(len(patches), 0, -1) if is_applied(linux_dir, patches[i - 1])), 0)
     for i, p in enumerate(patches):
         base = os.path.basename(p)
-        if i < done:
+        if i < done and (is_applied(linux_dir, p) or not can_apply_forward(linux_dir, p)):
             print(f"apply-kernel-patches: already applied: {base}")
         elif run_patch(linux_dir, p):
             print(f"apply-kernel-patches: applied: {base}")
