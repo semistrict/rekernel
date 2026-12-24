@@ -768,9 +768,109 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
     // --- Host directory mounting over 9P2000.L (AF_VSOCK port 564) ---
     const HOST_BASE_KEY = "rekernel_host_mount_base";
     const HOST_PATH_MAP_KEY = "rekernel_host_mount_paths";
+    const HOST_MOUNTS_DB = "rekernel_host_mounts_v1";
+    const HOST_MOUNTS_STORE = "mounts";
     const mountedHostDirs = new Map();
+    const pendingHostDirs = new Map();
     const mountListeners = new Set();
     const notifyMounts = () => { for (const fn of mountListeners) { try { fn(); } catch {} } };
+
+    function openHostMountsDb() {
+      if (typeof indexedDB === "undefined") return Promise.resolve(null);
+      return new Promise((resolve) => {
+        try {
+          const req = indexedDB.open(HOST_MOUNTS_DB, 1);
+          req.onupgradeneeded = () => {
+            const db = req.result;
+            if (!db.objectStoreNames.contains(HOST_MOUNTS_STORE)) {
+              db.createObjectStore(HOST_MOUNTS_STORE, { keyPath: "path" });
+            }
+          };
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => resolve(null);
+        } catch {
+          resolve(null);
+        }
+      });
+    }
+
+    async function idbLoadHostMounts() {
+      const db = await openHostMountsDb();
+      if (!db) return [];
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction(HOST_MOUNTS_STORE, "readonly");
+          const req = tx.objectStore(HOST_MOUNTS_STORE).getAll();
+          req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+          req.onerror = () => resolve([]);
+          tx.oncomplete = () => { try { db.close(); } catch {} };
+          tx.onerror = () => { try { db.close(); } catch {} };
+        } catch {
+          try { db.close(); } catch {}
+          resolve([]);
+        }
+      });
+    }
+
+    async function idbSaveHostMount(rec) {
+      const db = await openHostMountsDb();
+      if (!db) return;
+      await new Promise((resolve) => {
+        try {
+          const tx = db.transaction(HOST_MOUNTS_STORE, "readwrite");
+          tx.objectStore(HOST_MOUNTS_STORE).put({
+            path: rec.path,
+            name: rec.name,
+            readOnly: !!rec.readOnly,
+            handle: rec.handle,
+            savedAt: Date.now(),
+          });
+          tx.oncomplete = () => { try { db.close(); } catch {} resolve(); };
+          tx.onerror = () => { try { db.close(); } catch {} resolve(); };
+          tx.onabort = () => { try { db.close(); } catch {} resolve(); };
+        } catch {
+          try { db.close(); } catch {}
+          resolve();
+        }
+      });
+    }
+
+    async function idbDeleteHostMount(mountPath) {
+      const db = await openHostMountsDb();
+      if (!db) return;
+      await new Promise((resolve) => {
+        try {
+          const tx = db.transaction(HOST_MOUNTS_STORE, "readwrite");
+          tx.objectStore(HOST_MOUNTS_STORE).delete(mountPath);
+          tx.oncomplete = () => { try { db.close(); } catch {} resolve(); };
+          tx.onerror = () => { try { db.close(); } catch {} resolve(); };
+          tx.onabort = () => { try { db.close(); } catch {} resolve(); };
+        } catch {
+          try { db.close(); } catch {}
+          resolve();
+        }
+      });
+    }
+
+    async function queryHandlePermission(handle, readOnly) {
+      if (!handle) return "denied";
+      if (typeof handle.queryPermission !== "function") return "granted";
+      try {
+        return await handle.queryPermission({ mode: readOnly ? "read" : "readwrite" });
+      } catch {
+        return "prompt";
+      }
+    }
+
+    async function requestHandlePermission(handle, readOnly) {
+      if (!handle) return "denied";
+      if (typeof handle.requestPermission !== "function") return "granted";
+      try {
+        return await handle.requestPermission({ mode: readOnly ? "read" : "readwrite" });
+      } catch {
+        return "denied";
+      }
+    }
 
     function defaultHostBaseDir() {
       try {
@@ -839,21 +939,23 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
       return p;
     }
 
-    async function mountHostFolder(opts = {}) {
+    async function attachHostMount(mountPath, handle, opts = {}) {
       const readOnly = !!opts.readOnly;
-      const handle = opts.handle || await pickHostDirectory({
-        mode: readOnly ? "read" : "readwrite",
-        startIn: opts.startIn,
-      });
-      const mountPath = opts.path
-        ? normalizeGuestPath(opts.path)
-        : resolveHostMountPath(handle.name, opts.baseDir);
+      const name = opts.name || handle.name || mountPath.split("/").pop();
       // Everything here runs as root, and git trusts only its own user's repositories.
       const fs = browserDirFs(handle, { readOnly, uid: 0, gid: 0 });
-      const mount = await vm.mount(mountPath, fs, { readOnly, inodes: "path" });
-      const entry = { path: mountPath, name: handle.name || mountPath.split("/").pop(), readOnly, handle, mount };
+      const mount = await vm.mount(mountPath, fs, {
+        readOnly,
+        inodes: "path",
+        ...(opts.timeout ? { timeout: opts.timeout } : {}),
+      });
+      const entry = { path: mountPath, name, readOnly, handle, mount };
+      pendingHostDirs.delete(mountPath);
       mountedHostDirs.set(mountPath, entry);
       rememberFolderPath(entry.name, mountPath);
+      if (opts.persist !== false) {
+        await idbSaveHostMount(entry);
+      }
       if (mount.closed && typeof mount.closed.then === "function") {
         mount.closed.then(() => {
           if (mountedHostDirs.get(mountPath) === entry) {
@@ -867,9 +969,74 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
       return { path: mountPath, name: entry.name, readOnly };
     }
 
+    async function mountHostFolder(opts = {}) {
+      const readOnly = !!opts.readOnly;
+      const handle = opts.handle || await pickHostDirectory({
+        mode: readOnly ? "read" : "readwrite",
+        startIn: opts.startIn,
+      });
+      const mountPath = opts.path
+        ? normalizeGuestPath(opts.path)
+        : resolveHostMountPath(handle.name, opts.baseDir);
+      return attachHostMount(mountPath, handle, { readOnly, name: handle.name, persist: opts.persist !== false });
+    }
+
+    async function reconnectHostFolder(mountPath) {
+      const pending = pendingHostDirs.get(mountPath);
+      if (!pending) {
+        const existing = mountedHostDirs.get(mountPath);
+        if (existing) return { path: existing.path, name: existing.name, readOnly: existing.readOnly };
+        throw new Error(`No saved host folder for ${mountPath}`);
+      }
+      const perm = await requestHandlePermission(pending.handle, pending.readOnly);
+      if (perm !== "granted") {
+        pending.permState = perm;
+        pending.error = "Permission not granted";
+        notifyMounts();
+        throw new Error(`Permission ${perm} for ${mountPath}`);
+      }
+      try {
+        return await attachHostMount(mountPath, pending.handle, {
+          readOnly: pending.readOnly,
+          name: pending.name,
+          persist: true,
+        });
+      } catch (e) {
+        pending.error = String(e?.message || e);
+        notifyMounts();
+        throw e;
+      }
+    }
+
+    async function reconnectAllHostFolders() {
+      const targets = [...pendingHostDirs.values()];
+      const mounted = [];
+      const failed = [];
+      for (const item of targets) {
+        try {
+          mounted.push(await reconnectHostFolder(item.path));
+        } catch (e) {
+          failed.push({ path: item.path, error: String(e?.message || e) });
+        }
+      }
+      return { mounted, failed };
+    }
+
+    async function forgetHostFolder(mountPath) {
+      const existed = pendingHostDirs.delete(mountPath);
+      await idbDeleteHostMount(mountPath);
+      if (existed) notifyMounts();
+      return existed;
+    }
+
     async function unmountHostFolder(mountPath) {
       const entry = mountedHostDirs.get(mountPath);
-      if (!entry) return false;
+      const hadPending = pendingHostDirs.delete(mountPath);
+      await idbDeleteHostMount(mountPath);
+      if (!entry) {
+        if (hadPending) notifyMounts();
+        return hadPending;
+      }
       await entry.mount.unmount();
       mountedHostDirs.delete(mountPath);
       notifyMounts();
@@ -885,10 +1052,73 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
       }));
     }
 
+    function listPendingHostMounts() {
+      return [...pendingHostDirs.values()].map((e) => ({
+        path: e.path,
+        name: e.name,
+        readOnly: e.readOnly,
+        permState: e.permState,
+        error: e.error || "",
+      }));
+    }
+
+    async function restoreSavedHostMounts() {
+      const saved = await idbLoadHostMounts();
+      if (!saved.length) return;
+      await Promise.allSettled(saved.map(async (item) => {
+        if (!item || !item.path || !item.handle) return;
+        const mountPath = normalizeGuestPath(item.path);
+        const readOnly = !!item.readOnly;
+        const name = item.name || item.handle.name || mountPath.split("/").pop();
+        if (mountedHostDirs.has(mountPath)) return;
+        const perm = await queryHandlePermission(item.handle, readOnly);
+        if (perm === "granted") {
+          try {
+            await attachHostMount(mountPath, item.handle, {
+              readOnly,
+              name,
+              persist: false,
+              timeout: 30000,
+            });
+            return;
+          } catch (e) {
+            console.warn(`[rekernel-t3] Auto-mount failed for ${mountPath}:`, e);
+            pendingHostDirs.set(mountPath, {
+              path: mountPath,
+              name,
+              readOnly,
+              handle: item.handle,
+              permState: perm,
+              error: String(e?.message || e),
+            });
+            return;
+          }
+        }
+        pendingHostDirs.set(mountPath, {
+          path: mountPath,
+          name,
+          readOnly,
+          handle: item.handle,
+          permState: perm,
+          error: "",
+        });
+      }));
+      notifyMounts();
+      if (pendingHostDirs.size > 0) {
+        console.log(`[rekernel-t3] ${pendingHostDirs.size} saved host folder(s) waiting for permission reconnect`);
+      }
+    }
+
+    const restoreMountsPromise = restoreSavedHostMounts().catch((e) => {
+      console.warn("[rekernel-t3] Failed to restore saved host mounts:", e);
+    });
+
     window.__rekernel = {
       vm, jsSrv, bootMs, hasOpfs, arch: "wasm64",
       browserDirFs, pickHostDirectory, hostDirectoryPickerAvailable,
-      mountHostFolder, unmountHostFolder, listHostMounts,
+      mountHostFolder, unmountHostFolder, forgetHostFolder,
+      reconnectHostFolder, reconnectAllHostFolders,
+      listHostMounts, listPendingHostMounts,
       tailscale: {
         get client() { return vm.tailscale; },
         get status() { return vm.tailscale?.status?.() ?? tsUiState.status; },
@@ -1019,6 +1249,7 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
       }
     };
 
+    await Promise.race([restoreMountsPromise, new Promise((r) => setTimeout(r, 15000))]);
     setProgress("Launching T3 Code", "Linux 7.4 (" + bootMs + " ms) · Server (" + serverReadyMs + " ms)", 96);
     await import(MAIN_ENTRY);
 
@@ -1312,9 +1543,18 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
 
       function renderMounts() {
         const items = listHostMounts();
-        pill.textContent = items.length ? `Host Folders (${items.length})` : "Mount Folder";
+        const pending = listPendingHostMounts();
+        if (pending.length > 0 && items.length > 0) {
+          pill.innerHTML = `<span style="width:7px;height:7px;border-radius:999px;background:#f59e0b;display:inline-block;"></span><span>Host Folders (${items.length} · ${pending.length} paused)</span>`;
+        } else if (pending.length > 0) {
+          pill.innerHTML = `<span style="width:7px;height:7px;border-radius:999px;background:#f59e0b;display:inline-block;"></span><span>Reconnect Folders (${pending.length})</span>`;
+        } else if (items.length > 0) {
+          pill.innerHTML = `<span style="width:7px;height:7px;border-radius:999px;background:#22c55e;display:inline-block;"></span><span>Host Folders (${items.length})</span>`;
+        } else {
+          pill.textContent = "Mount Folder";
+        }
         listEl.innerHTML = "";
-        if (!items.length) {
+        if (!items.length && !pending.length) {
           const empty = document.createElement("div");
           empty.style.cssText = "font-size:11px;color:#71717a;padding:4px 2px;";
           empty.textContent = "No host folders mounted yet.";
@@ -1353,6 +1593,83 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
           };
           row.append(pathBtn, umBtn);
           listEl.appendChild(row);
+        }
+        if (pending.length > 0) {
+          const hint = document.createElement("div");
+          hint.style.cssText = "font-size:11px;color:#fbbf24;padding:4px 2px 2px;line-height:1.35;";
+          hint.textContent = "Saved from last session — click Reconnect (choose “Allow on every visit” to auto-mount on reload):";
+          listEl.appendChild(hint);
+
+          if (pending.length > 1) {
+            const allBtn = document.createElement("button");
+            allBtn.type = "button";
+            allBtn.textContent = `Reconnect all (${pending.length})`;
+            allBtn.style.cssText = "width:100%;padding:5px 8px;border-radius:6px;border:1px solid rgba(251,191,36,0.4);background:rgba(251,191,36,0.12);color:#fde68a;cursor:pointer;font-size:11px;font-weight:600;";
+            allBtn.onclick = async () => {
+              allBtn.disabled = true;
+              statusEl.style.display = "block";
+              statusEl.style.color = "#a1a1aa";
+              statusEl.textContent = "Requesting folder permission...";
+              try {
+                const res = await reconnectAllHostFolders();
+                if (res.failed.length === 0) {
+                  statusEl.style.color = "#4ade80";
+                  statusEl.textContent = `Reconnected ${res.mounted.length} folder(s)`;
+                } else {
+                  statusEl.style.color = "#fbbf24";
+                  statusEl.textContent = `Reconnected ${res.mounted.length}, ${res.failed.length} failed`;
+                }
+              } finally {
+                allBtn.disabled = false;
+              }
+            };
+            listEl.appendChild(allBtn);
+          }
+
+          for (const item of pending) {
+            const row = document.createElement("div");
+            row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:5px;padding:5px 7px;border-radius:6px;background:rgba(251,191,36,0.06);border:1px solid rgba(251,191,36,0.22);";
+            const pathSpan = document.createElement("span");
+            pathSpan.title = item.error ? `${item.path} (${item.error})` : item.path;
+            pathSpan.textContent = item.path;
+            pathSpan.style.cssText = "color:#fde68a;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;";
+
+            const recBtn = document.createElement("button");
+            recBtn.type = "button";
+            recBtn.textContent = "Reconnect";
+            recBtn.style.cssText = "background:rgba(37,99,235,0.25);border:1px solid rgba(96,165,250,0.45);border-radius:5px;color:#bfdbfe;cursor:pointer;font-size:11px;font-weight:500;padding:2px 7px;";
+            recBtn.onclick = async () => {
+              recBtn.disabled = true;
+              statusEl.style.display = "block";
+              statusEl.style.color = "#a1a1aa";
+              statusEl.textContent = `Reconnecting ${item.path}...`;
+              try {
+                const res = await reconnectHostFolder(item.path);
+                statusEl.style.color = "#4ade80";
+                statusEl.textContent = `Reconnected ${res.path}`;
+              } catch (e) {
+                statusEl.style.color = "#f87171";
+                statusEl.textContent = String(e?.message || e);
+              } finally {
+                recBtn.disabled = false;
+              }
+            };
+
+            const delBtn = document.createElement("button");
+            delBtn.type = "button";
+            delBtn.title = "Forget saved folder";
+            delBtn.textContent = "×";
+            delBtn.style.cssText = "background:none;border:1px solid rgba(255,255,255,0.14);border-radius:5px;color:#a1a1aa;cursor:pointer;font-size:12px;line-height:1;padding:2px 6px;";
+            delBtn.onclick = async () => {
+              await forgetHostFolder(item.path);
+              statusEl.style.display = "block";
+              statusEl.style.color = "#a1a1aa";
+              statusEl.textContent = `Forgot ${item.path}`;
+            };
+
+            row.append(pathSpan, recBtn, delBtn);
+            listEl.appendChild(row);
+          }
         }
       }
 
