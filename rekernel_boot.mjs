@@ -488,7 +488,7 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
 
     const dataTemplate = (dataInfo.exists && dataInfo.complete && dataInfo.size)
       ? encodeKwsparse({ size: dataInfo.size, blockSize: 4096, blocks: [] })
-      : new Uint8Array(await (await origFetch("https://flamingo.semistrict.com/v1/public/orgs/org_b0ad39533180a30aebc4/sites/site_01MAJJQ46ACWM64D0ZQP2CZZZY/assets/ast_01MAJJQHEHHER3BD0KNMS43VB3/data-template-32g.kwsparse.gz")).arrayBuffer());
+      : new Uint8Array(await (await origFetch("https://d7mini.semistrict.com/images/data-template-32g.kwsparse.gz")).arrayBuffer());
 
     let toolsTemplate;
     if (toolsInfo.exists && toolsInfo.complete && toolsInfo.size) {
@@ -497,7 +497,7 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
     } else {
       toolsTemplate = await fetchWithProgress(
         origFetch,
-        "https://flamingo.semistrict.com/v1/public/orgs/org_b0ad39533180a30aebc4/sites/site_01MAJJQ46ACWM64D0ZQP2CZZZY/assets/ast_01MAJJR2SK9QG7NG9DRE1PPFPW/tools-wasm64.kwsparse.gz",
+        `https://d7mini.semistrict.com/images/tools-wasm64.kwsparse.gz?v=${TOOLS_DISK_VER}`,
         "Downloading pure-wasm64 toolchain (Codex, Python 3.14, Git, GNU tools)",
         18,
         52,
@@ -508,7 +508,7 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
     const tBoot0 = performance.now();
     const disks = [
       { kind: "data", backend: "opfs", name: DATA_DISK_NAME, version: DATA_DISK_VER, template: dataTemplate },
-      { kind: "http", url: "https://flamingo.semistrict.com/v1/public/orgs/org_b0ad39533180a30aebc4/sites/site_01MAJJQ46ACWM64D0ZQP2CZZZY/assets/ast_01MAJJQTFG9PGYP732P0T8EHVX/t3-server.img", readOnly: true, ignoreValidator: true },
+      { kind: "http", url: "https://d7mini.semistrict.com/images/t3-server.img", readOnly: true, ignoreValidator: true },
       { kind: "data", backend: "opfs", name: TOOLS_DISK_NAME, version: TOOLS_DISK_VER, template: toolsTemplate },
     ];
 
@@ -543,7 +543,7 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
     const wispParam = params.get("wisp");
     const wispUrl = (wispParam === "0" || wispParam === "off" || tsOnly) ? null : (wispParam || defaultWisp);
     const kernelOpts = {
-      kernel: new URL("https://flamingo.semistrict.com/v1/public/orgs/org_b0ad39533180a30aebc4/sites/site_01MAJJQ46ACWM64D0ZQP2CZZZY/assets/ast_01MAJJQK44MN94B7BWS0RFX0DS/rekernel-browser-wasm64.wasm"),
+      kernel: new URL("https://d7mini.semistrict.com/images/rekernel-browser-wasm64.wasm?v=mmu1"),
       worker: true,
       cpus: Math.min(4, Math.max(1, (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 2)),
       disks,
