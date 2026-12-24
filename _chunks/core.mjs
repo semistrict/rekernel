@@ -13730,8 +13730,27 @@ function framing(method, status, headers) {
 function signalReason(signal) {
 	return signal.reason ?? new DOMException("This operation was aborted", "AbortError");
 }
+function response(body, head, headers) {
+	const res = new Response(body, {
+		status: head.status,
+		statusText: head.statusText,
+		headers
+	});
+	return Object.defineProperty(res, "headers", { value: headers });
+}
 async function fetchOver(connect, input, init) {
 	const streaming = init?.body != null && !knownLength(init.body);
+	const ownStream = !("body" in Request.prototype) && init?.body instanceof ReadableStream ? init.body : null;
+	if (ownStream?.locked) throw new TypeError("fetchOver: the body stream is locked");
+	if (ownStream) init = {
+		...init,
+		body: EMPTY
+	};
+	const given = init?.headers && new Headers(init.headers);
+	if (given) init = {
+		...init,
+		headers: given
+	};
 	const req = new Request(input, streaming && !("duplex" in init) ? {
 		...init,
 		duplex: "half"
@@ -13743,17 +13762,23 @@ async function fetchOver(connect, input, init) {
 	const signal = req.signal;
 	if (signal.aborted) throw signalReason(signal);
 	let bodyBytes = null;
-	let bodyStream = null;
+	let bodyStream = ownStream;
 	if (req.body) {
 		if (streaming) bodyStream = req.body;
 		else bodyBytes = new Uint8Array(await req.arrayBuffer());
+	} else if (req.body === void 0 && !ownStream) {
+		const bytes = new Uint8Array(await req.arrayBuffer());
+		if (bytes.length) bodyBytes = bytes;
 	}
-	let head = `${method} ${url.pathname}${url.search} HTTP/1.1\r\nHost: ${req.headers.get("host") ?? url.host}\r\n`;
-	for (const [name, value] of req.headers) {
+	const sent = new Headers(given || req.headers);
+	const type = req.headers.get("content-type");
+	if (type !== null) sent.set("content-type", type);
+	let head = `${method} ${url.pathname}${url.search} HTTP/1.1\r\nHost: ${sent.get("host") ?? url.host}\r\n`;
+	for (const [name, value] of sent) {
 		if (name === "host" || SKIP_REQUEST.has(name)) continue;
 		head += `${name}: ${value}\r\n`;
 	}
-	if (!req.headers.has("accept-encoding")) head += "Accept-Encoding: identity\r\n";
+	if (!sent.has("accept-encoding")) head += "Accept-Encoding: identity\r\n";
 	if (bodyStream) head += "Transfer-Encoding: chunked\r\n";
 	else if (bodyBytes) head += `Content-Length: ${bodyBytes.length}\r\n`;
 	else if (method === "POST" || method === "PUT" || method === "PATCH") head += "Content-Length: 0\r\n";
@@ -13865,11 +13890,7 @@ async function fetchOver(connect, input, init) {
 	}
 	if (body.kind === "none") {
 		finish();
-		return new Response(null, {
-			status: res.status,
-			statusText: res.statusText,
-			headers
-		});
+		return response(null, res, headers);
 	}
 	let left = body.kind === "length" ? body.length : 0;
 	let chunkState = "size";
@@ -13930,7 +13951,7 @@ async function fetchOver(connect, input, init) {
 			}
 		}
 	};
-	const stream = new ReadableStream({
+	return response(new ReadableStream({
 		start: (c) => {
 			controller = c;
 			failBody = (e) => {
@@ -13950,12 +13971,7 @@ async function fetchOver(connect, input, init) {
 			failBody = noop$1;
 			finish(reason ?? new DOMException("The response body was cancelled", "AbortError"));
 		}
-	}, { highWaterMark: 0 });
-	return new Response(stream, {
-		status: res.status,
-		statusText: res.statusText,
-		headers
-	});
+	}, { highWaterMark: 0 }), res, headers);
 }
 const CMD_PORT = 1020;
 const CMD_START = 1;
@@ -15477,7 +15493,7 @@ var JitHost = class {
 			if (this.#detachNudges) ab.transfer?.(0);
 			this.stats.gcNudges++;
 		} catch {
-			if (this.#nudgeBytes > 1 << 20) this.#nudgeBytes >>= 1;
+			if (this.#nudgeBytes > 1 << 20) this.#nudgeBytes = Math.floor(this.#nudgeBytes / 2);
 		}
 	}
 	#validSlot(slot) {
@@ -20278,9 +20294,13 @@ var Kernel = class Kernel {
 			}
 		}
 		if (initrd?.length) {
-			const kernelEnd = getKernelEnd();
+			const kernelArgs = cmdline.split(/\s+/);
+			if (kernelArgs.includes("--")) kernelArgs.length = kernelArgs.indexOf("--");
+			const spare = (32 + (kernelArgs.filter((a) => /^kw\.cache=\d+$/.test(a)).map((a) => Number(a.slice(9))).filter((mib) => mib >= 9 && mib <= 24).at(-1) ?? 9)) * 1024 * 1024;
 			const memSize = this.ramBytes;
-			if (Math.floor((memSize - initrd.length) / 4096) * 4096 < kernelEnd + 33554432) throw new Error(`not enough memory for the ${(initrd.length / 1048576).toFixed(1)} MiB initrd (have ${memSize / 1048576} MiB, need at least ${Math.ceil((kernelEnd + 33554432 + initrd.length) / 1048576) + 1} MiB)`);
+			const start = Math.floor((memSize - initrd.length) / 4096) * 4096;
+			const kernelEnd = getKernelEnd();
+			if (start < kernelEnd + spare) throw new Error(`not enough memory for the ${(initrd.length / 1048576).toFixed(1)} MiB initrd (have ${memSize / 1048576} MiB, need at least ${Math.ceil((kernelEnd + spare + initrd.length) / 1048576) + 1} MiB)`);
 		}
 		this.retFromFork = WebAssembly.promising(ex.ret_from_fork);
 		if (restore) {
@@ -23644,6 +23664,19 @@ function swapArgs(opts) {
 	if (zram && zswap) throw new BootError("boot", "zram and zswap: choose one (zswap would compress what zram compresses again)");
 	return zram ? ` kw.zram=${zram}` : zswap ? ` zswap.enabled=1 kw.swapfile=${zswap}` : "";
 }
+const CODE_CACHE_MIB = {
+	min: 9,
+	max: 24
+};
+function codeCacheArg(mib) {
+	if (mib === void 0) return "";
+	if (!Number.isInteger(mib) || mib < CODE_CACHE_MIB.min || mib > CODE_CACHE_MIB.max) throw new BootError("boot", `codeCacheMiB: ${mib} is not a whole number from ${CODE_CACHE_MIB.min} to ${CODE_CACHE_MIB.max}`);
+	return ` kw.cache=${mib}`;
+}
+function kernelArg(cmdline, arg) {
+	const init = arg ? /(?:^|\s)--(?:\s|$)/.exec(cmdline) : null;
+	return init ? `${cmdline.slice(0, init.index)}${arg} ${cmdline.slice(init.index).trimStart()}` : cmdline + arg;
+}
 async function closeDisk(d) {
 	try {
 		const c = d;
@@ -23952,6 +23985,7 @@ var KernelInstance = class {
 function prepareKernelBoot(opts) {
 	if (typeof WebAssembly !== "object" || typeof WebAssembly.Suspending !== "function" || typeof WebAssembly.promising !== "function") throw new BootError("support", "This engine has no JSPI (WebAssembly.Suspending / WebAssembly.promising), which the kernel needs");
 	swapArgs(opts);
+	codeCacheArg(opts.codeCacheMiB);
 	const restoring = opts.restore;
 	if (restoring && !restoring.memory.byteLength && !restoring.memory.buffer.byteLength) throw new BootError("boot", "snapshot: its memory is empty (transferRestore gave it to an earlier restore)");
 	if (restoring) {
@@ -24034,7 +24068,7 @@ async function bootLocalKernel(platform, opts, { vopt, raw, mounts, commands, pr
 		await Promise.all(owned.map(closeDisk));
 		throw new BootError("boot", `disks: ${disks.length} disks${distro ? " (the distro image included)" : ""}, and the kernel takes at most 16`);
 	}
-	const cmdline = (opts.cmdline ?? (initrdBytes === void 0 && bundled.initrd && bundled.cmdline ? bundled.cmdline : disks.length && !initrd ? "console=hvc0 root=/dev/wda rw" : "console=hvc0 rdinit=/init")) + swapArgs(opts) + (opts.aslr ? " kw.aslr=1" : "");
+	const cmdline = kernelArg((opts.cmdline ?? (initrdBytes === void 0 && bundled.initrd && bundled.cmdline ? bundled.cmdline : disks.length && !initrd ? "console=hvc0 root=/dev/wda rw" : "console=hvc0 rdinit=/init")) + swapArgs(opts) + (opts.aslr ? " kw.aslr=1" : ""), codeCacheArg(opts.codeCacheMiB));
 	let tailscale;
 	let net;
 	try {
@@ -31040,6 +31074,7 @@ function sharedMemoryAvailable() {
 function newSharedControl() {
 	return new SharedArrayBuffer(CTL_SIZE);
 }
+const IPI_KICK = 1 << 27;
 var SharedOwner = class {
 	#ctl;
 	#con;
@@ -31055,6 +31090,7 @@ var SharedOwner = class {
 	#vsPending = [];
 	#retry;
 	#closed = false;
+	#irq;
 	frames = new SharedFrames();
 	constructor(buffer, post) {
 		this.#ctl = new Int32Array(buffer, 0, CTL_BYTES / 4);
@@ -31131,6 +31167,7 @@ var SharedOwner = class {
 	}
 	close(error) {
 		this.#closed = true;
+		this.#irq = void 0;
 		clearTimeout(this.#retry);
 		this.#conPending = [];
 		this.#evPending = [];
@@ -31205,9 +31242,15 @@ var SharedOwner = class {
 			if (!this.#closed) this.#pump();
 		}, RETRY_MS);
 	}
+	kickThrough(memory, irqWord) {
+		if (this.#closed) return;
+		this.#irq = new Int32Array(memory, irqWord, 1);
+	}
 	#ring() {
 		Atomics.add(this.#ctl, BELL, 1);
-		if (Atomics.compareExchange(this.#ctl, IDLE, 1, 2) === 1) this.#post({ t: "kick" });
+		const idle = Atomics.compareExchange(this.#ctl, IDLE, 1, 2);
+		if (idle === 1) this.#post({ t: "kick" });
+		else if (idle === 0 && this.#irq && !(Atomics.load(this.#irq, 0) & IPI_KICK)) Atomics.or(this.#irq, 0, IPI_KICK);
 	}
 };
 var SharedFrames = class {
@@ -31725,6 +31768,9 @@ var WorkerKernel = class {
 			}
 			case "shm-read":
 				this.#shared?.shmAnswer(m.seq, m.ok ? m.data : null, m.ok ? null : new ShmError(m.code, m.message));
+				break;
+			case "irq-share":
+				this.#shared?.kickThrough(m.memory, m.irqWord);
 				break;
 			case "shm-share":
 				if (this.#shm && !this.#result) {
@@ -32359,6 +32405,7 @@ async function createKernelInWorker(platform, opts, progress, gpu, mounts = [], 
 			zswap: opts.zswap,
 			jit: opts.jit,
 			aslr: opts.aslr,
+			codeCacheMiB: opts.codeCacheMiB,
 			cpus: opts.cpus,
 			consoleSize: opts.consoleSize,
 			statsIntervalMs: STATS_INTERVAL_MS,

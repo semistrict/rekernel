@@ -1910,7 +1910,7 @@ export interface JitStats {
   compiled: number;
   /** Compiled blocks currently installed (compiled - freed). */
   live: number;
-  /** Most blocks installed at once (kwemu's pool has 1024 slots). */
+  /** Most blocks installed at once (kwemu's pool has 1024 slots per CPU, more with a larger code cache). */
   maxLive: number;
   /** Slots kwemu released (block overwritten, evicted or cache reset). */
   freed: number;
@@ -8486,6 +8486,8 @@ interface WorkerBootSpec {
   jit?: boolean;
   /** CreateKernelOptions.aslr: `kw.aslr=1` on the command line. */
   aslr?: boolean;
+  /** CreateKernelOptions.codeCacheMiB: `kw.cache=` on the command line. */
+  codeCacheMiB?: number;
   /** CPUs for an SMP kernel (CreateKernelOptions.cpus); the worker starts their threads itself. */
   cpus?: number;
   consoleSize?: {
@@ -9002,6 +9004,12 @@ type FromWorker =
   memory: SharedArrayBuffer;
   table: SharedArrayBuffer;
 } |
+/** An SMP kernel on more than one CPU: CPU 0's word of pending interrupts is at `irqWord` in its shared memory (SharedOwner.kickThrough()). */
+{
+  t: "irq-share";
+  memory: SharedArrayBuffer;
+  irqWord: number;
+} |
 /** kwshm announced an export's page list (new, or refreshed). */
 {
   t: "shm-attach";
@@ -9104,7 +9112,8 @@ export type BootProgress = {
 export interface CreateKernelOptions {
   /**
    * Resume a snapshot (KernelInstance.snapshot()) instead of booting: the
-   * same kernel build; initrd, cmdline and memoryMiB are ignored. In
+   * same kernel build; initrd, cmdline, memoryMiB and codeCacheMiB are
+   * ignored. In
    * worker mode the memory is copied to the worker (see
    * WorkerOption.transferRestore). `disks` must be the snapshot's disks,
    * unchanged since it was taken, or CowDisks over the same base images if
@@ -9245,6 +9254,18 @@ export interface CreateKernelOptions {
    * bundled initramfs keeps Linux's default (on).
    */
   aslr?: boolean;
+  /**
+   * The most kwemu's caches of decoded and compiled guest code may
+   * grow to, in MiB per guest CPU: a whole number from 9 to 24, which
+   * appends `kw.cache=` to the command line. Default: the kernel's, 24
+   * unless the guest's memory is small for its CPUs. They start at 9,
+   * and a CPU whose program keeps compiling code they have just dropped
+   * (a compiler) takes the rest; 9 keeps them as they start. The memory
+   * is part of the guest's (`memoryMiB`), which uses it for files and
+   * programs until a CPU grows; a CPU that grew also keeps more compiled
+   * code in the host (docs/1.sdk/16.options.md, Code cache).
+   */
+  codeCacheMiB?: number;
   /**
    * CPUs to give an SMP kernel (a kernel built with CONFIG_SMP; kernel.md,
    * SMP): each runs in its own thread on a shared memory, so it needs a
