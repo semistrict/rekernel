@@ -129,6 +129,12 @@ describe("pure-wasm64 4-CPU SMP Codex + host-JS + T3 E2E (fake Responses API)", 
 			`Codex app-server probe failed via proxy process: ${JSON.stringify(codexStatus)}`,
 		);
 		assert.equal(codexStatus.compatibilityAdvisory?.status, "supported", JSON.stringify(codexStatus));
+
+		const vcsTimeouts = await sh(
+			"grep -E 'VcsProcessTimeoutError|Git did not answer' /data/t3-home/userdata/logs/server.trace.ndjson 2>/dev/null | head -n 5 || true",
+			5_000,
+		);
+		assert.equal(vcsTimeouts.stdout.trim(), "", `T3 server recorded VCS/git timeouts:\n${vcsTimeouts.stdout}`);
 	});
 
 	it("boots 4 CPUs, passes Python CoW fork(), and passes Effect proxy-process socket stdio", async () => {
@@ -181,36 +187,88 @@ ptEmpty.end();
 
 const sockPath = "/tmp/e2e-proxy-stdio.sock";
 try { fs.unlinkSync(sockPath); } catch {}
+const pending = new Map();
 const srv = net.createServer((s) => {
   const onR = () => {
     const hdr = s.read(24);
     if (!hdr) return;
     s.off("readable", onR);
     assert.equal(hdr.length, 24);
-    assert.equal(hdr.toString(), "HDR_01234567890123456789");
-    const chunks = [];
-    s.on("data", (c) => chunks.push(c));
-    s.on("end", () => {
-      assert.equal(Buffer.concat(chunks).toString().trim(), "PROXY_STDIO_E2E_OK");
-      srv.close();
-      try { fs.unlinkSync(sockPath); } catch {}
-      console.log("PROXY_STDIO_E2E_OK");
-    });
+    const id = hdr.readUInt32BE(16);
+    const fd = hdr.readUInt32BE(20);
+    pending.get(id)?.attach(fd, s);
   };
   s.on("readable", onR);
 });
-srv.listen(sockPath, () => {
+const collectFromReadable = (src) => {
+  const pt = new PassThrough();
+  src.pipe(pt);
+  return new Promise((resolve) => {
+    let done = false;
+    const chunks = [];
+    const check = () => {
+      let c;
+      while ((c = pt.read()) !== null) chunks.push(c);
+      if (done || pt.readableEnded) { pt.off("readable", check); resolve(Buffer.concat(chunks).toString("utf8")); }
+    };
+    pt.on("readable", check);
+    finished(pt, { readable: true, writable: false }, () => { done = true; check(); });
+    check();
+  });
+};
+const connectFd = (id, fd) => new Promise((res, rej) => {
   const c = net.connect(sockPath);
   c.pause();
+  c.once("error", rej);
   c.once("connect", () => {
-    c.write("HDR_01234567890123456789", (err) => {
-      assert.ifError(err);
-      assert.equal(c._handle.setBlocking(true), 0);
-      const ch = spawn("/usr/bin/bash", ["-c", "echo PROXY_STDIO_E2E_OK"], { stdio: ["ignore", c, "ignore"] });
-      c.destroy();
-      ch.on("error", (e) => { throw e; });
-    });
+    const h = Buffer.alloc(24);
+    h.write("HDR_0123456789ab", 0, "utf8");
+    h.writeUInt32BE(id, 16);
+    h.writeUInt32BE(fd, 20);
+    c.write(h, (err) => err ? rej(err) : res(c));
   });
+});
+const runProxied = (id, cmd, args) => new Promise((resolve, reject) => {
+  const st = { fds: [null, null, null], pid: null, started: false, exitP: null, resExit: null };
+  st.exitP = new Promise((r) => { st.resExit = r; });
+  const timer = setTimeout(() => reject(new Error("proxied cmd timed out id=" + id)), 4000);
+  const maybeStart = () => {
+    if (st.started || st.pid === null || st.fds.some((x) => !x)) return;
+    st.started = true;
+    Promise.all([collectFromReadable(st.fds[1]), collectFromReadable(st.fds[2]), st.exitP]).then(([out, err, code]) => {
+      clearTimeout(timer);
+      resolve({ out: out.trim(), err: err.trim(), code });
+    });
+  };
+  pending.set(id, { attach(fd, s) { st.fds[fd] = s; maybeStart(); } });
+  Promise.all([0, 1, 2].map((fd) => connectFd(id, fd))).then((socks) => {
+    for (const s of socks) assert.equal(s._handle.setBlocking(true), 0);
+    const ch = spawn(cmd, args, { cwd: "/tmp", stdio: socks });
+    for (const s of socks) s.destroy();
+    ch.on("error", reject);
+    ch.on("spawn", () => { st.pid = ch.pid; maybeStart(); });
+    ch.on("exit", (code) => st.resExit(code));
+  }, reject);
+});
+srv.listen(sockPath, async () => {
+  try {
+    const r0 = await runProxied(1, "/usr/bin/bash", ["-c", "echo PROXY_STDIO_E2E_OK"]);
+    assert.equal(r0.code, 0);
+    assert.equal(r0.out, "PROXY_STDIO_E2E_OK");
+    // 10 consecutive 0-byte-stdout git runs (regression for PassThrough/pipe EOF hang)
+    for (let i = 2; i <= 11; i++) {
+      const rg = await runProxied(i, "/opt/w64/bin/git", ["rev-parse", "--show-toplevel"]);
+      assert.equal(rg.code, 128);
+      assert.equal(rg.out, "");
+      assert.match(rg.err, /not a git repository/i);
+    }
+    srv.close();
+    try { fs.unlinkSync(sockPath); } catch {}
+    console.log("PROXY_STDIO_E2E_OK");
+  } catch (e) {
+    console.error(e);
+    process.exit(1);
+  }
 });
 '
 		`);

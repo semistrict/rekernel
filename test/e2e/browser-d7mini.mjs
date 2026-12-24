@@ -107,15 +107,84 @@ async function main() {
 		assert.equal(bootInfo.hasOpfs, true, "OPFS must be available");
 		assert.equal(bootInfo.booted?.ok, true, `T3 browser boot failed: ${JSON.stringify(bootInfo.booted)}`);
 		assert.ok(
-			bootInfo.booted.serverReadyMs < 50_000,
-			`T3 server startup hung (${bootInfo.booted.serverReadyMs} ms >= 50s)`,
+			bootInfo.booted.serverReadyMs < 20_000,
+			`T3 server startup hung (${bootInfo.booted.serverReadyMs} ms >= 20s)`,
 		);
 		log("boot", `T3 ready in ${Date.now() - t0} ms (bootMs=${bootInfo.booted.bootMs}, serverReadyMs=${bootInfo.booted.serverReadyMs})`);
 
-		// Wait for T3 Code Codex status cache (written by T3 server after migrations + probing codex app-server)
+		// Strictly assert T3 Code UI actually connects (subscribeServerConfig completes within 15s,
+		// onboarding or workspace UI mounts, and never stalls on "Still connecting" / "is reconnecting")
+		const waitConnected = async (matchFn, label) => {
+			try {
+				await page.waitForFunction(matchFn, undefined, { timeout: 15_000 });
+			} catch (e) {
+				const stuckText = await page.evaluate(() => document.body.innerText).catch(() => "");
+				const traceTail = await page
+					.evaluate(async () => {
+						const { vm } = window.__rekernel;
+						const r = await vm.exec(
+							"/usr/bin/bash",
+							["-c", "grep -E 'VcsProcessTimeoutError|Timeout|Error' /data/t3-home/userdata/logs/server.trace.ndjson 2>/dev/null | tail -n 10 || true"],
+							{},
+						);
+						return r.stdout.trim();
+					})
+					.catch(() => "");
+				throw new Error(
+					`UI did not reach ${label} within 15s (${e.message})\n--- UI TEXT ---\n${stuckText.slice(0, 1000)}\n--- TRACE ---\n${traceTail.slice(0, 1500)}`,
+				);
+			}
+		};
+
+		await waitConnected(() => {
+			const t = document.body.innerText;
+			return (
+				!t.includes("Still connecting") &&
+				!t.includes("is reconnecting") &&
+				!t.includes("could not confirm this workspace") &&
+				!t.includes("Launching T3 Code") &&
+				(t.includes("Set up your agents") ||
+					t.includes("Start without an agent") ||
+					t.includes("New thread") ||
+					t.includes("Ask anything") ||
+					t.includes("Set up Codex"))
+			);
+		}, "connected onboarding/workspace");
+
+		// If fresh first-run onboarding is shown, click "Start without an agent"
+		// to exercise the full workspace route + VCS/git detection + WebSocket subscriptions.
+		const initialText = await page.evaluate(() => document.body.innerText);
+		if (initialText.includes("Start without an agent")) {
+			await page.getByRole("button", { name: /Start without an agent/i }).click();
+			await waitConnected(() => {
+				const t = document.body.innerText;
+				return (
+					!t.includes("Still connecting") &&
+					!t.includes("is reconnecting") &&
+					!t.includes("could not confirm this workspace") &&
+					(t.includes("New thread") || t.includes("Ask anything") || t.includes("Set up Codex"))
+				);
+			}, "connected workspace after onboarding");
+		}
+		const uiText = await page.evaluate(() => document.body.innerText);
+		assert.doesNotMatch(uiText, /Boot failed/i, `UI showed Boot failed:\n${uiText.slice(0, 600)}`);
+		assert.doesNotMatch(uiText, /input stream ended/i, `UI showed input stream ended:\n${uiText.slice(0, 600)}`);
+		assert.doesNotMatch(uiText, /Still connecting|is reconnecting|could not confirm this workspace/i, `UI stuck reconnecting:\n${uiText.slice(0, 600)}`);
+		log("t3-ui", "T3 Code workspace connected cleanly within 15s (no Still connecting / reconnecting)");
+
+		// Verify server.trace.ndjson has zero VcsProcessTimeoutError / 30s git proxy hangs
+		const traceCheck = await page.evaluate(async () => {
+			const { vm } = window.__rekernel;
+			const r = await vm.exec("/usr/bin/bash", ["-c", "grep -E 'VcsProcessTimeoutError|Git did not answer' /data/t3-home/userdata/logs/server.trace.ndjson 2>/dev/null | head -n 5 || true"], {});
+			return r.stdout.trim();
+		});
+		assert.equal(traceCheck, "", `T3 server trace recorded VCS/git timeouts:\n${traceCheck}`);
+		log("t3-trace", "Zero VCS/git process timeouts in server.trace.ndjson");
+
+		// Wait for T3 Code Codex status cache (written by T3 server after probing codex app-server)
 		const codexStatus = await page.evaluate(async () => {
 			const { vm } = window.__rekernel;
-			for (let i = 0; i < 120; i++) {
+			for (let i = 0; i < 60; i++) {
 				const r = await vm.exec("/usr/bin/bash", ["-c", "cat /data/t3-home/caches/codex.json 2>/dev/null || true"], {});
 				if (r.stdout.trim().startsWith("{")) return JSON.parse(r.stdout.trim());
 				await new Promise((res) => setTimeout(res, 500));
@@ -127,17 +196,10 @@ async function main() {
 		assert.ok(codexStatus.version, `Missing codex version: ${JSON.stringify(codexStatus)}`);
 		assert.doesNotMatch(
 			String(codexStatus.message ?? ""),
-			/input stream ended/i,
-			`Codex probe failed with input stream ended: ${JSON.stringify(codexStatus)}`,
+			/input stream ended|timed out/i,
+			`Codex probe failed: ${JSON.stringify(codexStatus)}`,
 		);
 		log("codex-probe", `version=${codexStatus.version} auth=${codexStatus.auth?.status} compat=${codexStatus.compatibilityAdvisory?.status}`);
-
-		// Check visible UI does not contain "input stream ended" or "Boot failed"
-		await page.waitForTimeout(1500);
-		const uiText = await page.evaluate(() => document.body.innerText);
-		assert.doesNotMatch(uiText, /Boot failed/i, `UI showed Boot failed:\n${uiText.slice(0, 600)}`);
-		assert.doesNotMatch(uiText, /input stream ended/i, `UI showed input stream ended:\n${uiText.slice(0, 600)}`);
-		log("t3-ui", "T3 Code UI clean (no boot or Codex stream-ended errors)");
 
 		// Run 4-CPU SMP + fake Responses API codex exec inside the live browser guest
 		const guestRes = await page.evaluate(async (serverB64) => {
