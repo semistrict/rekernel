@@ -16,8 +16,8 @@ export AR=ar
 export RANLIB=ranlib
 
 cpus="$(grep -c '^processor' /proc/cpuinfo || true)"
-if [ "${cpus:-0}" -lt 2 ]; then
-  echo "not ok selfhost_smp_cpus (got ${cpus:-0})"
+if [ "${cpus:-0}" -ne 4 ]; then
+  echo "not ok selfhost_smp_cpus (expected 4, got ${cpus:-0})"
   exit 1
 fi
 echo "ok selfhost_smp_cpus ($cpus)"

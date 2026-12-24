@@ -1192,12 +1192,7 @@ fn rewriteInstrumentedFunc(
     for (orig_local_types, 0..) |vt, li| {
         if (vt == op.val_i32 or vt == op.val_i64 or vt == op.val_f32 or vt == op.val_f64 or vt == op.val_v128) {
             try saved_locals.append(arena, .{ .idx = @intCast(li), .vt = vt });
-        } else if (vt == op.val_funcref or vt == op.val_externref) {
-            // Note: exclude `exnref` locals from the conservative non-null unwind trap.
-            // Clang reuses a single function-wide `(local exnref)` across multiple try/catch
-            // blocks without nulling it after a catch finishes, so an earlier caught exception
-            // leaves it non-null even though it is dead at a later fork() call. Live operand-stack
-            // `exnref` values across fork() are still checked via `stack_types[0..keep_len]`.
+        } else if (vt == op.val_funcref or vt == op.val_externref or vt == op.val_exnref) {
             try ref_orig_locals.append(arena, @intCast(li));
         }
     }
@@ -1208,37 +1203,12 @@ fn rewriteInstrumentedFunc(
         }
     }
 
-    // For reference-typed original locals (if any), compute conservative liveness:
-    // a ref local is live across op `idx` if any `local.get` of it occurs at `j > idx`
-    // or inside an enclosing loop whose end is `> idx`.
-    const ref_last_live = try arena.alloc(usize, ref_orig_locals.items.len);
-    @memset(ref_last_live, 0);
-    if (ref_orig_locals.items.len > 0) {
-        var loop_ends: std.ArrayList(usize) = .empty;
-        var blk_is_loop: std.ArrayList(bool) = .empty;
-        for (ops, 0..) |item, idx| {
-            if (item.opcode == op.block or item.opcode == op.loop or item.opcode == op.@"if" or item.opcode == op.try_table) {
-                const is_l = item.opcode == op.loop;
-                try blk_is_loop.append(arena, is_l);
-                if (is_l) {
-                    const ridx = region_of[idx].?;
-                    try loop_ends.append(arena, regions.items[ridx].end_idx);
-                }
-            } else if (item.opcode == op.end) {
-                if (blk_is_loop.items.len > 0) {
-                    if (blk_is_loop.pop().?) _ = loop_ends.pop();
-                }
-            } else if (item.opcode == op.local_get) {
-                for (ref_orig_locals.items, 0..) |rli, ri| {
-                    if (item.imm_u32 == rli) {
-                        var limit = idx;
-                        for (loop_ends.items) |le| limit = @max(limit, le);
-                        ref_last_live[ri] = @max(ref_last_live[ri], limit);
-                    }
-                }
-            }
-        }
-    }
+    // For reference-typed original locals (funcref, externref, exnref), compute sound
+    // backward CFG liveness across all structured control-flow and `try_table` catch edges.
+    // This respects `local.set`/`local.tee` kills (so Clang's function-wide reused `exnref`
+    // local is provably dead between catch blocks) while still trapping on unwind whenever
+    // any execution path after a call could read a non-null ref local before overwriting it.
+    const ref_live_out = try computeRefLocalLiveOut(arena, ops, ref_orig_locals.items);
 
     // 4. Emit the rewritten function body!
     var cw: Writer = .{ .gpa = arena };
@@ -1657,7 +1627,7 @@ fn rewriteInstrumentedFunc(
                     b_locs: []const u32,
                     keep_len: usize,
                     ref_origs: []const u32,
-                    last_lives: []const usize,
+                    live_out_masks: []const u64,
                     call_idx: usize,
                 ) !void {
                     for (stack_types[0..keep_len], 0..) |vt, k| {
@@ -1667,8 +1637,10 @@ fn rewriteInstrumentedFunc(
                             try w.bytes(&.{ op.ref_is_null, op.i32_eqz, op.@"if", op.void_block, op.@"unreachable", op.end });
                         }
                     }
+                    const mask = if (call_idx < live_out_masks.len) live_out_masks[call_idx] else 0;
                     for (ref_origs, 0..) |rli, r_i| {
-                        if (last_lives[r_i] > call_idx) {
+                        const is_live = if (r_i < 64) ((mask & (@as(u64, 1) << @intCast(r_i))) != 0) else true;
+                        if (is_live) {
                             try w.byte(op.local_get);
                             try w.uleb(rli);
                             try w.bytes(&.{ op.ref_is_null, op.i32_eqz, op.@"if", op.void_block, op.@"unreachable", op.end });
@@ -1683,7 +1655,7 @@ fn rewriteInstrumentedFunc(
                 try cw.uleb(h.g_state);
                 try cw.bytes(&.{ op.i32_const, 1, op.i32_eq });
                 try emitIfHinted(&cw, &hints, decls_len, op.void_block, 0);
-                try emitRefUnwindGuards(&cw, snap_b.types, before_locs, m, ref_orig_locals.items, ref_last_live, idx);
+                try emitRefUnwindGuards(&cw, snap_b.types, before_locs, m, ref_orig_locals.items, ref_live_out, idx);
                 try cw.byte(op.i32_const);
                 try cw.sleb(@as(i64, sid));
                 try cw.byte(op.local_set);
@@ -1704,7 +1676,7 @@ fn rewriteInstrumentedFunc(
                 try cw.uleb(h.g_state);
                 try cw.bytes(&.{ op.i32_const, 1, op.i32_eq });
                 try emitIfHinted(&cw, &hints, decls_len, op.void_block, 0);
-                try emitRefUnwindGuards(&cw, snap_b.types, before_locs, m, ref_orig_locals.items, ref_last_live, idx);
+                try emitRefUnwindGuards(&cw, snap_b.types, before_locs, m, ref_orig_locals.items, ref_live_out, idx);
                 try cw.byte(op.i32_const);
                 try cw.sleb(@as(i64, sid));
                 try cw.byte(op.local_set);
@@ -2782,6 +2754,238 @@ test "wasm_fork discards dead call arguments after unreachable without leaving c
     defer gpa.free(res.bytes);
 
     try testing.expectEqual(@as(usize, 1), res.stats.instrumented_funcs);
+}
+
+/// Compute sound backward CFG liveness (`live_out[i]` bitmask over `ref_orig_locals[0..min(len,64)]`)
+/// for every instruction `i` in `ops`. A bit is 1 iff some path starting after instruction `i`
+/// (including normal fallthrough, branches, loops, and enclosing `try_table` catch edges) can
+/// reach `local.get rli` before any `local.set rli` or `local.tee rli`.
+fn computeRefLocalLiveOut(
+    arena: std.mem.Allocator,
+    ops: []const ParsedOp,
+    ref_orig_locals: []const u32,
+) ![]u64 {
+    const live_out = try arena.alloc(u64, ops.len);
+    @memset(live_out, 0);
+    if (ref_orig_locals.len == 0 or ops.len == 0) return live_out;
+
+    // 1. Match every structured control-flow block (`block`, `loop`, `if`, `try_table`, `try`)
+    //    to its `else` and `end` indices.
+    const blk_end = try arena.alloc(usize, ops.len);
+    const blk_else = try arena.alloc(?usize, ops.len);
+    const else_end = try arena.alloc(usize, ops.len);
+    @memset(blk_end, ops.len);
+    @memset(blk_else, null);
+    @memset(else_end, ops.len);
+
+    var match_stk: std.ArrayList(usize) = .empty;
+    for (ops, 0..) |item, idx| {
+        switch (item.opcode) {
+            op.block, op.loop, op.@"if", op.try_table, op.@"try" => {
+                // Legacy `try` is not emitted by `-wasm-use-legacy-eh=false`; stay conservatively live if seen.
+                if (item.opcode == op.@"try") {
+                    @memset(live_out, ~@as(u64, 0));
+                    return live_out;
+                }
+                try match_stk.append(arena, idx);
+            },
+            op.@"else" => {
+                if (match_stk.items.len > 0) {
+                    const top = match_stk.items[match_stk.items.len - 1];
+                    blk_else[top] = idx;
+                }
+            },
+            op.end => {
+                if (match_stk.items.len > 0) {
+                    const top = match_stk.pop().?;
+                    blk_end[top] = idx;
+                    if (blk_else[top]) |eidx| else_end[eidx] = idx;
+                }
+            },
+            else => {},
+        }
+    }
+
+    // 2. Build successor lists for every op in `ops`.
+    const succs = try arena.alloc(std.ArrayList(usize), ops.len);
+    for (succs) |*s| s.* = .empty;
+
+    const OpenBlk = struct {
+        start: usize,
+        opcode: u8,
+        end: usize,
+        catch_targets: []const usize = &.{},
+    };
+    const labelTarget = struct {
+        fn resolve(stk: []const OpenBlk, depth: u32, total_ops: usize) usize {
+            if (depth >= stk.len) return total_ops;
+            const b = stk[stk.len - 1 - depth];
+            return if (b.opcode == op.loop) b.start else @min(b.end + 1, total_ops);
+        }
+    }.resolve;
+
+    var open_stk: std.ArrayList(OpenBlk) = .empty;
+    for (ops, 0..) |item, idx| {
+        const c = item.opcode;
+        // Normal fallthrough unless unconditional transfer or `else`.
+        const falls_through = switch (c) {
+            op.br,
+            op.br_table,
+            op.@"return",
+            op.return_call,
+            op.return_call_indirect,
+            op.@"unreachable",
+            op.throw,
+            op.throw_ref,
+            op.@"else",
+            => false,
+            else => true,
+        };
+        if (falls_through and idx + 1 < ops.len) {
+            try succs[idx].append(arena, idx + 1);
+        }
+
+        // Exceptional edges from any op inside an enclosing `try_table`.
+        for (open_stk.items) |ob| {
+            for (ob.catch_targets) |ct| {
+                if (ct < ops.len) try succs[idx].append(arena, ct);
+            }
+        }
+
+        switch (c) {
+            op.block, op.loop => {
+                try open_stk.append(arena, .{ .start = idx, .opcode = c, .end = blk_end[idx] });
+            },
+            op.@"if" => {
+                const false_target = if (blk_else[idx]) |eidx| eidx + 1 else blk_end[idx] + 1;
+                if (false_target < ops.len) try succs[idx].append(arena, false_target);
+                try open_stk.append(arena, .{ .start = idx, .opcode = c, .end = blk_end[idx] });
+            },
+            op.try_table => {
+                // Per Wasm EH spec, `try_table` catch labels resolve against enclosing blocks
+                // *outside* the `try_table` itself.
+                var cts = try arena.alloc(usize, item.catches.len);
+                for (item.catches, 0..) |cc, ci| {
+                    cts[ci] = labelTarget(open_stk.items, cc.label, ops.len);
+                }
+                try open_stk.append(arena, .{ .start = idx, .opcode = c, .end = blk_end[idx], .catch_targets = cts });
+            },
+            op.@"else" => {
+                const after_end = else_end[idx] + 1;
+                if (after_end < ops.len) try succs[idx].append(arena, after_end);
+            },
+            op.end => {
+                if (open_stk.items.len > 0) _ = open_stk.pop();
+            },
+            op.br, op.br_if => {
+                const tgt = labelTarget(open_stk.items, item.imm_u32, ops.len);
+                if (tgt < ops.len) try succs[idx].append(arena, tgt);
+            },
+            op.br_table => {
+                for (item.labels) |lbl| {
+                    const tgt = labelTarget(open_stk.items, lbl, ops.len);
+                    if (tgt < ops.len) try succs[idx].append(arena, tgt);
+                }
+            },
+            else => {},
+        }
+    }
+
+    // 3. Backward fixed-point dataflow for ref locals [0..min(len, 64)].
+    const live_in = try arena.alloc(u64, ops.len);
+    @memset(live_in, 0);
+
+    const refBit = struct {
+        fn get(refs: []const u32, local_idx: u32) u64 {
+            const limit = @min(refs.len, 64);
+            for (refs[0..limit], 0..) |rli, ri| {
+                if (rli == local_idx) return @as(u64, 1) << @intCast(ri);
+            }
+            return 0;
+        }
+    }.get;
+
+    var changed = true;
+    while (changed) {
+        changed = false;
+        var idx: usize = ops.len;
+        while (idx > 0) {
+            idx -= 1;
+            var out: u64 = 0;
+            for (succs[idx].items) |s| out |= live_in[s];
+            const item = ops[idx];
+            const in_val: u64 = switch (item.opcode) {
+                op.local_get => out | refBit(ref_orig_locals, item.imm_u32),
+                op.local_set, op.local_tee => out & ~refBit(ref_orig_locals, item.imm_u32),
+                else => out,
+            };
+            if (out != live_out[idx] or in_val != live_in[idx]) {
+                live_out[idx] = out;
+                live_in[idx] = in_val;
+                changed = true;
+            }
+        }
+    }
+
+    return live_out;
+}
+
+test "wasm_fork backward liveness skips dead reused exnref local and guards live exnref local" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Case 1 (Clang reused exnref local across two try_table blocks):
+    //   catch #1 sets & reads local 0; later call 4 is inside try_table whose catch #2
+    //   immediately overwrites local 0 (`local.set 0`) before `local.get 0; throw_ref`.
+    //   Local 0 must be provably DEAD at call 4 (live_out == 0).
+    const dead_code = [_]u8{
+        // catch #1 sets & reads local 0
+        op.ref_null, op.val_exnref,
+        op.local_set, 0,
+        op.local_get, 0,
+        op.drop,
+        // outer block $L2 for catch #2
+        op.block, op.void_block,
+        op.try_table, op.void_block, 1, 0, 0, 0, // 1 catch (tag 0 -> label 0 = $L2)
+        op.call, 4, // <-- call_idx = 6: local 0 is DEAD here!
+        op.end, // end try_table
+        op.@"return",
+        op.end, // end $L2 -> catch #2 landing pad
+        op.local_set, 0, // kills local 0 before any read!
+        op.local_get, 0,
+        op.throw_ref,
+        op.end, // end fn
+    };
+    const dead_ops = try parseOps(arena, &dead_code);
+    const dead_live = try computeRefLocalLiveOut(arena, dead_ops, &.{0});
+    var dead_call_idx: ?usize = null;
+    for (dead_ops, 0..) |item, i| {
+        if (item.opcode == op.call and item.imm_u32 == 4) dead_call_idx = i;
+    }
+    try testing.expect(dead_call_idx != null);
+    try testing.expectEqual(@as(u64, 0), dead_live[dead_call_idx.?]);
+
+    // Case 2 (Live exnref local read after fork call):
+    //   `local.set 0; call 4; local.get 0; throw_ref`
+    //   Local 0 must be LIVE at call 4 (live_out == 1) so unwind traps cleanly!
+    const live_code = [_]u8{
+        op.ref_null, op.val_exnref,
+        op.local_set, 0,
+        op.call, 4, // <-- local 0 is LIVE here!
+        op.local_get, 0,
+        op.throw_ref,
+        op.end,
+    };
+    const live_ops = try parseOps(arena, &live_code);
+    const live_masks = try computeRefLocalLiveOut(arena, live_ops, &.{0});
+    var live_call_idx: ?usize = null;
+    for (live_ops, 0..) |item, i| {
+        if (item.opcode == op.call and item.imm_u32 == 4) live_call_idx = i;
+    }
+    try testing.expect(live_call_idx != null);
+    try testing.expectEqual(@as(u64, 1), live_masks[live_call_idx.?]);
 }
 
 test "wasm_fork skips dead active block with result inside unreachable code" {

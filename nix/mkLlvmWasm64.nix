@@ -131,7 +131,7 @@ export REKERNEL_CXX_SYSROOT="${libcxx}"
 export REKERNEL_WASM_CLANG="${clangBin}"
 export REKERNEL_WASM_LD="${wasmLdBin}"
 export REKERNEL_LLVM_BIN="${llvmBin}"
-export REKERNEL_LINK_MODE="''${REKERNEL_LINK_MODE:-${linkMode}}"
+export REKERNEL_LINK_MODE="\''${REKERNEL_LINK_MODE:-${linkMode}}"
 exec "${rekernel}/bin/rekernel" _toolchain "$mode" "\$@"
 EOF
       chmod +x "$WORK/tc/$mode"
@@ -309,6 +309,10 @@ CEOF
       -o "$WORK/lld-mmu.raw"
     "${llvmBin}/llvm-strip" --strip-all -o "$out/libexec/llvm/lld-mmu" "$WORK/lld-mmu.raw"
     chmod 0755 "$out/libexec/llvm/lld-mmu"
+    grep -a -q "rekernel.mmu" "$out/libexec/llvm/lld-mmu" || {
+      echo "error: lld-mmu is missing rekernel.mmu software-MMU instrumentation" >&2
+      exit 1
+    }
 
     for t in clang clang++ llvm-ar llvm-ranlib llvm-nm llvm-strip llvm-objcopy llvm-objdump llvm-readobj llvm-readelf llvm-size; do
       ln -sf llvm "$out/libexec/llvm/$t"

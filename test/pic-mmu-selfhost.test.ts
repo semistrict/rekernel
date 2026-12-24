@@ -46,7 +46,7 @@ describe("4-CPU SMP pic-mmu self-hosting toolchain", { skip }, () => {
 		const out = await bootSelfHostTest(4, 2000);
 		const lines = out.split("\n");
 		assert.deepEqual(lines.filter((l) => l.startsWith("not ok")), [], out);
-		assert.match(out, /^ok selfhost_smp_cpus/m, out);
+		assert.match(out, /^ok selfhost_smp_cpus \(4\)$/m, out);
 		assert.match(out, /^ok selfhost_c_cow_fork$/m, out);
 		assert.match(out, /^ok selfhost_cxx_eh_fork$/m, out);
 		assert.match(out, /^ok selfhost_cmake_ninja$/m, out);

@@ -599,6 +599,7 @@ fn linkRelocatableOutput(
                 return rc4;
             }
             gpa.free(cur);
+            cur = &.{};
             cur = try tc_os.readFileAlloc(gpa, io, out_path);
         }
         const mmu = tc.link_mode.usesMmu();
