@@ -80,7 +80,10 @@ async function main() {
 	const chromium = pw.chromium ?? pw.default?.chromium;
 	assert.ok(chromium, "playwright chromium missing");
 
-	const browser = await chromium.launch({ headless: true });
+	const browser = await chromium.launch({
+		headless: true,
+		...(process.env.PLAYWRIGHT_EXECUTABLE_PATH ? { executablePath: process.env.PLAYWRIGHT_EXECUTABLE_PATH } : {}),
+	});
 	const context = await browser.newContext({ viewport: { width: 1400, height: 900 } });
 	try {
 		const page = await context.newPage();
@@ -254,6 +257,57 @@ CODEX_HOME=/data/browser-e2e-codex FAKE_OPENAI_KEY=sk-fake-browser \
 		});
 		assert.equal(kmsgFails, "", `Browser guest reported kernel page allocation failures:\n${kmsgFails}`);
 		log("fake-codex-turn", "4-CPU browser guest executed tool call & verified turn 2 response (zero kmsg alloc failures)!");
+
+		// Host folder persistence across page reload (IndexedDB handle + auto-remount)
+		const preReload = await page.evaluate(async () => {
+			const root = await navigator.storage.getDirectory();
+			const dir = await root.getDirectoryHandle("e2e-persist-mount", { create: true });
+			const fh = await dir.getFileHandle("hello.txt", { create: true });
+			const w = await fh.createWritable();
+			await w.write("persisted-across-reload");
+			await w.close();
+			const m = await window.__rekernel.mountHostFolder({ handle: dir, path: "/Users/e2e-persist" });
+			const r = await window.__rekernel.vm.exec("/bin/cat", ["/Users/e2e-persist/hello.txt"], {});
+			return { mount: m, content: r.stdout.trim(), exitCode: r.exitCode };
+		});
+		assert.equal(preReload.exitCode, 0, `initial host mount read failed: ${JSON.stringify(preReload)}`);
+		assert.equal(preReload.content, "persisted-across-reload");
+
+		await page.reload({ waitUntil: "domcontentloaded", timeout: 60_000 });
+		await page.waitForFunction(() => Boolean(window.__T3_BROWSER_BOOTED__), undefined, { timeout: 120_000 });
+		const postReload = await page.evaluate(async () => {
+			const mounts = window.__rekernel.listHostMounts();
+			const pending = window.__rekernel.listPendingHostMounts();
+			const r = await window.__rekernel.vm.exec("/bin/cat", ["/Users/e2e-persist/hello.txt"], {});
+			await window.__rekernel.unmountHostFolder("/Users/e2e-persist");
+			const afterUnmount = window.__rekernel.listHostMounts();
+			const dbCount = await new Promise((resolve) => {
+				const req = indexedDB.open("rekernel_host_mounts_v1", 1);
+				req.onsuccess = () => {
+					const db = req.result;
+					const tx = db.transaction("mounts", "readonly");
+					const get = tx.objectStore("mounts").get("/Users/e2e-persist");
+					get.onsuccess = () => resolve(get.result ? 1 : 0);
+					get.onerror = () => resolve(-1);
+					tx.oncomplete = () => db.close();
+				};
+				req.onerror = () => resolve(-1);
+			});
+			try {
+				const root = await navigator.storage.getDirectory();
+				await root.removeEntry("e2e-persist-mount", { recursive: true });
+			} catch {}
+			return { mounts, pending, content: r.stdout.trim(), exitCode: r.exitCode, afterUnmount, dbCount };
+		});
+		assert.equal(postReload.exitCode, 0, `post-reload auto-mount read failed: ${JSON.stringify(postReload)}`);
+		assert.equal(postReload.content, "persisted-across-reload");
+		assert.ok(
+			postReload.mounts.some((m) => m.path === "/Users/e2e-persist"),
+			`Expected /Users/e2e-persist in listHostMounts after reload: ${JSON.stringify(postReload)}`,
+		);
+		assert.equal(postReload.afterUnmount.some((m) => m.path === "/Users/e2e-persist"), false);
+		assert.equal(postReload.dbCount, 0, "unmountHostFolder should delete persisted handle from IndexedDB");
+		log("host-mount-persist", "Mounted host folder auto-restored across reload and cleaned up on unmount!");
 
 		// Two-tab OPFS lock guard & "Take over in this tab" recovery
 		const page2 = await context.newPage();
