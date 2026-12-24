@@ -501,5 +501,11 @@ EOF
 		assert.match(r.stdout, /RPC_ACCOUNT_OK/);
 		assert.match(r.stdout, /RPC_THREAD_OK:/);
 		assert.match(r.stdout, /RPC_TURN_COMPLETED_OK/);
+		// Regression guard for order:13 (32 MiB) contiguous stack allocation failures in tokio-rt-worker
+		const kmsgCheck = await sh(
+			`python3 -c 'import os\nfd=os.open("/dev/kmsg", os.O_RDONLY|os.O_NONBLOCK)\nfails=[]\ntry:\n while True:\n  s=os.read(fd,4096).decode(errors="ignore").strip()\n  if "page allocation failure" in s: fails.append(s)\nexcept BlockingIOError: pass\nprint("\\n".join(fails))'`,
+			5_000,
+		);
+		assert.equal(kmsgCheck.stdout.trim(), "", `Kernel reported page allocation failures:\n${kmsgCheck.stdout}`);
 	});
 });

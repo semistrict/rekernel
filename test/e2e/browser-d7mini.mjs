@@ -240,7 +240,20 @@ CODEX_HOME=/data/browser-e2e-codex FAKE_OPENAI_KEY=sk-fake-browser \
 		assert.match(guestRes.stdout, /ONLINE=0-\d+ CPUS=[2-9]/, guestRes.stdout);
 		assert.match(guestRes.stdout + guestRes.stderr, /FAKE_TOOL_RAN_wasm64/, guestRes.stdout + guestRes.stderr);
 		assert.match(guestRes.stdout + guestRes.stderr, /E2E_CODEX_OK tool_verified=True/, guestRes.stdout + guestRes.stderr);
-		log("fake-codex-turn", "4-CPU browser guest executed tool call & verified turn 2 response!");
+		const kmsgFails = await page.evaluate(async () => {
+			const { vm } = window.__rekernel;
+			const r = await vm.exec(
+				"/opt/w64/bin/python3",
+				[
+					"-c",
+					'import os\nfd=os.open("/dev/kmsg",os.O_RDONLY|os.O_NONBLOCK)\nf=[]\ntry:\n while True:\n  s=os.read(fd,4096).decode(errors="ignore").strip()\n  if "page allocation failure" in s: f.append(s)\nexcept BlockingIOError: pass\nprint("\\n".join(f))',
+				],
+				{},
+			);
+			return r.stdout.trim();
+		});
+		assert.equal(kmsgFails, "", `Browser guest reported kernel page allocation failures:\n${kmsgFails}`);
+		log("fake-codex-turn", "4-CPU browser guest executed tool call & verified turn 2 response (zero kmsg alloc failures)!");
 
 		// Two-tab OPFS lock guard & "Take over in this tab" recovery
 		const page2 = await context.newPage();

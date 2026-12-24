@@ -5,3 +5,4 @@
 0005-Add-host-JS-V8-code-mode-session-provider-on-wasm64.patch
 0006-Leave-the-PowerShell-grammar-out-on-wasm64.patch
 0007-Update-Cargo.lock-for-the-changed-dependencies.patch
+0008-Reduce-THREAD_STACK_SIZE_BYTES-on-wasm64.patch
