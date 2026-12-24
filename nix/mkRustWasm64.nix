@@ -32,6 +32,7 @@ in
   binSymlinks ? { },
   optLevel ? "s",
   lto ? "thin",
+  linkMode ? "pic",
   # Applied to `src`, in this order.
   patches ? [ ],
   extraNativeBuildInputs ? [ ],
@@ -74,7 +75,7 @@ export REKERNEL_KIT="${sysroot}"
 export REKERNEL_WASM_LD="${wasmLdBin}"
 export REKERNEL_WASM_CLANG="${clangBin}"
 export REKERNEL_LLVM_BIN="${llvmBin}"
-export REKERNEL_LINK_MODE=pic
+export REKERNEL_LINK_MODE="${linkMode}"
 exec "${rekernel}/bin/rekernel" _toolchain cc "\$@"
 EOF
     cat > "$WORK/bin/wasm64-ar" <<EOF
