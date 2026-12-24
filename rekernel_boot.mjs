@@ -573,7 +573,7 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
     const DATA_DISK_NAME = "t3code-w64-data";
     const TOOLS_DISK_NAME = "rekernel-tools-w64";
     const DATA_DISK_VER = "v3-32g";
-    const TOOLS_DISK_VER = "v21";
+    const TOOLS_DISK_VER = "v22";
 
     setProgress("Checking OPFS storage", "Inspecting cached pure-wasm64 disks...", 16);
     const [dataInfo, toolsInfo] = await Promise.all([
@@ -603,7 +603,7 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
     const tBoot0 = performance.now();
     const disks = [
       { kind: "data", backend: "opfs", name: DATA_DISK_NAME, version: DATA_DISK_VER, template: dataTemplate },
-      { kind: "http", url: "https://d7mini.semistrict.com/images/t3-server.img?v=linux74", readOnly: true, ignoreValidator: true },
+      { kind: "http", url: "https://d7mini.semistrict.com/images/t3-server.img?v=linux74-2", readOnly: true, ignoreValidator: true },
       { kind: "data", backend: "opfs", name: TOOLS_DISK_NAME, version: TOOLS_DISK_VER, template: toolsTemplate },
     ];
 
@@ -638,7 +638,7 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
     const wispParam = params.get("wisp");
     const wispUrl = (wispParam === "0" || wispParam === "off" || tsOnly) ? null : (wispParam || defaultWisp);
     const kernelOpts = {
-      kernel: new URL("https://d7mini.semistrict.com/images/rekernel-browser-wasm64.wasm?v=linux74"),
+      kernel: new URL("https://d7mini.semistrict.com/images/rekernel-browser-wasm64.wasm?v=linux74-2"),
       worker: true,
       cpus: Math.min(4, Math.max(1, (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 2)),
       disks,
