@@ -19,7 +19,7 @@
     {
       packages = forAllSystems (system:
         let
-          pkgs = import nixpkgs { inherit system; };
+          pkgs = nixpkgs.legacyPackages.${system};
           kitDir = builtins.getEnv "REKERNEL_KIT";
           pkgsWasm64 = rekernel.lib.${system}.mkUnikernelPkgs {
             inherit kitDir;
@@ -37,6 +37,7 @@
             ];
             assets = {
               "/usr/share/postgresql" = "${pg}/share/postgresql";
+              # postgres opens its relocatable pkglibdir (/usr/lib) on startup.
               "/usr/lib" = emptyLib;
             };
             env = {
