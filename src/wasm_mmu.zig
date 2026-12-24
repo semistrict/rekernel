@@ -44,12 +44,30 @@ const page_mask: u32 = page_size - 1;
 const pt_write_offset: u32 = 4 * 1024 * 1024; // 4 MiB = 1M u32 entries
 const pt_mem_pages: u32 = 128; // 128 * 64 KiB = 8 MiB
 const max_group_span: u32 = 2048;
+const max_live_pbs: usize = 32;
+const max_hoisted_per_loop: usize = 3;
+/// Functions larger than this (or `__wasm_apply_data_relocs`) use compact helper
+/// calls so huge generated functions (e.g. Rust/codex reloc tables) never exceed
+/// V8's 7,654,321-byte per-function limit.
+const compact_func_threshold: usize = 1024 * 1024;
+/// Pad cold helpers past V8's default `--wasm-inlining-max-size=500` so TurboFan
+/// never inlines cold fault/cross-page loops into hot functions.
+const noinline_pad_nops: usize = 520;
+const mem_base_sentinel: u32 = std.math.maxInt(u32) - 1;
+const const_sentinel: u32 = std.math.maxInt(u32);
+/// Upper bound on constant offset K from page-aligned `__memory_base` (<= 256 MiB)
+/// so `(__memory_base + K + size) < 4 GiB` is guaranteed without a runtime >> 32 check.
+const max_static_fast_offset: u64 = 0xE000_0000;
 
 pub const Stats = struct {
     functions_rewritten: usize = 0,
     single_accesses: usize = 0,
     grouped_accesses: usize = 0,
     groups_created: usize = 0,
+    hoisted_groups: usize = 0,
+    static_fast_accesses: usize = 0,
+    epoch_checks: usize = 0,
+    compact_funcs: usize = 0,
     cross_page_guarded: usize = 0,
     bulk_ops: usize = 0,
     atomic_ops: usize = 0,
@@ -220,6 +238,7 @@ const Writer = struct {
 
 const op = struct {
     const @"unreachable" = 0x00;
+    const nop = 0x01;
     const block = 0x02;
     const loop = 0x03;
     const @"if" = 0x04;
@@ -242,9 +261,11 @@ const op = struct {
     const i32_load = 0x28;
     const i64_load = 0x29;
     const i32_load8_u = 0x2d;
+    const i32_load16_u = 0x2f;
     const i32_store = 0x36;
     const i64_store = 0x37;
     const i32_store8 = 0x3a;
+    const i32_store16 = 0x3b;
     const i32_const = 0x41;
     const i64_const = 0x42;
     const i32_eqz = 0x45;
@@ -255,6 +276,7 @@ const op = struct {
     const i32_le_u = 0x4d;
     const i32_ge_u = 0x4f;
     const i64_eqz = 0x50;
+    const i64_ne = 0x52;
     const i64_lt_u = 0x54;
     const i64_gt_u = 0x56;
     const i64_le_u = 0x58;
@@ -531,22 +553,27 @@ fn atomicValIsI64(subop: u32) bool {
 
 const Helpers = struct {
     f_fault: u32,
+    f_fault_wrap: u32,
     f_init_data: u32,
     f_call_clone: u32,
     f_call_sighandler: u32,
     f_call_sigaction: u32,
     f_memcpy: u32,
     f_memset: u32,
+    f_load8_u: u32,
     f_load16_u: u32,
     f_load32: u32,
     f_load64: u32,
     f_load128: u32,
+    f_store8: u32,
     f_store16: u32,
     f_store32: u32,
     f_store64: u32,
     f_store128: u32,
     f_xlate_r: u32,
     f_xlate_w: u32,
+    g_mmu_epoch: u32,
+    g_memory_base: ?u32,
     t_clone: u32,
     t_sighandler: u32,
     t_sigaction: u32,
@@ -557,6 +584,36 @@ fn emitIfUnlikely(code: *Writer, hints: *std.ArrayList(u32), decls_len: usize, b
     try code.bytes(&.{ op.@"if", block_type });
 }
 
+/// Emit `g_mmu_epoch += 1` (100% stack-neutral). Called after any kernel entry
+/// (faults, preempts, syscalls) so callers can soundly prove no TLB invalidation
+/// occurred across a callee with a single `i64.ne` comparison.
+fn emitEpochBump(code: *Writer, g_mmu_epoch: u32) !void {
+    try code.byte(op.global_get);
+    try code.uleb(g_mmu_epoch);
+    try code.bytes(&.{ op.i64_const, 1, op.i64_add, op.global_set });
+    try code.uleb(g_mmu_epoch);
+}
+
+/// Emit zeroing of a list of cached i64 locals (PB bases and TLB bounds).
+/// Optional `skip_local` avoids clearing a local that is about to be refilled.
+fn emitInvalidateLocals(code: *Writer, locals: []const u32, skip_local: ?u32) !void {
+    for (locals) |loc| {
+        if (skip_local != null and loc == skip_local.?) continue;
+        try code.bytes(&.{ op.i64_const, 0, op.local_set });
+        try code.uleb(loc);
+    }
+}
+
+/// Emit a dead `if (0) { 520 nops }` pad so V8 TurboFan's wire-size heuristic
+/// (`--wasm-inlining-max-size=500`) never inlines cold fault/cross-page helpers
+/// into hot callers. Stack-neutral and folded away at compile time.
+fn emitNoInlinePad(code: *Writer) !void {
+    try code.bytes(&.{ op.i32_const, 0, op.@"if", op.void_block });
+    var nops: [noinline_pad_nops]u8 = @splat(op.nop);
+    try code.bytes(&nops);
+    try code.byte(op.end);
+}
+
 /// Emit `va` (in local `loc_a`) -> physical address (i64) on stack, for a
 /// guaranteed single-page access (size == 1 or naturally aligned or inside a
 /// verified page).
@@ -564,10 +621,11 @@ fn emitTranslateSinglePage(
     code: *Writer,
     hints: *std.ArrayList(u32),
     decls_len: usize,
-    f_fault: u32,
+    f_fault_wrap: u32,
     loc_a: u32,
     loc_p: u32,
     write: bool,
+    inval_locals: []const u32,
 ) !void {
     // p = pt[(i32.wrap_i64(A) >> 12) << 2]
     try code.byte(op.local_get);
@@ -584,10 +642,11 @@ fn emitTranslateSinglePage(
     try code.uleb(loc_a);
     try code.bytes(&.{ op.i64_const, 32, op.i64_shr_u, op.i32_wrap_i64, op.i32_or });
     try emitIfUnlikely(code, hints, decls_len, op.void_block);
+    try emitInvalidateLocals(code, inval_locals, null);
     try code.byte(op.local_get);
     try code.uleb(loc_a);
     try code.bytes(&.{ op.i32_const, @intFromBool(write), op.call });
-    try code.uleb(f_fault);
+    try code.uleb(f_fault_wrap);
     try code.byte(op.local_set);
     try code.uleb(loc_p);
     try code.byte(op.end);
@@ -638,11 +697,31 @@ fn emitVaAddOffset(code: *Writer, loc_a: u32, offset: u64) !void {
     try code.uleb(loc_a);
 }
 
-/// Emit cross-page scalar load from virtual address in `loc_a`. Leaves loaded value on stack.
+/// Emit helper-based scalar load from virtual address in `loc_a` (handles aligned
+/// misses, cross-page accesses, and >= 4 GiB faults). Leaves loaded value on stack.
 fn emitCrossPageScalarLoad(code: *Writer, h: *const Helpers, opcode: u8, loc_a: u32) !void {
     try code.byte(op.local_get);
     try code.uleb(loc_a);
     switch (opcode) {
+        0x2c => { // i32.load8_s
+            try code.byte(op.call);
+            try code.uleb(h.f_load8_u);
+            try code.byte(op.i32_extend8_s);
+        },
+        0x2d => { // i32.load8_u
+            try code.byte(op.call);
+            try code.uleb(h.f_load8_u);
+        },
+        0x30 => { // i64.load8_s
+            try code.byte(op.call);
+            try code.uleb(h.f_load8_u);
+            try code.bytes(&.{ op.i64_extend_i32_u, op.i64_extend8_s });
+        },
+        0x31 => { // i64.load8_u
+            try code.byte(op.call);
+            try code.uleb(h.f_load8_u);
+            try code.byte(op.i64_extend_i32_u);
+        },
         0x2e => { // i32.load16_s
             try code.byte(op.call);
             try code.uleb(h.f_load16_u);
@@ -694,13 +773,21 @@ fn emitCrossPageScalarLoad(code: *Writer, h: *const Helpers, opcode: u8, loc_a: 
     }
 }
 
-/// Emit cross-page scalar store of value in `loc_val` to virtual address in `loc_a`.
+/// Emit helper-based scalar store of value in `loc_val` to virtual address in `loc_a`.
 fn emitCrossPageScalarStore(code: *Writer, h: *const Helpers, opcode: u8, loc_a: u32, loc_val: u32) !void {
     try code.byte(op.local_get);
     try code.uleb(loc_a);
     try code.byte(op.local_get);
     try code.uleb(loc_val);
     switch (opcode) {
+        0x3a => { // i32.store8
+            try code.byte(op.call);
+            try code.uleb(h.f_store8);
+        },
+        0x3c => { // i64.store8
+            try code.bytes(&.{ op.i32_wrap_i64, op.call });
+            try code.uleb(h.f_store8);
+        },
         0x3b => { // i32.store16
             try code.byte(op.call);
             try code.uleb(h.f_store16);
@@ -819,8 +906,12 @@ fn scalarLoadResultType(opcode: u8) u8 {
     };
 }
 
-/// Emit a complete single scalar load/store (handles both aligned and unaligned cross-page!).
-/// On entry: stack has `va` (for load) or `va, val` (for store).
+/// Emit a complete single scalar load/store using a single combined fast-path
+/// branch (combining `pfn == 0`, `va >= 4 GiB`, and cross-page checks into one
+/// `if (unlikely)` with a compact non-inlineable cold helper call).
+/// When `static_page_off` is non-null, `va = __memory_base + K` is statically
+/// proven `< 4 GiB` and single-page at offset `K & 0xfff`, eliding both the
+/// upper-32-bit check and the cross-page check!
 fn emitSingleScalarOp(
     code: *Writer,
     hints: *std.ArrayList(u32),
@@ -828,51 +919,202 @@ fn emitSingleScalarOp(
     h: *const Helpers,
     item: ParsedOp,
     loc_a: u32,
+    loc_base: u32,
     loc_p: u32,
+    loc_va32: u32,
+    loc_off: u32,
     val_locs: [5]u32,
+    inval_locals: []const u32,
+    static_page_off: ?u32,
+    compact: bool,
     stats: *Stats,
 ) !void {
     const is_store = item.opcode >= 0x36;
     const size = scalarAccessSize(item.opcode);
-    // Non-atomic Wasm alignment is only a hint; any multi-byte access may cross a 4 KiB page.
-    const need_cross = size > 1;
     const loc_val = if (is_store) val_locs[storeValTypeIndex(item.opcode)] else 0;
+
+    // Compact mode (for giant functions like __wasm_apply_data_relocs):
+    // When mem.offset == 0 and opcode maps 1:1 to a helper, emit a 3-byte call!
+    if (compact) {
+        if (item.mem.offset == 0) {
+            if (!is_store and (item.opcode == 0x28 or item.opcode == 0x29 or item.opcode == 0x2d or item.opcode == 0x2f)) {
+                try code.byte(op.call);
+                try code.uleb(switch (item.opcode) {
+                    0x2d => h.f_load8_u,
+                    0x2f => h.f_load16_u,
+                    0x28 => h.f_load32,
+                    0x29 => h.f_load64,
+                    else => unreachable,
+                });
+                return;
+            }
+            if (is_store and (item.opcode == 0x36 or item.opcode == 0x37 or item.opcode == 0x3a or item.opcode == 0x3b)) {
+                try code.byte(op.call);
+                try code.uleb(switch (item.opcode) {
+                    0x3a => h.f_store8,
+                    0x3b => h.f_store16,
+                    0x36 => h.f_store32,
+                    0x37 => h.f_store64,
+                    else => unreachable,
+                });
+                return;
+            }
+        }
+        if (is_store) {
+            try code.byte(op.local_set);
+            try code.uleb(loc_val);
+        }
+        try emitVaAddOffset(code, loc_a, item.mem.offset);
+        if (is_store) {
+            try emitCrossPageScalarStore(code, h, item.opcode, loc_a, loc_val);
+        } else {
+            try emitCrossPageScalarLoad(code, h, item.opcode, loc_a);
+        }
+        return;
+    }
 
     if (is_store) {
         try code.byte(op.local_set);
         try code.uleb(loc_val);
     }
-    try emitVaAddOffset(code, loc_a, item.mem.offset);
 
-    if (!need_cross) {
-        try emitTranslateSinglePage(code, hints, decls_len, h.f_fault, loc_a, loc_p, is_store);
+    const blk_type: u8 = if (is_store) op.void_block else scalarLoadResultType(item.opcode);
+
+    // Sound static fast-path: `va = __memory_base + K` with `0 <= K < 3.5 GiB`,
+    // page-aligned `__memory_base <= 256 MiB`, and `(K & 0xfff) + size <= 4096`.
+    // Provably `< 4 GiB` and single-page: elides `va >> 32`, `va & 0xfff`, and cross-page checks!
+    if (static_page_off) |page_off| {
+        stats.static_fast_accesses += 1;
+        if (item.mem.offset != 0) {
+            try code.byte(op.i64_const);
+            try code.sleb(@bitCast(item.mem.offset));
+            try code.byte(op.i64_add);
+        }
+        try code.byte(op.local_tee);
+        try code.uleb(loc_a);
+        try code.bytes(&.{ op.i32_wrap_i64, op.i32_const });
+        try code.sleb(page_shift);
+        try code.bytes(&.{ op.i32_shr_u, op.i32_const, 2, op.i32_shl, op.i32_load });
+        try code.memarg(2, 1, if (is_store) pt_write_offset else 0);
+        try code.byte(op.local_tee);
+        try code.uleb(loc_p);
+        try code.byte(op.i32_eqz);
+        try emitIfUnlikely(code, hints, decls_len, blk_type);
+        try emitInvalidateLocals(code, inval_locals, null);
+        if (is_store) {
+            try emitCrossPageScalarStore(code, h, item.opcode, loc_a, loc_val);
+        } else {
+            try emitCrossPageScalarLoad(code, h, item.opcode, loc_a);
+        }
+        try code.byte(op.@"else");
+        try code.byte(op.local_get);
+        try code.uleb(loc_p);
+        try code.bytes(&.{ op.i64_extend_i32_u, op.i64_const });
+        try code.sleb(page_shift);
+        try code.byte(op.i64_shl);
         if (is_store) {
             try code.byte(op.local_get);
             try code.uleb(loc_val);
         }
         try code.byte(item.opcode);
-        try code.memarg(item.mem.align_log2, 0, 0);
+        try code.memarg(item.mem.align_log2, 0, page_off);
+        try code.byte(op.end);
         return;
     }
 
-    stats.cross_page_guarded += 1;
-    // Unaligned access (size > 1): check if (va32 & 0xfff) > 4096 - size (cross-page!)
+    const fast_off = item.mem.offset > 0 and item.mem.offset < 0x1_0000_0000;
+    if (fast_off) {
+        // Hot-path wrap-safe add: save base in loc_base, loc_a = base + offset,
+        // and check ((base | loc_a) >> 32) == 0 (no 10-byte hi_mask on hot path!).
+        try code.byte(op.local_tee);
+        try code.uleb(loc_base);
+        try code.byte(op.i64_const);
+        try code.sleb(@bitCast(item.mem.offset));
+        try code.bytes(&.{ op.i64_add, op.local_set });
+        try code.uleb(loc_a);
+    } else {
+        try emitVaAddOffset(code, loc_a, item.mem.offset);
+    }
+
+    // Non-atomic Wasm alignment is only a hint; any multi-byte access may cross a 4 KiB page.
+    const need_cross = size > 1;
+    if (need_cross) stats.cross_page_guarded += 1;
+
+    // Single combined branch:
+    //   va32 = i32.wrap_i64(A)
+    //   p = pt[(va32 >> 12) << 2]
+    //   off = va32 & 0xfff
+    //   bad = (p == 0) | i32.wrap_i64(((fast_off ? (base | A) : A)) >> 32) | (if need_cross: off > 4096 - size)
     try code.byte(op.local_get);
     try code.uleb(loc_a);
-    try code.bytes(&.{ op.i32_wrap_i64, op.i32_const });
-    try code.sleb(page_mask);
-    try code.bytes(&.{ op.i32_and, op.i32_const });
-    try code.sleb(page_size - size);
-    try code.byte(op.i32_gt_u);
-    const blk_type: u8 = if (is_store) op.void_block else scalarLoadResultType(item.opcode);
+    try code.byte(op.i32_wrap_i64);
+    try code.byte(op.local_tee);
+    try code.uleb(loc_va32);
+    try code.byte(op.i32_const);
+    try code.sleb(page_shift);
+    try code.bytes(&.{ op.i32_shr_u, op.i32_const, 2, op.i32_shl, op.i32_load });
+    try code.memarg(2, 1, if (is_store) pt_write_offset else 0);
+    try code.byte(op.local_tee);
+    try code.uleb(loc_p);
+    try code.byte(op.i32_eqz);
+    try code.byte(op.local_get);
+    try code.uleb(loc_a);
+    if (fast_off) {
+        try code.byte(op.local_get);
+        try code.uleb(loc_base);
+        try code.byte(op.i64_or);
+    }
+    try code.bytes(&.{ op.i64_const, 32, op.i64_shr_u, op.i32_wrap_i64, op.i32_or });
+    if (need_cross) {
+        try code.byte(op.local_get);
+        try code.uleb(loc_va32);
+        try code.byte(op.i32_const);
+        try code.sleb(page_mask);
+        try code.byte(op.i32_and);
+        try code.byte(op.local_tee);
+        try code.uleb(loc_off);
+        // (off + (size - 1)) >> 12 != 0  <=>  off + size > 4096 (avoids cmp+setal+movzxb!)
+        try code.byte(op.i32_const);
+        try code.sleb(size - 1);
+        try code.bytes(&.{ op.i32_add, op.i32_const });
+        try code.sleb(page_shift);
+        try code.bytes(&.{ op.i32_shr_u, op.i32_or });
+    }
     try emitIfUnlikely(code, hints, decls_len, blk_type);
+    try emitInvalidateLocals(code, inval_locals, null);
+    if (fast_off) {
+        // Preserve high bits of base if (base + offset) wrapped 64-bit into < 4 GiB.
+        try code.byte(op.local_get);
+        try code.uleb(loc_a);
+        try code.byte(op.local_get);
+        try code.uleb(loc_base);
+        try code.byte(op.i64_const);
+        try code.sleb(@bitCast(@as(u64, 0xFFFF_FFFF_0000_0000)));
+        try code.bytes(&.{ op.i64_and, op.i64_or, op.local_set });
+        try code.uleb(loc_a);
+    }
     if (is_store) {
         try emitCrossPageScalarStore(code, h, item.opcode, loc_a, loc_val);
     } else {
         try emitCrossPageScalarLoad(code, h, item.opcode, loc_a);
     }
     try code.byte(op.@"else");
-    try emitTranslateSinglePage(code, hints, decls_len, h.f_fault, loc_a, loc_p, is_store);
+    try code.byte(op.local_get);
+    try code.uleb(loc_p);
+    try code.bytes(&.{ op.i64_extend_i32_u, op.i64_const });
+    try code.sleb(page_shift);
+    try code.byte(op.i64_shl);
+    if (need_cross) {
+        try code.byte(op.local_get);
+        try code.uleb(loc_off);
+    } else {
+        try code.byte(op.local_get);
+        try code.uleb(loc_va32);
+        try code.byte(op.i32_const);
+        try code.sleb(page_mask);
+        try code.byte(op.i32_and);
+    }
+    try code.bytes(&.{ op.i64_extend_i32_u, op.i64_or });
     if (is_store) {
         try code.byte(op.local_get);
         try code.uleb(loc_val);
@@ -882,7 +1124,7 @@ fn emitSingleScalarOp(
     try code.byte(op.end);
 }
 
-/// Emit a complete single SIMD load/store (0xfd 0..11, 84..93).
+/// Emit a complete single SIMD load/store (0xfd 0..11, 84..93) with single combined branch.
 fn emitSingleSimdOp(
     code: *Writer,
     hints: *std.ArrayList(u32),
@@ -891,25 +1133,64 @@ fn emitSingleSimdOp(
     item: ParsedOp,
     loc_a: u32,
     loc_p: u32,
+    loc_va32: u32,
+    loc_off: u32,
     loc_v128: u32,
+    inval_locals: []const u32,
     stats: *Stats,
 ) !void {
     const k = item.subop;
     const is_store = isSimdStore(k);
     const is_lane = k >= 84 and k <= 91;
     const size = simdAccessSize(k);
-    // Non-atomic Wasm alignment is only a hint; any multi-byte SIMD access may cross a 4 KiB page.
     const need_cross = size > 1;
+    if (need_cross) stats.cross_page_guarded += 1;
 
     if (is_store or is_lane) {
-        // Stack has (va, v128) for both store and load_lane/store_lane!
         try code.byte(op.local_set);
         try code.uleb(loc_v128);
     }
     try emitVaAddOffset(code, loc_a, item.mem.offset);
 
+    try code.byte(op.local_get);
+    try code.uleb(loc_a);
+    try code.byte(op.i32_wrap_i64);
+    try code.byte(op.local_tee);
+    try code.uleb(loc_va32);
+    try code.byte(op.i32_const);
+    try code.sleb(page_shift);
+    try code.bytes(&.{ op.i32_shr_u, op.i32_const, 2, op.i32_shl, op.i32_load });
+    try code.memarg(2, 1, if (is_store) pt_write_offset else 0);
+    try code.byte(op.local_tee);
+    try code.uleb(loc_p);
+    try code.byte(op.i32_eqz);
+    try code.byte(op.local_get);
+    try code.uleb(loc_a);
+    try code.bytes(&.{ op.i64_const, 32, op.i64_shr_u, op.i32_wrap_i64, op.i32_or });
+    if (need_cross) {
+        try code.byte(op.local_get);
+        try code.uleb(loc_va32);
+        try code.byte(op.i32_const);
+        try code.sleb(page_mask);
+        try code.byte(op.i32_and);
+        try code.byte(op.local_tee);
+        try code.uleb(loc_off);
+        // (off + (size - 1)) >> 12 != 0  <=>  off + size > 4096 (avoids cmp+setal+movzxb!)
+        try code.byte(op.i32_const);
+        try code.sleb(size - 1);
+        try code.bytes(&.{ op.i32_add, op.i32_const });
+        try code.sleb(page_shift);
+        try code.bytes(&.{ op.i32_shr_u, op.i32_or });
+    }
+    const blk_type: u8 = if (is_store) op.void_block else op.val_v128;
+    try emitIfUnlikely(code, hints, decls_len, blk_type);
+    try emitInvalidateLocals(code, inval_locals, null);
     if (!need_cross) {
-        try emitTranslateSinglePage(code, hints, decls_len, h.f_fault, loc_a, loc_p, is_store);
+        // size == 1 (v128.load8_splat, load8_lane, store8_lane): call xlate helper then op
+        try code.byte(op.local_get);
+        try code.uleb(loc_a);
+        try code.byte(op.call);
+        try code.uleb(if (is_store) h.f_xlate_w else h.f_xlate_r);
         if (is_store or is_lane) {
             try code.byte(op.local_get);
             try code.uleb(loc_v128);
@@ -918,27 +1199,14 @@ fn emitSingleSimdOp(
         try code.uleb(k);
         try code.memarg(item.mem.align_log2, 0, 0);
         if (is_lane) try code.byte(item.lane);
-        return;
-    }
-
-    stats.cross_page_guarded += 1;
-    try code.byte(op.local_get);
-    try code.uleb(loc_a);
-    try code.bytes(&.{ op.i32_wrap_i64, op.i32_const });
-    try code.sleb(page_mask);
-    try code.bytes(&.{ op.i32_and, op.i32_const });
-    try code.sleb(page_size - size);
-    try code.byte(op.i32_gt_u);
-    const blk_type: u8 = if (is_store) op.void_block else op.val_v128;
-    try emitIfUnlikely(code, hints, decls_len, blk_type);
-    if (k == 11) { // v128.store
+    } else if (k == 11) { // v128.store
         try code.byte(op.local_get);
         try code.uleb(loc_a);
         try code.byte(op.local_get);
         try code.uleb(loc_v128);
         try code.byte(op.call);
         try code.uleb(h.f_store128);
-    } else if (k >= 84 and k <= 87) { // v128.load{8,16,32,64}_lane
+    } else if (k >= 84 and k <= 87) { // v128.load{16,32,64}_lane
         try code.byte(op.local_get);
         try code.uleb(loc_v128);
         try code.byte(op.local_get);
@@ -965,7 +1233,7 @@ fn emitSingleSimdOp(
             else => unreachable,
         }
         try code.byte(item.lane);
-    } else if (k >= 88 and k <= 91) { // v128.store{8,16,32,64}_lane
+    } else if (k >= 88 and k <= 91) { // v128.store{16,32,64}_lane
         try code.byte(op.local_get);
         try code.uleb(loc_a);
         try code.byte(op.local_get);
@@ -998,7 +1266,22 @@ fn emitSingleSimdOp(
         try emitCrossPageSimdLoad(code, h, k, loc_a);
     }
     try code.byte(op.@"else");
-    try emitTranslateSinglePage(code, hints, decls_len, h.f_fault, loc_a, loc_p, is_store);
+    try code.byte(op.local_get);
+    try code.uleb(loc_p);
+    try code.bytes(&.{ op.i64_extend_i32_u, op.i64_const });
+    try code.sleb(page_shift);
+    try code.byte(op.i64_shl);
+    if (need_cross) {
+        try code.byte(op.local_get);
+        try code.uleb(loc_off);
+    } else {
+        try code.byte(op.local_get);
+        try code.uleb(loc_va32);
+        try code.byte(op.i32_const);
+        try code.sleb(page_mask);
+        try code.byte(op.i32_and);
+    }
+    try code.bytes(&.{ op.i64_extend_i32_u, op.i64_or });
     if (is_store or is_lane) {
         try code.byte(op.local_get);
         try code.uleb(loc_v128);
@@ -1011,13 +1294,15 @@ fn emitSingleSimdOp(
 }
 
 // ---------------------------------------------------------------------------
-// Group analysis (affine base-local tracking & pure-loop hoisting)
+// Group analysis (affine base tracking, static/stack fast paths, and
+// preempt-safe loop hoisting)
 // ---------------------------------------------------------------------------
 
 const BaseExpr = struct {
     local: u32,
     offset: i64,
     ok: bool = true,
+    from_sp: bool = false,
 };
 
 const Group = struct {
@@ -1028,6 +1313,8 @@ const Group = struct {
     count: u32 = 1,
     hoisted: bool = false,
     pb_local: u32 = 0,
+    last_use_idx: usize = 0,
+    last_site_idx: usize = 0,
 };
 
 const SiteKind = enum {
@@ -1040,6 +1327,7 @@ const SitePlan = struct {
     kind: SiteKind,
     group_idx: u32 = 0,
     offset: i64 = 0,
+    static_page_off: ?u32 = null,
 };
 
 fn isBinarySimple(c: u8) bool {
@@ -1067,9 +1355,7 @@ fn opIsWrite(item: ParsedOp) bool {
     return false;
 }
 
-/// True if `item` may write to guest linear memory (and therefore trigger a CoW
-/// fault that relocates a shared page to a new physical frame, invalidating any
-/// cached read-only page-table translation).
+/// True if `item` may write to guest linear memory.
 fn opMayWriteMemory(item: ParsedOp) bool {
     if (item.opcode >= 0x36 and item.opcode <= 0x3e) return true;
     if (item.opcode == 0xfd and isSimdStore(item.subop)) return true;
@@ -1084,34 +1370,94 @@ fn opSize(item: ParsedOp) u32 {
     return 0;
 }
 
+/// Live cached translation handles (group indices) at a program point.
+const LiveCaches = struct {
+    group_idxs: []const u32 = &.{},
+};
+
 const FuncPlan = struct {
     sites: []?SitePlan,
     groups: []Group,
-    before_loop: std.AutoHashMapUnmanaged(usize, std.ArrayList(u32)) = .empty,
+    before_loop_groups: std.AutoHashMapUnmanaged(usize, std.ArrayList(u32)) = .empty,
+    /// `if` indices belonging to `wasm_pic`'s 1-in-4096 `kw_uk_preempt` poll (hint unlikely).
+    poll_ifs: []bool,
+    /// Live caches to zero on cold fault (at memory op) or right after `kw_uk_preempt` / impure call / catch / try_table exit.
+    inval_at: []LiveCaches,
+    /// Live caches to conditionally zero via `$g_mmu_epoch != $saved_epoch` right after a direct/indirect call.
+    epoch_check_after: []LiveCaches,
+    has_epoch_checks: bool = false,
 };
+
+fn collectLiveCaches(
+    arena: std.mem.Allocator,
+    avail: anytype,
+    fstk_snaps: anytype,
+) !LiveCaches {
+    var g_list: std.ArrayList(u32) = .empty;
+    var g_seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    var ait = avail.valueIterator();
+    while (ait.next()) |gp| {
+        const gop = try g_seen.getOrPut(arena, gp.*);
+        if (!gop.found_existing) try g_list.append(arena, gp.*);
+    }
+    for (fstk_snaps) |*fr| {
+        if (fr.kill_all) continue;
+        var sit = fr.snap.iterator();
+        while (sit.next()) |e| {
+            if (fr.dead_locals.contains(e.key_ptr.local)) continue;
+            const gop = try g_seen.getOrPut(arena, e.value_ptr.*);
+            if (!gop.found_existing) try g_list.append(arena, e.value_ptr.*);
+        }
+    }
+    return .{
+        .group_idxs = try g_list.toOwnedSlice(arena),
+    };
+}
 
 fn planFunction(
     arena: std.mem.Allocator,
     ops: []const ParsedOp,
+    orig_code: []const u8,
     imp_types: []const u32,
     def_types: []const u32,
     all_types: []const FuncType,
-    pure_defs: []const bool,
-    no_write_defs: []const bool,
+    leaf_no_kernel_defs: []const bool,
+    f_preempt: ?u32,
+    g_memory_base: ?u32,
+    g_stack_pointer: ?u32,
+    nparams: u32,
 ) !FuncPlan {
     const n_ops = ops.len;
     const exprs = try arena.alloc(?BaseExpr, n_ops);
     @memset(exprs, null);
+    const poll_ifs = try arena.alloc(bool, n_ops);
+    @memset(poll_ifs, false);
 
-    // 1. Abstract-interpret value stack to find (base_local + const_offset) addresses,
-    //    and mark ok=false if base_local was overwritten between address push and store.
+    // 1. Abstract-interpret value stack to find (base_local + const_offset),
+    //    static (__memory_base + const_offset), and dedicated stack-frame locals.
+    //    A local is only eligible for stack-frame RW auto-upgrade if it is NOT a
+    //    function parameter AND every assignment to it in the function is SP-derived
+    //    (so LLVM local reuse for read-only/CoW pointers never triggers a spurious write fault).
+    var sp_locals: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    var non_sp_locals: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    var sp_has_write: std.AutoHashMapUnmanaged(u32, void) = .empty;
     var vstk: std.ArrayList(?BaseExpr) = .empty;
     for (ops, 0..) |item, idx| {
         const c = item.opcode;
         switch (c) {
-            0x20 => try vstk.append(arena, .{ .local = item.imm_u32, .offset = 0 }), // local.get
+            0x20 => try vstk.append(arena, .{
+                .local = item.imm_u32,
+                .offset = 0,
+                .from_sp = false,
+            }), // local.get
             0x21 => { // local.set
-                if (vstk.items.len > 0) _ = vstk.pop();
+                const popped = if (vstk.items.len > 0) vstk.pop().? else null;
+                if (popped != null and popped.?.from_sp and item.imm_u32 >= nparams and !non_sp_locals.contains(item.imm_u32)) {
+                    try sp_locals.put(arena, item.imm_u32, {});
+                } else {
+                    _ = sp_locals.remove(item.imm_u32);
+                    try non_sp_locals.put(arena, item.imm_u32, {});
+                }
                 for (vstk.items) |*slot| {
                     if (slot.*) |*be| {
                         if (be.local == item.imm_u32) be.ok = false;
@@ -1120,18 +1466,36 @@ fn planFunction(
             },
             0x22 => { // local.tee
                 if (vstk.items.len > 0) {
-                    _ = vstk.pop();
+                    const popped = vstk.pop().?;
+                    var is_sp = false;
+                    if (popped != null and popped.?.from_sp and item.imm_u32 >= nparams and !non_sp_locals.contains(item.imm_u32)) {
+                        try sp_locals.put(arena, item.imm_u32, {});
+                        is_sp = true;
+                    } else {
+                        _ = sp_locals.remove(item.imm_u32);
+                        try non_sp_locals.put(arena, item.imm_u32, {});
+                    }
                     for (vstk.items) |*slot| {
                         if (slot.*) |*be| {
                             if (be.local == item.imm_u32) be.ok = false;
                         }
                     }
-                    // After local.tee X, the value remaining on the stack IS local X (offset 0),
-                    // NOT the pre-overwrite expression (which may have referenced old X + offset).
-                    try vstk.append(arena, .{ .local = item.imm_u32, .offset = 0, .ok = true });
+                    try vstk.append(arena, .{ .local = item.imm_u32, .offset = 0, .ok = true, .from_sp = is_sp });
+                } else {
+                    _ = sp_locals.remove(item.imm_u32);
+                    try non_sp_locals.put(arena, item.imm_u32, {});
                 }
             },
-            0x42 => try vstk.append(arena, .{ .local = std.math.maxInt(u32), .offset = item.imm_s64 }), // i64.const sentinel
+            0x23 => { // global.get
+                if (g_memory_base != null and item.imm_u32 == g_memory_base.?) {
+                    try vstk.append(arena, .{ .local = mem_base_sentinel, .offset = 0, .ok = true });
+                } else if (g_stack_pointer != null and item.imm_u32 == g_stack_pointer.?) {
+                    try vstk.append(arena, .{ .local = const_sentinel, .offset = 0, .ok = false, .from_sp = true });
+                } else {
+                    try vstk.append(arena, null);
+                }
+            },
+            0x42 => try vstk.append(arena, .{ .local = const_sentinel, .offset = item.imm_s64 }), // i64.const
             0x7c, 0x7d => { // i64.add / i64.sub
                 if (vstk.items.len >= 2) {
                     const b_expr = vstk.pop().?;
@@ -1140,12 +1504,14 @@ fn planFunction(
                     if (a_expr != null and b_expr != null) {
                         const ae = a_expr.?;
                         const be = b_expr.?;
-                        if (ae.local != std.math.maxInt(u32) and be.local == std.math.maxInt(u32)) {
+                        if (ae.local != const_sentinel and be.local == const_sentinel) {
                             const sum = if (c == 0x7c) @addWithOverflow(ae.offset, be.offset) else @subWithOverflow(ae.offset, be.offset);
-                            if (sum[1] == 0) res = .{ .local = ae.local, .offset = sum[0], .ok = ae.ok };
-                        } else if (c == 0x7c and ae.local == std.math.maxInt(u32) and be.local != std.math.maxInt(u32)) {
+                            if (sum[1] == 0) res = .{ .local = ae.local, .offset = sum[0], .ok = ae.ok, .from_sp = ae.from_sp };
+                        } else if (c == 0x7c and ae.local == const_sentinel and be.local != const_sentinel) {
                             const sum = @addWithOverflow(ae.offset, be.offset);
-                            if (sum[1] == 0) res = .{ .local = be.local, .offset = sum[0], .ok = be.ok };
+                            if (sum[1] == 0) res = .{ .local = be.local, .offset = sum[0], .ok = be.ok, .from_sp = be.from_sp };
+                        } else if (ae.from_sp and be.local == const_sentinel) {
+                            res = .{ .local = const_sentinel, .offset = 0, .ok = false, .from_sp = true };
                         }
                     }
                     try vstk.append(arena, res);
@@ -1154,7 +1520,7 @@ fn planFunction(
             0x28...0x35 => { // scalar load
                 const top = if (vstk.items.len > 0) vstk.pop().? else null;
                 if (top) |be| {
-                    if (be.local != std.math.maxInt(u32) and be.ok and (be.offset >= 0 or item.mem.offset == 0)) {
+                    if (be.local != const_sentinel and be.ok and (be.offset >= 0 or item.mem.offset == 0)) {
                         if (item.mem.offset <= @as(u64, std.math.maxInt(i64))) {
                             const sum = @addWithOverflow(be.offset, @as(i64, @intCast(item.mem.offset)));
                             if (sum[1] == 0) exprs[idx] = .{ .local = be.local, .offset = sum[0], .ok = true };
@@ -1168,10 +1534,13 @@ fn planFunction(
                     _ = vstk.pop();
                     const addr_e = vstk.pop().?;
                     if (addr_e) |be| {
-                        if (be.local != std.math.maxInt(u32) and be.ok and (be.offset >= 0 or item.mem.offset == 0)) {
-                            if (item.mem.offset <= @as(u64, std.math.maxInt(i64))) {
-                                const sum = @addWithOverflow(be.offset, @as(i64, @intCast(item.mem.offset)));
-                                if (sum[1] == 0) exprs[idx] = .{ .local = be.local, .offset = sum[0], .ok = true };
+                        if (be.local != const_sentinel) {
+                            if (sp_locals.contains(be.local)) try sp_has_write.put(arena, be.local, {});
+                            if (be.ok and (be.offset >= 0 or item.mem.offset == 0)) {
+                                if (item.mem.offset <= @as(u64, std.math.maxInt(i64))) {
+                                    const sum = @addWithOverflow(be.offset, @as(i64, @intCast(item.mem.offset)));
+                                    if (sum[1] == 0) exprs[idx] = .{ .local = be.local, .offset = sum[0], .ok = true };
+                                }
                             }
                         }
                     }
@@ -1181,7 +1550,7 @@ fn planFunction(
                 if (item.subop == 0) { // v128.load
                     const top = if (vstk.items.len > 0) vstk.pop().? else null;
                     if (top) |be| {
-                        if (be.local != std.math.maxInt(u32) and be.ok and (be.offset >= 0 or item.mem.offset == 0)) {
+                        if (be.local != const_sentinel and be.ok and (be.offset >= 0 or item.mem.offset == 0)) {
                             if (item.mem.offset <= @as(u64, std.math.maxInt(i64))) {
                                 const sum = @addWithOverflow(be.offset, @as(i64, @intCast(item.mem.offset)));
                                 if (sum[1] == 0) exprs[idx] = .{ .local = be.local, .offset = sum[0], .ok = true };
@@ -1194,10 +1563,13 @@ fn planFunction(
                         _ = vstk.pop();
                         const addr_e = vstk.pop().?;
                         if (addr_e) |be| {
-                            if (be.local != std.math.maxInt(u32) and be.ok and (be.offset >= 0 or item.mem.offset == 0)) {
-                                if (item.mem.offset <= @as(u64, std.math.maxInt(i64))) {
-                                    const sum = @addWithOverflow(be.offset, @as(i64, @intCast(item.mem.offset)));
-                                    if (sum[1] == 0) exprs[idx] = .{ .local = be.local, .offset = sum[0], .ok = true };
+                            if (be.local != const_sentinel) {
+                                if (sp_locals.contains(be.local)) try sp_has_write.put(arena, be.local, {});
+                                if (be.ok and (be.offset >= 0 or item.mem.offset == 0)) {
+                                    if (item.mem.offset <= @as(u64, std.math.maxInt(i64))) {
+                                        const sum = @addWithOverflow(be.offset, @as(i64, @intCast(item.mem.offset)));
+                                        if (sum[1] == 0) exprs[idx] = .{ .local = be.local, .offset = sum[0], .ok = true };
+                                    }
                                 }
                             }
                         }
@@ -1206,7 +1578,7 @@ fn planFunction(
                     vstk.clearRetainingCapacity();
                 }
             },
-            0x23, 0x41, 0x43, 0x44, 0xd0, 0xd2, 0x3f => try vstk.append(arena, null),
+            0x41, 0x43, 0x44, 0xd0, 0xd2, 0x3f => try vstk.append(arena, null),
             0x1a, 0x24 => {
                 if (vstk.items.len > 0) _ = vstk.pop();
             },
@@ -1252,128 +1624,168 @@ fn planFunction(
         }
     }
 
-    // 2. Summarize each loop's sets, calls, writes, and accesses for invariant hoisting.
+    // Detect wasm_pic's 1-in-4096 poll `if`: `if void; call f_preempt; [drop]; end`
+    if (f_preempt) |fp| {
+        for (ops, 0..) |item, idx| {
+            if (item.opcode != op.@"if") continue;
+            if (idx + 2 < n_ops and ops[idx + 1].opcode == op.call and ops[idx + 1].imm_u32 == fp) {
+                if (ops[idx + 2].opcode == op.end) {
+                    poll_ifs[idx] = true;
+                } else if (idx + 3 < n_ops and ops[idx + 2].opcode == op.drop and ops[idx + 3].opcode == op.end) {
+                    poll_ifs[idx] = true;
+                }
+            }
+        }
+    }
+
+    // 2. Summarize each loop's sets, hard-impure calls, and invariant base spans.
     const LoopKey = struct { local: u32, write: bool };
-    const Span = struct { lo: i64, hi: i64 };
+    const Span = struct { lo: i64, hi: i64, count: u32 = 1 };
     const LoopInfo = struct {
-        has_impure_call: bool = false,
-        has_write: bool = false,
+        end_idx: usize = 0,
+        has_hard_impure: bool = false,
         sets: std.AutoHashMapUnmanaged(u32, void) = .empty,
         acc: std.AutoHashMapUnmanaged(LoopKey, Span) = .empty,
     };
     var loop_map: std.AutoHashMapUnmanaged(usize, LoopInfo) = .empty;
     var active_loops: std.ArrayList(usize) = .empty;
-    var blk_is_loop: std.ArrayList(bool) = .empty;
+    var blk_loop_idx: std.ArrayList(?usize) = .empty;
+    const outermost_loop_end = try arena.alloc(usize, n_ops);
+    @memset(outermost_loop_end, 0);
 
+    // First mini-pass: record sets, hard-impure calls, and try_table-to-loop targets.
     for (ops, 0..) |item, idx| {
         const c = item.opcode;
         if (c == 0x02 or c == 0x03 or c == 0x04 or c == 0x06 or c == 0x1f) {
-            try blk_is_loop.append(arena, c == 0x03);
+            if (c == 0x1f) {
+                var tr: Reader = .{ .buf = orig_code[item.start + 1 .. item.end] };
+                try tr.skipLeb(); // blocktype
+                const nc = try tr.uleb(usize);
+                for (0..nc) |_| {
+                    const kind = try tr.byte();
+                    if (kind < 2) try tr.skipLeb(); // tagidx
+                    const depth = try tr.uleb(usize);
+                    if (depth < blk_loop_idx.items.len) {
+                        if (blk_loop_idx.items[blk_loop_idx.items.len - 1 - depth]) |target_lidx| {
+                            loop_map.getPtr(target_lidx).?.has_hard_impure = true;
+                        }
+                    }
+                }
+            }
+            try blk_loop_idx.append(arena, if (c == 0x03) idx else null);
             if (c == 0x03) {
                 try loop_map.put(arena, idx, .{});
                 try active_loops.append(arena, idx);
             }
         } else if (c == 0x0b or c == 0x18) {
-            if (blk_is_loop.items.len > 0) {
-                if (blk_is_loop.pop().?) _ = active_loops.pop();
+            if (blk_loop_idx.items.len > 0) {
+                if (blk_loop_idx.pop().?) |lidx| {
+                    loop_map.getPtr(lidx).?.end_idx = idx;
+                    _ = active_loops.pop();
+                }
             }
         } else if (c == 0x21 or c == 0x22) {
             for (active_loops.items) |lidx| {
                 try loop_map.getPtr(lidx).?.sets.put(arena, item.imm_u32, {});
             }
-        } else if (c == 0x10 or c == 0x11 or c == 0x12 or c == 0x13) {
-            const impure = if (c == 0x10 or c == 0x12)
-                (item.imm_u32 < imp_types.len or !pure_defs[item.imm_u32 - imp_types.len])
-            else
-                true;
-            const may_write = impure or !no_write_defs[item.imm_u32 - imp_types.len];
-            if (impure) {
-                for (active_loops.items) |lidx| {
-                    const li = loop_map.getPtr(lidx).?;
-                    li.has_impure_call = true;
-                    li.has_write = true;
-                }
-            } else if (may_write) {
-                for (active_loops.items) |lidx| loop_map.getPtr(lidx).?.has_write = true;
+        } else if (c == 0x10 or c == 0x12) {
+            // Non-preempt imported calls (syscalls!) mark loop hard-impure.
+            const is_preempt = f_preempt != null and item.imm_u32 == f_preempt.?;
+            if (item.imm_u32 < imp_types.len and !is_preempt) {
+                for (active_loops.items) |lidx| loop_map.getPtr(lidx).?.has_hard_impure = true;
+            }
+        }
+    }
+
+    // Second mini-pass: populate invariant `acc` spans and `outermost_loop_end` per loop.
+    active_loops.clearRetainingCapacity();
+    blk_loop_idx.clearRetainingCapacity();
+    for (ops, 0..) |item, idx| {
+        const c = item.opcode;
+        if (active_loops.items.len > 0) {
+            outermost_loop_end[idx] = loop_map.get(active_loops.items[0]).?.end_idx;
+        }
+        if (c == 0x02 or c == 0x03 or c == 0x04 or c == 0x06 or c == 0x1f) {
+            try blk_loop_idx.append(arena, if (c == 0x03) idx else null);
+            if (c == 0x03) try active_loops.append(arena, idx);
+        } else if (c == 0x0b or c == 0x18) {
+            if (blk_loop_idx.items.len > 0) {
+                if (blk_loop_idx.pop().? != null) _ = active_loops.pop();
             }
         } else if (isGroupableOp(item)) {
             const w = opIsWrite(item);
-            if (w) {
-                for (active_loops.items) |lidx| loop_map.getPtr(lidx).?.has_write = true;
-            }
+            const sz: u32 = opSize(item);
             if (exprs[idx]) |be| {
-                const sz: i64 = @intCast(opSize(item));
-                const end_ov = @addWithOverflow(be.offset, sz);
+                const end_ov = @addWithOverflow(be.offset, @as(i64, @intCast(sz)));
                 if (end_ov[1] == 0) {
                     const end_off = end_ov[0];
                     for (active_loops.items) |lidx| {
                         const li = loop_map.getPtr(lidx).?;
-                        const gop = try li.acc.getOrPut(arena, .{ .local = be.local, .write = w });
-                        if (!gop.found_existing) {
-                            gop.value_ptr.* = .{ .lo = be.offset, .hi = end_off };
-                        } else {
-                            gop.value_ptr.lo = @min(gop.value_ptr.lo, be.offset);
-                            gop.value_ptr.hi = @max(gop.value_ptr.hi, end_off);
+                        if (!li.sets.contains(be.local)) {
+                            const gop = try li.acc.getOrPut(arena, .{ .local = be.local, .write = w });
+                            if (!gop.found_existing) {
+                                gop.value_ptr.* = .{ .lo = be.offset, .hi = end_off, .count = 1 };
+                            } else {
+                                gop.value_ptr.lo = @min(gop.value_ptr.lo, be.offset);
+                                gop.value_ptr.hi = @max(gop.value_ptr.hi, end_off);
+                                gop.value_ptr.count += 1;
+                            }
                         }
                     }
                 }
             }
-        } else if (opMayWriteMemory(item)) {
-            for (active_loops.items) |lidx| loop_map.getPtr(lidx).?.has_write = true;
         }
     }
 
-    // 3. Forward flow-sensitive grouping within blocks and across pure loops/calls.
-    //    Write groups (checking pt_write != 0) are CoW-stable because writable pages
-    //    cannot relocate without a syscall (impure call). Read-only groups may point
-    //    at a CoW-shared page, so any intervening write (or write-capable callee)
-    //    invalidates all read-only groups.
+    // 3. Forward flow-sensitive grouping, loop hoisting, and exact live-cache / epoch-check tracking.
     const sites = try arena.alloc(?SitePlan, n_ops);
     @memset(sites, null);
+    const inval_at = try arena.alloc(LiveCaches, n_ops);
+    @memset(inval_at, .{});
+    const epoch_check_after = try arena.alloc(LiveCaches, n_ops);
+    @memset(epoch_check_after, .{});
+
     var groups: std.ArrayList(Group) = .empty;
-    var before_loop: std.AutoHashMapUnmanaged(usize, std.ArrayList(u32)) = .empty;
+    var before_loop_groups: std.AutoHashMapUnmanaged(usize, std.ArrayList(u32)) = .empty;
+    var has_epoch_checks = false;
 
     const AvailKey = struct { local: u32, write: bool };
     const Frame = struct {
         snap: std.AutoHashMapUnmanaged(AvailKey, u32) = .empty,
         dead_locals: std.AutoHashMapUnmanaged(u32, void) = .empty,
-        kill_reads: bool = false,
         kill_all: bool = false,
+        is_catch_target: bool = false,
     };
     var avail: std.AutoHashMapUnmanaged(AvailKey, u32) = .empty;
     var fstk: std.ArrayList(Frame) = .empty;
-    var to_kill: std.ArrayList(AvailKey) = .empty;
-
-    const killReads = struct {
-        fn run(
-            a: std.mem.Allocator,
-            av: *std.AutoHashMapUnmanaged(AvailKey, u32),
-            fs: *std.ArrayList(Frame),
-            scratch: *std.ArrayList(AvailKey),
-        ) !void {
-            scratch.clearRetainingCapacity();
-            var kit = av.keyIterator();
-            while (kit.next()) |kp| {
-                if (!kp.write) try scratch.append(a, kp.*);
-            }
-            for (scratch.items) |k| _ = av.remove(k);
-            for (fs.items) |*fr| fr.kill_reads = true;
-        }
-    }.run;
 
     for (ops, 0..) |item, idx| {
         const c = item.opcode;
         if (isGroupableOp(item)) {
             const w = opIsWrite(item);
-            if (w) try killReads(arena, &avail, &fstk, &to_kill);
-            const sz: i64 = @intCast(opSize(item));
+            const sz: u32 = opSize(item);
+            inval_at[idx] = try collectLiveCaches(arena, &avail, fstk.items);
+
+            // Check if statically provable `__memory_base + K` single-page offset
+            var static_off: ?u32 = null;
             if (exprs[idx]) |be| {
-                const end_ov = @addWithOverflow(be.offset, sz);
+                if (be.local == mem_base_sentinel and be.offset >= 0 and
+                    @as(u64, @intCast(be.offset)) < max_static_fast_offset and
+                    ((@as(u64, @intCast(be.offset)) & page_mask) + sz) <= page_size)
+                {
+                    static_off = @intCast(@as(u64, @intCast(be.offset)) & page_mask);
+                }
+            }
+
+            if (exprs[idx]) |be| {
+                const end_ov = @addWithOverflow(be.offset, @as(i64, @intCast(sz)));
                 if (end_ov[1] != 0) {
-                    sites[idx] = .{ .kind = .single };
+                    sites[idx] = .{ .kind = .single, .static_page_off = static_off };
                 } else {
                     const end_off = end_ov[0];
-                    // Check existing group for (be.local, w), or if !w also check (be.local, true) (write implies read!)
+                    // Dedicated stack-frame locals (never reassigned to non-SP values) that are written
+                    // auto-upgrade to RW so a single PB_sp serves both loads and stores without splitting groups.
+                    const eff_w = w or (sp_locals.contains(be.local) and !non_sp_locals.contains(be.local) and sp_has_write.contains(be.local));
                     const existing_idx: ?u32 = avail.get(.{ .local = be.local, .write = w }) orelse
                         (if (!w) avail.get(.{ .local = be.local, .write = true }) else null);
                     var joined = false;
@@ -1389,54 +1801,90 @@ fn planFunction(
                                 g.hi = nhi;
                             }
                             g.count += 1;
-                            sites[idx] = .{ .kind = .group_next, .group_idx = gidx, .offset = be.offset };
+                            g.last_use_idx = @max(g.last_use_idx, @max(idx, outermost_loop_end[idx]));
+                            g.last_site_idx = idx;
+                            sites[idx] = .{ .kind = .group_next, .group_idx = gidx, .offset = be.offset, .static_page_off = static_off };
                             joined = true;
                         }
                     }
                     if (!joined) {
-                        const gidx: u32 = @intCast(groups.items.len);
-                        try groups.append(arena, .{
-                            .base_local = be.local,
-                            .write = w,
-                            .lo = be.offset,
-                            .hi = end_off,
-                            .count = 1,
-                            .hoisted = false,
-                        });
-                        try avail.put(arena, .{ .local = be.local, .write = w }, gidx);
-                        sites[idx] = .{ .kind = .group_first, .group_idx = gidx, .offset = be.offset };
+                        if (avail.count() < max_live_pbs) {
+                            const gidx: u32 = @intCast(groups.items.len);
+                            try groups.append(arena, .{
+                                .base_local = be.local,
+                                .write = eff_w,
+                                .lo = be.offset,
+                                .hi = end_off,
+                                .count = 1,
+                                .hoisted = false,
+                                .last_use_idx = @max(idx, outermost_loop_end[idx]),
+                            });
+                            try avail.put(arena, .{ .local = be.local, .write = eff_w }, gidx);
+                            sites[idx] = .{ .kind = .group_first, .group_idx = gidx, .offset = be.offset, .static_page_off = static_off };
+                        } else {
+                            sites[idx] = .{ .kind = .single, .static_page_off = static_off };
+                        }
                     }
                 }
             } else {
                 sites[idx] = .{ .kind = .single };
             }
-        } else if (opMayWriteMemory(item)) {
-            try killReads(arena, &avail, &fstk, &to_kill);
+        } else if ((c == 0xfd and isSimdMemOp(item.subop)) or
+            (c == 0xfc and (item.subop == 8 or item.subop == 10 or item.subop == 11)) or
+            (c == 0xfe and item.subop != 0x03))
+        {
+            // Non-groupable SIMD / bulk / atomic ops may fault into the kernel -> record live caches!
+            inval_at[idx] = try collectLiveCaches(arena, &avail, fstk.items);
         } else if (c == 0x21 or c == 0x22) {
             _ = avail.remove(.{ .local = item.imm_u32, .write = false });
             _ = avail.remove(.{ .local = item.imm_u32, .write = true });
             for (fstk.items) |*fr| try fr.dead_locals.put(arena, item.imm_u32, {});
         } else if (c == 0x10 or c == 0x11 or c == 0x12 or c == 0x13) {
-            const impure = if (c == 0x10 or c == 0x12)
-                (item.imm_u32 < imp_types.len or !pure_defs[item.imm_u32 - imp_types.len])
-            else
-                true;
-            if (impure) {
+            const is_direct = c == 0x10 or c == 0x12;
+            const is_preempt = is_direct and f_preempt != null and item.imm_u32 == f_preempt.?;
+            const is_leaf_no_kernel = is_direct and item.imm_u32 >= imp_types.len and leaf_no_kernel_defs[item.imm_u32 - imp_types.len];
+            if (is_leaf_no_kernel) {
+                // Pure arithmetic/local leaf: cannot enter kernel or change pt. Keep all caches!
+            } else if (is_preempt) {
+                // kw_uk_preempt runs 1-in-4096 inside `if (unlikely)`: invalidate live caches right after!
+                inval_at[idx] = try collectLiveCaches(arena, &avail, fstk.items);
+            } else if (is_direct and item.imm_u32 < imp_types.len) {
+                // Non-preempt imported syscall: unconditionally invalidates all caches.
+                inval_at[idx] = try collectLiveCaches(arena, &avail, fstk.items);
                 avail.clearRetainingCapacity();
                 for (fstk.items) |*fr| fr.kill_all = true;
-            } else if (!no_write_defs[item.imm_u32 - imp_types.len]) {
-                try killReads(arena, &avail, &fstk, &to_kill);
+            } else if (c == 0x10 or c == 0x11) {
+                // Defined direct call or call_indirect: preserve live caches across call with 1 epoch check!
+                const live = try collectLiveCaches(arena, &avail, fstk.items);
+                if (live.group_idxs.len > 0) {
+                    epoch_check_after[idx] = live;
+                    has_epoch_checks = true;
+                }
             }
         } else if (c == 0x02 or c == 0x03 or c == 0x04 or c == 0x06 or c == 0x1f) {
+            // If try_table (0x1f), parse its catch target depths and mark those enclosing frames as catch targets
+            // so exceptions (siglongjmp / C++ throw) invalidate cached translations on target block exit!
+            if (c == 0x1f) {
+                var tr: Reader = .{ .buf = orig_code[item.start + 1 .. item.end] };
+                try tr.skipLeb(); // blocktype
+                const nc = try tr.uleb(usize);
+                for (0..nc) |_| {
+                    const kind = try tr.byte();
+                    if (kind < 2) try tr.skipLeb(); // tagidx
+                    const depth = try tr.uleb(usize);
+                    if (depth < fstk.items.len) {
+                        const target_fr = &fstk.items[fstk.items.len - 1 - depth];
+                        target_fr.kill_all = true;
+                        target_fr.is_catch_target = true;
+                    }
+                }
+            }
             if (c == 0x03) {
                 const li = loop_map.get(idx).?;
-                if (li.has_impure_call) {
+                if (li.has_hard_impure) {
                     avail.clearRetainingCapacity();
                     for (fstk.items) |*fr| fr.kill_all = true;
                 } else {
-                    if (li.has_write) {
-                        try killReads(arena, &avail, &fstk, &to_kill);
-                    }
                     // Kill any local modified inside the loop.
                     var sit = li.sets.keyIterator();
                     while (sit.next()) |loc_ptr| {
@@ -1444,16 +1892,30 @@ fn planFunction(
                         _ = avail.remove(.{ .local = loc_ptr.*, .write = true });
                         for (fstk.items) |*fr| try fr.dead_locals.put(arena, loc_ptr.*, {});
                     }
-                    // Hoist invariant base pointers accessed in the loop with lo >= 0 and span <= max_group_span.
+                    // Hoist up to `max_hoisted_per_loop` hottest invariant base pointers
+                    // (prioritized by access count so we don't blow x86-64 register pressure!).
+                    const HoistCand = struct { key: LoopKey, span: Span };
+                    var hcands: std.ArrayList(HoistCand) = .empty;
                     var ait = li.acc.iterator();
                     while (ait.next()) |entry| {
-                        const lk = entry.key_ptr.*;
-                        const sp = entry.value_ptr.*;
+                        try hcands.append(arena, .{ .key = entry.key_ptr.*, .span = entry.value_ptr.* });
+                    }
+                    std.mem.sort(HoistCand, hcands.items, {}, struct {
+                        fn lt(_: void, a: HoistCand, b: HoistCand) bool {
+                            if (a.span.count != b.span.count) return a.span.count > b.span.count;
+                            if (a.key.local != b.key.local) return a.key.local < b.key.local;
+                            return @intFromBool(a.key.write) > @intFromBool(b.key.write);
+                        }
+                    }.lt);
+                    var hoisted_here: usize = 0;
+                    for (hcands.items) |hc| {
+                        if (hoisted_here >= max_hoisted_per_loop or avail.count() >= max_live_pbs) break;
+                        const lk = hc.key;
+                        const sp = hc.span;
                         if (li.sets.contains(lk.local)) continue;
                         if (sp.lo < 0 or sp.hi <= sp.lo or (sp.hi - sp.lo) > max_group_span) continue;
                         if (avail.contains(.{ .local = lk.local, .write = lk.write })) continue;
                         if (!lk.write and avail.contains(.{ .local = lk.local, .write = true })) continue;
-                        // Merge read+write if both exist for the same invariant local.
                         var lo = sp.lo;
                         var hi = sp.hi;
                         var w = lk.write;
@@ -1468,8 +1930,6 @@ fn planFunction(
                                 }
                             }
                         }
-                        // Never hoist a read-only translation across a loop that may write (CoW relocation).
-                        if (li.has_write and !w) continue;
                         if (avail.contains(.{ .local = lk.local, .write = w })) continue;
                         const gidx: u32 = @intCast(groups.items.len);
                         try groups.append(arena, .{
@@ -1479,11 +1939,13 @@ fn planFunction(
                             .hi = hi,
                             .count = 2, // force PB allocation
                             .hoisted = true,
+                            .last_use_idx = li.end_idx,
                         });
                         try avail.put(arena, .{ .local = lk.local, .write = w }, gidx);
-                        const bl = try before_loop.getOrPut(arena, idx);
+                        const bl = try before_loop_groups.getOrPut(arena, idx);
                         if (!bl.found_existing) bl.value_ptr.* = .empty;
                         try bl.value_ptr.append(arena, gidx);
+                        hoisted_here += 1;
                     }
                 }
             }
@@ -1495,16 +1957,20 @@ fn planFunction(
                 avail.clearRetainingCapacity();
                 avail = try fstk.items[fstk.items.len - 1].snap.clone(arena);
             }
-        } else if (c == 0x07 or c == 0x19) { // catch
+        } else if (c == 0x07 or c == 0x19) { // catch / catch_all
+            inval_at[idx] = try collectLiveCaches(arena, &avail, fstk.items);
             avail.clearRetainingCapacity();
-        } else if (c == 0x0b or c == 0x18) { // end
+        } else if (c == 0x0b or c == 0x18) { // end / delegate
             if (fstk.items.len > 0) {
                 const fr = fstk.pop().?;
                 avail.clearRetainingCapacity();
+                if (fr.is_catch_target) {
+                    inval_at[idx] = try collectLiveCaches(arena, &avail, fstk.items);
+                }
                 if (!fr.kill_all) {
                     var it = fr.snap.iterator();
                     while (it.next()) |e| {
-                        if (!fr.dead_locals.contains(e.key_ptr.local) and !(fr.kill_reads and !e.key_ptr.write)) {
+                        if (!fr.dead_locals.contains(e.key_ptr.local)) {
                             try avail.put(arena, e.key_ptr.*, e.value_ptr.*);
                         }
                     }
@@ -1525,7 +1991,11 @@ fn planFunction(
     return .{
         .sites = sites,
         .groups = groups.items,
-        .before_loop = before_loop,
+        .before_loop_groups = before_loop_groups,
+        .poll_ifs = poll_ifs,
+        .inval_at = inval_at,
+        .epoch_check_after = epoch_check_after,
+        .has_epoch_checks = has_epoch_checks,
     };
 }
 
@@ -1535,18 +2005,66 @@ fn planFunction(
 /// `0` otherwise (never faults speculatively on unexecuted paths or cold pages).
 fn emitGroupInit(
     code: *Writer,
+    h: *const Helpers,
     g: Group,
     loc_a: u32,
     loc_p: u32,
+    loc_va32: u32,
+    loc_off: u32,
 ) !void {
     const span: u32 = @intCast(g.hi - g.lo);
-    // loc_a = base_local + g.lo (signed folded i64 arithmetic; preserve high bits if g.lo > 0)
-    try code.byte(op.local_get);
-    try code.uleb(g.base_local);
+    const static_same_page = g.base_local == mem_base_sentinel and
+        g.lo >= 0 and g.hi > g.lo and
+        @as(u64, @intCast(g.hi)) <= max_static_fast_offset and
+        ((@as(u64, @intCast(g.lo)) & page_mask) + span) <= page_size;
+
+    if (static_same_page) {
+        // Sound static group fast-path: __memory_base is page-aligned <= 256 MiB,
+        // so [__memory_base + g.lo, __memory_base + g.hi) is provably < 4 GiB and single-page!
+        const page_off: u32 = @intCast(@as(u64, @intCast(g.lo)) & page_mask);
+        try code.byte(op.global_get);
+        try code.uleb(h.g_memory_base.?);
+        if (g.lo != 0) {
+            try code.byte(op.i64_const);
+            try code.sleb(g.lo);
+            try code.byte(op.i64_add);
+        }
+        try code.bytes(&.{ op.i32_wrap_i64, op.i32_const });
+        try code.sleb(page_shift);
+        try code.bytes(&.{ op.i32_shr_u, op.i32_const, 2, op.i32_shl, op.i32_load });
+        try code.memarg(2, 1, if (g.write) pt_write_offset else 0);
+        try code.byte(op.local_set);
+        try code.uleb(loc_p);
+
+        // pb = select(0i64, (u64(p) << 12) | page_off, p == 0)
+        try code.bytes(&.{ op.i64_const, 0 });
+        try code.byte(op.local_get);
+        try code.uleb(loc_p);
+        try code.bytes(&.{ op.i64_extend_i32_u, op.i64_const });
+        try code.sleb(page_shift);
+        try code.byte(op.i64_shl);
+        if (page_off != 0) {
+            try code.byte(op.i64_const);
+            try code.sleb(page_off);
+            try code.byte(op.i64_or);
+        }
+        try code.byte(op.local_get);
+        try code.uleb(loc_p);
+        try code.bytes(&.{ op.i32_eqz, op.select, op.local_set });
+        try code.uleb(g.pb_local);
+        return;
+    }
+
+    if (g.base_local == mem_base_sentinel) {
+        try code.byte(op.global_get);
+        try code.uleb(h.g_memory_base.?);
+    } else {
+        try code.byte(op.local_get);
+        try code.uleb(g.base_local);
+    }
     if (g.lo > 0) {
         try emitVaAddOffset(code, loc_a, @intCast(g.lo));
     } else if (g.lo < 0) {
-        // Signed negative folded offset (only valid when memarg.offset == 0): plain i64.add.
         try code.byte(op.i64_const);
         try code.sleb(g.lo);
         try code.bytes(&.{ op.i64_add, op.local_set });
@@ -1556,19 +2074,28 @@ fn emitGroupInit(
         try code.uleb(loc_a);
     }
 
-    // pfn = pt[(va32 >> 12) << 2]
+    // va32 = i32.wrap_i64(A); pfn = pt[(va32 >> 12) << 2]
     try code.byte(op.local_get);
     try code.uleb(loc_a);
-    try code.bytes(&.{ op.i32_wrap_i64, op.i32_const });
+    try code.byte(op.i32_wrap_i64);
+    try code.byte(op.local_tee);
+    try code.uleb(loc_va32);
+    try code.byte(op.i32_const);
     try code.sleb(page_shift);
     try code.bytes(&.{ op.i32_shr_u, op.i32_const, 2, op.i32_shl, op.i32_load });
     try code.memarg(2, 1, if (g.write) pt_write_offset else 0);
     try code.byte(op.local_set);
     try code.uleb(loc_p);
 
-    // val_if_bad = 0i64; val_if_ok = (i64.extend_i32_u(pfn) << 12) | i64.extend_i32_u(va32 & 0xfff);
-    // cond = (pfn == 0) | (va >> 32 != 0) | ((va32 & 0xfff) > 4096 - span)
-    // pb = select(0i64, val_if_ok, cond)
+    // off = va32 & 0xfff
+    try code.byte(op.local_get);
+    try code.uleb(loc_va32);
+    try code.byte(op.i32_const);
+    try code.sleb(page_mask);
+    try code.bytes(&.{ op.i32_and, op.local_set });
+    try code.uleb(loc_off);
+
+    // pb = select(0i64, (u64(pfn) << 12) | u64(off), (pfn == 0) | (va >> 32) | ((off + span - 1) >> 12))
     try code.bytes(&.{ op.i64_const, 0 });
     try code.byte(op.local_get);
     try code.uleb(loc_p);
@@ -1576,10 +2103,8 @@ fn emitGroupInit(
     try code.sleb(page_shift);
     try code.byte(op.i64_shl);
     try code.byte(op.local_get);
-    try code.uleb(loc_a);
-    try code.bytes(&.{ op.i32_wrap_i64, op.i32_const });
-    try code.sleb(page_mask);
-    try code.bytes(&.{ op.i32_and, op.i64_extend_i32_u, op.i64_or });
+    try code.uleb(loc_off);
+    try code.bytes(&.{ op.i64_extend_i32_u, op.i64_or });
 
     try code.byte(op.local_get);
     try code.uleb(loc_p);
@@ -1589,19 +2114,21 @@ fn emitGroupInit(
     try code.bytes(&.{ op.i64_const, 32, op.i64_shr_u, op.i32_wrap_i64, op.i32_or });
     if (span > 1) {
         try code.byte(op.local_get);
-        try code.uleb(loc_a);
-        try code.bytes(&.{ op.i32_wrap_i64, op.i32_const });
-        try code.sleb(page_mask);
-        try code.bytes(&.{ op.i32_and, op.i32_const });
-        try code.sleb(page_size - span);
-        try code.bytes(&.{ op.i32_gt_u, op.i32_or });
+        try code.uleb(loc_off);
+        try code.byte(op.i32_const);
+        try code.sleb(span - 1);
+        try code.bytes(&.{ op.i32_add, op.i32_const });
+        try code.sleb(page_shift);
+        try code.bytes(&.{ op.i32_shr_u, op.i32_or });
     }
     try code.bytes(&.{ op.select, op.local_set });
     try code.uleb(g.pb_local);
 }
 
-/// Emit a grouped scalar or SIMD load/store using `g.pb_local` (falling back
-/// cleanly if `g.pb_local == 0` because the struct straddled a 4 KiB page).
+/// Emit a grouped scalar or SIMD load/store using `g.pb_local`.
+/// On `PB == 0` (cold page, post-preempt invalidation, or page straddle):
+/// invalidates other live caches, performs compact helper fallback, and refills
+/// `g.pb_local` if `refill_pb` is true so subsequent iterations run at full speed.
 fn emitGroupedOp(
     code: *Writer,
     hints: *std.ArrayList(u32),
@@ -1612,7 +2139,11 @@ fn emitGroupedOp(
     site_offset: i64,
     loc_a: u32,
     loc_p: u32,
+    loc_va32: u32,
+    loc_off: u32,
     val_locs: [5]u32,
+    inval_locals: []const u32,
+    refill_pb: bool,
     stats: *Stats,
 ) !void {
     const is_simd = item.opcode == 0xfd;
@@ -1620,9 +2151,6 @@ fn emitGroupedOp(
     const loc_val = if (is_store) val_locs[if (is_simd) 4 else storeValTypeIndex(item.opcode)] else 0;
     const delta: u32 = @intCast(site_offset - g.lo);
 
-    // Pop stack operands: (va) for load, or (va, val) for store.
-    // Keep the evaluated address operand in loc_a so the PB==0 cold fallback
-    // preserves any explicit wrapping i64.add/i64.sub arithmetic on base_local.
     if (is_store) {
         try code.byte(op.local_set);
         try code.uleb(loc_val);
@@ -1637,60 +2165,41 @@ fn emitGroupedOp(
     else
         scalarLoadResultType(item.opcode);
 
-    // if unlikely(PB == 0) { single-access fallback on evaluated va + memarg.offset } else { PB + delta }
+    // if unlikely(PB == 0) { cold fallback + invalidate other live caches } else { PB + delta }
     try code.byte(op.local_get);
     try code.uleb(g.pb_local);
     try code.byte(op.i64_eqz);
     try emitIfUnlikely(code, hints, decls_len, blk_type);
-    // Cold fallback: compact out-of-line call so hot code stays tiny & I-cache friendly.
-    // Non-atomic Wasm alignment is only a hint, so every multi-byte fallback uses the
-    // page-crossing-safe helper.
+    // Skip g.pb_local itself (already 0 here!) so TurboFan preserves SSA invariance & CSE of PB != 0.
+    try emitInvalidateLocals(code, inval_locals, g.pb_local);
     const size = if (is_simd) simdAccessSize(item.subop) else scalarAccessSize(item.opcode);
-    const need_cross = size > 1;
+    if (size > 1) stats.cross_page_guarded += 1;
     if (item.mem.offset != 0) {
         try code.byte(op.local_get);
         try code.uleb(loc_a);
         try emitVaAddOffset(code, loc_a, item.mem.offset);
     }
-    if (need_cross) {
-        stats.cross_page_guarded += 1;
-        if (is_simd) {
-            if (is_store) {
-                try code.byte(op.local_get);
-                try code.uleb(loc_a);
-                try code.byte(op.local_get);
-                try code.uleb(loc_val);
-                try code.byte(op.call);
-                try code.uleb(h.f_store128);
-            } else {
-                try emitCrossPageSimdLoad(code, h, item.subop, loc_a);
-            }
-        } else if (is_store) {
-            try emitCrossPageScalarStore(code, h, item.opcode, loc_a, loc_val);
-        } else {
-            try emitCrossPageScalarLoad(code, h, item.opcode, loc_a);
-        }
-    } else {
-        try code.byte(op.local_get);
-        try code.uleb(loc_a);
-        try code.byte(op.call);
-        try code.uleb(if (is_store) h.f_xlate_w else h.f_xlate_r);
+    if (is_simd) {
         if (is_store) {
             try code.byte(op.local_get);
+            try code.uleb(loc_a);
+            try code.byte(op.local_get);
             try code.uleb(loc_val);
-        }
-        if (is_simd) {
-            try code.byte(0xfd);
-            try code.uleb(item.subop);
-            try code.memarg(item.mem.align_log2, 0, 0);
+            try code.byte(op.call);
+            try code.uleb(h.f_store128);
         } else {
-            try code.byte(item.opcode);
-            try code.memarg(item.mem.align_log2, 0, 0);
+            try emitCrossPageSimdLoad(code, h, item.subop, loc_a);
         }
+    } else if (is_store) {
+        try emitCrossPageScalarStore(code, h, item.opcode, loc_a, loc_val);
+    } else {
+        try emitCrossPageScalarLoad(code, h, item.opcode, loc_a);
     }
-    _ = loc_p;
+    if (refill_pb) {
+        // Stack-neutral speculative refill: re-warms PB after cold page fault or kw_uk_preempt!
+        try emitGroupInit(code, h, g, loc_a, loc_p, loc_va32, loc_off);
+    }
     try code.byte(op.@"else");
-    // Hot path: 0 page-table lookups! (pb_local is already full 64-bit PA.)
     try code.byte(op.local_get);
     try code.uleb(g.pb_local);
     if (is_store) {
@@ -1721,6 +2230,7 @@ fn emitMemoryInit(
     loc_src: u32,
     loc_len: u32,
     loc_chunk: u32,
+    inval_locals: []const u32,
 ) !void {
     try code.byte(op.local_set);
     try code.uleb(loc_len);
@@ -1760,7 +2270,7 @@ fn emitMemoryInit(
     try code.uleb(loc_chunk);
     try code.byte(op.end);
 
-    try emitTranslateSinglePage(code, hints, decls_len, h.f_fault, loc_dst, loc_p, true);
+    try emitTranslateSinglePage(code, hints, decls_len, h.f_fault_wrap, loc_dst, loc_p, true, inval_locals);
     try code.byte(op.local_get);
     try code.uleb(loc_src);
     try code.byte(op.local_get);
@@ -1807,6 +2317,7 @@ fn emitAtomicOp(
     loc_i32b: u32,
     loc_i64a: u32,
     loc_i64b: u32,
+    inval_locals: []const u32,
 ) !void {
     const k = item.subop;
     if (k == 0x03) { // atomic.fence
@@ -1818,7 +2329,7 @@ fn emitAtomicOp(
         try code.byte(op.local_set);
         try code.uleb(loc_i32a);
         try emitVaAddOffset(code, loc_a, item.mem.offset);
-        try emitTranslateSinglePage(code, hints, decls_len, h.f_fault, loc_a, loc_p, false);
+        try emitTranslateSinglePage(code, hints, decls_len, h.f_fault_wrap, loc_a, loc_p, false, inval_locals);
         try code.byte(op.local_get);
         try code.uleb(loc_i32a);
     } else if (k == 0x01) { // wait32(addr: i64, expected: i32, timeout: i64) -> i32
@@ -1827,7 +2338,7 @@ fn emitAtomicOp(
         try code.byte(op.local_set);
         try code.uleb(loc_i32a);
         try emitVaAddOffset(code, loc_a, item.mem.offset);
-        try emitTranslateSinglePage(code, hints, decls_len, h.f_fault, loc_a, loc_p, false);
+        try emitTranslateSinglePage(code, hints, decls_len, h.f_fault_wrap, loc_a, loc_p, false, inval_locals);
         try code.byte(op.local_get);
         try code.uleb(loc_i32a);
         try code.byte(op.local_get);
@@ -1838,27 +2349,27 @@ fn emitAtomicOp(
         try code.byte(op.local_set);
         try code.uleb(loc_i64a);
         try emitVaAddOffset(code, loc_a, item.mem.offset);
-        try emitTranslateSinglePage(code, hints, decls_len, h.f_fault, loc_a, loc_p, false);
+        try emitTranslateSinglePage(code, hints, decls_len, h.f_fault_wrap, loc_a, loc_p, false, inval_locals);
         try code.byte(op.local_get);
         try code.uleb(loc_i64a);
         try code.byte(op.local_get);
         try code.uleb(loc_i64b);
     } else if (k >= 0x10 and k <= 0x16) { // atomic loads (addr: i64) -> val
         try emitVaAddOffset(code, loc_a, item.mem.offset);
-        try emitTranslateSinglePage(code, hints, decls_len, h.f_fault, loc_a, loc_p, false);
+        try emitTranslateSinglePage(code, hints, decls_len, h.f_fault_wrap, loc_a, loc_p, false, inval_locals);
     } else if (k >= 0x17 and k <= 0x47) { // atomic store / RMW (addr: i64, val)
         if (atomicValIsI64(k)) {
             try code.byte(op.local_set);
             try code.uleb(loc_i64a);
             try emitVaAddOffset(code, loc_a, item.mem.offset);
-            try emitTranslateSinglePage(code, hints, decls_len, h.f_fault, loc_a, loc_p, is_write);
+            try emitTranslateSinglePage(code, hints, decls_len, h.f_fault_wrap, loc_a, loc_p, is_write, inval_locals);
             try code.byte(op.local_get);
             try code.uleb(loc_i64a);
         } else {
             try code.byte(op.local_set);
             try code.uleb(loc_i32a);
             try emitVaAddOffset(code, loc_a, item.mem.offset);
-            try emitTranslateSinglePage(code, hints, decls_len, h.f_fault, loc_a, loc_p, is_write);
+            try emitTranslateSinglePage(code, hints, decls_len, h.f_fault_wrap, loc_a, loc_p, is_write, inval_locals);
             try code.byte(op.local_get);
             try code.uleb(loc_i32a);
         }
@@ -1869,7 +2380,7 @@ fn emitAtomicOp(
             try code.byte(op.local_set);
             try code.uleb(loc_i64a);
             try emitVaAddOffset(code, loc_a, item.mem.offset);
-            try emitTranslateSinglePage(code, hints, decls_len, h.f_fault, loc_a, loc_p, true);
+            try emitTranslateSinglePage(code, hints, decls_len, h.f_fault_wrap, loc_a, loc_p, true, inval_locals);
             try code.byte(op.local_get);
             try code.uleb(loc_i64a);
             try code.byte(op.local_get);
@@ -1880,7 +2391,7 @@ fn emitAtomicOp(
             try code.byte(op.local_set);
             try code.uleb(loc_i32a);
             try emitVaAddOffset(code, loc_a, item.mem.offset);
-            try emitTranslateSinglePage(code, hints, decls_len, h.f_fault, loc_a, loc_p, true);
+            try emitTranslateSinglePage(code, hints, decls_len, h.f_fault_wrap, loc_a, loc_p, true, inval_locals);
             try code.byte(op.local_get);
             try code.uleb(loc_i32a);
             try code.byte(op.local_get);
@@ -1926,7 +2437,7 @@ fn buildInitDataHelper(
         try code.bytes(&.{ op.i32_const, 0 }); // src_off = 0
         try code.byte(op.i32_const);
         try code.sleb(seg.data_len);
-        try emitMemoryInit(&code, hints_out, decls.len, h, seg.seg_idx, 0, 1, 2, 3, 4);
+        try emitMemoryInit(&code, hints_out, decls.len, h, seg.seg_idx, 0, 1, 2, 3, 4, &.{});
         // Drop converted active segment after initialization to match active-segment lifetime.
         try code.bytes(&.{ 0xfc, 9 });
         try code.uleb(seg.seg_idx);
@@ -1942,36 +2453,89 @@ fn buildInitDataHelper(
     return buildHelperBody(arena, decls, code.out.items);
 }
 
-fn buildXlateHelper(arena: std.mem.Allocator, f_fault: u32, is_write: bool) ![]u8 {
+fn buildFaultWrapHelper(arena: std.mem.Allocator, f_fault: u32, g_mmu_epoch: u32) ![]u8 {
+    // params: 0: va (i64), 1: is_write (i32) -> (pfn: i32)
+    // Calls env.kw_uk_mmu_fault, bumps g_mmu_epoch, and returns pfn.
+    const decls = [_]u8{0};
+    var c: Writer = .{ .gpa = arena };
+    try c.bytes(&.{ op.local_get, 0, op.local_get, 1, op.call });
+    try c.uleb(f_fault);
+    try emitEpochBump(&c, g_mmu_epoch);
+    try emitNoInlinePad(&c);
+    return buildHelperBody(arena, &decls, c.out.items);
+}
+
+fn buildXlateHelper(arena: std.mem.Allocator, f_fault_wrap: u32, is_write: bool) ![]u8 {
     // params: 0: va (i64) -> (pa: i64)
     // locals: 1: p (i32)
     const decls = [_]u8{ 1, 1, op.val_i32 };
     var c: Writer = .{ .gpa = arena };
     var dummy_hints: std.ArrayList(u32) = .empty;
-    try emitTranslateSinglePage(&c, &dummy_hints, decls.len, f_fault, 0, 1, is_write);
+    try emitTranslateSinglePage(&c, &dummy_hints, decls.len, f_fault_wrap, 0, 1, is_write, &.{});
+    try emitNoInlinePad(&c);
     return buildHelperBody(arena, &decls, c.out.items);
 }
 
-fn buildLoadBytesHelper(arena: std.mem.Allocator, f_fault: u32, nbytes: u32, ret_i64: bool) ![]u8 {
+fn buildLoad8Helper(arena: std.mem.Allocator, f_fault_wrap: u32) ![]u8 {
+    // params: 0: va (i64) -> (i32)
+    // locals: 1: p (i32)
+    const decls = [_]u8{ 1, 1, op.val_i32 };
+    var c: Writer = .{ .gpa = arena };
+    var dummy_hints: std.ArrayList(u32) = .empty;
+    try emitTranslateSinglePage(&c, &dummy_hints, decls.len, f_fault_wrap, 0, 1, false, &.{});
+    try c.byte(op.i32_load8_u);
+    try c.memarg(0, 0, 0);
+    try emitNoInlinePad(&c);
+    return buildHelperBody(arena, &decls, c.out.items);
+}
+
+fn buildStore8Helper(arena: std.mem.Allocator, f_fault_wrap: u32) ![]u8 {
+    // params: 0: va (i64), 1: val (i32)
+    // locals: 2: p (i32)
+    const decls = [_]u8{ 1, 1, op.val_i32 };
+    var c: Writer = .{ .gpa = arena };
+    var dummy_hints: std.ArrayList(u32) = .empty;
+    try emitTranslateSinglePage(&c, &dummy_hints, decls.len, f_fault_wrap, 0, 2, true, &.{});
+    try c.bytes(&.{ op.local_get, 1, op.i32_store8 });
+    try c.memarg(0, 0, 0);
+    try emitNoInlinePad(&c);
+    return buildHelperBody(arena, &decls, c.out.items);
+}
+
+fn buildLoadBytesHelper(arena: std.mem.Allocator, f_fault_wrap: u32, nbytes: u32, ret_i64: bool) ![]u8 {
     // params: 0: va (i64)
     // locals: 1: a (i64), 2: p (i32), 3: i (i32), 4: acc (i64 if ret_i64 else i32)
     const decls = [_]u8{ 3, 1, op.val_i64, 2, op.val_i32, 1, if (ret_i64) op.val_i64 else op.val_i32 };
     var c: Writer = .{ .gpa = arena };
     var dummy_hints: std.ArrayList(u32) = .empty;
-    // block $done { loop $lp {
-    //   br_if $done (i >= nbytes)
-    //   a = va + i64(i)
-    //   b = i32.load8_u(translate_read(a))
-    //   acc |= (b << (i * 8))
-    //   i += 1; br $lp
-    // }} return acc
+
+    // Single-page fast path (handles demand-page misses and compact-mode callers in 1 load):
+    // if ((va >> 32) == 0 && (i32.wrap_i64(va) & 0xfff) <= 4096 - nbytes)
+    try c.bytes(&.{ op.local_get, 0, op.i64_const, 32, op.i64_shr_u, op.i64_eqz });
+    try c.bytes(&.{ op.local_get, 0, op.i32_wrap_i64, op.i32_const });
+    try c.sleb(page_mask);
+    try c.bytes(&.{ op.i32_and, op.i32_const });
+    try c.sleb(page_size - nbytes);
+    try c.bytes(&.{ op.i32_le_u, op.i32_and, op.@"if", op.void_block });
+    try emitTranslateSinglePage(&c, &dummy_hints, decls.len, f_fault_wrap, 0, 2, false, &.{});
+    const load_op: u8 = switch (nbytes) {
+        2 => op.i32_load16_u,
+        4 => op.i32_load,
+        8 => op.i64_load,
+        else => unreachable,
+    };
+    try c.byte(load_op);
+    try c.memarg(0, 0, 0);
+    try c.bytes(&.{ op.@"return", op.end });
+
+    // Cross-page / >= 4 GiB fallback: byte-by-byte loop
     try c.bytes(&.{ op.block, op.void_block, op.loop, op.void_block });
     try c.bytes(&.{ op.local_get, 3, op.i32_const });
     try c.sleb(nbytes);
     try c.bytes(&.{ op.i32_ge_u, op.br_if, 1 });
 
     try c.bytes(&.{ op.local_get, 0, op.local_get, 3, op.i64_extend_i32_u, op.i64_add, op.local_set, 1 });
-    try emitTranslateSinglePage(&c, &dummy_hints, decls.len, f_fault, 1, 2, false);
+    try emitTranslateSinglePage(&c, &dummy_hints, decls.len, f_fault_wrap, 1, 2, false, &.{});
     try c.byte(op.i32_load8_u);
     try c.memarg(0, 0, 0);
     if (ret_i64) {
@@ -1982,6 +2546,7 @@ fn buildLoadBytesHelper(arena: std.mem.Allocator, f_fault: u32, nbytes: u32, ret
         try c.bytes(&.{ op.local_get, 4, op.i32_or, op.local_set, 4 });
     }
     try c.bytes(&.{ op.local_get, 3, op.i32_const, 1, op.i32_add, op.local_set, 3, op.br, 0, op.end, op.end });
+    try emitNoInlinePad(&c);
     try c.bytes(&.{ op.local_get, 4 });
     return buildHelperBody(arena, &decls, c.out.items);
 }
@@ -1997,22 +2562,44 @@ fn buildLoad128Helper(arena: std.mem.Allocator, f_load64: u32) ![]u8 {
     try c.bytes(&.{ op.local_get, 0, op.i64_const, 8, op.i64_add, op.call });
     try c.uleb(f_load64);
     try c.bytes(&.{ 0xfd, 30, 1 }); // i64x2.replace_lane 1
+    try emitNoInlinePad(&c);
     return buildHelperBody(arena, &decls, c.out.items);
 }
 
-fn buildStoreBytesHelper(arena: std.mem.Allocator, f_fault: u32, nbytes: u32, val_i64: bool) ![]u8 {
+fn buildStoreBytesHelper(arena: std.mem.Allocator, f_fault_wrap: u32, nbytes: u32, val_i64: bool) ![]u8 {
     // params: 0: va (i64), 1: val (i64 or i32)
     // locals: 2: a (i64), 3: p (i32), 4: i (i32)
     const decls = [_]u8{ 2, 1, op.val_i64, 2, op.val_i32 };
     var c: Writer = .{ .gpa = arena };
     var dummy_hints: std.ArrayList(u32) = .empty;
+
+    // Single-page fast path (handles CoW/demand-page misses and compact-mode callers in 1 store):
+    try c.bytes(&.{ op.local_get, 0, op.i64_const, 32, op.i64_shr_u, op.i64_eqz });
+    try c.bytes(&.{ op.local_get, 0, op.i32_wrap_i64, op.i32_const });
+    try c.sleb(page_mask);
+    try c.bytes(&.{ op.i32_and, op.i32_const });
+    try c.sleb(page_size - nbytes);
+    try c.bytes(&.{ op.i32_le_u, op.i32_and, op.@"if", op.void_block });
+    try emitTranslateSinglePage(&c, &dummy_hints, decls.len, f_fault_wrap, 0, 3, true, &.{});
+    try c.bytes(&.{ op.local_get, 1 });
+    const store_op: u8 = switch (nbytes) {
+        2 => op.i32_store16,
+        4 => op.i32_store,
+        8 => op.i64_store,
+        else => unreachable,
+    };
+    try c.byte(store_op);
+    try c.memarg(0, 0, 0);
+    try c.bytes(&.{ op.@"return", op.end });
+
+    // Cross-page / >= 4 GiB fallback: byte-by-byte loop
     try c.bytes(&.{ op.block, op.void_block, op.loop, op.void_block });
     try c.bytes(&.{ op.local_get, 4, op.i32_const });
     try c.sleb(nbytes);
     try c.bytes(&.{ op.i32_ge_u, op.br_if, 1 });
 
     try c.bytes(&.{ op.local_get, 0, op.local_get, 4, op.i64_extend_i32_u, op.i64_add, op.local_set, 2 });
-    try emitTranslateSinglePage(&c, &dummy_hints, decls.len, f_fault, 2, 3, true);
+    try emitTranslateSinglePage(&c, &dummy_hints, decls.len, f_fault_wrap, 2, 3, true, &.{});
     if (val_i64) {
         try c.bytes(&.{ op.local_get, 1, op.local_get, 4, op.i32_const, 3, op.i32_shl, op.i64_extend_i32_u, op.i64_shr_u, op.i32_wrap_i64 });
     } else {
@@ -2021,6 +2608,7 @@ fn buildStoreBytesHelper(arena: std.mem.Allocator, f_fault: u32, nbytes: u32, va
     try c.byte(op.i32_store8);
     try c.memarg(0, 0, 0);
     try c.bytes(&.{ op.local_get, 4, op.i32_const, 1, op.i32_add, op.local_set, 4, op.br, 0, op.end, op.end });
+    try emitNoInlinePad(&c);
     return buildHelperBody(arena, &decls, c.out.items);
 }
 
@@ -2032,10 +2620,11 @@ fn buildStore128Helper(arena: std.mem.Allocator, f_store64: u32) ![]u8 {
     try c.uleb(f_store64);
     try c.bytes(&.{ op.local_get, 0, op.i64_const, 8, op.i64_add, op.local_get, 1, 0xfd, 29, 1, op.call });
     try c.uleb(f_store64);
+    try emitNoInlinePad(&c);
     return buildHelperBody(arena, &decls, c.out.items);
 }
 
-fn buildMemsetHelper(arena: std.mem.Allocator, f_fault: u32) ![]u8 {
+fn buildMemsetHelper(arena: std.mem.Allocator, f_fault_wrap: u32) ![]u8 {
     // params: 0: dst (i64), 1: val (i32), 2: len (i64)
     // locals: 3: p (i32), 4: chunk (i64)
     const decls = [_]u8{ 2, 1, op.val_i32, 1, op.val_i64 };
@@ -2050,39 +2639,71 @@ fn buildMemsetHelper(arena: std.mem.Allocator, f_fault: u32) ![]u8 {
     try c.sleb(page_mask);
     try c.bytes(&.{ op.i64_and, op.i64_sub, op.local_tee, 4 });
     try c.bytes(&.{ op.local_get, 2, op.i64_gt_u, op.@"if", op.void_block, op.local_get, 2, op.local_set, 4, op.end });
-    try emitTranslateSinglePage(&c, &dummy_hints, decls.len, f_fault, 0, 3, true);
+    try emitTranslateSinglePage(&c, &dummy_hints, decls.len, f_fault_wrap, 0, 3, true, &.{});
     try c.bytes(&.{ op.local_get, 1, op.local_get, 4, 0xfc, 11, 0 }); // memory.fill 0
     try c.bytes(&.{ op.local_get, 0, op.local_get, 4, op.i64_add, op.local_set, 0 });
     try c.bytes(&.{ op.local_get, 2, op.local_get, 4, op.i64_sub, op.local_set, 2, op.br, 0, op.end, op.end });
     return buildHelperBody(arena, &decls, c.out.items);
 }
 
-fn buildMemcpyHelper(arena: std.mem.Allocator, f_fault: u32) ![]u8 {
-    // params: 0: dst (i64), 1: src (i64), 2: len (i64)
-    // locals: 3: p (i32), 4: chunk (i64), 5: tmp (i64), 6: pa_dst (i64)
-    // Wasm memory.copy has memmove (overlap-safe) semantics!
-    // If dst <= src or dst >= src + len: forward page-chunked copy.
-    // Else: backward page-chunked copy from the ends!
-    const decls = [_]u8{ 2, 1, op.val_i32, 3, op.val_i64 };
-    var c: Writer = .{ .gpa = arena };
-    var dummy_hints: std.ArrayList(u32) = .empty;
+fn emitPtCheckOrFaultRetry(c: *Writer, f_fault_wrap: u32, loc_va: u32, loc_p: u32, write: bool) !void {
+    // p = pt[(i32.wrap_i64(va) >> 12) << 2]
+    try c.byte(op.local_get);
+    try c.uleb(loc_va);
+    try c.bytes(&.{ op.i32_wrap_i64, op.i32_const });
+    try c.sleb(page_shift);
+    try c.bytes(&.{ op.i32_shr_u, op.i32_const, 2, op.i32_shl, op.i32_load });
+    try c.memarg(2, 1, if (write) pt_write_offset else 0);
+    try c.byte(op.local_tee);
+    try c.uleb(loc_p);
+    try c.byte(op.i32_eqz);
+    try c.byte(op.local_get);
+    try c.uleb(loc_va);
+    try c.bytes(&.{ op.i64_const, 32, op.i64_shr_u, op.i32_wrap_i64, op.i32_or, op.@"if", op.void_block });
+    try c.byte(op.local_get);
+    try c.uleb(loc_va);
+    try c.bytes(&.{ op.i32_const, @intFromBool(write), op.call });
+    try c.uleb(f_fault_wrap);
+    try c.bytes(&.{ op.drop, op.br, 1, op.end }); // br 1 = retry enclosing loop (depth 0 is `if`)
+}
 
-    // Early out if len == 0 or dst == src (still must check? No, 0-byte copy does nothing!)
+fn emitPaFromPfn(c: *Writer, loc_va: u32, loc_p: u32) !void {
+    try c.byte(op.local_get);
+    try c.uleb(loc_p);
+    try c.bytes(&.{ op.i64_extend_i32_u, op.i64_const });
+    try c.sleb(page_shift);
+    try c.byte(op.i64_shl);
+    try c.byte(op.local_get);
+    try c.uleb(loc_va);
+    try c.bytes(&.{ op.i32_wrap_i64, op.i32_const });
+    try c.sleb(page_mask);
+    try c.bytes(&.{ op.i32_and, op.i64_extend_i32_u, op.i64_or });
+}
+
+fn buildMemcpyHelper(arena: std.mem.Allocator, f_fault_wrap: u32) ![]u8 {
+    // params: 0: dst (i64), 1: src (i64), 2: len (i64)
+    // locals: 3: p_dst (i32), 4: p_src (i32), 5: chunk (i64), 6: tmp_src (i64), 7: tmp_dst (i64)
+    // Wasm memory.copy has memmove (overlap-safe) semantics!
+    // Both dst and src PT entries are verified with ZERO intervening faults before memory.copy:
+    // if either faults, we invoke f_fault_wrap and retry the loop so neither PA can go stale.
+    const decls = [_]u8{ 2, 2, op.val_i32, 3, op.val_i64 };
+    var c: Writer = .{ .gpa = arena };
+
+    // Early out if len == 0
     try c.bytes(&.{ op.local_get, 2, op.i64_eqz, op.@"if", op.void_block, op.@"return", op.end });
+
+    // Reject >= 4 GiB dst/src/len up front so (dst + len) / (src + len) can never wrap 64-bit.
+    try c.bytes(&.{ op.local_get, 0, op.local_get, 1, op.i64_or, op.local_get, 2, op.i64_or });
+    try c.bytes(&.{ op.i64_const, 32, op.i64_shr_u, op.i64_eqz, op.i32_eqz, op.@"if", op.void_block });
+    try c.byte(op.i64_const);
+    try c.sleb(@bitCast(@as(u64, 0x1_0000_0000)));
+    try c.bytes(&.{ op.i32_const, 1, op.call });
+    try c.uleb(f_fault_wrap);
+    try c.bytes(&.{ op.drop, 0x00, op.end }); // unreachable if fault somehow returned
 
     // if (dst > src && dst - src < len) { backward copy } else { forward copy }
     try c.bytes(&.{ op.local_get, 0, op.local_get, 1, op.i64_gt_u, op.@"if", op.void_block });
     try c.bytes(&.{ op.local_get, 0, op.local_get, 1, op.i64_sub, op.local_get, 2, op.i64_lt_u, op.@"if", op.void_block });
-    // Backward loop:
-    // dst += len; src += len;
-    // while (len > 0) {
-    //   d_avail = ((dst - 1) & 0xfff) + 1
-    //   s_avail = ((src - 1) & 0xfff) + 1
-    //   chunk = min(len, d_avail, s_avail)
-    //   dst -= chunk; src -= chunk; len -= chunk;
-    //   pa_dst = translate_write(dst); pa_src = translate_read(src);
-    //   memory.copy 0 0 (pa_dst, pa_src, chunk)
-    // }
     try c.bytes(&.{ op.local_get, 0, op.local_get, 2, op.i64_add, op.local_set, 0 });
     try c.bytes(&.{ op.local_get, 1, op.local_get, 2, op.i64_add, op.local_set, 1 });
     try c.bytes(&.{ op.block, op.void_block, op.loop, op.void_block });
@@ -2090,22 +2711,25 @@ fn buildMemcpyHelper(arena: std.mem.Allocator, f_fault: u32) ![]u8 {
     // chunk = ((dst - 1) & 0xfff) + 1
     try c.bytes(&.{ op.local_get, 0, op.i64_const, 1, op.i64_sub, op.i64_const });
     try c.sleb(page_mask);
-    try c.bytes(&.{ op.i64_and, op.i64_const, 1, op.i64_add, op.local_set, 4 });
+    try c.bytes(&.{ op.i64_and, op.i64_const, 1, op.i64_add, op.local_set, 5 });
     // tmp = ((src - 1) & 0xfff) + 1; if (tmp < chunk) chunk = tmp
     try c.bytes(&.{ op.local_get, 1, op.i64_const, 1, op.i64_sub, op.i64_const });
     try c.sleb(page_mask);
-    try c.bytes(&.{ op.i64_and, op.i64_const, 1, op.i64_add, op.local_tee, 5 });
-    try c.bytes(&.{ op.local_get, 4, op.i64_lt_u, op.@"if", op.void_block, op.local_get, 5, op.local_set, 4, op.end });
+    try c.bytes(&.{ op.i64_and, op.i64_const, 1, op.i64_add, op.local_tee, 6 });
+    try c.bytes(&.{ op.local_get, 5, op.i64_lt_u, op.@"if", op.void_block, op.local_get, 6, op.local_set, 5, op.end });
     // if (len < chunk) chunk = len
-    try c.bytes(&.{ op.local_get, 2, op.local_get, 4, op.i64_lt_u, op.@"if", op.void_block, op.local_get, 2, op.local_set, 4, op.end });
-    try c.bytes(&.{ op.local_get, 0, op.local_get, 4, op.i64_sub, op.local_set, 0 });
-    try c.bytes(&.{ op.local_get, 1, op.local_get, 4, op.i64_sub, op.local_set, 1 });
-    try c.bytes(&.{ op.local_get, 2, op.local_get, 4, op.i64_sub, op.local_set, 2 });
-    try emitTranslateSinglePage(&c, &dummy_hints, decls.len, f_fault, 0, 3, true);
-    try c.bytes(&.{ op.local_set, 6 });
-    try c.bytes(&.{ op.local_get, 6 });
-    try emitTranslateSinglePage(&c, &dummy_hints, decls.len, f_fault, 1, 3, false);
-    try c.bytes(&.{ op.local_get, 4, 0xfc, 10, 0, 0, op.br, 0, op.end, op.end, op.@"return", op.end, op.end });
+    try c.bytes(&.{ op.local_get, 2, op.local_get, 5, op.i64_lt_u, op.@"if", op.void_block, op.local_get, 2, op.local_set, 5, op.end });
+    // Compute candidate tmp_dst = dst - chunk, tmp_src = src - chunk before faulting
+    try c.bytes(&.{ op.local_get, 0, op.local_get, 5, op.i64_sub, op.local_set, 7 });
+    try c.bytes(&.{ op.local_get, 1, op.local_get, 5, op.i64_sub, op.local_set, 6 });
+    try emitPtCheckOrFaultRetry(&c, f_fault_wrap, 7, 3, true);
+    try emitPtCheckOrFaultRetry(&c, f_fault_wrap, 6, 4, false);
+    try emitPaFromPfn(&c, 7, 3);
+    try emitPaFromPfn(&c, 6, 4);
+    try c.bytes(&.{ op.local_get, 5, 0xfc, 10, 0, 0 });
+    try c.bytes(&.{ op.local_get, 7, op.local_set, 0 });
+    try c.bytes(&.{ op.local_get, 6, op.local_set, 1 });
+    try c.bytes(&.{ op.local_get, 2, op.local_get, 5, op.i64_sub, op.local_set, 2, op.br, 0, op.end, op.end, op.@"return", op.end, op.end });
 
     // Forward loop:
     try c.bytes(&.{ op.block, op.void_block, op.loop, op.void_block });
@@ -2115,24 +2739,24 @@ fn buildMemcpyHelper(arena: std.mem.Allocator, f_fault: u32) ![]u8 {
     try c.sleb(page_size);
     try c.bytes(&.{ op.local_get, 0, op.i64_const });
     try c.sleb(page_mask);
-    try c.bytes(&.{ op.i64_and, op.i64_sub, op.local_set, 4 });
+    try c.bytes(&.{ op.i64_and, op.i64_sub, op.local_set, 5 });
     // tmp = 4096 - (src & 0xfff); if (tmp < chunk) chunk = tmp
     try c.byte(op.i64_const);
     try c.sleb(page_size);
     try c.bytes(&.{ op.local_get, 1, op.i64_const });
     try c.sleb(page_mask);
-    try c.bytes(&.{ op.i64_and, op.i64_sub, op.local_tee, 5 });
-    try c.bytes(&.{ op.local_get, 4, op.i64_lt_u, op.@"if", op.void_block, op.local_get, 5, op.local_set, 4, op.end });
+    try c.bytes(&.{ op.i64_and, op.i64_sub, op.local_tee, 6 });
+    try c.bytes(&.{ op.local_get, 5, op.i64_lt_u, op.@"if", op.void_block, op.local_get, 6, op.local_set, 5, op.end });
     // if (len < chunk) chunk = len
-    try c.bytes(&.{ op.local_get, 2, op.local_get, 4, op.i64_lt_u, op.@"if", op.void_block, op.local_get, 2, op.local_set, 4, op.end });
-    try emitTranslateSinglePage(&c, &dummy_hints, decls.len, f_fault, 0, 3, true);
-    try c.bytes(&.{ op.local_set, 6 });
-    try c.bytes(&.{ op.local_get, 6 });
-    try emitTranslateSinglePage(&c, &dummy_hints, decls.len, f_fault, 1, 3, false);
-    try c.bytes(&.{ op.local_get, 4, 0xfc, 10, 0, 0 });
-    try c.bytes(&.{ op.local_get, 0, op.local_get, 4, op.i64_add, op.local_set, 0 });
-    try c.bytes(&.{ op.local_get, 1, op.local_get, 4, op.i64_add, op.local_set, 1 });
-    try c.bytes(&.{ op.local_get, 2, op.local_get, 4, op.i64_sub, op.local_set, 2, op.br, 0, op.end, op.end });
+    try c.bytes(&.{ op.local_get, 2, op.local_get, 5, op.i64_lt_u, op.@"if", op.void_block, op.local_get, 2, op.local_set, 5, op.end });
+    try emitPtCheckOrFaultRetry(&c, f_fault_wrap, 0, 3, true);
+    try emitPtCheckOrFaultRetry(&c, f_fault_wrap, 1, 4, false);
+    try emitPaFromPfn(&c, 0, 3);
+    try emitPaFromPfn(&c, 1, 4);
+    try c.bytes(&.{ op.local_get, 5, 0xfc, 10, 0, 0 });
+    try c.bytes(&.{ op.local_get, 0, op.local_get, 5, op.i64_add, op.local_set, 0 });
+    try c.bytes(&.{ op.local_get, 1, op.local_get, 5, op.i64_add, op.local_set, 1 });
+    try c.bytes(&.{ op.local_get, 2, op.local_get, 5, op.i64_sub, op.local_set, 2, op.br, 0, op.end, op.end });
     return buildHelperBody(arena, &decls, c.out.items);
 }
 
@@ -2177,12 +2801,14 @@ fn rewriteGlobalSection(arena: std.mem.Allocator, payload: []const u8, orig_nimp
     var r: Reader = .{ .buf = payload };
     var w: Writer = .{ .gpa = arena };
     const n = try r.uleb(u32);
-    try w.uleb(n);
+    try w.uleb(n + 1); // +1 for internal mutable i64 $g_mmu_epoch
     for (0..n) |_| {
         try w.byte(try r.byte()); // valtype
         try w.byte(try r.byte()); // mutability
         try rewriteConstExprShiftFuncs(&r, &w, orig_nimpf);
     }
+    // Append mutable i64 $g_mmu_epoch = 0
+    try w.bytes(&.{ op.val_i64, 0x01, op.i64_const, 0x00, op.end });
     return w.out.toOwnedSlice(arena);
 }
 
@@ -2369,7 +2995,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
         try raw_secs.append(arena, rs);
     }
 
-    // 2. Inspect dylink.0, types, imports, function types, exports, start.
+    // 2. Inspect dylink.0, types, imports, function types, globals, exports, start.
     var dylink: DylinkInfo = .{};
     var has_dylink = false;
     var types: std.ArrayList(FuncType) = .empty;
@@ -2377,6 +3003,11 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
     var def_func_types: std.ArrayList(u32) = .empty;
     var orig_start: ?u32 = null;
     var apply_relocs_orig: ?u32 = null;
+    var f_preempt: ?u32 = null;
+    var g_memory_base: ?u32 = null;
+    var g_stack_pointer: ?u32 = null;
+    var orig_nimp_globals: u32 = 0;
+    var orig_ndef_globals: u32 = 0;
     var has_table_import = false;
     var table_import_flags: u8 = 0x05; // default table64 with max
     var orig_data_count: ?u32 = null;
@@ -2410,7 +3041,13 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
                     const field = try r.name();
                     const kind: ExternalKind = @fromBackingInt(@intCast(try r.byte()));
                     switch (kind) {
-                        .func => try imp_func_types.append(arena, try r.uleb(u32)),
+                        .func => {
+                            const fidx: u32 = @intCast(imp_func_types.items.len);
+                            try imp_func_types.append(arena, try r.uleb(u32));
+                            if (std.mem.eql(u8, mod, "env") and std.mem.eql(u8, field, "kw_uk_preempt")) {
+                                f_preempt = fidx;
+                            }
+                        },
                         .table => {
                             _ = try r.byte(); // reftype
                             const lflags = try r.byte();
@@ -2423,8 +3060,17 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
                         },
                         .memory => try r.skipLimits(),
                         .global => {
-                            try r.skipLeb();
-                            _ = try r.byte();
+                            const gidx = orig_nimp_globals;
+                            orig_nimp_globals += 1;
+                            const gval = try r.byte();
+                            const gmut = try r.byte();
+                            if (std.mem.eql(u8, mod, "env") and gval == op.val_i64) {
+                                if (gmut == 0 and std.mem.eql(u8, field, "__memory_base")) {
+                                    g_memory_base = gidx;
+                                } else if (std.mem.eql(u8, field, "__stack_pointer")) {
+                                    g_stack_pointer = gidx;
+                                }
+                            }
                         },
                         .tag => {
                             _ = try r.byte();
@@ -2437,6 +3083,9 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
             .function => {
                 const n = try r.uleb(u32);
                 for (0..n) |_| try def_func_types.append(arena, try r.uleb(u32));
+            },
+            .global => {
+                orig_ndef_globals = try r.uleb(u32);
             },
             .@"export" => {
                 const n = try r.uleb(u32);
@@ -2457,6 +3106,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
 
     const orig_nimpf: u32 = @intCast(imp_func_types.items.len);
     const n_orig_defs: u32 = @intCast(def_func_types.items.len);
+    const g_mmu_epoch: u32 = orig_nimp_globals + orig_ndef_globals;
 
     // 3. Ensure helper function types exist.
     const ensureType = struct {
@@ -2492,34 +3142,40 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
     const hbase = new_nimpf + n_orig_defs;
     const h: Helpers = .{
         .f_fault = orig_nimpf,
-        .f_init_data = hbase + 0,
-        .f_call_clone = hbase + 1,
-        .f_call_sighandler = hbase + 2,
-        .f_call_sigaction = hbase + 3,
-        .f_memcpy = hbase + 4,
-        .f_memset = hbase + 5,
-        .f_load16_u = hbase + 6,
-        .f_load32 = hbase + 7,
-        .f_load64 = hbase + 8,
-        .f_load128 = hbase + 9,
-        .f_store16 = hbase + 10,
-        .f_store32 = hbase + 11,
-        .f_store64 = hbase + 12,
-        .f_store128 = hbase + 13,
-        .f_xlate_r = hbase + 14,
-        .f_xlate_w = hbase + 15,
+        .f_fault_wrap = hbase + 0,
+        .f_init_data = hbase + 1,
+        .f_call_clone = hbase + 2,
+        .f_call_sighandler = hbase + 3,
+        .f_call_sigaction = hbase + 4,
+        .f_memcpy = hbase + 5,
+        .f_memset = hbase + 6,
+        .f_load8_u = hbase + 7,
+        .f_load16_u = hbase + 8,
+        .f_load32 = hbase + 9,
+        .f_load64 = hbase + 10,
+        .f_load128 = hbase + 11,
+        .f_store8 = hbase + 12,
+        .f_store16 = hbase + 13,
+        .f_store32 = hbase + 14,
+        .f_store64 = hbase + 15,
+        .f_store128 = hbase + 16,
+        .f_xlate_r = hbase + 17,
+        .f_xlate_w = hbase + 18,
+        .g_mmu_epoch = g_mmu_epoch,
+        .g_memory_base = g_memory_base,
         .t_clone = t_clone,
         .t_sighandler = t_sighandler,
         .t_sigaction = t_sigaction,
     };
     const helper_types = [_]u32{
-        t_void,            t_call_clone,  t_call_sighandler, t_call_sigaction,
-        t_memcpy,          t_memset,      t_load_i32,        t_load_i32,
-        t_load_i64,        t_load_v128,   t_store_i32,       t_store_i32,
-        t_store_i64,       t_store_v128,  t_load_i64,        t_load_i64,
+        t_fault,           t_void,        t_call_clone,      t_call_sighandler,
+        t_call_sigaction,  t_memcpy,      t_memset,          t_load_i32,
+        t_load_i32,        t_load_i32,    t_load_i64,        t_load_v128,
+        t_store_i32,       t_store_i32,   t_store_i32,       t_store_i64,
+        t_store_v128,      t_load_i64,    t_load_i64,
     };
 
-    // 4. Parse original code bodies & compute MMU-purity fixed point.
+    // 4. Parse original code bodies & compute leaf-no-kernel fixed point.
     var orig_bodies_decls = try arena.alloc([]const u8, n_orig_defs);
     var orig_bodies_decls_full_len = try arena.alloc(usize, n_orig_defs);
     var orig_bodies_groups = try arena.alloc(u32, n_orig_defs);
@@ -2565,27 +3221,27 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
     }
     if (!found_code and n_orig_defs > 0) return error.MalformedWasmCode;
 
-    // Call-graph MMU-purity and read-only fixed points:
-    //   pure_defs[fi]     = cannot invoke imported/indirect calls (safe for write groups).
-    //   no_write_defs[fi] = pure_defs[fi] AND performs no memory writes (safe for read groups).
-    const pure_defs = try arena.alloc(bool, n_orig_defs);
-    const no_write_defs = try arena.alloc(bool, n_orig_defs);
+    // Call-graph fixed point: `leaf_no_kernel_defs[fi]` is true iff function `fi`
+    // (and everything it can call) performs NO memory ops, NO imported calls, and
+    // NO indirect calls — hence cannot fault, preempt, or mutate `env.pt`.
+    const leaf_no_kernel_defs = try arena.alloc(bool, n_orig_defs);
     var callees = try arena.alloc(std.ArrayList(u32), n_orig_defs);
     for (0..n_orig_defs) |fi| {
-        pure_defs[fi] = true;
-        no_write_defs[fi] = true;
+        leaf_no_kernel_defs[fi] = true;
         callees[fi] = .empty;
         for (orig_bodies_ops[fi]) |item| {
-            if (opMayWriteMemory(item)) {
-                no_write_defs[fi] = false;
-            }
-            if (item.opcode == op.call_indirect or item.opcode == op.return_call_indirect) {
-                pure_defs[fi] = false;
-                no_write_defs[fi] = false;
-            } else if (item.opcode == op.call or item.opcode == op.return_call) {
+            const c = item.opcode;
+            if ((c >= 0x28 and c <= 0x3e) or
+                (c == 0xfc and (item.subop == 8 or item.subop == 10 or item.subop == 11)) or
+                (c == 0xfd and isSimdMemOp(item.subop)) or
+                (c == 0xfe and item.subop != 0x03))
+            {
+                leaf_no_kernel_defs[fi] = false;
+            } else if (c == op.call_indirect or c == op.return_call_indirect) {
+                leaf_no_kernel_defs[fi] = false;
+            } else if (c == op.call or c == op.return_call) {
                 if (item.imm_u32 < orig_nimpf) {
-                    pure_defs[fi] = false;
-                    no_write_defs[fi] = false;
+                    leaf_no_kernel_defs[fi] = false;
                 } else {
                     try callees[fi].append(arena, item.imm_u32 - orig_nimpf);
                 }
@@ -2596,15 +3252,12 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
     while (changed) {
         changed = false;
         for (0..n_orig_defs) |fi| {
-            if (!pure_defs[fi] and !no_write_defs[fi]) continue;
+            if (!leaf_no_kernel_defs[fi]) continue;
             for (callees[fi].items) |callee_def| {
-                if (pure_defs[fi] and !pure_defs[callee_def]) {
-                    pure_defs[fi] = false;
+                if (!leaf_no_kernel_defs[callee_def]) {
+                    leaf_no_kernel_defs[fi] = false;
                     changed = true;
-                }
-                if (no_write_defs[fi] and !no_write_defs[callee_def]) {
-                    no_write_defs[fi] = false;
-                    changed = true;
+                    break;
                 }
             }
         }
@@ -2627,40 +3280,25 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
     var code_sec_w: Writer = .{ .gpa = arena };
     try code_sec_w.uleb(n_orig_defs + helper_types.len);
     var all_hints: std.ArrayList(BranchHintEntry) = .empty;
+    var resolved_inval: std.ArrayList(u32) = .empty;
+
+    const resolveLive = struct {
+        fn f(a: std.mem.Allocator, out_list: *std.ArrayList(u32), cur_idx: usize, lc: LiveCaches, groups: []const Group) ![]const u32 {
+            out_list.clearRetainingCapacity();
+            for (lc.group_idxs) |gidx| {
+                const g = groups[gidx];
+                if (g.pb_local != 0 and g.last_use_idx > cur_idx) try out_list.append(a, g.pb_local);
+            }
+            return out_list.items;
+        }
+    }.f;
 
     for (0..n_orig_defs) |fi| {
         const ops = orig_bodies_ops[fi];
         const orig_code = orig_bodies_code[fi];
         const nparams: u32 = @intCast(types.items[def_func_types.items[fi]].params.len);
-
-        const plan = try planFunction(arena, ops, imp_func_types.items, def_func_types.items, types.items, pure_defs, no_write_defs);
-
-        // Allocate PB locals for multi-use groups.
-        const temp_base = nparams + orig_bodies_nlocals[fi];
-        // Fixed temps (10 locals):
-        //   +0: A (i64), +1: I64A (i64), +2: I64B (i64)
-        //   +3: P (i32), +4: I32A (i32), +5: I32B (i32), +6: I32C (i32)
-        //   +7: F32T (f32), +8: F64T (f64), +9: V128T (v128)
-        const loc_a = temp_base + 0;
-        const loc_i64a = temp_base + 1;
-        const loc_i64b = temp_base + 2;
-        const loc_p = temp_base + 3;
-        const loc_i32a = temp_base + 4;
-        const loc_i32b = temp_base + 5;
-        const loc_i32c = temp_base + 6;
-        const loc_f32 = temp_base + 7;
-        const loc_f64 = temp_base + 8;
-        const loc_v128 = temp_base + 9;
-        const val_locs = [5]u32{ loc_i32a, loc_i64a, loc_f32, loc_f64, loc_v128 };
-
-        var n_pb: u32 = 0;
-        for (plan.groups) |*g| {
-            if (g.count >= 2) {
-                g.pb_local = temp_base + 10 + n_pb;
-                n_pb += 1;
-                stats.groups_created += 1;
-            }
-        }
+        const is_apply_relocs = apply_relocs_orig != null and (orig_nimpf + @as(u32, @intCast(fi))) == apply_relocs_orig.?;
+        const compact = is_apply_relocs or orig_code.len >= compact_func_threshold;
 
         // Check if this function has ANY memory op at all.
         var has_mem_op = false;
@@ -2674,15 +3312,70 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
                 break;
             }
         }
+        if (compact and has_mem_op) stats.compact_funcs += 1;
+
+        var plan: FuncPlan = if (has_mem_op and !compact)
+            try planFunction(arena, ops, orig_code, imp_func_types.items, def_func_types.items, types.items, leaf_no_kernel_defs, f_preempt, g_memory_base, g_stack_pointer, nparams)
+        else .{
+            .sites = &.{},
+            .groups = &.{},
+            .poll_ifs = &.{},
+            .inval_at = &.{},
+            .epoch_check_after = &.{},
+        };
+
+        // Allocate fixed temps + PB locals + optional saved_epoch local.
+        const temp_base = nparams + orig_bodies_nlocals[fi];
+        // Fixed temps (10 locals):
+        //   +0: A (i64), +1: I64A (i64), +2: I64B (i64)
+        //   +3: P (i32), +4: I32A (i32), +5: I32B / va32 (i32), +6: I32C / off (i32)
+        //   +7: F32T (f32), +8: F64T (f64), +9: V128T (v128)
+        const loc_a = temp_base + 0;
+        const loc_i64a = temp_base + 1;
+        const loc_i64b = temp_base + 2;
+        const loc_p = temp_base + 3;
+        const loc_i32a = temp_base + 4;
+        const loc_i32b = temp_base + 5;
+        const loc_i32c = temp_base + 6;
+        const loc_f32 = temp_base + 7;
+        const loc_f64 = temp_base + 8;
+        const loc_v128 = temp_base + 9;
+        const val_locs = [5]u32{ loc_i32a, loc_i64a, loc_f32, loc_f64, loc_v128 };
+
+        var extra_i64: u32 = 0;
+        for (plan.groups) |*g| {
+            if (g.count >= 2) {
+                g.pb_local = temp_base + 10 + extra_i64;
+                extra_i64 += 1;
+                stats.groups_created += 1;
+                if (g.hoisted) stats.hoisted_groups += 1;
+            }
+        }
+        // Only allocate saved_epoch if at least one call actually has live allocated caches used after the call!
+        var any_real_epoch_check = false;
+        if (plan.has_epoch_checks) {
+            for (plan.epoch_check_after, 0..) |ec, ec_idx| {
+                const locs = try resolveLive(arena, &resolved_inval, ec_idx, ec, plan.groups);
+                if (locs.len > 0) {
+                    any_real_epoch_check = true;
+                    break;
+                }
+            }
+        }
+        const loc_saved_epoch: u32 = if (any_real_epoch_check) blk: {
+            const loc = temp_base + 10 + extra_i64;
+            extra_i64 += 1;
+            break :blk loc;
+        } else 0;
 
         var decls_w: Writer = .{ .gpa = arena };
         if (has_mem_op) {
-            const extra_groups: u32 = if (n_pb > 0) 6 else 5;
+            const extra_groups: u32 = if (extra_i64 > 0) 6 else 5;
             try decls_w.uleb(orig_bodies_groups[fi] + extra_groups);
             try decls_w.bytes(orig_bodies_decls[fi]);
             try decls_w.bytes(&.{ 3, op.val_i64, 4, op.val_i32, 1, op.val_f32, 1, op.val_f64, 1, op.val_v128 });
-            if (n_pb > 0) {
-                try decls_w.uleb(n_pb);
+            if (extra_i64 > 0) {
+                try decls_w.uleb(extra_i64);
                 try decls_w.byte(op.val_i64);
             }
             stats.functions_rewritten += 1;
@@ -2698,73 +3391,183 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
         var in_hi: usize = 0;
         const orig_dlen = orig_bodies_decls_full_len[fi];
 
+        if (any_real_epoch_check) {
+            try fcode.byte(op.global_get);
+            try fcode.uleb(h.g_mmu_epoch);
+            try fcode.byte(op.local_set);
+            try fcode.uleb(loc_saved_epoch);
+        }
+
         for (ops, 0..) |item, idx| {
-            // Emit any hoisted loop group inits right before the `loop` instruction!
-            if (plan.before_loop.get(idx)) |glist| {
+            // Emit hoisted loop group inits right before `loop`.
+            if (plan.before_loop_groups.get(idx)) |glist| {
                 for (glist.items) |gidx| {
-                    try emitGroupInit(&fcode, plan.groups[gidx], loc_a, loc_p);
+                    if (plan.groups[gidx].pb_local != 0) {
+                        try emitGroupInit(&fcode, &h, plan.groups[gidx], loc_a, loc_p, loc_i32b, loc_i32c);
+                    }
                 }
             }
 
             // Forward incoming branch hints (e.g. from wasm_fork) at exact rewritten offset!
+            var emitted_hint_here = false;
             if (in_hi < fi_in_hints.len) {
                 const orig_off: u32 = @intCast(orig_dlen + item.start);
                 while (in_hi < fi_in_hints.len and (fi_in_hints[in_hi] & ~HINT_LIKELY_BIT) < orig_off) : (in_hi += 1) {}
                 if (in_hi < fi_in_hints.len and (fi_in_hints[in_hi] & ~HINT_LIKELY_BIT) == orig_off) {
                     const out_off: u32 = @intCast(decls_len + fcode.out.items.len);
                     try fhints.append(arena, out_off | (fi_in_hints[in_hi] & HINT_LIKELY_BIT));
+                    emitted_hint_here = true;
                     in_hi += 1;
                 }
             }
+            // Annotate wasm_pic's 1-in-4096 preempt poll `if` as unlikely (0) if not already hinted.
+            if (!emitted_hint_here and plan.poll_ifs.len > idx and plan.poll_ifs[idx]) {
+                try fhints.append(arena, @intCast(decls_len + fcode.out.items.len));
+            }
 
             const c = item.opcode;
+            const live_here: []const u32 = if (plan.inval_at.len > idx)
+                try resolveLive(arena, &resolved_inval, idx, plan.inval_at[idx], plan.groups)
+            else
+                &.{};
+
             if (c == op.call or c == op.return_call or c == op.ref_func) {
+                const is_imp_call = (c == op.call or c == op.return_call) and item.imm_u32 < orig_nimpf;
+                const is_preempt_call = is_imp_call and f_preempt != null and item.imm_u32 == f_preempt.?;
+                if (c == op.return_call and is_imp_call) {
+                    try emitEpochBump(&fcode, h.g_mmu_epoch);
+                }
                 try fcode.byte(c);
                 try fcode.uleb(shiftFuncIdx(item.imm_u32, orig_nimpf));
-            } else if (plan.sites[idx]) |sp| {
+                if (c == op.call and is_imp_call) {
+                    try emitEpochBump(&fcode, h.g_mmu_epoch);
+                    if (is_preempt_call and plan.inval_at.len > idx) {
+                        // Inside 1-in-4096 poll cold branch: re-warm hoisted PBs from fresh env.pt
+                        // and zero non-hoisted live PBs!
+                        const lc = plan.inval_at[idx];
+                        for (lc.group_idxs) |gidx| {
+                            const g = plan.groups[gidx];
+                            if (g.pb_local == 0 or g.last_use_idx <= idx) continue;
+                            if (g.hoisted) {
+                                try emitGroupInit(&fcode, &h, g, loc_a, loc_p, loc_i32b, loc_i32c);
+                            } else {
+                                try fcode.bytes(&.{ op.i64_const, 0, op.local_set });
+                                try fcode.uleb(g.pb_local);
+                            }
+                        }
+                    } else if (live_here.len > 0) {
+                        try emitInvalidateLocals(&fcode, live_here, null);
+                    }
+                } else if (c == op.call and plan.epoch_check_after.len > idx) {
+                    const ec_locs = try resolveLive(arena, &resolved_inval, idx, plan.epoch_check_after[idx], plan.groups);
+                    if (ec_locs.len > 0) {
+                        stats.epoch_checks += 1;
+                        try fcode.byte(op.global_get);
+                        try fcode.uleb(h.g_mmu_epoch);
+                        try fcode.byte(op.local_get);
+                        try fcode.uleb(loc_saved_epoch);
+                        try fcode.byte(op.i64_ne);
+                        try emitIfUnlikely(&fcode, &fhints, decls_len, op.void_block);
+                        // Re-warm hoisted PBs from fresh env.pt (instead of leaving them 0 for the rest of the loop!)
+                        // and zero non-hoisted live PBs.
+                        for (plan.epoch_check_after[idx].group_idxs) |gidx| {
+                            const g = plan.groups[gidx];
+                            if (g.pb_local == 0 or g.last_use_idx <= idx) continue;
+                            if (g.hoisted) {
+                                try emitGroupInit(&fcode, &h, g, loc_a, loc_p, loc_i32b, loc_i32c);
+                            } else {
+                                try fcode.bytes(&.{ op.i64_const, 0, op.local_set });
+                                try fcode.uleb(g.pb_local);
+                            }
+                        }
+                        try fcode.byte(op.global_get);
+                        try fcode.uleb(h.g_mmu_epoch);
+                        try fcode.byte(op.local_set);
+                        try fcode.uleb(loc_saved_epoch);
+                        try fcode.byte(op.end);
+                    }
+                }
+            } else if (c == op.call_indirect) {
+                try fcode.bytes(orig_code[item.start..item.end]);
+                if (plan.epoch_check_after.len > idx) {
+                    const ec_locs = try resolveLive(arena, &resolved_inval, idx, plan.epoch_check_after[idx], plan.groups);
+                    if (ec_locs.len > 0) {
+                        stats.epoch_checks += 1;
+                        try fcode.byte(op.global_get);
+                        try fcode.uleb(h.g_mmu_epoch);
+                        try fcode.byte(op.local_get);
+                        try fcode.uleb(loc_saved_epoch);
+                        try fcode.byte(op.i64_ne);
+                        try emitIfUnlikely(&fcode, &fhints, decls_len, op.void_block);
+                        for (plan.epoch_check_after[idx].group_idxs) |gidx| {
+                            const g = plan.groups[gidx];
+                            if (g.pb_local == 0 or g.last_use_idx <= idx) continue;
+                            if (g.hoisted) {
+                                try emitGroupInit(&fcode, &h, g, loc_a, loc_p, loc_i32b, loc_i32c);
+                            } else {
+                                try fcode.bytes(&.{ op.i64_const, 0, op.local_set });
+                                try fcode.uleb(g.pb_local);
+                            }
+                        }
+                        try fcode.byte(op.global_get);
+                        try fcode.uleb(h.g_mmu_epoch);
+                        try fcode.byte(op.local_set);
+                        try fcode.uleb(loc_saved_epoch);
+                        try fcode.byte(op.end);
+                    }
+                }
+            } else if (plan.sites.len > idx and plan.sites[idx] != null) {
+                const sp = plan.sites[idx].?;
                 switch (sp.kind) {
                     .single => {
                         stats.single_accesses += 1;
                         if (c == 0xfd) {
-                            try emitSingleSimdOp(&fcode, &fhints, decls_len, &h, item, loc_a, loc_p, loc_v128, &stats);
+                            try emitSingleSimdOp(&fcode, &fhints, decls_len, &h, item, loc_a, loc_p, loc_i32b, loc_i32c, loc_v128, live_here, &stats);
                         } else {
-                            try emitSingleScalarOp(&fcode, &fhints, decls_len, &h, item, loc_a, loc_p, val_locs, &stats);
+                            try emitSingleScalarOp(&fcode, &fhints, decls_len, &h, item, loc_a, loc_i64b, loc_p, loc_i32b, loc_i32c, val_locs, live_here, sp.static_page_off, false, &stats);
                         }
                     },
                     .group_first => {
                         stats.grouped_accesses += 1;
                         const g = plan.groups[sp.group_idx];
-                        // Note: we must initialize the group BEFORE the op consumes (va[, val])!
-                        // For a store, stack currently has [va, val]; for load, [va].
-                        // emitGroupInit does not touch stack, so it's 100% stack-neutral!
-                        try emitGroupInit(&fcode, g, loc_a, loc_p);
-                        try emitGroupedOp(&fcode, &fhints, decls_len, &h, item, g, sp.offset, loc_a, loc_p, val_locs, &stats);
+                        try emitGroupInit(&fcode, &h, g, loc_a, loc_p, loc_i32b, loc_i32c);
+                        try emitGroupedOp(&fcode, &fhints, decls_len, &h, item, g, sp.offset, loc_a, loc_p, loc_i32b, loc_i32c, val_locs, live_here, false, &stats);
                     },
                     .group_next => {
                         stats.grouped_accesses += 1;
                         const g = plan.groups[sp.group_idx];
-                        try emitGroupedOp(&fcode, &fhints, decls_len, &h, item, g, sp.offset, loc_a, loc_p, val_locs, &stats);
+                        const refill = g.hoisted and idx == g.last_site_idx;
+                        try emitGroupedOp(&fcode, &fhints, decls_len, &h, item, g, sp.offset, loc_a, loc_p, loc_i32b, loc_i32c, val_locs, live_here, refill, &stats);
                     },
                 }
+            } else if (c >= 0x28 and c <= 0x3e) {
+                // Compact mode scalar loads/stores (plan.sites is empty).
+                stats.single_accesses += 1;
+                try emitSingleScalarOp(&fcode, &fhints, decls_len, &h, item, loc_a, loc_i64b, loc_p, loc_i32b, loc_i32c, val_locs, &.{}, null, compact, &stats);
             } else if (c == 0xfd and isSimdMemOp(item.subop)) {
                 stats.single_accesses += 1;
-                try emitSingleSimdOp(&fcode, &fhints, decls_len, &h, item, loc_a, loc_p, loc_v128, &stats);
+                try emitSingleSimdOp(&fcode, &fhints, decls_len, &h, item, loc_a, loc_p, loc_i32b, loc_i32c, loc_v128, live_here, &stats);
             } else if (c == 0xfc and item.subop == 10) { // memory.copy
                 stats.bulk_ops += 1;
                 try fcode.byte(op.call);
                 try fcode.uleb(h.f_memcpy);
+                if (live_here.len > 0) try emitInvalidateLocals(&fcode, live_here, null);
             } else if (c == 0xfc and item.subop == 11) { // memory.fill
                 stats.bulk_ops += 1;
                 try fcode.byte(op.call);
                 try fcode.uleb(h.f_memset);
+                if (live_here.len > 0) try emitInvalidateLocals(&fcode, live_here, null);
             } else if (c == 0xfc and item.subop == 8) { // memory.init
                 stats.bulk_ops += 1;
-                try emitMemoryInit(&fcode, &fhints, decls_len, &h, item.imm_u32, loc_a, loc_p, loc_i32a, loc_i32b, loc_i32c);
+                try emitMemoryInit(&fcode, &fhints, decls_len, &h, item.imm_u32, loc_a, loc_p, loc_i32a, loc_i32b, loc_i32c, live_here);
             } else if (c == 0xfe) { // atomics
                 stats.atomic_ops += 1;
-                try emitAtomicOp(&fcode, &fhints, decls_len, &h, item, loc_a, loc_p, loc_i32a, loc_i32b, loc_i64a, loc_i64b);
+                try emitAtomicOp(&fcode, &fhints, decls_len, &h, item, loc_a, loc_p, loc_i32a, loc_i32b, loc_i64a, loc_i64b, live_here);
             } else {
                 try fcode.bytes(orig_code[item.start..item.end]);
+                if ((c == 0x07 or c == 0x19 or c == 0x0b or c == 0x18) and live_here.len > 0) {
+                    try emitInvalidateLocals(&fcode, live_here, null);
+                }
             }
         }
 
@@ -2814,22 +3617,25 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
     const b_call_sigaction = try buildHelperBody(arena, &.{0}, cw3.out.items);
 
     const helper_bodies = [_][]const u8{
+        try buildFaultWrapHelper(arena, h.f_fault, h.g_mmu_epoch),
         b_init_data,
         b_call_clone,
         b_call_sighandler,
         b_call_sigaction,
-        try buildMemcpyHelper(arena, h.f_fault),
-        try buildMemsetHelper(arena, h.f_fault),
-        try buildLoadBytesHelper(arena, h.f_fault, 2, false),
-        try buildLoadBytesHelper(arena, h.f_fault, 4, false),
-        try buildLoadBytesHelper(arena, h.f_fault, 8, true),
+        try buildMemcpyHelper(arena, h.f_fault_wrap),
+        try buildMemsetHelper(arena, h.f_fault_wrap),
+        try buildLoad8Helper(arena, h.f_fault_wrap),
+        try buildLoadBytesHelper(arena, h.f_fault_wrap, 2, false),
+        try buildLoadBytesHelper(arena, h.f_fault_wrap, 4, false),
+        try buildLoadBytesHelper(arena, h.f_fault_wrap, 8, true),
         try buildLoad128Helper(arena, h.f_load64),
-        try buildStoreBytesHelper(arena, h.f_fault, 2, false),
-        try buildStoreBytesHelper(arena, h.f_fault, 4, false),
-        try buildStoreBytesHelper(arena, h.f_fault, 8, true),
+        try buildStore8Helper(arena, h.f_fault_wrap),
+        try buildStoreBytesHelper(arena, h.f_fault_wrap, 2, false),
+        try buildStoreBytesHelper(arena, h.f_fault_wrap, 4, false),
+        try buildStoreBytesHelper(arena, h.f_fault_wrap, 8, true),
         try buildStore128Helper(arena, h.f_store64),
-        try buildXlateHelper(arena, h.f_fault, false),
-        try buildXlateHelper(arena, h.f_fault, true),
+        try buildXlateHelper(arena, h.f_fault_wrap, false),
+        try buildXlateHelper(arena, h.f_fault_wrap, true),
     };
     for (helper_bodies) |hb| {
         try code_sec_w.uleb(hb.len);
@@ -2844,6 +3650,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
     // Emit dylink.0 first (if present), followed immediately by "rekernel.mmu" custom section.
     var emitted_mmu_marker = false;
     var emitted_table = false;
+    var emitted_global = false;
     var emitted_datacount = false;
 
     const emitPrivateTable = struct {
@@ -2870,10 +3677,15 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
     }.f;
 
     for (raw_secs.items) |rs| {
-        // Insert private table section right after function section (before memory/global/export) if module had no Section 4.
-        if (has_table_import and !emitted_table and @backingInt(rs.id) > @backingInt(Section.table)) {
+        // Insert private table section right after function section (before memory/tag/global/export) if module had no Section 4.
+        if (has_table_import and !emitted_table and rs.id != .custom and @backingInt(rs.id) > @backingInt(Section.table)) {
             try emitPrivateTable(arena, &out, dylink, table_import_flags, null);
             emitted_table = true;
+        }
+        // Insert Section 6 (Global) with $g_mmu_epoch AFTER Section 13 (Tag) if module had no Section 6.
+        if (!emitted_global and rs.id != .custom and rs.id != .tag and @backingInt(rs.id) > @backingInt(Section.global)) {
+            try out.section(.global, &.{ 1, op.val_i64, 0x01, op.i64_const, 0x00, op.end });
+            emitted_global = true;
         }
         // Insert datacount before code if active segments were converted and module lacked Section 12.
         if (!emitted_datacount and rs.id == .code and (orig_data_count != null or active_segs.items.len > 0)) {
@@ -2992,6 +3804,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
             .global => {
                 const gb = try rewriteGlobalSection(arena, rs.payload, orig_nimpf);
                 try out.section(.global, gb);
+                emitted_global = true;
             },
             .@"export" => {
                 var r: Reader = .{ .buf = rs.payload };
@@ -3164,7 +3977,7 @@ test "planFunction resets base offset after self-updating local.tee" {
         op.end,
     };
     const ops = try parseOps(arena, &body);
-    const plan = try planFunction(arena, ops, &.{}, &.{}, &.{}, &.{}, &.{});
+    const plan = try planFunction(arena, ops, &body, &.{}, &.{}, &.{}, &.{}, null, null, null, 1);
     try testing.expectEqual(@as(usize, 1), plan.groups.len);
     try testing.expectEqual(@as(u32, 0), plan.groups[0].base_local);
     try testing.expectEqual(@as(i64, 50), plan.groups[0].lo);
@@ -3172,13 +3985,14 @@ test "planFunction resets base offset after self-updating local.tee" {
     try testing.expectEqual(@as(u32, 2), plan.groups[0].count);
 }
 
-test "planFunction invalidates read groups across intervening writes (CoW safety)" {
+test "planFunction invalidates live read groups on cold write fault (CoW safety)" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // Load from local 0 (+0), store to local 1 (+0) (may CoW-relocate local 0's page!),
-    // then load again from local 0 (+0). The two reads MUST NOT share a read group.
+    // Load from local 0 (+0), store to local 1 (+0), then load again from local 0 (+0).
+    // Fast-path stores (pt_write[vpn] != 0) cannot CoW-relocate pages, while cold write faults
+    // MUST record the live read group in `inval_at[store_idx]` so it is zeroed on fault!
     const body = [_]u8{
         op.local_get, 0, op.i32_load, 2, 0, op.drop,
         op.local_get, 1, op.i32_const, 42, op.i32_store, 2, 0,
@@ -3186,10 +4000,15 @@ test "planFunction invalidates read groups across intervening writes (CoW safety
         op.end,
     };
     const ops = try parseOps(arena, &body);
-    const plan = try planFunction(arena, ops, &.{}, &.{}, &.{}, &.{}, &.{});
-    for (plan.groups) |g| {
-        try testing.expectEqual(@as(u32, 1), g.count);
+    const plan = try planFunction(arena, ops, &body, &.{}, &.{}, &.{}, &.{}, null, null, null, 2);
+    // Find the store op index and verify the read group (group 0) is recorded for cold invalidation.
+    var store_idx: ?usize = null;
+    for (ops, 0..) |item, i| {
+        if (item.opcode == op.i32_store) store_idx = i;
     }
+    try testing.expect(store_idx != null);
+    try testing.expect(plan.inval_at[store_idx.?].group_idxs.len >= 1);
+    try testing.expectEqual(@as(u32, 0), plan.inval_at[store_idx.?].group_idxs[0]);
 }
 
 test "instrumentProgram guards naturally-aligned single multi-byte loads against page crossing" {
@@ -3219,7 +4038,7 @@ test "planFunction does not fold negative base offset with non-zero memarg offse
         op.end,
     };
     const ops = try parseOps(arena, &body);
-    const plan = try planFunction(arena, ops, &.{}, &.{}, &.{}, &.{}, &.{});
+    const plan = try planFunction(arena, ops, &body, &.{}, &.{}, &.{}, &.{}, null, null, null, 1);
     try testing.expectEqual(@as(usize, 0), plan.groups.len);
 }
 
@@ -3277,8 +4096,85 @@ test "planFunction does not wrap or crash on extreme i64 offsets" {
     try w.sleb(std.math.maxInt(i64));
     try w.bytes(&.{ op.i64_add, op.i32_load, 2, 0, op.end });
     const ops = try parseOps(arena, w.out.items);
-    const plan = try planFunction(arena, ops, &.{}, &.{}, &.{}, &.{}, &.{});
+    const plan = try planFunction(arena, ops, w.out.items, &.{}, &.{}, &.{}, &.{}, null, null, null, 1);
     for (plan.groups) |g| {
         try testing.expect(g.count < 2);
     }
+}
+
+test "planFunction only upgrades dedicated non-reused stack-frame locals to RW" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Param 0: read-only pointer. Local 1: initially SP-derived, then reused for param 0.
+    // Because local 1 is reassigned from a non-SP value, its loads must NOT auto-upgrade to RW.
+    const reused_body = [_]u8{
+        op.global_get, 1, op.i64_const, 16, op.i64_sub, op.local_tee, 1,
+        op.i32_const,  7, op.i32_store, 2,  0,
+        op.local_get,  0, op.local_set, 1, // reuse local 1 for param 0 (RO pointer)
+        op.local_get,  1, op.i32_load,  2,  0, op.drop,
+        op.local_get,  1, op.i32_load,  2,  4, op.drop,
+        op.end,
+    };
+    const ops1 = try parseOps(arena, &reused_body);
+    const plan1 = try planFunction(arena, ops1, &reused_body, &.{}, &.{}, &.{}, &.{}, null, null, 1, 1);
+    // Group 0 is the single store before local.set 1; Group 1 is the two loads after reuse,
+    // which must stay read-only (`write == false`).
+    try testing.expectEqual(@as(usize, 2), plan1.groups.len);
+    try testing.expectEqual(@as(u32, 2), plan1.groups[1].count);
+    try testing.expect(!plan1.groups[1].write);
+
+    // Local 1 dedicated exclusively to SP (never reassigned to non-SP) with a read + write:
+    // auto-upgrades to a single RW group.
+    const dedicated_body = [_]u8{
+        op.global_get, 1, op.i64_const, 16, op.i64_sub, op.local_set, 1,
+        op.local_get,  1, op.i32_load,  2,  0, op.drop,
+        op.local_get,  1, op.i32_const, 7,  op.i32_store, 2, 4,
+        op.end,
+    };
+    const ops2 = try parseOps(arena, &dedicated_body);
+    const plan2 = try planFunction(arena, ops2, &dedicated_body, &.{}, &.{}, &.{}, &.{}, null, null, 1, 1);
+    try testing.expectEqual(@as(usize, 1), plan2.groups.len);
+    try testing.expect(plan2.groups[0].write);
+}
+
+test "instrumentProgram hoists invariant loops across kw_uk_preempt" {
+    const gpa = testing.allocator;
+    // Loop with kw_uk_preempt poll `if` and invariant static base (`__memory_base`).
+    const body = [_]u8{
+        op.loop,      op.void_block,
+        op.i32_const, 0,             op.@"if",        op.void_block, op.call, 0, op.end,
+        op.global_get, 0,            op.i32_load,     2,             16,      op.drop,
+        op.local_get,  0,            op.i64_const,    4,             op.i64_add, op.local_tee, 0,
+        op.i32_load,   2,            0,               op.drop,
+        op.br,         0,
+        op.end,
+        op.i32_const,  0,
+        op.end,
+    };
+    const mod = try buildMinimalPicModule(gpa, &body);
+    defer gpa.free(mod);
+
+    const res = try instrumentProgram(gpa, mod);
+    defer gpa.free(res.bytes);
+
+    try testing.expectEqual(@as(usize, 1), res.stats.hoisted_groups);
+}
+
+test "instrumentProgram uses static fast path for single __memory_base + K access" {
+    const gpa = testing.allocator;
+    // Single static load: global.get 0 (__memory_base); i32.load align=2 offset=16; end
+    const body = [_]u8{
+        op.global_get, 0, op.i32_load, 2, 16, op.end,
+    };
+    const mod = try buildMinimalPicModule(gpa, &body);
+    defer gpa.free(mod);
+
+    const res = try instrumentProgram(gpa, mod);
+    defer gpa.free(res.bytes);
+
+    try testing.expectEqual(@as(usize, 1), res.stats.static_fast_accesses);
+    // Static single-page access elides cross-page guard completely!
+    try testing.expectEqual(@as(usize, 0), res.stats.cross_page_guarded);
 }
