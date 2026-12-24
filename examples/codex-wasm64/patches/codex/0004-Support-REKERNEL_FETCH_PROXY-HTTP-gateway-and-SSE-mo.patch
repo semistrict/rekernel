@@ -9,11 +9,13 @@ diff --git a/codex-rs/core/src/client.rs b/codex-rs/core/src/client.rs
 index 7cb964e..96aede7 100644
 --- a/codex-rs/core/src/client.rs
 +++ b/codex-rs/core/src/client.rs
-@@ -1572,6 +1572,9 @@ impl ModelClient {
+@@ -1572,6 +1572,11 @@ impl ModelClient {
      }
  
      fn active_websocket_generation(&self) -> Option<u64> {
-+        if std::env::var_os("REKERNEL_FETCH_PROXY").is_some() {
++        let direct_tls = std::env::var("REKERNEL_FORCE_HTTP_PROXY").as_deref() != Ok("1")
++            && std::path::Path::new("/run/rekernel/direct_tls").exists();
++        if !direct_tls && std::env::var_os("REKERNEL_FETCH_PROXY").is_some() {
 +            return None;
 +        }
          if !self.state.provider.info().supports_websockets {
@@ -23,11 +25,13 @@ diff --git a/codex-rs/http-client/src/client.rs b/codex-rs/http-client/src/clien
 index 8cb9d6f..592f2ec 100644
 --- a/codex-rs/http-client/src/client.rs
 +++ b/codex-rs/http-client/src/client.rs
-@@ -181,6 +181,26 @@ impl TransportClient {
+@@ -181,6 +181,28 @@ impl TransportClient {
      ) -> Result<reqwest::Response, reqwest::Error> {
          apply_default_headers(request.headers_mut(), &self.default_headers);
          request.headers_mut().extend(trace_headers());
-+        if let Ok(proxy) = std::env::var("REKERNEL_FETCH_PROXY") {
++        let direct_tls = std::env::var("REKERNEL_FORCE_HTTP_PROXY").as_deref() != Ok("1")
++            && std::path::Path::new("/run/rekernel/direct_tls").exists();
++        if !direct_tls && let Ok(proxy) = std::env::var("REKERNEL_FETCH_PROXY") {
 +            let proxy = proxy.trim_end_matches('/');
 +            if !proxy.is_empty() && request.url().scheme() == "https" {
 +                if let Some(host) = request.url().host_str() {

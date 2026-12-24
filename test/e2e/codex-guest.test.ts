@@ -262,6 +262,27 @@ srv.listen(sockPath, async () => {
       assert.equal(rg.out, "");
       assert.match(rg.err, /not a git repository/i);
     }
+    // Verify /run/rekernel/direct_tls strips REKERNEL_FETCH_PROXY from child processes
+    // (regression for Codex "workspace routing discovery timed out" under Tailscale exit node)
+    const { spawnSync } = require("node:child_process");
+    fs.mkdirSync("/run/rekernel", { recursive: true });
+    fs.writeFileSync("/run/rekernel/direct_tls", "");
+    const withDirect = spawnSync("/usr/bin/bash", ["-c", "printenv REKERNEL_FETCH_PROXY || true"], {
+      env: { ...process.env, REKERNEL_FETCH_PROXY: "http://10.0.3.1:8080" },
+      encoding: "utf8",
+    });
+    assert.equal(withDirect.stdout.trim(), "", "REKERNEL_FETCH_PROXY must be stripped when direct_tls exists");
+    const withForce = spawnSync("/usr/bin/bash", ["-c", "printenv REKERNEL_FETCH_PROXY || true"], {
+      env: { ...process.env, REKERNEL_FETCH_PROXY: "http://10.0.3.1:8080", REKERNEL_FORCE_HTTP_PROXY: "1" },
+      encoding: "utf8",
+    });
+    assert.equal(withForce.stdout.trim(), "http://10.0.3.1:8080");
+    fs.unlinkSync("/run/rekernel/direct_tls");
+    const withoutDirect = spawnSync("/usr/bin/bash", ["-c", "printenv REKERNEL_FETCH_PROXY || true"], {
+      env: { ...process.env, REKERNEL_FETCH_PROXY: "http://10.0.3.1:8080" },
+      encoding: "utf8",
+    });
+    assert.equal(withoutDirect.stdout.trim(), "http://10.0.3.1:8080");
     srv.close();
     try { fs.unlinkSync(sockPath); } catch {}
     console.log("PROXY_STDIO_E2E_OK");
