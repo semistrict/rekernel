@@ -181,7 +181,7 @@ EOF
 cat > /tmp/sh-codegen/Makefile <<'EOF'
 all: calc
 
-expr.tab.c expr.tab.h: expr.y
+expr.tab.c expr.tab.h &: expr.y
 	bison -d -o expr.tab.c expr.y
 
 lex.yy.c: expr.l expr.tab.h
@@ -199,10 +199,10 @@ out_bf="$(echo '2 + 3 * 14' | /tmp/sh-codegen/calc)"
 [ "$out_bf" = "bison_flex_result=44" ]
 echo "ok selfhost_perl_bison_flex_make"
 
-# 5. e2fsprogs (mke2fs) formatting a disk image inside the guest
+# 5. e2fsprogs (mke2fs + e2fsck) formatting and verifying a disk image inside the guest
 truncate -s 4M /tmp/sh-ext4.img
 mke2fs -t ext4 -L shdisk -O ^has_journal,^metadata_csum -b 4096 -F /tmp/sh-ext4.img >/dev/null
-[ -s /tmp/sh-ext4.img ]
+e2fsck -fn /tmp/sh-ext4.img >/dev/null
 echo "ok selfhost_mke2fs"
 
 # 6. Self-hosted Zig 0.17.1 compiling & linking a wasm64-linux-musl pic-mmu binary
