@@ -474,11 +474,106 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
       throw new Error("Origin Private File System (OPFS) is required for persistent storage.");
     }
 
+    // Single-tab OPFS ownership guard: OPFS SyncAccessHandles are exclusive per origin.
+    // If another tab already owns the VM, tell the user clearly and offer one-click takeover
+    // (or resume automatically if the other tab closes).
+    let activeVm = null;
+    let tabYielded = false;
+    const showMovedOverlay = () => {
+      let el = document.getElementById("rekernel-tab-moved");
+      if (el) return;
+      el = document.createElement("div");
+      el.id = "rekernel-tab-moved";
+      el.style.cssText = "position:fixed;inset:0;z-index:999999;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;background:#0a0a0c;color:#e4e4e7;font-family:system-ui,-apple-system,sans-serif;text-align:center;padding:24px;";
+      el.innerHTML = `<div style="font-size:18px;font-weight:600">Moved to another tab</div>
+        <div style="font-size:13px;color:#a1a1aa;max-width:420px;line-height:1.5">Dockyard 7 was taken over in another tab so your OPFS disk stays safe.</div>
+        <button id="rekernel-tab-reload" style="margin-top:8px;padding:8px 16px;border-radius:8px;border:1px solid #3f3f46;background:#18181b;color:#f4f4f5;font-size:13px;font-weight:500;cursor:pointer">Take back in this tab</button>`;
+      document.body.appendChild(el);
+      el.querySelector("#rekernel-tab-reload")?.addEventListener("click", () => location.reload());
+    };
+
+    if (typeof navigator !== "undefined" && navigator.locks && typeof BroadcastChannel === "function") {
+      const LOCK_NAME = "rekernel-opfs-owner-v1";
+      const tabId = (typeof crypto !== "undefined" && crypto.randomUUID) ? crypto.randomUUID() : String(Math.random());
+      const bc = new BroadcastChannel(LOCK_NAME);
+      let releaseLock = null;
+      const holdLock = (onReady) => {
+        navigator.locks.request(LOCK_NAME, () => new Promise((resolve) => {
+          releaseLock = resolve;
+          onReady();
+        }));
+      };
+      const yieldToOtherTab = async () => {
+        if (tabYielded) return;
+        tabYielded = true;
+        try {
+          if (activeVm && typeof activeVm.stop === "function") {
+            await activeVm.stop({ code: 0, reason: "taken over by another tab" }).catch(() => {});
+          }
+        } finally {
+          releaseLock?.();
+          releaseLock = null;
+          bc.close();
+          showMovedOverlay();
+        }
+      };
+
+      const gotImmediate = await new Promise((resolve) => {
+        navigator.locks.request(LOCK_NAME, { ifAvailable: true }, (lock) => {
+          if (!lock) {
+            resolve(false);
+            return;
+          }
+          return new Promise((rel) => {
+            releaseLock = rel;
+            resolve(true);
+          });
+        });
+      });
+
+      if (!gotImmediate) {
+        setProgress(
+          "Already open in another tab",
+          "Browser disk storage (OPFS) allows one active tab at a time. Close the other tab or take over here.",
+          10,
+        );
+        let btn = null;
+        if (progressPanel && progressPanel.isConnected) {
+          btn = document.createElement("button");
+          btn.type = "button";
+          btn.textContent = "Take over in this tab";
+          btn.style.cssText = "margin-top:12px;padding:8px 16px;border-radius:8px;border:1px solid #3f3f46;background:#27272a;color:#f4f4f5;font-size:13px;font-weight:500;cursor:pointer";
+          btn.addEventListener("click", () => {
+            btn.disabled = true;
+            btn.textContent = "Releasing disk from other tab…";
+            bc.postMessage({ type: "takeover", from: tabId });
+          });
+          progressPanel.appendChild(btn);
+        }
+        await new Promise((resolve) => holdLock(resolve));
+        if (btn && btn.isConnected) btn.remove();
+      }
+
+      bc.onmessage = (ev) => {
+        if (ev?.data?.type === "takeover" && ev.data.from !== tabId) {
+          void yieldToOtherTab();
+        }
+      };
+      window.addEventListener("pagehide", () => {
+        if (activeVm && typeof activeVm.stop === "function") {
+          void activeVm.stop({ code: 0, reason: "pagehide" }).catch(() => {});
+        }
+        releaseLock?.();
+        releaseLock = null;
+        bc.close();
+      });
+    }
+
     const origFetch = window.fetch.bind(window);
     const DATA_DISK_NAME = "t3code-w64-data";
     const TOOLS_DISK_NAME = "rekernel-tools-w64";
     const DATA_DISK_VER = "v3-32g";
-    const TOOLS_DISK_VER = "v20";
+    const TOOLS_DISK_VER = "v21";
 
     setProgress("Checking OPFS storage", "Inspecting cached pure-wasm64 disks...", 16);
     const [dataInfo, toolsInfo] = await Promise.all([
@@ -504,11 +599,11 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
       );
     }
 
-    setProgress("Booting pure-wasm64 Linux 7.3", "Zero ARM emulator · Memory64 SMP + 32 GiB OPFS + Wisp...", 58);
+    setProgress("Booting pure-wasm64 Linux 7.4", "Zero ARM emulator · Memory64 SMP + 32 GiB OPFS + Wisp...", 58);
     const tBoot0 = performance.now();
     const disks = [
       { kind: "data", backend: "opfs", name: DATA_DISK_NAME, version: DATA_DISK_VER, template: dataTemplate },
-      { kind: "http", url: "https://d7mini.semistrict.com/images/t3-server.img", readOnly: true, ignoreValidator: true },
+      { kind: "http", url: "https://d7mini.semistrict.com/images/t3-server.img?v=linux74", readOnly: true, ignoreValidator: true },
       { kind: "data", backend: "opfs", name: TOOLS_DISK_NAME, version: TOOLS_DISK_VER, template: toolsTemplate },
     ];
 
@@ -543,7 +638,7 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
     const wispParam = params.get("wisp");
     const wispUrl = (wispParam === "0" || wispParam === "off" || tsOnly) ? null : (wispParam || defaultWisp);
     const kernelOpts = {
-      kernel: new URL("https://d7mini.semistrict.com/images/rekernel-browser-wasm64.wasm?v=mmu1"),
+      kernel: new URL("https://d7mini.semistrict.com/images/rekernel-browser-wasm64.wasm?v=linux74"),
       worker: true,
       cpus: Math.min(4, Math.max(1, (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 2)),
       disks,
@@ -608,9 +703,26 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
       };
     }
 
+    let diskInUseError = "";
+    kernelOpts.log = (msg) => {
+      if (typeof msg === "string" && msg.includes("DiskInUseError")) {
+        diskInUseError = msg;
+      }
+      console.error(msg);
+    };
+
     const vm = await createKernel(kernelOpts);
+    activeVm = vm;
+    if (tabYielded) {
+      await vm.stop?.({ code: 0, reason: "taken over during boot" }).catch(() => {});
+      return;
+    }
+    if (diskInUseError && toolsInfo.exists && toolsInfo.complete) {
+      await vm.stop?.({ code: 1, reason: "OPFS disk in use" }).catch(() => {});
+      throw new Error("Already open in another tab (OPFS disk lock held). Close the other tab on this site and reload.");
+    }
     const bootMs = Math.round(performance.now() - tBoot0);
-    console.log("[rekernel-t3] Pure-wasm64 Linux 7.3 booted in", bootMs, "ms (ZERO kwemu, OPFS=true, tailscale=" + tsEnabled + ", wisp=" + Boolean(wispUrl) + ")");
+    console.log("[rekernel-t3] Pure-wasm64 Linux 7.4 booted in", bootMs, "ms (ZERO kwemu, OPFS=true, tailscale=" + tsEnabled + ", wisp=" + Boolean(wispUrl) + ")");
 
     // Dynamically switch kwjs HTTPS to direct rustls TLS 1.3 whenever Tailscale Exit Node or Tailscale-only is active
     let lastDirectTls = null;
@@ -827,7 +939,7 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
     window.__rekernel.serverReadyMs = serverReadyMs;
     console.log("[rekernel-t3] T3 Code server ready in", serverReadyMs, "ms");
 
-    setProgress("Authenticating local session", "Connecting UI to pure-wasm64 Linux 7.3...", 88);
+    setProgress("Authenticating local session", "Connecting UI to pure-wasm64 Linux 7.4...", 88);
     for (let i = 0; i < 60 && !token; i++) await new Promise((r) => setTimeout(r, 50));
     if (token) {
       const authRes = await guestHttpFetch(vm, "/api/auth/browser-session", {
@@ -900,7 +1012,7 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
       }
     };
 
-    setProgress("Launching T3 Code", "Linux 7.3 (" + bootMs + " ms) · Server (" + serverReadyMs + " ms)", 96);
+    setProgress("Launching T3 Code", "Linux 7.4 (" + bootMs + " ms) · Server (" + serverReadyMs + " ms)", 96);
     await import(MAIN_ENTRY);
 
     // Floating bottom-right toolbar: Tailscale (BYO exit node / tailnet) + Host Folders (9P)
