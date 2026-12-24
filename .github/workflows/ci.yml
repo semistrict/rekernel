@@ -96,4 +96,6 @@ jobs:
           python3 scripts/fuzz-toolchain.py --phase wasm-exec --iters 6
 
       - name: Check Python scripts
-        run: python3 -m py_compile scripts/apply-kernel-patches.py scripts/fuzz-toolchain.py scripts/gen-xfs-template.py
+        run: |
+          python3 -m py_compile scripts/apply-kernel-patches.py scripts/fuzz-toolchain.py scripts/gen-xfs-template.py test/test_apply_kernel_patches.py
+          python3 -m unittest -v test/test_apply_kernel_patches.py

@@ -16,9 +16,30 @@ import re
 import subprocess
 import sys
 
+HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+POST_HUNK_PREFIXES = (
+    "diff --git ",
+    "--- ",
+    "index ",
+    "old mode ",
+    "new mode ",
+    "deleted file ",
+    "new file ",
+    "rename ",
+    "copy ",
+    "similarity ",
+    "GIT binary patch",
+    "Binary files ",
+)
+
+
 def unikernel_patches(patches_dir: str) -> list[str]:
     """The series' wasm-unikernel-* patches, in the order they apply."""
-    return [p for p in expand_patch_paths([patches_dir]) if os.path.basename(p).startswith("wasm-unikernel-")]
+    return [
+        p
+        for p in expand_patch_paths([patches_dir], require_series=True)
+        if os.path.basename(p).startswith("wasm-unikernel-")
+    ]
 
 
 def validate_patch_hunks(patch_file: str) -> None:
@@ -27,11 +48,12 @@ def validate_patch_hunks(patch_file: str) -> None:
     GNU patch silently stops reading a patch file without returning an error if
     a hunk header undercounts its lines, which would drop subsequent hunks.
     """
-    lines = open(patch_file, "r", encoding="utf-8", errors="replace").read().splitlines()
+    with open(patch_file, "r", encoding="utf-8", errors="replace") as f:
+        lines = f.read().splitlines()
     i = 0
     hunks = 0
     while i < len(lines):
-        m = re.match(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", lines[i])
+        m = HUNK_HEADER_RE.match(lines[i])
         if not m:
             i += 1
             continue
@@ -41,8 +63,20 @@ def validate_patch_hunks(patch_file: str) -> None:
         got_old = 0
         got_new = 0
         i += 1
-        while i < len(lines) and not lines[i].startswith(("@@ ", "diff --git ", "--- ", "-- ")):
+        while i < len(lines):
             line = lines[i]
+            if HUNK_HEADER_RE.match(line) or line.startswith("diff --git "):
+                break
+            if got_old >= want_old and got_new >= want_new:
+                if line == "-- " or line.startswith(POST_HUNK_PREFIXES):
+                    break
+                if line == "" and (
+                    i + 1 >= len(lines)
+                    or lines[i + 1] == "-- "
+                    or lines[i + 1].startswith(POST_HUNK_PREFIXES)
+                    or HUNK_HEADER_RE.match(lines[i + 1])
+                ):
+                    break
             if line.startswith("+"):
                 got_new += 1
             elif line.startswith("-"):
@@ -111,16 +145,42 @@ def find_unkernel_patches_dir(override: str | None) -> str:
     )
 
 
-def expand_patch_paths(specs: list[str]) -> list[str]:
+def expand_patch_paths(specs: list[str], *, require_series: bool = False) -> list[str]:
     result: list[str] = []
     for spec in specs:
         if os.path.isdir(spec):
             series = os.path.join(spec, "series")
             if os.path.isfile(series):
-                for raw in open(series).read().splitlines():
-                    name = raw.split("#", 1)[0].strip()
-                    if name:
-                        result.append(os.path.join(spec, name))
+                seen: set[str] = set()
+                with open(series, encoding="utf-8") as f:
+                    raw_lines = f.read().splitlines()
+                for lineno, raw in enumerate(raw_lines, 1):
+                    entry = raw.split("#", 1)[0].strip()
+                    if not entry:
+                        continue
+                    candidate = os.path.join(spec, entry)
+                    if not os.path.isfile(candidate) and any(ch.isspace() for ch in entry):
+                        parts = entry.split()
+                        if parts[1:] == ["-p1"]:
+                            entry = parts[0]
+                            candidate = os.path.join(spec, entry)
+                        else:
+                            raise SystemExit(
+                                f"apply-kernel-patches: {series}:{lineno}: unsupported series options: {entry!r}"
+                            )
+                    if not os.path.isfile(candidate):
+                        raise SystemExit(
+                            f"apply-kernel-patches: patch listed in {series}:{lineno} not found: {candidate}"
+                        )
+                    norm = os.path.normpath(candidate)
+                    if norm in seen:
+                        raise SystemExit(
+                            f"apply-kernel-patches: duplicate entry in {series}:{lineno}: {entry}"
+                        )
+                    seen.add(norm)
+                    result.append(candidate)
+            elif require_series:
+                raise SystemExit(f"apply-kernel-patches: missing series file in {spec}")
             else:
                 result.extend(sorted(glob.glob(os.path.join(spec, "*.patch"))))
         elif os.path.isfile(spec):
@@ -204,8 +264,8 @@ def main() -> None:
         raise SystemExit(f"apply-kernel-patches: linux_dir not found: {linux_dir}")
 
     patches_dir = find_unkernel_patches_dir(args.unkernel_patches)
-    apply_series(linux_dir, unikernel_patches(patches_dir))
-    apply_series(linux_dir, expand_patch_paths(args.extra_patch))
+    all_patches = unikernel_patches(patches_dir) + expand_patch_paths(args.extra_patch)
+    apply_series(linux_dir, all_patches)
 
     if args.extra_config:
         defcfg_path = os.path.join(linux_dir, "arch/wasm/configs/kw_unikernel_smp_defconfig")
