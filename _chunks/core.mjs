@@ -21272,7 +21272,7 @@ var NetStack = class {
 		this.output(frame);
 	}
 	ownRange(ip) {
-		return (ip & this.mask) >>> 0 === this.net || ip >>> 24 === 0 || ip >>> 24 === 127 || ip >>> 28 >= 14 || ip === QUAD100 || ip >>> 17 === 25353 || ip >>> 8 === 12989284;
+		return (ip & this.mask) >>> 0 === this.net || ip >>> 24 === 0 || ip >>> 24 === 127 || ip >>> 28 >= 14 || ip === QUAD100 || ip === 167772929 || ip >>> 17 === 25353 || ip >>> 8 === 12989284;
 	}
 	backendHost(ip) {
 		if (ip === this.gw) return this.hostLoopback ? "127.0.0.1" : null;
@@ -21328,7 +21328,7 @@ var NetStack = class {
 			this.stats.tunnel.badSource++;
 			return;
 		}
-		if ((dst >>> 17 === 25353 || dst >>> 8 === 12989284) && t?.exitDNS) {
+		if ((dst >>> 17 === 25353 || dst >>> 8 === 12989284 || dst === 167772929) && t?.exitDNS) {
 			this.stats.tunnel.noRoute++;
 			if (proto === PROTO_TCP && end - l4 >= 20 && (f[l4 + 13] & 18) !== SYN) {
 				this.tcp.get(`${dv.getUint16(l4)}/${dst}/${dv.getUint16(l4 + 2)}`)?.close();

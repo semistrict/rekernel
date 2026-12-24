@@ -1,4 +1,4 @@
-import { createKernel, loadTailscale, serveJsPrograms, serveWasiPrograms, opfsAvailable, dataDiskInfo, encodeKwsparse, browserDirFs, pickHostDirectory, hostDirectoryPickerAvailable } from "./web.mjs?v=11";
+import { createKernel, loadTailscale, serveJsPrograms, serveWasiPrograms, opfsAvailable, dataDiskInfo, encodeKwsparse, browserDirFs, pickHostDirectory, hostDirectoryPickerAvailable } from "./web.mjs?v=12";
 
 const BASE_PREFIX = "/rekernel";
 const MAIN_ENTRY = "./assets/index-CpcPuO6o.js";
@@ -724,20 +724,27 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
     const bootMs = Math.round(performance.now() - tBoot0);
     console.log("[rekernel-t3] Pure-wasm64 Linux 7.4 booted in", bootMs, "ms (ZERO kwemu, OPFS=true, tailscale=" + tsEnabled + ", wisp=" + Boolean(wispUrl) + ")");
 
-    // Dynamically switch kwjs HTTPS to direct rustls TLS 1.3 whenever Tailscale Exit Node or Tailscale-only is active
+    // Dynamically switch kwjs HTTPS + native children (codex) to direct rustls TLS 1.3
+    // whenever Tailscale Exit Node or Tailscale-only is active.
     let lastDirectTls = null;
     const syncDirectTlsFlag = () => {
       const st = vm.tailscale?.status?.() ?? tsUiState.status;
-      const wantDirect = Boolean(tsOnly || st?.exitNode?.usable);
-      if (wantDirect === lastDirectTls) return;
+      const wantDirect = Boolean(tsOnly || st?.exitNode);
+      if (wantDirect === lastDirectTls) return Promise.resolve();
       lastDirectTls = wantDirect;
       const cmd = wantDirect
         ? "mkdir -p /run/rekernel && touch /run/rekernel/direct_tls"
         : "rm -f /run/rekernel/direct_tls";
-      void vm.exec("/bin/sh", ["-c", cmd]).catch(() => {});
+      return vm.exec("/bin/sh", ["-c", cmd]).catch(() => {});
     };
-    tsUiState.listeners.add(syncDirectTlsFlag);
-    syncDirectTlsFlag();
+    tsUiState.listeners.add(() => { void syncDirectTlsFlag(); });
+    // Ensure /run/rekernel/direct_tls is created BEFORE serveJsPrograms starts T3 Code
+    // whenever Tailscale-only mode is enabled, so the initial Codex probe uses direct TLS.
+    if (tsOnly) {
+      await Promise.race([syncDirectTlsFlag(), new Promise((r) => setTimeout(r, 3000))]);
+    } else {
+      void syncDirectTlsFlag();
+    }
 
     let consoleOut = "";
     let token = "";
