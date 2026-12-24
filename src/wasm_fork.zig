@@ -1187,17 +1187,17 @@ fn rewriteInstrumentedFunc(
     // Reference-typed locals/spills cannot be serialized into linear memory; track them so
     // any unwind with a non-null live reference traps loudly instead of rewinding null.
     const SavedLocal = struct { idx: u32, vt: u8 };
-    const isRefValType = struct {
-        fn check(vt: u8) bool {
-            return vt == op.val_funcref or vt == op.val_externref or vt == op.val_exnref;
-        }
-    }.check;
     var saved_locals: std.ArrayList(SavedLocal) = .empty;
     var ref_orig_locals: std.ArrayList(u32) = .empty;
     for (orig_local_types, 0..) |vt, li| {
         if (vt == op.val_i32 or vt == op.val_i64 or vt == op.val_f32 or vt == op.val_f64 or vt == op.val_v128) {
             try saved_locals.append(arena, .{ .idx = @intCast(li), .vt = vt });
-        } else if (isRefValType(vt)) {
+        } else if (vt == op.val_funcref or vt == op.val_externref) {
+            // Note: exclude `exnref` locals from the conservative non-null unwind trap.
+            // Clang reuses a single function-wide `(local exnref)` across multiple try/catch
+            // blocks without nulling it after a catch finishes, so an earlier caught exception
+            // leaves it non-null even though it is dead at a later fork() call. Live operand-stack
+            // `exnref` values across fork() are still checked via `stack_types[0..keep_len]`.
             try ref_orig_locals.append(arena, @intCast(li));
         }
     }
@@ -2011,7 +2011,6 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
     const orig_bodies_decls = try arena.alloc([]const u8, n_orig_defs);
     const orig_bodies_ltypes = try arena.alloc([]const u8, n_orig_defs);
     const orig_bodies_code = try arena.alloc([]const u8, n_orig_defs);
-    const orig_bodies_ops = try arena.alloc([]ParsedOp, n_orig_defs);
 
     for (raw_secs.items) |rs| {
         if (rs.id != .code) continue;
@@ -2036,7 +2035,6 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
             orig_bodies_decls[fi] = body[dstart..br.pos];
             orig_bodies_ltypes[fi] = lt.items;
             orig_bodies_code[fi] = body[br.pos..];
-            orig_bodies_ops[fi] = try parseOps(arena, orig_bodies_code[fi]);
         }
     }
 
@@ -2070,9 +2068,15 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
     const icall_by_type = try arena.alloc(std.ArrayList(u32), types.items.len);
     for (icall_by_type) |*cl| cl.* = .empty;
 
+    var fn_arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer fn_arena_state.deinit();
+
     for (0..n_orig_defs) |fi| {
+        _ = fn_arena_state.reset(.retain_capacity);
+        const fn_arena = fn_arena_state.allocator();
         const fidx: u32 = orig_nimpf + @as(u32, @intCast(fi));
-        for (orig_bodies_ops[fi]) |item| {
+        const ops = try parseOps(fn_arena, orig_bodies_code[fi]);
+        for (ops) |item| {
             if (item.opcode == op.call or item.opcode == op.return_call) {
                 const callee = item.imm_u32;
                 if (callee < orig_nimpf) {
@@ -2210,24 +2214,28 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
 
     // 6. Rewrite every defined function body!
     var stats: Stats = .{ .total_defs = n_orig_defs };
-    var code_sec_w: Writer = .{ .gpa = arena };
+    var code_sec_w: Writer = .{ .gpa = gpa };
+    defer code_sec_w.out.deinit(gpa);
     try code_sec_w.uleb(n_orig_defs + @as(u32, @intCast(helper_types.len)));
 
     const FuncHintEntry = struct { fidx: u32, hints: []const BranchHint };
     var all_hints: std.ArrayList(FuncHintEntry) = .empty;
 
     for (0..n_orig_defs) |fi| {
+        _ = fn_arena_state.reset(.retain_capacity);
+        const fn_arena = fn_arena_state.allocator();
         const orig_fidx: u32 = orig_nimpf + @as(u32, @intCast(fi));
+        const ops = try parseOps(fn_arena, orig_bodies_code[fi]);
         const should_inst = reachable[orig_fidx] and !is_driver[orig_fidx] and !starts_unwind[orig_fidx];
         if (should_inst) {
             const rw = try rewriteInstrumentedFunc(
-                arena,
+                fn_arena,
                 types.items[def_types.items[fi]],
                 orig_bodies_groups[fi],
                 orig_bodies_decls[fi],
                 orig_bodies_ltypes[fi],
                 orig_bodies_code[fi],
-                orig_bodies_ops[fi],
+                ops,
                 types.items,
                 imp_types.items,
                 def_types.items,
@@ -2245,12 +2253,15 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
             stats.instrumented_funcs += 1;
             stats.unwindable_calls += rw.unwindable_calls;
             if (rw.hints.len > 0) {
-                try all_hints.append(arena, .{ .fidx = new_nimpf + @as(u32, @intCast(fi)), .hints = rw.hints });
+                try all_hints.append(arena, .{
+                    .fidx = new_nimpf + @as(u32, @intCast(fi)),
+                    .hints = try arena.dupe(BranchHint, rw.hints),
+                });
                 stats.branch_hints += rw.hints.len;
             }
         } else {
-            const new_code = try rewriteUninstrumentedCode(arena, orig_bodies_code[fi], orig_bodies_ops[fi], func_map);
-            var bw: Writer = .{ .gpa = arena };
+            const new_code = try rewriteUninstrumentedCode(fn_arena, orig_bodies_code[fi], ops, func_map);
+            var bw: Writer = .{ .gpa = fn_arena };
             try bw.uleb(orig_bodies_groups[fi]);
             try bw.bytes(orig_bodies_decls[fi]);
             try bw.bytes(new_code);

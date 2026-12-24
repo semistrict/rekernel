@@ -133,9 +133,12 @@ GNU Bash, Python 3, Vim, and Git directly from files. Programs that don't call
 is available for plain NOMMU position-independent programs. In the flake:
 
 - `lib.<system>.mkDistroPkgs { }`: Nixpkgs built as `pic-mmu` programs run from files.
+- `lib.<system>.mkLibcxx`: LLVM 22 `libc++.a` + `libc++abi.a` with native Wasm EH (`-fwasm-exceptions`), pthreads, and `<filesystem>`.
+- `lib.<system>.mkLlvmWasm64`: WebAssembly-only multicall LLVM 22 (`clang`, `clang++`, `wasm-ld`, `llvm-ar`, …) plus `$dev` static libraries for Zig.
+- `lib.<system>.mkGuestToolchain`: standalone `rekernel-toolchain` guest driver (`cc`/`c++`/`ld`/`ar`/`pkg-config` running `wasm_pic`/`wasm_fork`/`wasm_mmu` natively in-guest).
+- `lib.<system>.mkZigWasm64`: self-hosted Zig 0.17.1 (`zig` + patched `lib/zig` for `wasm64-linux-musl`).
 - `lib.<system>.mkRustWasm64`: Rust programs, with a patched `std` and crates.
-- `packages.<system>.{gnuUserland,postgresql_17,redis,codex,guestTools}`: built
-  with these; `distroDisk` is an ext4 image of them.
+- `packages.<system>.{gnuUserland,postgresql_17,redis,codex,guestTools,libcxx,llvmWasm64,guestToolchain,zigWasm64}`: built with these; `distroDisk` is the runtime ext4 image, and `selfHostDisk` is the complete self-hosting ext4 image (LLVM 22, Zig 0.17.1, `rekernel-toolchain`, CMake, Ninja, Perl, Bison, Flex, M4, GNU Make, `e2fsprogs`, dev libraries, and sysroots) capable of compiling PostgreSQL 17, Redis 8, `wabt`/`wasm2c`, musl, and `rekernel` itself inside a 4-CPU `pic-mmu` guest.
 
 `unkernel/guest/src/rk_browser_init.c` is an init for such a guest.
 

@@ -242,9 +242,11 @@ const op = struct {
     const i32_load = 0x28;
     const i64_load = 0x29;
     const i32_load8_u = 0x2d;
+    const i32_load16_u = 0x2f;
     const i32_store = 0x36;
     const i64_store = 0x37;
     const i32_store8 = 0x3a;
+    const i32_store16 = 0x3b;
     const i32_const = 0x41;
     const i64_const = 0x42;
     const i32_eqz = 0x45;
@@ -554,6 +556,11 @@ const Helpers = struct {
 
 fn emitIfUnlikely(code: *Writer, hints: *std.ArrayList(u32), decls_len: usize, block_type: u8) !void {
     try hints.append(code.gpa, @intCast(decls_len + code.out.items.len));
+    try code.bytes(&.{ op.@"if", block_type });
+}
+
+fn emitIfLikely(code: *Writer, hints: *std.ArrayList(u32), decls_len: usize, block_type: u8) !void {
+    try hints.append(code.gpa, @as(u32, @intCast(decls_len + code.out.items.len)) | HINT_LIKELY_BIT);
     try code.bytes(&.{ op.@"if", block_type });
 }
 
@@ -1708,6 +1715,71 @@ fn emitGroupedOp(
     try code.byte(op.end);
 }
 
+/// Emit a compact out-of-line helper call for a scalar or SIMD load/store.
+/// Used for one-shot init functions (`__wasm_apply_data_relocs`) and giant
+/// (> 128 KiB) cold functions so generated Wasm bodies stay well below V8's
+/// 7.65 MiB per-function bytecode limit while keeping hot functions inline.
+fn emitCompactMemOp(
+    code: *Writer,
+    h: *const Helpers,
+    item: ParsedOp,
+    loc_a: u32,
+    val_locs: [5]u32,
+    stats: *Stats,
+) !void {
+    const is_simd = item.opcode == 0xfd;
+    const is_store = if (is_simd) item.subop == 11 else item.opcode >= 0x36;
+    const loc_val = if (is_store) val_locs[if (is_simd) 4 else storeValTypeIndex(item.opcode)] else 0;
+    const size = if (is_simd) simdAccessSize(item.subop) else scalarAccessSize(item.opcode);
+
+    if (is_store) {
+        try code.byte(op.local_set);
+        try code.uleb(loc_val);
+    }
+    if (item.mem.offset != 0) {
+        try emitVaAddOffset(code, loc_a, item.mem.offset);
+    } else {
+        try code.byte(op.local_set);
+        try code.uleb(loc_a);
+    }
+    if (size > 1) {
+        stats.cross_page_guarded += 1;
+        if (is_simd) {
+            if (is_store) {
+                try code.byte(op.local_get);
+                try code.uleb(loc_a);
+                try code.byte(op.local_get);
+                try code.uleb(loc_val);
+                try code.byte(op.call);
+                try code.uleb(h.f_store128);
+            } else {
+                try emitCrossPageSimdLoad(code, h, item.subop, loc_a);
+            }
+        } else if (is_store) {
+            try emitCrossPageScalarStore(code, h, item.opcode, loc_a, loc_val);
+        } else {
+            try emitCrossPageScalarLoad(code, h, item.opcode, loc_a);
+        }
+    } else {
+        try code.byte(op.local_get);
+        try code.uleb(loc_a);
+        try code.byte(op.call);
+        try code.uleb(if (is_store) h.f_xlate_w else h.f_xlate_r);
+        if (is_store) {
+            try code.byte(op.local_get);
+            try code.uleb(loc_val);
+        }
+        if (is_simd) {
+            try code.byte(0xfd);
+            try code.uleb(item.subop);
+            try code.memarg(item.mem.align_log2, 0, 0);
+        } else {
+            try code.byte(item.opcode);
+            try code.memarg(item.mem.align_log2, 0, 0);
+        }
+    }
+}
+
 /// Emit MMU-translated `memory.init seg_idx` inline (page-chunked loop).
 /// Stack on entry: [dst: i64, src_off: i32, len: i32] -> [].
 fn emitMemoryInit(
@@ -1942,36 +2014,46 @@ fn buildInitDataHelper(
     return buildHelperBody(arena, decls, code.out.items);
 }
 
-fn buildXlateHelper(arena: std.mem.Allocator, f_fault: u32, is_write: bool) ![]u8 {
+fn buildXlateHelper(arena: std.mem.Allocator, f_fault: u32, is_write: bool, hints_out: *std.ArrayList(u32)) ![]u8 {
     // params: 0: va (i64) -> (pa: i64)
     // locals: 1: p (i32)
     const decls = [_]u8{ 1, 1, op.val_i32 };
     var c: Writer = .{ .gpa = arena };
-    var dummy_hints: std.ArrayList(u32) = .empty;
-    try emitTranslateSinglePage(&c, &dummy_hints, decls.len, f_fault, 0, 1, is_write);
+    try emitTranslateSinglePage(&c, hints_out, decls.len, f_fault, 0, 1, is_write);
     return buildHelperBody(arena, &decls, c.out.items);
 }
 
-fn buildLoadBytesHelper(arena: std.mem.Allocator, f_fault: u32, nbytes: u32, ret_i64: bool) ![]u8 {
+fn buildLoadBytesHelper(arena: std.mem.Allocator, f_fault: u32, nbytes: u32, ret_i64: bool, hints_out: *std.ArrayList(u32)) ![]u8 {
     // params: 0: va (i64)
     // locals: 1: a (i64), 2: p (i32), 3: i (i32), 4: acc (i64 if ret_i64 else i32)
     const decls = [_]u8{ 3, 1, op.val_i64, 2, op.val_i32, 1, if (ret_i64) op.val_i64 else op.val_i32 };
     var c: Writer = .{ .gpa = arena };
-    var dummy_hints: std.ArrayList(u32) = .empty;
-    // block $done { loop $lp {
-    //   br_if $done (i >= nbytes)
-    //   a = va + i64(i)
-    //   b = i32.load8_u(translate_read(a))
-    //   acc |= (b << (i * 8))
-    //   i += 1; br $lp
-    // }} return acc
+    // Single-page fast path: if likely((va & 0xfff) <= (4096 - nbytes)), do one translation + native load!
+    try c.bytes(&.{ op.local_get, 0, op.i32_wrap_i64, op.i32_const });
+    try c.sleb(page_mask);
+    try c.bytes(&.{ op.i32_and, op.i32_const });
+    try c.sleb(page_size - nbytes);
+    try c.byte(op.i32_le_u);
+    try emitIfLikely(&c, hints_out, decls.len, op.void_block);
+    try emitTranslateSinglePage(&c, hints_out, decls.len, f_fault, 0, 2, false);
+    const fast_op: u8 = switch (nbytes) {
+        2 => op.i32_load16_u,
+        4 => op.i32_load,
+        8 => op.i64_load,
+        else => unreachable,
+    };
+    try c.byte(fast_op);
+    try c.memarg(0, 0, 0);
+    try c.bytes(&.{ op.@"return", op.end });
+
+    // Cross-page slow path: byte-by-byte across both pages.
     try c.bytes(&.{ op.block, op.void_block, op.loop, op.void_block });
     try c.bytes(&.{ op.local_get, 3, op.i32_const });
     try c.sleb(nbytes);
     try c.bytes(&.{ op.i32_ge_u, op.br_if, 1 });
 
     try c.bytes(&.{ op.local_get, 0, op.local_get, 3, op.i64_extend_i32_u, op.i64_add, op.local_set, 1 });
-    try emitTranslateSinglePage(&c, &dummy_hints, decls.len, f_fault, 1, 2, false);
+    try emitTranslateSinglePage(&c, hints_out, decls.len, f_fault, 1, 2, false);
     try c.byte(op.i32_load8_u);
     try c.memarg(0, 0, 0);
     if (ret_i64) {
@@ -1986,10 +2068,22 @@ fn buildLoadBytesHelper(arena: std.mem.Allocator, f_fault: u32, nbytes: u32, ret
     return buildHelperBody(arena, &decls, c.out.items);
 }
 
-fn buildLoad128Helper(arena: std.mem.Allocator, f_load64: u32) ![]u8 {
+fn buildLoad128Helper(arena: std.mem.Allocator, f_load64: u32, f_xlate_r: u32, hints_out: *std.ArrayList(u32)) ![]u8 {
     // params: 0: va (i64) -> v128
     const decls = [_]u8{0};
     var c: Writer = .{ .gpa = arena };
+    try c.bytes(&.{ op.local_get, 0, op.i32_wrap_i64, op.i32_const });
+    try c.sleb(page_mask);
+    try c.bytes(&.{ op.i32_and, op.i32_const });
+    try c.sleb(page_size - 16);
+    try c.byte(op.i32_le_u);
+    try emitIfLikely(&c, hints_out, decls.len, op.void_block);
+    try c.bytes(&.{ op.local_get, 0, op.call });
+    try c.uleb(f_xlate_r);
+    try c.bytes(&.{ 0xfd, 0 }); // v128.load
+    try c.memarg(0, 0, 0);
+    try c.bytes(&.{ op.@"return", op.end });
+
     try c.bytes(&.{ 0xfd, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }); // v128.const 0
     try c.bytes(&.{ op.local_get, 0, op.call });
     try c.uleb(f_load64);
@@ -2000,19 +2094,38 @@ fn buildLoad128Helper(arena: std.mem.Allocator, f_load64: u32) ![]u8 {
     return buildHelperBody(arena, &decls, c.out.items);
 }
 
-fn buildStoreBytesHelper(arena: std.mem.Allocator, f_fault: u32, nbytes: u32, val_i64: bool) ![]u8 {
+fn buildStoreBytesHelper(arena: std.mem.Allocator, f_fault: u32, nbytes: u32, val_i64: bool, hints_out: *std.ArrayList(u32)) ![]u8 {
     // params: 0: va (i64), 1: val (i64 or i32)
     // locals: 2: a (i64), 3: p (i32), 4: i (i32)
     const decls = [_]u8{ 2, 1, op.val_i64, 2, op.val_i32 };
     var c: Writer = .{ .gpa = arena };
-    var dummy_hints: std.ArrayList(u32) = .empty;
+    // Single-page fast path: if likely((va & 0xfff) <= (4096 - nbytes)), do one translation + native store!
+    try c.bytes(&.{ op.local_get, 0, op.i32_wrap_i64, op.i32_const });
+    try c.sleb(page_mask);
+    try c.bytes(&.{ op.i32_and, op.i32_const });
+    try c.sleb(page_size - nbytes);
+    try c.byte(op.i32_le_u);
+    try emitIfLikely(&c, hints_out, decls.len, op.void_block);
+    try emitTranslateSinglePage(&c, hints_out, decls.len, f_fault, 0, 3, true);
+    try c.bytes(&.{ op.local_get, 1 });
+    const fast_op: u8 = switch (nbytes) {
+        2 => op.i32_store16,
+        4 => op.i32_store,
+        8 => op.i64_store,
+        else => unreachable,
+    };
+    try c.byte(fast_op);
+    try c.memarg(0, 0, 0);
+    try c.bytes(&.{ op.@"return", op.end });
+
+    // Cross-page slow path: byte-by-byte across both pages.
     try c.bytes(&.{ op.block, op.void_block, op.loop, op.void_block });
     try c.bytes(&.{ op.local_get, 4, op.i32_const });
     try c.sleb(nbytes);
     try c.bytes(&.{ op.i32_ge_u, op.br_if, 1 });
 
     try c.bytes(&.{ op.local_get, 0, op.local_get, 4, op.i64_extend_i32_u, op.i64_add, op.local_set, 2 });
-    try emitTranslateSinglePage(&c, &dummy_hints, decls.len, f_fault, 2, 3, true);
+    try emitTranslateSinglePage(&c, hints_out, decls.len, f_fault, 2, 3, true);
     if (val_i64) {
         try c.bytes(&.{ op.local_get, 1, op.local_get, 4, op.i32_const, 3, op.i32_shl, op.i64_extend_i32_u, op.i64_shr_u, op.i32_wrap_i64 });
     } else {
@@ -2024,10 +2137,22 @@ fn buildStoreBytesHelper(arena: std.mem.Allocator, f_fault: u32, nbytes: u32, va
     return buildHelperBody(arena, &decls, c.out.items);
 }
 
-fn buildStore128Helper(arena: std.mem.Allocator, f_store64: u32) ![]u8 {
+fn buildStore128Helper(arena: std.mem.Allocator, f_store64: u32, f_xlate_w: u32, hints_out: *std.ArrayList(u32)) ![]u8 {
     // params: 0: va (i64), 1: val (v128)
     const decls = [_]u8{0};
     var c: Writer = .{ .gpa = arena };
+    try c.bytes(&.{ op.local_get, 0, op.i32_wrap_i64, op.i32_const });
+    try c.sleb(page_mask);
+    try c.bytes(&.{ op.i32_and, op.i32_const });
+    try c.sleb(page_size - 16);
+    try c.byte(op.i32_le_u);
+    try emitIfLikely(&c, hints_out, decls.len, op.void_block);
+    try c.bytes(&.{ op.local_get, 0, op.call });
+    try c.uleb(f_xlate_w);
+    try c.bytes(&.{ op.local_get, 1, 0xfd, 11 }); // v128.store
+    try c.memarg(0, 0, 0);
+    try c.bytes(&.{ op.@"return", op.end });
+
     try c.bytes(&.{ op.local_get, 0, op.local_get, 1, 0xfd, 29, 0, op.call }); // i64x2.extract_lane 0
     try c.uleb(f_store64);
     try c.bytes(&.{ op.local_get, 0, op.i64_const, 8, op.i64_add, op.local_get, 1, 0xfd, 29, 1, op.call });
@@ -2524,7 +2649,6 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
     var orig_bodies_decls_full_len = try arena.alloc(usize, n_orig_defs);
     var orig_bodies_groups = try arena.alloc(u32, n_orig_defs);
     var orig_bodies_nlocals = try arena.alloc(u32, n_orig_defs);
-    var orig_bodies_ops = try arena.alloc([]ParsedOp, n_orig_defs);
     var orig_bodies_code = try arena.alloc([]const u8, n_orig_defs);
     var found_code = false;
     var in_hints: [][]u32 = try arena.alloc([]u32, n_orig_defs);
@@ -2560,7 +2684,6 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
             orig_bodies_decls_full_len[fi] = br.pos;
             orig_bodies_nlocals[fi] = nloc;
             orig_bodies_code[fi] = body[br.pos..];
-            orig_bodies_ops[fi] = try parseOps(arena, orig_bodies_code[fi]);
         }
     }
     if (!found_code and n_orig_defs > 0) return error.MalformedWasmCode;
@@ -2571,11 +2694,16 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
     const pure_defs = try arena.alloc(bool, n_orig_defs);
     const no_write_defs = try arena.alloc(bool, n_orig_defs);
     var callees = try arena.alloc(std.ArrayList(u32), n_orig_defs);
+    var fn_arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer fn_arena_state.deinit();
     for (0..n_orig_defs) |fi| {
+        _ = fn_arena_state.reset(.retain_capacity);
+        const fn_arena = fn_arena_state.allocator();
         pure_defs[fi] = true;
         no_write_defs[fi] = true;
         callees[fi] = .empty;
-        for (orig_bodies_ops[fi]) |item| {
+        const scan_ops = try parseOps(fn_arena, orig_bodies_code[fi]);
+        for (scan_ops) |item| {
             if (opMayWriteMemory(item)) {
                 no_write_defs[fi] = false;
             }
@@ -2623,17 +2751,35 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
     }
 
     // 6. Rewrite every original function body and collect branch hints!
+    var total_orig_code_bytes: usize = 0;
+    for (orig_bodies_code) |bc| total_orig_code_bytes += bc.len;
+    // Huge compiler/linker binaries (> 24 MiB of input code, e.g. self-hosted lld/zig)
+    // use compact out-of-line MMU helpers across the module so the output stays compact
+    // (well below V8/unkernel module cache budgets) while V8 TurboFan still inlines
+    // the branch-hinted fast-path helpers in hot loops.
+    const module_compact = total_orig_code_bytes > 24 * 1024 * 1024;
+
     var stats: Stats = .{};
-    var code_sec_w: Writer = .{ .gpa = arena };
+    var code_sec_w: Writer = .{ .gpa = gpa };
+    defer code_sec_w.out.deinit(gpa);
     try code_sec_w.uleb(n_orig_defs + helper_types.len);
     var all_hints: std.ArrayList(BranchHintEntry) = .empty;
 
     for (0..n_orig_defs) |fi| {
-        const ops = orig_bodies_ops[fi];
+        _ = fn_arena_state.reset(.retain_capacity);
+        const fn_arena = fn_arena_state.allocator();
         const orig_code = orig_bodies_code[fi];
+        const ops = try parseOps(fn_arena, orig_code);
+        const orig_func_idx: u32 = orig_nimpf + @as(u32, @intCast(fi));
+        const compact_mode = module_compact or
+            (apply_relocs_orig != null and orig_func_idx == apply_relocs_orig.?) or
+            orig_code.len > 128 * 1024;
         const nparams: u32 = @intCast(types.items[def_func_types.items[fi]].params.len);
 
-        const plan = try planFunction(arena, ops, imp_func_types.items, def_func_types.items, types.items, pure_defs, no_write_defs);
+        const plan: ?FuncPlan = if (compact_mode)
+            null
+        else
+            try planFunction(fn_arena, ops, imp_func_types.items, def_func_types.items, types.items, pure_defs, no_write_defs);
 
         // Allocate PB locals for multi-use groups.
         const temp_base = nparams + orig_bodies_nlocals[fi];
@@ -2654,11 +2800,13 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
         const val_locs = [5]u32{ loc_i32a, loc_i64a, loc_f32, loc_f64, loc_v128 };
 
         var n_pb: u32 = 0;
-        for (plan.groups) |*g| {
-            if (g.count >= 2) {
-                g.pb_local = temp_base + 10 + n_pb;
-                n_pb += 1;
-                stats.groups_created += 1;
+        if (plan) |p| {
+            for (p.groups) |*g| {
+                if (g.count >= 2) {
+                    g.pb_local = temp_base + 10 + n_pb;
+                    n_pb += 1;
+                    stats.groups_created += 1;
+                }
             }
         }
 
@@ -2675,7 +2823,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
             }
         }
 
-        var decls_w: Writer = .{ .gpa = arena };
+        var decls_w: Writer = .{ .gpa = fn_arena };
         if (has_mem_op) {
             const extra_groups: u32 = if (n_pb > 0) 6 else 5;
             try decls_w.uleb(orig_bodies_groups[fi] + extra_groups);
@@ -2692,7 +2840,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
         }
         const decls_len = decls_w.out.items.len;
 
-        var fcode: Writer = .{ .gpa = arena };
+        var fcode: Writer = .{ .gpa = fn_arena };
         var fhints: std.ArrayList(u32) = .empty;
         const fi_in_hints = in_hints[fi];
         var in_hi: usize = 0;
@@ -2700,9 +2848,11 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
 
         for (ops, 0..) |item, idx| {
             // Emit any hoisted loop group inits right before the `loop` instruction!
-            if (plan.before_loop.get(idx)) |glist| {
-                for (glist.items) |gidx| {
-                    try emitGroupInit(&fcode, plan.groups[gidx], loc_a, loc_p);
+            if (plan) |p| {
+                if (p.before_loop.get(idx)) |glist| {
+                    for (glist.items) |gidx| {
+                        try emitGroupInit(&fcode, p.groups[gidx], loc_a, loc_p);
+                    }
                 }
             }
 
@@ -2712,7 +2862,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
                 while (in_hi < fi_in_hints.len and (fi_in_hints[in_hi] & ~HINT_LIKELY_BIT) < orig_off) : (in_hi += 1) {}
                 if (in_hi < fi_in_hints.len and (fi_in_hints[in_hi] & ~HINT_LIKELY_BIT) == orig_off) {
                     const out_off: u32 = @intCast(decls_len + fcode.out.items.len);
-                    try fhints.append(arena, out_off | (fi_in_hints[in_hi] & HINT_LIKELY_BIT));
+                    try fhints.append(fn_arena, out_off | (fi_in_hints[in_hi] & HINT_LIKELY_BIT));
                     in_hi += 1;
                 }
             }
@@ -2721,7 +2871,12 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
             if (c == op.call or c == op.return_call or c == op.ref_func) {
                 try fcode.byte(c);
                 try fcode.uleb(shiftFuncIdx(item.imm_u32, orig_nimpf));
-            } else if (plan.sites[idx]) |sp| {
+            } else if (compact_mode and (c >= 0x28 and c <= 0x3e)) {
+                stats.single_accesses += 1;
+                try emitCompactMemOp(&fcode, &h, item, loc_a, val_locs, &stats);
+            } else if (plan != null and plan.?.sites[idx] != null) {
+                const p = plan.?;
+                const sp = p.sites[idx].?;
                 switch (sp.kind) {
                     .single => {
                         stats.single_accesses += 1;
@@ -2733,7 +2888,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
                     },
                     .group_first => {
                         stats.grouped_accesses += 1;
-                        const g = plan.groups[sp.group_idx];
+                        const g = p.groups[sp.group_idx];
                         // Note: we must initialize the group BEFORE the op consumes (va[, val])!
                         // For a store, stack currently has [va, val]; for load, [va].
                         // emitGroupInit does not touch stack, so it's 100% stack-neutral!
@@ -2742,13 +2897,17 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
                     },
                     .group_next => {
                         stats.grouped_accesses += 1;
-                        const g = plan.groups[sp.group_idx];
+                        const g = p.groups[sp.group_idx];
                         try emitGroupedOp(&fcode, &fhints, decls_len, &h, item, g, sp.offset, loc_a, loc_p, val_locs, &stats);
                     },
                 }
             } else if (c == 0xfd and isSimdMemOp(item.subop)) {
                 stats.single_accesses += 1;
-                try emitSingleSimdOp(&fcode, &fhints, decls_len, &h, item, loc_a, loc_p, loc_v128, &stats);
+                if (compact_mode and (item.subop < 84 or item.subop > 91)) {
+                    try emitCompactMemOp(&fcode, &h, item, loc_a, val_locs, &stats);
+                } else {
+                    try emitSingleSimdOp(&fcode, &fhints, decls_len, &h, item, loc_a, loc_p, loc_v128, &stats);
+                }
             } else if (c == 0xfc and item.subop == 10) { // memory.copy
                 stats.bulk_ops += 1;
                 try fcode.byte(op.call);
@@ -2777,7 +2936,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
             stats.branch_hints += fhints.items.len;
             try all_hints.append(arena, .{
                 .func_idx = new_nimpf + @as(u32, @intCast(fi)),
-                .offsets = try fhints.toOwnedSlice(arena),
+                .offsets = try arena.dupe(u32, fhints.items),
             });
         }
     }
@@ -2813,6 +2972,17 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
     try cw3.byte(0);
     const b_call_sigaction = try buildHelperBody(arena, &.{0}, cw3.out.items);
 
+    var h_load16_hints: std.ArrayList(u32) = .empty;
+    var h_load32_hints: std.ArrayList(u32) = .empty;
+    var h_load64_hints: std.ArrayList(u32) = .empty;
+    var h_load128_hints: std.ArrayList(u32) = .empty;
+    var h_store16_hints: std.ArrayList(u32) = .empty;
+    var h_store32_hints: std.ArrayList(u32) = .empty;
+    var h_store64_hints: std.ArrayList(u32) = .empty;
+    var h_store128_hints: std.ArrayList(u32) = .empty;
+    var h_xlate_r_hints: std.ArrayList(u32) = .empty;
+    var h_xlate_w_hints: std.ArrayList(u32) = .empty;
+
     const helper_bodies = [_][]const u8{
         b_init_data,
         b_call_clone,
@@ -2820,17 +2990,35 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
         b_call_sigaction,
         try buildMemcpyHelper(arena, h.f_fault),
         try buildMemsetHelper(arena, h.f_fault),
-        try buildLoadBytesHelper(arena, h.f_fault, 2, false),
-        try buildLoadBytesHelper(arena, h.f_fault, 4, false),
-        try buildLoadBytesHelper(arena, h.f_fault, 8, true),
-        try buildLoad128Helper(arena, h.f_load64),
-        try buildStoreBytesHelper(arena, h.f_fault, 2, false),
-        try buildStoreBytesHelper(arena, h.f_fault, 4, false),
-        try buildStoreBytesHelper(arena, h.f_fault, 8, true),
-        try buildStore128Helper(arena, h.f_store64),
-        try buildXlateHelper(arena, h.f_fault, false),
-        try buildXlateHelper(arena, h.f_fault, true),
+        try buildLoadBytesHelper(arena, h.f_fault, 2, false, &h_load16_hints),
+        try buildLoadBytesHelper(arena, h.f_fault, 4, false, &h_load32_hints),
+        try buildLoadBytesHelper(arena, h.f_fault, 8, true, &h_load64_hints),
+        try buildLoad128Helper(arena, h.f_load64, h.f_xlate_r, &h_load128_hints),
+        try buildStoreBytesHelper(arena, h.f_fault, 2, false, &h_store16_hints),
+        try buildStoreBytesHelper(arena, h.f_fault, 4, false, &h_store32_hints),
+        try buildStoreBytesHelper(arena, h.f_fault, 8, true, &h_store64_hints),
+        try buildStore128Helper(arena, h.f_store64, h.f_xlate_w, &h_store128_hints),
+        try buildXlateHelper(arena, h.f_fault, false, &h_xlate_r_hints),
+        try buildXlateHelper(arena, h.f_fault, true, &h_xlate_w_hints),
     };
+    const helper_hint_pairs = [_]struct { fidx: u32, list: *std.ArrayList(u32) }{
+        .{ .fidx = h.f_load16_u, .list = &h_load16_hints },
+        .{ .fidx = h.f_load32, .list = &h_load32_hints },
+        .{ .fidx = h.f_load64, .list = &h_load64_hints },
+        .{ .fidx = h.f_load128, .list = &h_load128_hints },
+        .{ .fidx = h.f_store16, .list = &h_store16_hints },
+        .{ .fidx = h.f_store32, .list = &h_store32_hints },
+        .{ .fidx = h.f_store64, .list = &h_store64_hints },
+        .{ .fidx = h.f_store128, .list = &h_store128_hints },
+        .{ .fidx = h.f_xlate_r, .list = &h_xlate_r_hints },
+        .{ .fidx = h.f_xlate_w, .list = &h_xlate_w_hints },
+    };
+    for (helper_hint_pairs) |hp| {
+        if (hp.list.items.len > 0) {
+            stats.branch_hints += hp.list.items.len;
+            try all_hints.append(arena, .{ .func_idx = hp.fidx, .offsets = try hp.list.toOwnedSlice(arena) });
+        }
+    }
     for (helper_bodies) |hb| {
         try code_sec_w.uleb(hb.len);
         try code_sec_w.bytes(hb);

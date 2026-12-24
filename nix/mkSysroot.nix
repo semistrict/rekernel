@@ -51,6 +51,36 @@ pkgs.stdenv.mkDerivation {
     runHook preBuild
 
     chmod -R u+w .
+    # Guard musl's syscall() against 0-vararg calls (e.g. syscall(SYS_gettid) in
+    # libc++abi / LLVM), where wasm64 passes a NULL va_list that would otherwise
+    # fault on the NULL guard page under pic-mmu.
+    python3 - src/misc/syscall.c <<'PYEOF'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+old = """\tsyscall_arg_t a,b,c,d,e,f;
+\tva_start(ap, n);
+\ta=va_arg(ap, syscall_arg_t);
+\tb=va_arg(ap, syscall_arg_t);
+\tc=va_arg(ap, syscall_arg_t);
+\td=va_arg(ap, syscall_arg_t);
+\te=va_arg(ap, syscall_arg_t);
+\tf=va_arg(ap, syscall_arg_t);
+\tva_end(ap);"""
+new = """\tsyscall_arg_t a=0,b=0,c=0,d=0,e=0,f=0;
+\tva_start(ap, n);
+\tif (ap) {
+\t\ta=va_arg(ap, syscall_arg_t);
+\t\tb=va_arg(ap, syscall_arg_t);
+\t\tc=va_arg(ap, syscall_arg_t);
+\t\td=va_arg(ap, syscall_arg_t);
+\t\te=va_arg(ap, syscall_arg_t);
+\t\tf=va_arg(ap, syscall_arg_t);
+\t}
+\tva_end(ap);"""
+assert old in s, "unexpected musl src/misc/syscall.c"
+open(p, "w").write(s.replace(old, new, 1))
+PYEOF
     export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-cache"
     export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local"
     MUSL_SRC="$PWD" OBJ="$TMPDIR/build" SYSROOT="$out/sysroot" PIC=${if pic then "1" else "0"} \

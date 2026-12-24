@@ -1099,13 +1099,15 @@ PYEOF
     doInstallCheck = false;
   });
 
-  # GNU make (pure wasm64; uses upstream default posix_spawn on musl).
+  # GNU make (pure wasm64; --disable-posix-spawn uses CoW fork() so `make -jN`
+  # spreads parallel jobs across all online SMP CPUs instead of pinning vfork children).
   gnumake = (prev.gnumake.override {
     guileSupport = false;
   }).overrideAttrs (old: {
     configureFlags = gnuCrossConfigureFlags ++ [
       "--disable-nls"
       "--without-guile"
+      "--disable-posix-spawn"
     ];
     env = (old.env or { }) // { NIX_CFLAGS_COMPILE = "-O2 -Wno-error"; };
     buildPhase = ''
@@ -1141,5 +1143,437 @@ PYEOF
           'ids = va_arg(vl, int*);' \
           'if (flags & (PROC_PID | PROC_UID)) ids = va_arg(vl, int*);'
     '';
+  });
+
+  # GNU m4 (pure wasm64; runtime dependency of bison/flex/autoconf inside guest).
+  gnum4 = prev.gnum4.overrideAttrs (old: {
+    buildInputs = [ ];
+    configureFlags = gnuCrossConfigureFlags ++ [
+      "--disable-nls"
+      "--without-libsigsegv-prefix"
+    ];
+    env = (old.env or { }) // { NIX_CFLAGS_COMPILE = "-O2 -Wno-error"; };
+    postConfigure = (old.postConfigure or "") + ''
+      sed -i 's/#define __arm__ 1/#undef __arm__/; s/#define STACK_DIRECTION 0/#define STACK_DIRECTION -1/' lib/config.h 2>/dev/null || true
+    '';
+    buildPhase = ''
+      runHook preBuild
+      make -j$NIX_BUILD_CORES -C lib
+      make -j$NIX_BUILD_CORES -C src m4
+      runHook postBuild
+    '';
+    installPhase = ''
+      runHook preInstall
+      mkdir -p "$out/bin"
+      cp src/m4 "$out/bin/m4"
+      chmod 0755 "$out/bin/m4"
+      runHook postInstall
+    '';
+    postInstall = "";
+    preFixup = "";
+    postFixup = "";
+    outputs = [ "out" ];
+    doCheck = false;
+    doInstallCheck = false;
+  });
+
+  # GNU bison (pure wasm64; uses guest /opt/w64/bin/m4 and relocatable share/bison).
+  bison = prev.bison.overrideAttrs (old: {
+    nativeBuildInputs = [ buildPkgs.gnum4 buildPkgs.perl ];
+    buildInputs = [ ];
+    configureFlags = gnuCrossConfigureFlags ++ [
+      "--disable-nls"
+      "--without-libtextstyle-prefix"
+      "--enable-relocatable"
+      "M4=/opt/w64/bin/m4"
+      "HELP2MAN=true"
+    ];
+    env = (old.env or { }) // { NIX_CFLAGS_COMPILE = "-O2 -Wno-error -Wno-implicit-function-declaration"; };
+    postConfigure = (old.postConfigure or "") + ''
+      sed -i 's/#define __arm__ 1/#undef __arm__/; s/#define STACK_DIRECTION 0/#define STACK_DIRECTION -1/' lib/config.h 2>/dev/null || true
+    '';
+    buildPhase = ''
+      runHook preBuild
+      # Run default `all` target with SUBDIRS=. so automake builds BUILT_SOURCES
+      # first, then compiles lib/ and src/bison without building docs/examples.
+      make -j$NIX_BUILD_CORES SUBDIRS=. INFO_DEPS= man_MANS= noinst_PROGRAMS=
+      runHook postBuild
+    '';
+    installPhase = ''
+      runHook preInstall
+      mkdir -p "$out/bin" "$out/share/bison"
+      cp src/bison "$out/bin/bison"
+      chmod 0755 "$out/bin/bison"
+      cp -r data/. "$out/share/bison/"
+      printf '#!/bin/sh\nexec /opt/w64/bin/bison -y "$@"\n' > "$out/bin/yacc"
+      chmod 0755 "$out/bin/yacc"
+      runHook postInstall
+    '';
+    postInstall = "";
+    preFixup = "";
+    postFixup = "";
+    outputs = [ "out" ];
+    doCheck = false;
+    doInstallCheck = false;
+  });
+
+  # Flex lexical analyzer (pure wasm64 static; uses guest /opt/w64/bin/m4).
+  flex = prev.flex.overrideAttrs (old: {
+    nativeBuildInputs = [ buildPkgs.gnum4 buildPkgs.bison buildPkgs.flex ];
+    buildInputs = [ ];
+    configureFlags = gnuCrossConfigureFlags ++ [
+      "--disable-nls"
+      "--disable-shared"
+      "--enable-static"
+      "--disable-bootstrap"
+      "M4=/opt/w64/bin/m4"
+      "HELP2MAN=true"
+    ];
+    env = (old.env or { }) // { NIX_CFLAGS_COMPILE = "-O2 -Wno-error"; };
+    buildPhase = ''
+      runHook preBuild
+      make -j$NIX_BUILD_CORES ACLOCAL=true AUTOMAKE=true AUTOCONF=true AUTOHEADER=true -C src flex libfl.la
+      runHook postBuild
+    '';
+    installPhase = ''
+      runHook preInstall
+      mkdir -p "$out/bin" "$out/lib" "$out/include"
+      cp src/flex "$out/bin/flex"
+      chmod 0755 "$out/bin/flex"
+      ln -sf flex "$out/bin/lex"
+      cp src/FlexLexer.h "$out/include/"
+      if [ -f src/.libs/libfl.a ]; then cp src/.libs/libfl.a "$out/lib/"; fi
+      runHook postInstall
+    '';
+    postInstall = "";
+    preFixup = "";
+    postFixup = "";
+    outputs = [ "out" ];
+    doCheck = false;
+    doInstallCheck = false;
+  });
+
+  # pkgconf (pure C pkg-config replacement with static resolution and guest search paths).
+  pkgconf-unwrapped = prev.pkgconf-unwrapped.overrideAttrs (old: {
+    configureFlags = [
+      "--disable-shared"
+      "--enable-static"
+      "--with-pkg-config-dir=/opt/w64/lib/pkgconfig:/opt/w64/share/pkgconfig:/usr/lib/pkgconfig:/usr/share/pkgconfig"
+      "--with-system-libdir=/opt/w64/lib:/usr/lib"
+      "--with-system-includedir=/opt/w64/include:/usr/include"
+    ];
+    postFixup = "";
+    outputs = [ "out" ];
+    doCheck = false;
+    doInstallCheck = false;
+  });
+
+  # GNU readline (pure wasm64 static libreadline.a + libhistory.a + headers).
+  readline = prev.readline.overrideAttrs (old: {
+    buildInputs = [ final.ncurses ];
+    configureFlags = [
+      "--disable-shared"
+      "--enable-static"
+      "--with-curses"
+      "bash_cv_wcwidth_broken=no"
+      "bash_cv_func_sigsetjmp=present"
+      "bash_cv_func_ctype_nonascii=yes"
+      "bash_cv_must_reinstall_sighandlers=no"
+    ];
+    outputs = [ "out" ];
+    doCheck = false;
+    doInstallCheck = false;
+  });
+
+  # GNU bc (pure wasm64; needed for Linux kernel Kbuild timeconst.h).
+  bc = prev.bc.overrideAttrs (old: {
+    nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ buildPkgs.bison buildPkgs.flex buildPkgs.ed buildPkgs.lzip ];
+    buildInputs = [ ];
+    configureFlags = gnuCrossConfigureFlags ++ [
+      "--without-readline"
+      "--without-libedit"
+    ];
+    env = (old.env or { }) // { NIX_CFLAGS_COMPILE = "-O2 -Wno-error"; };
+    buildPhase = ''
+      runHook preBuild
+      # bc's Makefile runs host fbc to generate bc/libmath.h; build fbc with BUILD_CC.
+      make -j$NIX_BUILD_CORES -C lib
+      make -j$NIX_BUILD_CORES -C bc bc
+      make -j$NIX_BUILD_CORES -C dc dc
+      runHook postBuild
+    '';
+    installPhase = ''
+      runHook preInstall
+      mkdir -p "$out/bin"
+      cp bc/bc dc/dc "$out/bin/"
+      chmod 0755 "$out/bin/"*
+      runHook postInstall
+    '';
+    outputs = [ "out" ];
+    doCheck = false;
+    doInstallCheck = false;
+  });
+
+  # file(1) (pure wasm64 static; needed by libtool configure scripts).
+  file = prev.file.overrideAttrs (old: {
+    nativeBuildInputs = [ buildPkgs.file ];
+    buildInputs = [ final.zlib ];
+    configureFlags = gnuCrossConfigureFlags ++ [
+      "--disable-shared"
+      "--enable-static"
+      "--disable-libseccomp"
+      "--disable-bzlib"
+      "--disable-xzlib"
+      "--disable-zstdlib"
+      "--disable-lzlib"
+      "--datadir=/opt/w64/share"
+      "FILE_COMPILE=${buildPkgs.file}/bin/file"
+    ];
+    installPhase = ''
+      runHook preInstall
+      mkdir -p "$out/bin" "$out/share/misc"
+      cp src/file "$out/bin/file"
+      chmod 0755 "$out/bin/file"
+      cp magic/magic.mgc "$out/share/misc/magic.mgc"
+      runHook postInstall
+    '';
+    outputs = [ "out" ];
+    doCheck = false;
+    doInstallCheck = false;
+  });
+
+  # e2fsprogs (pure wasm64; provides mke2fs/e2fsck/debugfs for building distroDisk inside guest).
+  e2fsprogs = (prev.e2fsprogs.override {
+    withFuse = false;
+    shared = false;
+    libarchive = null;
+  }).overrideAttrs (old: {
+    nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ buildPkgs.pkg-config ];
+    buildInputs = [ ];
+    configureFlags = gnuCrossConfigureFlags ++ [
+      "--disable-elf-shlibs"
+      "--disable-bsd-shlibs"
+      "--disable-nls"
+      "--disable-fuse2fs"
+      "--disable-defrag"
+      "--disable-uuidd"
+      "--disable-fsck"
+      "--without-udev-rules-dir"
+      "--without-crond-dir"
+      "--without-systemd-unit-dir"
+      "ac_cv_func_fallocate=yes"
+    ];
+    env = (old.env or { }) // { NIX_CFLAGS_COMPILE = "-O2 -Wno-error"; };
+    buildPhase = ''
+      runHook preBuild
+      make -j$NIX_BUILD_CORES libs
+      make -j$NIX_BUILD_CORES -C misc mke2fs
+      make -j$NIX_BUILD_CORES -C e2fsck e2fsck
+      runHook postBuild
+    '';
+    installPhase = ''
+      runHook preInstall
+      mkdir -p "$out/bin"
+      cp misc/mke2fs e2fsck/e2fsck "$out/bin/"
+      chmod 0755 "$out/bin/"*
+      ln -sf mke2fs "$out/bin/mkfs.ext4"
+      ln -sf mke2fs "$out/bin/mkfs.ext2"
+      runHook postInstall
+    '';
+    outputs = [ "out" ];
+    doCheck = false;
+    doInstallCheck = false;
+  });
+
+  # Perl 5.42 (pure wasm64 static via perl-cross; needed for PostgreSQL/OpenSSL/Linux builds).
+  perl = (prev.perl.override {
+    enableCrypt = false;
+  }).overrideAttrs (old: {
+    configureFlags =
+      (lib.filter (f: f != "-Dd_gnulibc=define") (old.configureFlags or [ ]))
+      ++ [
+        "--disable-mod=re"
+        "-Ud_gnulibc"
+        "-Duserelocatableinc"
+        "-Dcharsize=1"
+        "-Dshortsize=2"
+        "-Dintsize=4"
+        "-Dlongsize=8"
+        "-Dlonglongsize=8"
+        "-Dptrsize=8"
+        "-Ddoublesize=8"
+        "-Dlongdblsize=16"
+        "-Dsizesize=8"
+        "-Dfpossize=16"
+        "-Dlseeksize=8"
+        "-Duidsize=4"
+        "-Dgidsize=4"
+        "-Dtimesize=8"
+        "-Dbyteorder=12345678"
+        "-Dlongdblkind=1"
+      ];
+    # perl-cross static builds link all XS modules into the perl binary (under auto/),
+    # but installperl skips copying their arch-dir .pm wrappers (Cwd.pm, POSIX.pm,
+    # Data/Dumper.pm, File/Spec.pm, Fcntl.pm, Scalar/Util.pm, ...). Copy any missing
+    # pure-Perl .pm/.pl wrappers from the matching build-platform perl 5.42 tree
+    # without overwriting wasm64's Config*.pm/pl, Errno.pm, CORE/, or auto/.
+    postInstall = (old.postInstall or "") + ''
+      wasm_arch_dir="$out/lib/perl5/${old.version}/wasm64-linux"
+      if [ -d "$wasm_arch_dir" ]; then
+        "${buildPkgs.python3}/bin/python3" - "${buildPkgs.perl.out}/lib/perl5/${old.version}" "$wasm_arch_dir" <<'PYEOF'
+import os, shutil, sys
+host_base, dst_root = sys.argv[1], sys.argv[2]
+src_root = None
+if os.path.isdir(host_base):
+    for entry in sorted(os.listdir(host_base)):
+        cand = os.path.join(host_base, entry)
+        if (os.path.isdir(cand)
+                and os.path.isfile(os.path.join(cand, "Config.pm"))
+                and os.path.isfile(os.path.join(cand, "Cwd.pm"))):
+            src_root = cand
+            break
+assert src_root, f"host perl arch dir with Cwd.pm not found under {host_base}"
+skip_top = {"CORE", "auto", "Config.pm", "Config.pod", "Config_git.pl", "Config_heavy.pl", "Errno.pm"}
+for dirpath, dirnames, filenames in os.walk(src_root):
+    rel = os.path.relpath(dirpath, src_root)
+    if rel == ".":
+        dirnames[:] = [d for d in dirnames if d not in skip_top]
+    for fn in filenames:
+        if rel == "." and fn in skip_top:
+            continue
+        if not fn.endswith((".pm", ".pl", ".ix", ".al")):
+            continue
+        dst = os.path.join(dst_root, rel, fn) if rel != "." else os.path.join(dst_root, fn)
+        if not os.path.exists(dst):
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(os.path.join(dirpath, fn), dst)
+PYEOF
+      fi
+    '';
+    doCheck = false;
+  });
+
+  # Ninja build system (pure wasm64 C++14, -fno-exceptions -fno-rtti).
+  # Use CoW fork() on wasm64 instead of posix_spawn(CLONE_VM|CLONE_VFORK) so
+  # `ninja -jN` distributes compile jobs across all online SMP CPUs.
+  ninja = (prev.ninja.override {
+    buildDocs = false;
+  }).overrideAttrs (old: {
+    postPatch = (old.postPatch or "") + ''
+      python3 - src/subprocess-posix.cc <<'PYEOF'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+start = "  posix_spawn_file_actions_t action;"
+end = "  if (!use_console_)\n    close(subproc_stdout_fd);"
+assert start in s and end in s, "unexpected ninja src/subprocess-posix.cc"
+i0 = s.index(start)
+i1 = s.index(end, i0)
+fork_block = """#ifdef __wasm__
+  pid_ = fork();
+  if (pid_ < 0)
+    Fatal("fork: %s", strerror(errno));
+  if (pid_ == 0) {
+    sigprocmask(SIG_SETMASK, &set->old_mask_, NULL);
+    if (!use_console_) {
+      setpgid(0, 0);
+      close(fd_);
+      int devnull = open("/dev/null", O_RDONLY);
+      if (devnull >= 0) {
+        if (devnull != 0) {
+          dup2(devnull, 0);
+          close(devnull);
+        }
+      }
+      dup2(subproc_stdout_fd, 1);
+      dup2(subproc_stdout_fd, 2);
+      close(subproc_stdout_fd);
+    }
+    const char* spawned_args[] = { "/bin/sh", "-c", command.c_str(), NULL };
+    execve("/bin/sh", const_cast<char**>(spawned_args), environ);
+    _exit(127);
+  }
+#else
+""" + s[i0:i1] + "#endif\n"
+open(p, "w").write(s[:i0] + fork_block + s[i1:])
+PYEOF
+    '';
+    buildPhase = ''
+      runHook preBuild
+      CXX="$CXX_FOR_BUILD" AR="$AR_FOR_BUILD" \
+      CFLAGS="$CFLAGS_FOR_BUILD" CXXFLAGS="$CXXFLAGS_FOR_BUILD" LDFLAGS="$LDFLAGS_FOR_BUILD" \
+        python configure.py --bootstrap
+      python configure.py --platform=linux --with-python=python3
+      source rebuild_args
+      runHook postBuild
+    '';
+    outputs = [ "out" ];
+    doCheck = false;
+  });
+
+  # CMake 4.x (pure wasm64 C++17 with native Wasm EH and bundled vendored libs).
+  cmake = (prev.cmake.override {
+    isMinimalBuild = true;
+    useSharedLibraries = false;
+    useOpenSSL = false;
+    buildDocs = false;
+    uiToolkits = [ ];
+  }).overrideAttrs (old: {
+    nativeBuildInputs = [ buildPkgs.cmake buildPkgs.ninja ];
+    buildInputs = [ ];
+    cmakeFlags = [
+      "-DCMAKE_SYSTEM_NAME=Linux"
+      "-DCMAKE_SYSTEM_PROCESSOR=wasm64"
+      "-DCMAKE_BUILD_TYPE=Release"
+      "-DCMAKE_SKIP_RPATH=ON"
+      "-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON"
+      "-DCMAKE_USE_OPENSSL=OFF"
+      "-DBUILD_CursesDialog=OFF"
+      "-DBUILD_QtDialog=OFF"
+      "-DBUILD_TESTING=OFF"
+      "-DCMake_BUILD_LTO=OFF"
+      "-DKWSYS_LFS_WORKS=1"
+      "-DKWSYS_LFS_WORKS__TRYRUN_OUTPUT="
+      "-DHAVE_POLL_FINE_EXITCODE=0"
+      "-DHAVE_POLL_FINE_EXITCODE__TRYRUN_OUTPUT="
+      "-DHAVE_ICONV_libc_=1"
+      "-DHAVE_ICONV_H=1"
+      "-DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY"
+      "-DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY"
+    ];
+    configurePhase = ''
+      runHook preConfigure
+      SYSROOT_INC="$(sed -n 's/.*REKERNEL_KIT="\([^"]*\)".*/\1/p' "$(command -v ${final.stdenv.cc.targetPrefix}cc)" | head -n1)/sysroot/include"
+      cmake -G Ninja -S . -B build \
+        -DCMAKE_C_COMPILER="${final.stdenv.cc.targetPrefix}cc" \
+        -DCMAKE_CXX_COMPILER="${final.stdenv.cc.targetPrefix}c++" \
+        -DCMAKE_AR="${final.stdenv.cc.targetPrefix}ar" \
+        -DCMAKE_RANLIB="${final.stdenv.cc.targetPrefix}ranlib" \
+        -DCMAKE_LINKER="${final.stdenv.cc.targetPrefix}ld" \
+        -DICONV_INCLUDE_DIR="$SYSROOT_INC" \
+        -DCMAKE_INSTALL_PREFIX="$out" \
+        "''${cmakeFlags[@]}"
+      runHook postConfigure
+    '';
+    buildPhase = ''
+      runHook preBuild
+      ninja -C build -j"$NIX_BUILD_CORES" cmake ctest cpack
+      runHook postBuild
+    '';
+    preInstall = "";
+    installPhase = ''
+      runHook preInstall
+      mkdir -p "$out/bin" "$out/share/cmake-${lib.versions.majorMinor old.version}"
+      cp build/bin/cmake build/bin/ctest build/bin/cpack "$out/bin/"
+      chmod 0755 "$out/bin/"*
+      cp -r Modules Templates Help "$out/share/cmake-${lib.versions.majorMinor old.version}/"
+      printf '\n# wasm64 binaries are not ELF; skip RPATH relinking under Ninja.\nset(CMAKE_SKIP_RPATH ON)\n' \
+        >> "$out/share/cmake-${lib.versions.majorMinor old.version}/Modules/Platform/Linux.cmake"
+      runHook postInstall
+    '';
+    postInstall = "";
+    outputs = [ "out" ];
+    doCheck = false;
+    doInstallCheck = false;
   });
 }

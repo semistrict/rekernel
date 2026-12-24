@@ -11,6 +11,7 @@
   rekernel,
   localSystem ? builtins.currentSystem,
   kitDir,
+  cxxSysroot ? null,
   wasmLd ? null,
   clang ? null,
   llvmBin ? null,
@@ -38,6 +39,7 @@ let
         cat > "$out/bin/${targetPrefix}${mode}" <<'EOF'
         #!${buildPackages.runtimeShell}
         export REKERNEL_KIT="${kitStr}"
+        ${buildPackages.lib.optionalString (cxxSysroot != null) ''export REKERNEL_CXX_SYSROOT="${cxxSysroot}"''}
         export REKERNEL_WASM_LD="${wasmLdStr}"
         export REKERNEL_WASM_CLANG="${clangBin}"
         export REKERNEL_LLVM_BIN="${llvmToolsDir}"
