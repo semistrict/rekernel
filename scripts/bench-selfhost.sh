@@ -46,12 +46,12 @@ $build
 mkdir /tmp/source && cd /tmp/source && cmake -E tar xf /dev/wda && build /tmp/source /tmp/out $cmake_flags"
 
 failed=0
-report() { # NAME ROUND LOG
+report() { # NAME ROUND LOG STATUS
 	local line
 	line="$(tr -d '\r' < "$3" | sed -n 's/^BUILT //p')"
-	if [ -z "$line" ] || grep -qE 'wasm trap|BUG:|WARNING:|Oops|Kernel panic|no free SMP' "$3"; then
+	if [ "$4" -ne 0 ] || [ -z "$line" ] || grep -qE 'wasm trap|BUG:|WARNING:|Oops|Kernel panic|no free SMP' "$3"; then
 		failed=$((failed + 1))
-		echo "$1 round $2 FAILED"
+		echo "$1 round $2 FAILED (exit status $4)"
 		tail -30 "$3"
 		return
 	fi
@@ -66,13 +66,15 @@ for round in $(seq "$rounds"); do
 		[ -n "$name" ] || continue
 		rm -rf "$tmp/out"
 		# shellcheck disable=SC2086 # flags are words
-		build "$source" "$tmp/out" $cmake_flags $flags > "$tmp/log" 2>&1 < /dev/null || true
-		report "$name" "$round" "$tmp/log"
+		status=0
+		build "$source" "$tmp/out" $cmake_flags $flags > "$tmp/log" 2>&1 < /dev/null || status=$?
+		report "$name" "$round" "$tmp/log" "$status"
 	done <<< "${NATIVE:-}"
 	rm -rf "$tmp/out"
+	status=0
 	"$image" --cpus "$cpus" --cmdline 'console=hvc0 loglevel=5' --disk "$tmp/source.tar:ro" \
-		-- -c "$guest" > "$tmp/log" 2>&1 < /dev/null || echo "exit status $?" >> "$tmp/log"
-	report image "$round" "$tmp/log"
+		-- -c "$guest" > "$tmp/log" 2>&1 < /dev/null || status=$?
+	report image "$round" "$tmp/log" "$status"
 done
 
 echo
