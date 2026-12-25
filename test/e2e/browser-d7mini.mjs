@@ -85,6 +85,15 @@ async function main() {
 		...(process.env.PLAYWRIGHT_EXECUTABLE_PATH ? { executablePath: process.env.PLAYWRIGHT_EXECUTABLE_PATH } : {}),
 	});
 	const context = await browser.newContext({ viewport: { width: 1400, height: 900 } });
+	// Pre-select default non-Tailscale network mode so first-visit network picker
+	// does not block unattended boot in Tab 1 or Tab 2.
+	await context.addInitScript(() => {
+		try {
+			if (!localStorage.getItem("rekernel_tailscale_v1")) {
+				localStorage.setItem("rekernel_tailscale_v1", JSON.stringify({ enabled: false }));
+			}
+		} catch {}
+	});
 	try {
 		const page = await context.newPage();
 		const pageErrors = [];
@@ -97,6 +106,12 @@ async function main() {
 		log("boot", `opening ${TARGET_URL}`);
 		const t0 = Date.now();
 		await page.goto(TARGET_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
+
+		// If a first-visit network chooser is still shown, click "Start Linux" to begin booting.
+		const startLinuxBtn = page.getByRole("button", { name: /Start Linux/i });
+		if (await startLinuxBtn.isVisible({ timeout: 2_000 }).catch(() => false)) {
+			await startLinuxBtn.click();
+		}
 
 		// Wait until full T3 browser boot completes (VM + T3 server + auth + UI mounted)
 		await page.waitForFunction(() => Boolean(window.__T3_BROWSER_BOOTED__), undefined, { timeout: 180_000 });

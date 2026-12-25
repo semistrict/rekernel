@@ -189,8 +189,46 @@
           };
         in
         {
-          inherit rekernel toolchain wasm2c sysroot programSysroot gnuUserland codex guestTools postgresql_17 redis distroDisk;
+          inherit rekernel toolchain wasm2c sysroot programSysroot python gnuUserland codex guestTools postgresql_17 redis distroDisk;
           default = rekernel;
+        });
+
+      # Individual pure-wasm64 distro packages (every package from `mkDistroPkgs`, plus
+      # the overridden `python`, `codex`, `guestTools`, `gnuUserland`, and `gnuUserlandPackages`)
+      # so downstream flakes can pick packages one by one.
+      legacyPackages = forAllSystems (system:
+        let
+          pkgSet = self.packages.${system};
+          distroPkgs = self.lib.${system}.mkDistroPkgs { };
+          gnuUserlandPackages = [
+            distroPkgs.gnuBash
+            distroPkgs.coreutils
+            distroPkgs.gnugrep
+            distroPkgs.gnused
+            distroPkgs.gawk
+            distroPkgs.diffutils
+            distroPkgs.gnupatch
+            distroPkgs.gnutar
+            distroPkgs.gzip
+            distroPkgs.findutils
+            distroPkgs.gnumake
+            distroPkgs.jq
+            distroPkgs.curl
+            distroPkgs.procps
+            distroPkgs.which
+            distroPkgs.unzip
+            distroPkgs.less
+            distroPkgs.ncurses
+            distroPkgs.util-linuxMinimal
+            distroPkgs.binutils-unwrapped
+            distroPkgs.vim
+            distroPkgs.git
+            pkgSet.python
+          ];
+        in
+        distroPkgs // {
+          inherit (pkgSet) python codex guestTools gnuUserland postgresql_17 redis;
+          inherit gnuUserlandPackages;
         });
 
       lib = forAllSystems (system:
@@ -199,6 +237,8 @@
           pkgSet = self.packages.${system};
         in
         {
+          distroPackages = self.legacyPackages.${system};
+
           mkSysroot = import ./nix/mkSysroot.nix { inherit pkgs; unikernel = unkernelDir "unikernel"; };
 
           mkUnikernelPkgs = args:
@@ -235,6 +275,16 @@
           mkBrowserToolsDisk = import ./nix/mkBrowserToolsDisk.nix {
             inherit pkgs;
             rekernel = pkgSet.toolchain;
+          };
+
+          mkBrowserGuest = import ./nix/mkBrowserGuest.nix {
+            inherit pkgs;
+            distroPackages = self.legacyPackages.${system};
+            sysroot = pkgSet.sysroot;
+            mkKernelKit = self.lib.${system}.mkKernelKit;
+            mkUnikernel = self.lib.${system}.mkUnikernel;
+            mkBrowserToolsDisk = self.lib.${system}.mkBrowserToolsDisk;
+            guestSrc = unkernelDir "guest/src";
           };
 
           mkWasiGoPackage = import ./nix/mkWasiGoPackage.nix {

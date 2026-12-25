@@ -82,6 +82,8 @@ in
   pgoProfile ? null,
   pgoWorkload ? null,
   pgoNativeBuildInputs ? [ ],
+  # Output target: "native" (wasm2c AOT executable/lib) or "web" (browser .wasm bundle, omits __uk_cow_start for browser SMP).
+  target ? "native",
   emitWasmOnly ? false,
   emitLib ? false,
   wasmLd ? null,
@@ -90,6 +92,7 @@ in
   extraSealFlags ? [ ],
 }:
 let
+  isWeb = target == "web";
   normalizedApps = map normalizeApp apps;
   assetList = lib.mapAttrsToList (dest: src: {
     src = "${src}";
@@ -119,14 +122,12 @@ let
   specFile = pkgs.writeText "${name}-rekernel-spec.json" (builtins.toJSON specData);
 
   wasmClangBin = if wasmClang != null then "${wasmClang}" else "${llvmPkgs.clang-unwrapped}/bin/clang";
-  wasmLdBin =
-    if wasmLd != null then "${wasmLd}"
-    else if kitDirStr != null && builtins.pathExists "${kitDir}/bin/wasm-ld" then "${kitDirStr}/bin/wasm-ld"
-    else "${llvmPkgs.lld}/bin/wasm-ld";
+  wasmLdExplicit = if wasmLd != null then "${wasmLd}" else "";
+  wasmLdFallback = "${llvmPkgs.lld}/bin/wasm-ld";
   hostCcBin = if hostCc != null then "${hostCc}" else "${llvmPkgs.clang}/bin/clang";
 
   outTarget =
-    if emitWasmOnly then "$out/bin/${name}.wasm"
+    if isWeb || emitWasmOnly then "$out/bin/${name}.wasm"
     else if emitLib then "$out/lib/lib${name}.a"
     else "$out/bin/${name}";
 
@@ -134,9 +135,11 @@ let
     [
       "--spec" specFile
       "--opt" opt
-      "--wasm2c" "${wasm2c}/bin/wasm2c"
       "--wasm-clang" wasmClangBin
-      "--wasm-ld" wasmLdBin
+    ]
+    ++ lib.optionals isWeb [ "--target" "web" ]
+    ++ lib.optionals (!isWeb) [
+      "--wasm2c" "${wasm2c}/bin/wasm2c"
       "--cc" hostCcBin
     ]
     ++ lib.optionals (shards != null) [ "--shards" (toString shards) ]
@@ -149,7 +152,7 @@ let
     ++ extraSealFlags;
 
   sealCommonStr = lib.concatMapStringsSep " " (x: lib.escapeShellArg (toString x)) sealCommonFlags;
-  hasPgoWorkload = pgoWorkload != null && !emitWasmOnly;
+  hasPgoWorkload = pgoWorkload != null && !emitWasmOnly && !isWeb;
 in
 pkgs.stdenv.mkDerivation {
   pname = name;
@@ -159,7 +162,8 @@ pkgs.stdenv.mkDerivation {
   dontStrip = !strip;
 
   nativeBuildInputs =
-    [ rekernel wasm2c zig llvmPkgs.clang-unwrapped llvmPkgs.lld ]
+    [ rekernel llvmPkgs.clang-unwrapped llvmPkgs.lld ]
+    ++ lib.optionals (!isWeb) [ wasm2c zig ]
     ++ lib.optional hasPgoWorkload llvmPkgs.llvm
     ++ pgoNativeBuildInputs;
 
@@ -172,15 +176,24 @@ pkgs.stdenv.mkDerivation {
     export REKERNEL_ZIG="${zig}/bin/zig"
     export REKERNEL_SHARE_DIR="${rekernel}/share/rekernel"
 
+    WASM_LD=${lib.escapeShellArg wasmLdExplicit}
+    if [ -z "$WASM_LD" ]; then
+      if [ -n ${lib.escapeShellArg (if kitDirStr != null then kitDirStr else "")} ] && [ -x ${lib.escapeShellArg (if kitDirStr != null then "${kitDirStr}/bin/wasm-ld" else "")} ]; then
+        WASM_LD=${lib.escapeShellArg (if kitDirStr != null then "${kitDirStr}/bin/wasm-ld" else "")}
+      else
+        WASM_LD=${lib.escapeShellArg wasmLdFallback}
+      fi
+    fi
+
     ${if hasPgoWorkload then ''
       cat > "$TMPDIR/pgo-workload.sh" <<'REKERNEL_PGO_EOF'
       set -euo pipefail
       ${pgoWorkload}
       REKERNEL_PGO_EOF
       chmod +x "$TMPDIR/pgo-workload.sh"
-      rekernel seal ${sealCommonStr} --pgo-cmd "$TMPDIR/pgo-workload.sh" -o "${outTarget}"
+      rekernel seal ${sealCommonStr} --wasm-ld "$WASM_LD" --pgo-cmd "$TMPDIR/pgo-workload.sh" -o "${outTarget}"
     '' else ''
-      rekernel seal ${sealCommonStr} ${lib.optionalString (pgoProfile != null) "--pgo-use ${lib.escapeShellArg (toString pgoProfile)}"} -o "${outTarget}"
+      rekernel seal ${sealCommonStr} --wasm-ld "$WASM_LD" ${lib.optionalString (pgoProfile != null) "--pgo-use ${lib.escapeShellArg (toString pgoProfile)}"} -o "${outTarget}"
     ''}
     ${lib.optionalString emitLib ''
       if [ -f "$out/lib/unkernel_w2c.h" ]; then

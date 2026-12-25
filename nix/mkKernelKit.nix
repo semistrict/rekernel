@@ -142,11 +142,56 @@ pkgs.stdenv.mkDerivation {
     mkdir -p "$out/kernel"
     cp "$TMPDIR/kbuild/vmlinux.o" "$out/kernel/vmlinux.o"
     cp "$TMPDIR/kbuild/.config" "$out/kernel/vmlinux.config"
+    if [ -f "$TMPDIR/kbuild/.vmlinux.export.o" ]; then
+      cp "$TMPDIR/kbuild/.vmlinux.export.o" "$out/kernel/vmlinux.export.o"
+    fi
+    if [ -f "$TMPDIR/kbuild/init/version-timestamp.o" ]; then
+      cp "$TMPDIR/kbuild/init/version-timestamp.o" "$out/kernel/version-timestamp.o"
+    fi
+    if [ -f "$TMPDIR/kbuild/arch/wasm/kernel/vmlinux.lds" ]; then
+      cp "$TMPDIR/kbuild/arch/wasm/kernel/vmlinux.lds" "$out/kernel/vmlinux.lds"
+    fi
     if [ -f "$TMPDIR/kbuild/arch/wasm/kernel/uk_dyn_syscall.o" ] && [ -f "$TMPDIR/kbuild/arch/wasm/kernel/syscall_table.o" ]; then
       "${realLlvmPrefix}llvm-ar" rcs "$out/kernel/libuk_dynsys.a" \
         "$TMPDIR/kbuild/arch/wasm/kernel/uk_dyn_syscall.o" \
         "$TMPDIR/kbuild/arch/wasm/kernel/syscall_table.o"
     fi
+
+    python3 - "$out/kernel" <<'KIT_JSON_PY'
+import json, os, sys
+kdir = sys.argv[1]
+inputs = [n for n in ("vmlinux.o", "vmlinux.export.o", "version-timestamp.o", "libuk_dynsys.a") if os.path.exists(os.path.join(kdir, n))]
+kit = {
+    "version": 1,
+    "lds": "vmlinux.lds",
+    "cow_fork": True,
+    "flags": [
+        "-no-gc-sections",
+        "--no-merge-data-segments",
+        "--no-entry",
+        "--import-memory",
+        "--shared-memory",
+        "--max-memory=17179869184",
+        "--import-undefined",
+        "--export-table",
+        "--export=_start",
+        "--export=ret_from_fork",
+        "--export=kw_resume",
+        "--export=wasm_host_irqs",
+        "--export=linux_banner",
+        "--export=_end",
+        "--export=kw_prof",
+        "--export-if-defined=kw_secondary_entry",
+        "--export-if-defined=kw_secondary_resume",
+        "--export-if-defined=__wasm_init_memory_flag",
+        "--export-if-defined=kw_abi_version",
+    ],
+    "inputs": inputs,
+}
+with open(os.path.join(kdir, "link-kit.json"), "w") as f:
+    json.dump(kit, f, indent=2)
+    f.write("\n")
+KIT_JSON_PY
 
     ${lib.optionalString (baseKitDir != null) ''
       for entry in sysroot uctors.o uapi-headers bin; do
