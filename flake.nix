@@ -105,11 +105,12 @@
               zig build -Doptimize=ReleaseSafe --prefix "$out"
             '';
             installPhase = ''
-              mkdir -p "$out/share/rekernel/runtime" "$out/share/rekernel/wabt/wasm2c" "$out/share/rekernel/wabt/third_party" "$out/share/licenses/rekernel"
+              mkdir -p "$out/share/rekernel/runtime" "$out/share/rekernel/wabt/wasm2c" "$out/share/rekernel/wabt/third_party" "$out/share/rekernel/unkernel/unikernel" "$out/share/licenses/rekernel"
               cp LICENSE "$out/share/licenses/rekernel/LICENSE"
               cp -r runtime/* "$out/share/rekernel/runtime/"
               cp -r "${wabt}/wasm2c/"* "$out/share/rekernel/wabt/wasm2c/"
               cp -r "${wabt}/third_party/simde" "$out/share/rekernel/wabt/third_party/simde"
+              cp -r "${unkernelDir "unikernel/include"}" "$out/share/rekernel/unkernel/unikernel/include"
             '';
             meta = {
               description = "Nix-driven pure-Wasm64 SMP Linux 7.4 unikernel builder & real-disk container runtime";
@@ -296,7 +297,7 @@
               { pkg = fusedPkgs.coreutils; bins = [ "coreutils" ]; }
               { pkg = fusedPkgs.gnumake; bins = [ "make" ]; }
               { pkg = fusedPkgs.ninja; bins = [ "ninja" ]; }
-              { pkg = fusedPkgs.cmakeMinimal; bins = [ "cmake" ]; }
+              { pkg = fusedPkgs.cmake; bins = [ "cmake" ]; }
               { pkg = fusedPkgs.gnused; bins = [ "sed" ]; }
               { pkg = fusedPkgs.gnugrep; bins = [ "grep" ]; }
               { pkg = fusedPkgs.gawk; bins = [ "gawk" ]; }

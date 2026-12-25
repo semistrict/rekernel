@@ -197,11 +197,7 @@ pkgs.stdenv.mkDerivation {
     '' else ''
       rekernel seal ${sealCommonStr} --wasm-ld "$WASM_LD" ${lib.optionalString (pgoProfile != null) "--pgo-use ${lib.escapeShellArg (toString pgoProfile)}"} -o "${outTarget}"
     ''}
-    ${lib.optionalString emitLib ''
-      if [ -f "$out/lib/unkernel_w2c.h" ]; then
-        mv "$out/lib/unkernel_w2c.h" "$out/include/unkernel_w2c.h"
-      fi
-    ''}
+    ${lib.optionalString emitLib ''mv "$out/lib/unkernel_w2c.h" "$out/include/unkernel_w2c.h"''}
     runHook postBuild
   '';
 
