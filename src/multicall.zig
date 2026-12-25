@@ -1093,12 +1093,11 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\        if (KW_DEFAULT_ARGC > 0) {
         \\            const kw_prog_entry_t *def_entry = kw_multicall_lookup(kw_default_argv[0]);
         \\            if (def_entry) {
-        \\                char *merged[256];
-        \\                int n = 0;
-        \\                merged[n++] = kw_default_argv[0];
-        \\                for (int i = 1; i < argc && n < 255; i++) merged[n++] = argv[i];
-        \\                merged[n] = NULL;
-        \\                return def_entry->tramp(n, merged, envp);
+        \\                char *merged[argc + 1];
+        \\                merged[0] = kw_default_argv[0];
+        \\                for (int i = 1; i < argc; i++) merged[i] = argv[i];
+        \\                merged[argc] = NULL;
+        \\                return def_entry->tramp(argc, merged, envp);
         \\            }
         \\        }
         \\        if (KW_PROG_COUNT == 1) return kw_prog_table[0].tramp(argc, argv, envp);
@@ -1115,7 +1114,6 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\    return kw_prog_table[0].tramp(argc, argv, envp);
         \\}
         \\
-        \\#define MAX_ENV 256
         \\static int kw_env_key_matches(const char *a, const char *b) {
         \\    while (*a && *b && *a != '=' && *b != '=') {
         \\        if (*a != *b) return 0;
@@ -1260,7 +1258,10 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\        (void)rk_wasm_uk_cow_reset_entry(cow_off, cow_len | (1ULL << 63) | (stack_res_64k << 48));
         \\    }
         \\#endif
-        \\    size_t block[MAX_ENV + 1 + 16];
+        \\    size_t max_env = 0;
+        \\    while (kw_baked_env[max_env]) max_env++;
+        \\    for (size_t j = 0; envp && envp[j]; j++) max_env++;
+        \\    size_t block[max_env + 1 + 16];
         \\    unsigned char rand_bytes[16];
         \\    size_t n_env = 0;
         \\#ifdef RK_HAS_DIRECT_SYS
@@ -1271,7 +1272,7 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\    if (gr_rc != (long)sizeof(rand_bytes)) {
         \\        for (size_t k = 0; k < sizeof(rand_bytes); k++) rand_bytes[k] = (unsigned char)(0xa5 ^ (k * 37));
         \\    }
-        \\    for (size_t j = 0; kw_baked_env[j] && n_env < MAX_ENV; j++) block[n_env++] = (size_t)kw_baked_env[j];
+        \\    for (size_t j = 0; kw_baked_env[j]; j++) block[n_env++] = (size_t)kw_baked_env[j];
         \\    if (envp) {
         \\        for (size_t j = 0; envp[j]; j++) {
         \\            int replaced = 0;
@@ -1282,7 +1283,7 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\                    break;
         \\                }
         \\            }
-        \\            if (!replaced && n_env < MAX_ENV) block[n_env++] = (size_t)envp[j];
+        \\            if (!replaced) block[n_env++] = (size_t)envp[j];
         \\        }
         \\    }
         \\    size_t i = n_env;
