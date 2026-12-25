@@ -183,7 +183,9 @@ extern "c" fn uk_meta_set_det_atomic_hooks(
 ) void;
 extern "c" fn uk_meta_futex_wait32(addr: *anyopaque, expected: u32, timeout_ns: i64) u32;
 extern "c" fn uk_meta_futex_wake32(addr: *anyopaque, count: u32) u32;
-extern "c" fn uk_meta_preopen_cow_fd() c_int;
+extern "c" fn uk_meta_hugepage_text() void;
+extern "c" fn uk_meta_open_cow() c_int;
+extern "c" fn uk_meta_close_cow() void;
 extern "c" fn uk_meta_configure_cow(mem: *anyopaque, cow_offset: u64, cow_size: u64) c_int;
 extern "c" fn uk_meta_reset_cow(reset_offset: u64, reset_size: u64) c_int;
 extern "c" fn uk_meta_map_dax(mem: *anyopaque, phys_base: u64, map_len: u64, window_len: u64, fd: c_int, ro: c_int) c_int;
@@ -773,38 +775,6 @@ export fn w2c_env_kw_uk_syscall(
     return uk_meta_uk_syscall(uk_inst, nr, a0, a1, a2, a3, a4, a5);
 }
 
-fn a64NextCmdTok(s: []const u8, pos: *usize, out: []u8) ?[]const u8 {
-    var i = pos.*;
-    while (i < s.len and (s[i] == ' ' or s[i] == '\t')) i += 1;
-    if (i >= s.len) {
-        pos.* = i;
-        return null;
-    }
-    var n: usize = 0;
-    if (s[i] == '"') {
-        i += 1;
-        while (i < s.len and s[i] != '"') {
-            if (s[i] == '\\' and i + 1 < s.len) i += 1;
-            if (n < out.len) {
-                out[n] = s[i];
-                n += 1;
-            }
-            i += 1;
-        }
-        if (i < s.len and s[i] == '"') i += 1;
-    } else {
-        while (i < s.len and s[i] != ' ' and s[i] != '\t') {
-            if (n < out.len) {
-                out[n] = s[i];
-                n += 1;
-            }
-            i += 1;
-        }
-    }
-    pos.* = i;
-    return out[0..n];
-}
-
 export fn rekernel_a64_enter_main(uk_inst: ?*anyopaque, orig_argc: u32, orig_argv: u64) callconv(.c) u32 {
     const vm = tls_vm orelse return 1;
     const inst = uk_inst orelse vm.inst orelse return 1;
@@ -865,10 +835,9 @@ export fn rekernel_a64_enter_main(uk_inst: ?*anyopaque, orig_argc: u32, orig_arg
     var argv0_override: [256]u8 = undefined;
     var argv0_len: usize = 0;
     var saw_sep = false;
-    const cmd = vm.cmdline.slice();
-    var pos: usize = 0;
+    var words = vm.cmdline.words();
     var tok_buf: [2048]u8 = undefined;
-    while (a64NextCmdTok(cmd, &pos, &tok_buf)) |tok| {
+    while (words.next(&tok_buf)) |tok| {
         if (std.mem.startsWith(u8, tok, "kw.env.")) {
             const kv = tok["kw.env.".len..];
             const p = writeStr(vm, &str_cursor, scratch_end, kv);
@@ -2735,6 +2704,30 @@ fn reapSmpChildren(vm: *KwW2cVm) void {
     }
 }
 
+/// In a child of fork(): this host process runs `cpu` from now on, and nothing of its parent's.
+fn becomeCpuProcess(vm: *KwW2cVm, cpu: u32) void {
+    closeHostOnlyFdsInChild();
+    hnetResetKqueueAfterFork();
+    // The first process waits for the CPUs that go down (wasm_uk_cpu_is_dead), but only for its
+    // own children: nobody would wait for this one's.
+    var ignore: c.Sigaction = std.mem.zeroes(c.Sigaction);
+    ignore.handler = .{ .handler = c.SIG.IGN };
+    _ = c.sigemptyset(&ignore.mask);
+    _ = c.sigaction(c.SIG.CHLD, &ignore, null);
+    vm.is_secondary = true;
+    vm.cpu_id = cpu;
+    tls_vm = vm;
+
+    // The parent's stacks stay mapped.
+    vm.fibers = @splat(.{});
+    vm.fiber_hi = 0;
+    vm.has_dead_fibers = false;
+    vm.cur_fiber = -1;
+
+    // fork() leaves no alternate stack for signals.
+    wasm_rt_init_thread();
+}
+
 const SecondaryRunArg = struct {
     vm: *KwW2cVm,
     idle: u64,
@@ -2796,20 +2789,7 @@ export fn w2c_unkernel_wasm_cpu_start(uk: *W2cUnkernel, cpu: u32, idle: u64) cal
         const PR_SET_PDEATHSIG: c_int = 1;
         _ = prctl(PR_SET_PDEATHSIG, @as(c_long, @intFromEnum(c.SIG.KILL)), @as(c_long, 0), @as(c_long, 0), @as(c_long, 0));
     }
-    closeHostOnlyFdsInChild();
-    hnetResetKqueueAfterFork();
-    vm.is_secondary = true;
-    vm.cpu_id = cpu;
-    tls_vm = vm;
-
-    // Reset this child process's COW fiber table without unmapping parent's stacks.
-    vm.fibers = @splat(.{});
-    vm.fiber_hi = 0;
-    vm.has_dead_fibers = false;
-    vm.cur_fiber = -1;
-
-    // Re-install signal altstack cleared by POSIX fork().
-    wasm_rt_init_thread();
+    becomeCpuProcess(vm, cpu);
 
     if (detEnabled(vm)) |det| {
         uk_meta_set_fuel_handler(&detFuelExhausted);
@@ -2898,7 +2878,9 @@ export fn w2c_unkernel_wasm_uk_cow_init(uk: *W2cUnkernel, cow_start: u64, cow_si
 export fn w2c_unkernel_wasm_uk_cow_reset(uk: *W2cUnkernel, reset_offset: u64, reset_size: u64) callconv(.c) u32 {
     _ = uk;
     if (!cfg.is_smp) return 0;
-    return if (uk_meta_reset_cow(reset_offset, reset_size) == 0) 0 else @bitCast(-KW_EINVAL);
+    if (uk_meta_reset_cow(reset_offset, reset_size) == 0) return 0;
+    perror("rekernel-host: cannot give a program its private memory");
+    return @bitCast(-KW_EINVAL);
 }
 
 export fn w2c_unkernel_wasm_uk_fork(
@@ -2956,25 +2938,11 @@ export fn w2c_unkernel_wasm_uk_fork(
     }
 
     // Forked child host process: inherits MAP_SHARED kernel/shm + MAP_PRIVATE COW user
-    // globals/heap/shadow-stack + native C call stack + OS sandbox!
-    if (is_linux) {
-        const PR_SET_PDEATHSIG: c_int = 1;
-        _ = prctl(PR_SET_PDEATHSIG, @as(c_long, @intFromEnum(c.SIG.KILL)), @as(c_long, 0), @as(c_long, 0), @as(c_long, 0));
-    }
-    closeHostOnlyFdsInChild();
-    hnetResetKqueueAfterFork();
-    vm.is_secondary = true;
-    vm.cpu_id = child_cpu;
-    tls_vm = vm;
-
-    // Reset inherited fiber table without unmapping parent's stacks.
-    vm.fibers = @splat(.{});
+    // globals/heap/shadow-stack + native C call stack + OS sandbox! It may outlive the process
+    // that forked it, as the guest's processes do.
+    becomeCpuProcess(vm, child_cpu);
     vm.fiber_hi = 2;
-    vm.has_dead_fibers = false;
     vm.cur_fiber = 0;
-
-    // Re-install signal altstack cleared by POSIX fork().
-    wasm_rt_init_thread();
 
     if (detEnabled(vm)) |det| {
         uk_meta_set_fuel_handler(&detFuelExhausted);
@@ -4098,6 +4066,11 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
         sc.* = .{};
         vm.smp_ctrl = sc;
         vm.det = &sc.det;
+        if (uk_meta_open_cow() != 0) {
+            perror("rekernel-host: no file for the guest's private memory");
+            kw_w2c_destroy(vm);
+            return null;
+        }
     } else {
         vm.num_cpus = 1;
         vm.det = &vm.det_local;
@@ -4377,6 +4350,7 @@ export fn kw_w2c_destroy(vm_opt: ?*KwW2cVm) callconv(.c) void {
         _ = c.munmap(@ptrCast(@alignCast(sc)), @sizeOf(SmpCtrl));
         vm.smp_ctrl = null;
     }
+    if (cfg.is_smp) uk_meta_close_cow();
     _ = pthread_mutex_lock(&vm.vsock_mu);
     var p = vm.vsock_rx_head;
     while (p) |node| {
@@ -7129,15 +7103,13 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     var host_dns: HostDnsInfo = .{};
     if (!no_net and snapshot_out_fd < 0) {
         host_dns = detectHostDnsServers();
-        if (host_dns.cmdline_len > 0 and !cmdline.contains("kw.dns=")) {
+        if (host_dns.cmdline_len > 0 and !cmdline.hasOption("kw.dns=")) {
             cmdline.append(host_dns.cmdline_buf[0..host_dns.cmdline_len]) catch return cmdlineTooLong();
         }
     }
 
     if (have_app_args) {
-        if (!cmdline.contains(" -- ")) {
-            cmdline.append("--") catch return cmdlineTooLong();
-        }
+        if (!cmdline.hasArguments()) cmdline.append("--") catch return cmdlineTooLong();
         cmdline.append(app_cmdline.slice()) catch return cmdlineTooLong();
     }
 
@@ -7334,7 +7306,7 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     }
 
     uk_meta_pgo_init();
-    if (cfg.is_smp) _ = uk_meta_preopen_cow_fd();
+    if (cfg.is_smp) uk_meta_hugepage_text();
 
     if (kw_w2c_apply_sandbox() != 0) {
         perror("rekernel-host: sandbox failed");
