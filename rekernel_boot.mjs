@@ -1487,6 +1487,11 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
             box-sizing: border-box;
             transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
           }
+          .rk-btn svg {
+            width: 13px;
+            height: 13px;
+            flex-shrink: 0;
+          }
           .rk-btn:hover:not(:disabled) {
             background: var(--accent, #182540);
             color: var(--accent-foreground, #f2f5fa);
