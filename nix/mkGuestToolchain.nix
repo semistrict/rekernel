@@ -47,7 +47,7 @@ pkgs.stdenv.mkDerivation {
     zig build-obj \
       -target wasm64-freestanding \
       -mcpu mvp+atomics+bulk_memory+sign_ext+nontrapping_fptoint+mutable_globals+simd128+extended_const+exception_handling \
-      -fPIC -OReleaseFast \
+      ${pkgs.lib.optionalString (linkMode != "relocatable") "-fPIC"} -OReleaseFast \
       -femit-bin="$TMPDIR/toolchain_zig.o" \
       src/toolchain_guest_main.zig
 
