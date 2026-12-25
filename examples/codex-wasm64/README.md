@@ -1,10 +1,13 @@
 # Patches for wasm64 Rust
 
-`nix/mkRustWasm64.nix` applies the queues in `patches/`, with no fuzz, to the std of the Rust release that `nix/rustToolchain.nix` pins, and to the crates that a program vendors.
+`nix/mkRustWasm64.nix` applies `patches/rust-std` to the std of the Rust release that `nix/rustToolchain.nix` pins, and the queues named after a crate to the versions of it that a program vendors, all with no fuzz.
+`flake.nix` hands it `patches/codex` as the patches of the program itself, which Nix applies with `patch`'s usual fuzz.
+It makes the changes of `patches/rustix` and `patches/backtrace` with replacements of its own, as those crates come in many versions.
 Each directory of `patches/` is a queue: `series` lists its patches in order, and `patches.sh` applies and exports it.
 
 The `rust-std` and `libc` queues are written so that another project can take single patches from them.
 They hold for a target whose families are only `unix`, as rekernel's is, and for one that is of `unix` and `wasm`.
+Either needs the `atomics` target feature.
 
 | Patch | Applies to (`-p1`) | Programs run from files | Programs fused into the kernel |
 | --- | --- | --- | --- |
