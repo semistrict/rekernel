@@ -11,8 +11,8 @@
 #   CMAKE_FLAGS   for all builds (-DCMAKE_BUILD_TYPE=Release)
 #   NATIVE        native builds to compare with, one a line: NAME CMAKE_FLAG...
 #                 The compilers of the same objects as in the image are those of
-#                 `mkUnikernelPkgs { }`: its stdenv.cc, with
-#                 -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SKIP_RPATH=ON.
+#                 `mkUnikernelPkgs { cxxSysroot = ...; }` with the libc++ of the image: its
+#                 stdenv.cc, with -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SKIP_RPATH=ON.
 #
 # Prints the milliseconds of cmake and of ninja, and the sum of what they built. Exit status 1:
 # a build failed, or the guest's kernel complained.
