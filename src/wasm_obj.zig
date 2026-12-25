@@ -383,21 +383,19 @@ pub fn localizeWasmObject(arena: std.mem.Allocator, input: []const u8, opts: Loc
                             const seg_flags = try readUleb(sub_slice, &r);
                             const is_tls = isTlsSegment(seg_name, seg_flags);
                             const out_name: []const u8 = blk: {
+                                // Normalize all TLS segments (.tdata*, .tbss*) to ".tdata" with
+                                // WASM_SEG_FLAG_TLS so final `wasm-ld --no-merge-data-segments`
+                                // places them in the single TLS OutputSegment (".tdata").
+                                if (is_tls) break :blk ".tdata";
                                 if (opts.tag_user_cow_segments) {
-                                    // TLS templates (.tdata/.tbss) are immutable templates copied
-                                    // per-thread by __wasm_init_tls; renaming them breaks
-                                    // R_WASM_MEMORY_ADDR_TLS_SLEB64 relocations in wasm-ld.
-                                    if (is_tls) break :blk seg_name;
                                     if (isReadonlySegment(seg_name)) break :blk seg_name;
                                     if (isBssSegment(seg_name)) break :blk ".uk.user.bss";
                                     break :blk ".uk.user.data";
                                 }
                                 const is_std = std.mem.eql(u8, seg_name, ".data") or std.mem.startsWith(u8, seg_name, ".data.") or
                                     std.mem.eql(u8, seg_name, ".rodata") or std.mem.startsWith(u8, seg_name, ".rodata.") or
-                                    std.mem.eql(u8, seg_name, ".bss") or std.mem.startsWith(u8, seg_name, ".bss.") or
-                                    std.mem.eql(u8, seg_name, ".tdata") or std.mem.startsWith(u8, seg_name, ".tdata.") or
-                                    std.mem.eql(u8, seg_name, ".tbss") or std.mem.startsWith(u8, seg_name, ".tbss.");
-                                if (!is_tls and !is_std) {
+                                    std.mem.eql(u8, seg_name, ".bss") or std.mem.startsWith(u8, seg_name, ".bss.");
+                                if (!is_std) {
                                     const clean = try sanitizeIdent(arena, seg_name);
                                     break :blk try std.fmt.allocPrint(arena, ".data.uk_{s}", .{clean});
                                 }
@@ -811,11 +809,11 @@ test "localizeWasmObject preserves TLS segments when tagging COW segments" {
     try appendStr(a, &seg_info, ".data.foo");
     try appendUleb(a, &seg_info, 3);
     try appendUleb(a, &seg_info, 0);
-    // 1: .tdata (TLS flag set) -> must remain .tdata.my_tls
+    // 1: .tdata (TLS flag set) -> normalized to .tdata with WASM_SEG_FLAG_TLS
     try appendStr(a, &seg_info, ".tdata.my_tls");
     try appendUleb(a, &seg_info, 3);
     try appendUleb(a, &seg_info, WASM_SEG_FLAG_TLS);
-    // 2: .tbss (even without flag) -> must remain .tbss.my_tbss
+    // 2: .tbss (even without flag) -> normalized to .tdata with WASM_SEG_FLAG_TLS
     try appendStr(a, &seg_info, ".tbss.my_tbss");
     try appendUleb(a, &seg_info, 3);
     try appendUleb(a, &seg_info, 0);
@@ -835,6 +833,7 @@ test "localizeWasmObject preserves TLS segments when tagging COW segments" {
         .tag_user_cow_segments = true,
     });
     try std.testing.expect(std.mem.indexOf(u8, res.bytes, ".uk.user.data") != null);
-    try std.testing.expect(std.mem.indexOf(u8, res.bytes, ".tdata.my_tls") != null);
-    try std.testing.expect(std.mem.indexOf(u8, res.bytes, ".tbss.my_tbss") != null);
+    try std.testing.expect(std.mem.indexOf(u8, res.bytes, ".tdata") != null);
+    try std.testing.expect(std.mem.indexOf(u8, res.bytes, ".tdata.my_tls") == null);
+    try std.testing.expect(std.mem.indexOf(u8, res.bytes, ".tbss.my_tbss") == null);
 }
