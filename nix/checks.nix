@@ -13,10 +13,13 @@
   selfHostImage,
 }:
 let
+  inherit (pkgs) lib;
+  inherit (pkgs.stdenv.hostPlatform) isLinux;
+
   # With the kernel's warnings.
   cmdline = "console=hvc0 loglevel=5";
 
-  cowForkImage = mkUnikernel {
+  cowForkImage = lib.makeOverridable mkUnikernel {
     name = "cow-fork-stress";
     kitDir = kernelKit;
     opt = "O2";
@@ -26,9 +29,18 @@ let
     entrypoint = [ "/usr/bin/cow-fork-stress" ];
   };
 
+  # The same as a library, and a program around it.
+  cowForkLib = cowForkImage.override { emitLib = true; };
+  embedded = pkgs.runCommandCC "rekernel-embedded" { } ''
+    $CC -Wall -Werror -I${cowForkLib}/include ${../test/fixtures/embed.c} \
+      ${cowForkLib}/lib/libcow-fork-stress.a -lm -lpthread -o "$out"
+  '';
+
   # A test script, with `run NAME IMAGE ARGUMENT...`: the image has to end well and print PASS,
   # and nothing that a kernel in trouble does.
-  mkCheck = name: script: pkgs.runCommand "rekernel-check-${name}" { } ''
+  mkCheck = name: script: pkgs.runCommand "rekernel-check-${name}" {
+    nativeBuildInputs = lib.optional isLinux pkgs.util-linux; # unshare
+  } ''
     export HOME="$TMPDIR"
     finish() { # NAME STATUS
       cat "$1.log"
@@ -55,20 +67,28 @@ in
     # Few CPUs run out, and many are more than the host has.
     run cpus-8 "$image" --cpus 8
     run cpus-32 "$image" --cpus 32
+    # As a library, with the CPUs that it has when nobody says how many, and without a sandbox.
+    run library ${embedded} killed threads deep exec execlive state spawn orphan
 
-    # The host makes no more processes: counted in a user namespace of its own, where the limit
-    # is not one of the builder's other processes too.
-    run refused unshare --user bash -c 'ulimit -u 40; exec "$@"' bash \
-      "$image" --cpus 32 -- refused 24
+    ${lib.optionalString isLinux ''
+      # The host makes no more processes, though the guest has CPUs for them: counted in a user
+      # namespace of its own, where the limit is not one of the builder's other processes too.
+      run refused unshare --user bash -c 'ulimit -u 30; exec "$@"' bash \
+        "$image" --cpus 32 -- refused 31
+    ''}
 
     run args "$image" -- args 1000 $(seq -f argument-%g 1000)
-    if "$image" -- args 5000 $(seq -f argument-%g 5000) > too-long.log 2>&1; then
-      echo "not ok too-long: more arguments than fit were taken" >&2
-      exit 1
-    fi
-    grep 'arguments and environment of more than' too-long.log
+    refuses() { # NAME MESSAGE COUNT: neither the host nor the guest takes COUNT arguments
+      if "$image" -- args "$3" $(seq -f argument-%g "$3") > "$1.log" 2>&1; then
+        echo "not ok $1: more arguments than fit were taken" >&2
+        exit 1
+      fi
+      grep "$2" "$1.log"
+    }
+    refuses too-long 'arguments and environment of more than' 5000
+    refuses too-many 'Too many boot init vars' 1100
 
-    "$image" --cpus 4 -p 17070:7070 -- inetd 7070 8 > sockets.log 2>&1 < /dev/null &
+    timeout -s KILL 600 "$image" --cpus 4 -p 17070:7070 -- inetd 7070 8 > sockets.log 2>&1 < /dev/null &
     server=$!
     until grep -q '^listening' sockets.log; do
       kill -0 "$server"
