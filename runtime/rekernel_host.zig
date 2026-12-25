@@ -16,6 +16,7 @@ const builtin = @import("builtin");
 const c = std.c;
 const cfg = @import("uk_cfg");
 const wire = @import("host_wire.zig");
+const Cmdline = @import("cmdline.zig").Cmdline;
 const exec_broker = @import("exec_broker.zig");
 const disp = @import("display_wire.zig");
 const kwnet = @import("kwnet_broker.zig");
@@ -587,7 +588,7 @@ pub const KwW2cVm = struct {
     snapshot_out_fd: c_int = -1,
     in_snapshot_resume: bool = false,
 
-    cmdline: [16384]u8 = @splat(0),
+    cmdline: Cmdline = .{},
     initrd: ?[*]const u8 = null,
     initrd_len: usize = 0,
     files: [MAX_OPEN_FILES]OpenFile = @splat(.{}),
@@ -864,7 +865,7 @@ export fn rekernel_a64_enter_main(uk_inst: ?*anyopaque, orig_argc: u32, orig_arg
     var argv0_override: [256]u8 = undefined;
     var argv0_len: usize = 0;
     var saw_sep = false;
-    const cmd = cmdlineSlice(vm);
+    const cmd = vm.cmdline.slice();
     var pos: usize = 0;
     var tok_buf: [2048]u8 = undefined;
     while (a64NextCmdTok(cmd, &pos, &tok_buf)) |tok| {
@@ -1953,14 +1954,9 @@ fn drainWakePipe(vm: *KwW2cVm) void {
     while (c.read(vm.wake_pipe[0], &tmp, tmp.len) > 0) {}
 }
 
-fn cmdlineSlice(vm: *const KwW2cVm) []const u8 {
-    const end = std.mem.indexOfScalar(u8, &vm.cmdline, 0) orelse vm.cmdline.len;
-    return vm.cmdline[0..end];
-}
-
 export fn w2c_wasi__snapshot__preview1_args_sizes_get(w: *W2cWasi, argc_out: u32, buf_size_out: u32) callconv(.c) u32 {
     const vm = w.vm.?;
-    const cmd = cmdlineSlice(vm);
+    const cmd = vm.cmdline.slice();
     const sz: u32 = @intCast("vmlinux".len + 1 + cmd.len + 1);
     memWriteU32(vm, argc_out, 2);
     memWriteU32(vm, buf_size_out, sz);
@@ -1970,7 +1966,7 @@ export fn w2c_wasi__snapshot__preview1_args_sizes_get(w: *W2cWasi, argc_out: u32
 export fn w2c_wasi__snapshot__preview1_args_get(w: *W2cWasi, argv_ptr: u32, buf_ptr: u32) callconv(.c) u32 {
     const vm = w.vm.?;
     const a0 = "vmlinux\x00";
-    const cmd = cmdlineSlice(vm);
+    const cmd = vm.cmdline.slice();
     memWriteU32(vm, argv_ptr, buf_ptr);
     @memcpy(memPtr(vm, buf_ptr, a0.len)[0..a0.len], a0);
     const p1: u32 = buf_ptr + @as(u32, @intCast(a0.len));
@@ -4053,10 +4049,11 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
         const emb = uk_meta_embedded_cmdline();
         break :blk if (emb[0] != 0) emb else "console=hvc0 quiet";
     };
-    const cmd_s = cSpan(cmd_z);
-    const copy_len = @min(cmd_s.len, vm.cmdline.len - 1);
-    @memcpy(vm.cmdline[0..copy_len], cmd_s[0..copy_len]);
-    vm.cmdline[copy_len] = 0;
+    vm.cmdline.append(cSpan(cmd_z)) catch {
+        _ = cmdlineTooLong();
+        kw_w2c_destroy(vm);
+        return null;
+    };
 
     if (cfg_opt != null and cfg_opt.?.initrd != null) {
         vm.initrd = cfg_opt.?.initrd;
@@ -4208,14 +4205,7 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
 
             // Cap Linux guest RAM to vm.mem_mib so [ram_bytes, 4 GiB) stays PROT_NONE
             // while wasm_linear_end covers all mapped DAX windows at >= 4 GiB.
-            const cur_cmd = cmdlineSlice(vm);
-            if (std.mem.indexOf(u8, cur_cmd, "mem=") == null) {
-                var new_cmd: [16384]u8 = @splat(0);
-                const prefixed = std.fmt.bufPrint(&new_cmd, "mem={d}M {s}", .{ vm.mem_mib, cur_cmd }) catch cur_cmd;
-                const copy_n = @min(prefixed.len, vm.cmdline.len - 1);
-                @memcpy(vm.cmdline[0..copy_n], prefixed[0..copy_n]);
-                vm.cmdline[copy_n] = 0;
-            }
+            vm.cmdline.capMemory(vm.mem_mib);
         }
     }
 
@@ -4235,14 +4225,7 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
 
         // Cap Linux guest RAM to vm.mem_mib so Linux keeps memory_end == ram_bytes
         // while wasm_linear_end covers the a64app COW arena at >= 4 GiB.
-        const cur_cmd = cmdlineSlice(vm);
-        if (std.mem.indexOf(u8, cur_cmd, "mem=") == null) {
-            var new_cmd: [16384]u8 = @splat(0);
-            const prefixed = std.fmt.bufPrint(&new_cmd, "mem={d}M {s}", .{ vm.mem_mib, cur_cmd }) catch cur_cmd;
-            const copy_n = @min(prefixed.len, vm.cmdline.len - 1);
-            @memcpy(vm.cmdline[0..copy_n], prefixed[0..copy_n]);
-            vm.cmdline[copy_n] = 0;
-        }
+        vm.cmdline.capMemory(vm.mem_mib);
     }
 
     if (cfg.is_snapshot) {
@@ -6514,54 +6497,10 @@ fn portForwardLoop(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
     return null;
 }
 
-fn bufLen(buf: []const u8) usize {
-    return std.mem.indexOfScalar(u8, buf, 0) orelse buf.len;
-}
-
-fn appendCmdline(dst: []u8, s: []const u8) void {
-    var cur = bufLen(dst);
-    if (cur + 2 >= dst.len) return;
-    if (cur > 0) {
-        dst[cur] = ' ';
-        cur += 1;
-    }
-    const take = @min(s.len, dst.len - 1 - cur);
-    @memcpy(dst[cur .. cur + take], s[0..take]);
-    dst[cur + take] = 0;
-}
-
-fn appendQuotedArg(dst: []u8, s: []const u8) void {
-    var needs_quote = s.len == 0;
-    for (s) |ch| {
-        if (ch == ' ' or ch == '\t' or ch == '"' or ch == '\\') {
-            needs_quote = true;
-            break;
-        }
-    }
-    if (!needs_quote) {
-        appendCmdline(dst, s);
-        return;
-    }
-    var cur = bufLen(dst);
-    if (cur + 4 >= dst.len) return;
-    if (cur > 0) {
-        dst[cur] = ' ';
-        cur += 1;
-    }
-    dst[cur] = '"';
-    cur += 1;
-    for (s) |ch| {
-        if (cur + 3 >= dst.len) break;
-        if (ch == '"' or ch == '\\') {
-            dst[cur] = '\\';
-            cur += 1;
-        }
-        dst[cur] = ch;
-        cur += 1;
-    }
-    dst[cur] = '"';
-    cur += 1;
-    dst[cur] = 0;
+/// The exit status of a host that was given more than the guest's command line takes.
+fn cmdlineTooLong() c_int {
+    writeStderr("rekernel-host: " ++ Cmdline.TOO_LONG ++ "\n");
+    return 1;
 }
 
 fn fdFileSize(fd: c_int) ?u64 {
@@ -6614,10 +6553,10 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     const emb_mem = uk_meta_embedded_mem_mib();
     var mem_mib: usize = if (emb_mem != 0) emb_mem else 128;
 
-    var cmdline: [16384]u8 = @splat(0);
-    var app_cmdline: [8192]u8 = @splat(0);
+    var cmdline: Cmdline = .{};
+    var app_cmdline: Cmdline = .{};
     const emb_cmd = cSpan(uk_meta_embedded_cmdline());
-    appendCmdline(&cmdline, if (emb_cmd.len > 0) emb_cmd else "console=hvc0 quiet");
+    cmdline.append(if (emb_cmd.len > 0) emb_cmd else "console=hvc0 quiet") catch return cmdlineTooLong();
 
     var ports: [MAX_PORT_MAPPINGS]PortMapping = @splat(.{});
     var num_ports: usize = 0;
@@ -6689,9 +6628,9 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         }
         if (!passthrough and std.mem.eql(u8, arg, "--cmdline") and i + 1 < uargc) {
             i += 1;
-            cmdline = @splat(0);
-            app_cmdline = @splat(0);
-            appendCmdline(&cmdline, cSpan(argv[i].?));
+            cmdline = .{};
+            app_cmdline = .{};
+            cmdline.append(cSpan(argv[i].?)) catch return cmdlineTooLong();
             have_app_args = false;
             continue;
         }
@@ -6987,13 +6926,13 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         }
         if (!passthrough and std.mem.eql(u8, arg, "--env") and i + 1 < uargc) {
             i += 1;
-            var env_buf: [4096]u8 = undefined;
-            const kv = std.fmt.bufPrint(&env_buf, "kw.env.{s}", .{cSpan(argv[i].?)}) catch continue;
-            appendQuotedArg(&cmdline, kv);
+            var env_buf: [Cmdline.SIZE]u8 = undefined;
+            const kv = std.fmt.bufPrint(&env_buf, "kw.env.{s}", .{cSpan(argv[i].?)}) catch return cmdlineTooLong();
+            cmdline.appendArg(kv) catch return cmdlineTooLong();
             continue;
         }
         have_app_args = true;
-        appendQuotedArg(&app_cmdline, arg);
+        app_cmdline.appendArg(arg) catch return cmdlineTooLong();
     }
 
     var cluster_hello: wire.ClusterHello = .{};
@@ -7044,7 +6983,7 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
             "kw.env.REKERNEL_NODE_ID={d} kw.env.REKERNEL_CLUSTER_NODES={d} kw.env.REKERNEL_NODE_IP={d}.{d}.{d}.{d}",
             .{ cluster_hello.node_id, cluster_hello.num_nodes, ip4[0], ip4[1], ip4[2], ip4[3] },
         ) catch "";
-        if (cenv.len > 0) appendCmdline(&cmdline, cenv);
+        if (cenv.len > 0) cmdline.append(cenv) catch return cmdlineTooLong();
     }
 
     if (det_enabled) {
@@ -7182,31 +7121,31 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
             const gstr = std.fmt.bufPrint(ports_env_buf[pos..], "{d}", .{ports[pi].guest_port}) catch "";
             pos += gstr.len;
         }
-        appendCmdline(&cmdline, ports_env_buf[0..pos]);
+        cmdline.append(ports_env_buf[0..pos]) catch return cmdlineTooLong();
     } else if (no_ports and ports_overridden) {
-        appendCmdline(&cmdline, "kw.env.REKERNEL_PORTS=");
+        cmdline.append("kw.env.REKERNEL_PORTS=") catch return cmdlineTooLong();
     }
 
     var host_dns: HostDnsInfo = .{};
     if (!no_net and snapshot_out_fd < 0) {
         host_dns = detectHostDnsServers();
-        if (host_dns.cmdline_len > 0 and std.mem.indexOf(u8, cmdline[0..bufLen(&cmdline)], "kw.dns=") == null) {
-            appendCmdline(&cmdline, host_dns.cmdline_buf[0..host_dns.cmdline_len]);
+        if (host_dns.cmdline_len > 0 and !cmdline.contains("kw.dns=")) {
+            cmdline.append(host_dns.cmdline_buf[0..host_dns.cmdline_len]) catch return cmdlineTooLong();
         }
     }
 
     if (have_app_args) {
-        if (std.mem.indexOf(u8, cmdline[0..bufLen(&cmdline)], " -- ") == null) {
-            appendCmdline(&cmdline, "--");
+        if (!cmdline.contains(" -- ")) {
+            cmdline.append("--") catch return cmdlineTooLong();
         }
-        appendCmdline(&cmdline, app_cmdline[0..bufLen(&app_cmdline)]);
+        cmdline.append(app_cmdline.slice()) catch return cmdlineTooLong();
     }
 
     var vsock_bridge: VsockFdBridge = .{};
     var vsock_ops: KwW2cVsockOps = .{};
     var vm_cfg: KwW2cConfig = .{
         .mem_mib = mem_mib,
-        .cmdline = @ptrCast(&cmdline),
+        .cmdline = @ptrCast(&cmdline.buf),
         .initrd = initrd_buf,
         .initrd_len = initrd_len,
         .disks = if (num_disks > 0) &blk_ops else null,
