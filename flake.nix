@@ -102,6 +102,15 @@
             '';
           };
 
+          # Host LLVM 22 lld patched with unkernel's kernel/patches/llvm (GNU ld script support for vmlinux.lds).
+          kernelLld = import ./nix/mkKernelLld.nix {
+            inherit pkgs;
+            llvmPatches = unkernelDir "kernel/patches/llvm";
+          };
+
+          # Standard Linux 7.4 SMP pure-wasm64 kernel kit (vmlinux.o + sysroot + patched wasm-ld).
+          kernelKit = self.lib.${system}.mkKernelKit { };
+
           # For programs that are fused into the kernel, and for those that it runs from files.
           sysroot = self.lib.${system}.mkSysroot { };
           programSysroot = self.lib.${system}.mkSysroot { pic = true; };
@@ -237,7 +246,7 @@
           };
         in
         {
-          inherit rekernel toolchain wasm2c sysroot programSysroot libcxx llvmWasm64 guestToolchain zigWasm64 python gnuUserland codex guestTools postgresql_17 redis distroDisk selfHostDisk;
+          inherit rekernel toolchain wasm2c kernelLld kernelKit sysroot programSysroot libcxx llvmWasm64 guestToolchain zigWasm64 python gnuUserland codex guestTools postgresql_17 redis distroDisk selfHostDisk;
           default = rekernel;
         });
 
@@ -332,12 +341,16 @@
             inherit pkgs;
             rekernel = pkgSet.toolchain;
             wasm2c = pkgSet.wasm2c;
+            kernelLld = pkgSet.kernelLld;
           };
 
           mkKernelKit = import ./nix/mkKernelKit.nix {
             inherit pkgs;
             applyPatches = ./scripts/apply-kernel-patches.py;
             kernelPatches = unkernelDir "kernel/patches/linux";
+            kernelLld = pkgSet.kernelLld;
+            fakeLlvmSrc = unkernelDir "kernel/tools/fake-llvm";
+            defaultSysroot = pkgSet.sysroot;
           };
 
           mkBrowserToolsDisk = import ./nix/mkBrowserToolsDisk.nix {
@@ -349,6 +362,7 @@
             inherit pkgs;
             distroPackages = self.legacyPackages.${system};
             sysroot = pkgSet.sysroot;
+            defaultKernelKit = pkgSet.kernelKit;
             mkKernelKit = self.lib.${system}.mkKernelKit;
             mkUnikernel = self.lib.${system}.mkUnikernel;
             mkBrowserToolsDisk = self.lib.${system}.mkBrowserToolsDisk;

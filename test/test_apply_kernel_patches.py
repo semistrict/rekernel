@@ -261,6 +261,28 @@ class ApplyKernelPatchesTest(unittest.TestCase):
         for p in akp.expand_patch_paths([str(uk_dir)], require_series=True):
             akp.validate_patch_hunks(p)
 
+    def test_vanilla_tree_without_arch_wasm_applies_full_series(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            linux = root / "linux"
+            write_text(linux / "base.txt", "v0\n")
+
+            pdir = root / "patches"
+            write_text(pdir / "01-base.patch", "--- a/base.txt\n+++ b/base.txt\n@@ -1 +1,2 @@\n v0\n+base-wasm\n")
+            write_text(
+                pdir / "wasm-unikernel-02.patch",
+                "--- a/base.txt\n+++ b/base.txt\n@@ -1,2 +1,3 @@\n v0\n base-wasm\n+unikernel\n",
+            )
+            write_text(pdir / "series", "01-base.patch\nwasm-unikernel-02.patch\n")
+
+            subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), str(linux), "--unkernel-patches", str(pdir)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual((linux / "base.txt").read_text(encoding="utf-8"), "v0\nbase-wasm\nunikernel\n")
+
 
 if __name__ == "__main__":
     unittest.main()

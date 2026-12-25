@@ -28,22 +28,42 @@
 #   };
 {
   pkgs,
-  # scripts/apply-kernel-patches.py, and unkernel's kernel/patches/linux.
+  # scripts/apply-kernel-patches.py, unkernel's kernel/patches/linux, kernel/tools/fake-llvm,
+  # patched host lld (`mkKernelLld`), and default musl sysroot.
   applyPatches,
   kernelPatches,
+  kernelLld,
+  fakeLlvmSrc,
+  defaultSysroot ? null,
 }:
 let
   lib = pkgs.lib;
   llvmPkgs = pkgs.llvmPackages_22 or pkgs.llvmPackages_21 or pkgs.llvmPackages;
+
+  defaultLinuxSrc = pkgs.fetchurl {
+    url = "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.4.tar.xz";
+    hash = "sha256-WeSkSScQEgwru7QwiiMBN9QOXDrd/aZW70QxU/AsXbY=";
+  };
+
+  defaultFakeLlvm = pkgs.runCommand "rekernel-fake-llvm" {
+    nativeBuildInputs = [ pkgs.python3 ];
+  } ''
+    mkdir -p "$out"
+    cp -rL ${fakeLlvmSrc}/* "$out/"
+    chmod -R u+w "$out"
+    chmod +x "$out"/*
+    patchShebangs "$out"
+  '';
 in
 {
   name ? "rekernel-kernel-kit",
-  # Linux 7.4 source tree with semistrict/unkernel's base series already applied
-  # (arch/wasm, DAX/SPARSEMEM, and CONFIG_KW_UNIKERNEL through wasm-add-kw_fs_hardened_defconfig.patch;
-  # apply-kernel-patches.py layers only the `wasm-unikernel-*` patches and `extraPatches` on top).
-  linuxSrc,
-  # Optional base kit directory providing `sysroot/`, `uctors.o`, etc. to link into `$out`.
-  baseKitDir ? null,
+  # Linux 7.4 source archive or directory. Defaults to upstream kernel.org linux-7.4.tar.xz;
+  # apply-kernel-patches.py automatically applies the full unkernel/kernel/patches/linux/series
+  # when arch/wasm is absent (or only wasm-unikernel-* + extraPatches on a pre-patched tree).
+  linuxSrc ? defaultLinuxSrc,
+  # Optional base kit directory providing `sysroot/`, `uapi-headers/`, `uctors.o`, etc. to link into `$out`.
+  # Defaults to rekernel's musl 1.2.6 sysroot.
+  baseKitDir ? defaultSysroot,
   # List of `.patch` files or directories of patches (supports a `series` file per directory).
   extraPatches ? [ ],
   # Attrset of Kconfig overrides, e.g. { CONFIG_FOO = "y"; CONFIG_BAR = "n"; }.
@@ -51,9 +71,11 @@ in
   # List of Kconfig fragment files to merge on top of `kw_unikernel_smp_defconfig`.
   extraConfigFragments ? [ ],
   # Optional custom LLVM toolchain prefix (directory containing clang, wasm-ld, llvm-ar, ...).
+  # Defaults to LLVM 22 clang/tools + rekernel's patched `kernelLld` (with linker-script support).
   llvmBinDir ? null,
   # Optional path to unkernel's `kernel/tools/fake-llvm` Kbuild wrapper directory.
-  fakeLlvmDir ? null,
+  # Defaults to rekernel's shebang-patched copy of `unkernel/kernel/tools/fake-llvm`.
+  fakeLlvmDir ? defaultFakeLlvm,
   # Optional shell snippet run in the patched Linux source tree right before `olddefconfig`.
   postPatch ? "",
 }:
@@ -66,7 +88,7 @@ let
         name = "rekernel-kernel-llvm";
         paths = [
           llvmPkgs.clang-unwrapped
-          llvmPkgs.lld
+          kernelLld
           llvmPkgs.llvm
         ];
       }}/bin/";
@@ -108,7 +130,7 @@ pkgs.stdenv.mkDerivation {
     pkgs.perl
     pkgs.python3
     llvmPkgs.clang-unwrapped
-    llvmPkgs.lld
+    kernelLld
     llvmPkgs.llvm
   ];
 
@@ -200,6 +222,10 @@ KIT_JSON_PY
         fi
       done
     ''}
+    if [ ! -e "$out/bin/wasm-ld" ]; then
+      mkdir -p "$out/bin"
+      ln -s "${kernelLld}/bin/wasm-ld" "$out/bin/wasm-ld"
+    fi
 
     runHook postInstall
   '';

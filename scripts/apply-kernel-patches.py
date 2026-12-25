@@ -118,6 +118,11 @@ def parse_args() -> argparse.Namespace:
         help="Path to unkernel/kernel/patches/linux directory (auto-detected if omitted)",
     )
     ap.add_argument(
+        "--all-series",
+        action="store_true",
+        help="Apply the full unkernel/kernel/patches/linux/series (auto-enabled when arch/wasm is absent)",
+    )
+    ap.add_argument(
         "--extra-patch",
         action="append",
         default=[],
@@ -279,7 +284,13 @@ def main() -> None:
         raise SystemExit(f"apply-kernel-patches: linux_dir not found: {linux_dir}")
 
     patches_dir = find_unkernel_patches_dir(args.unkernel_patches)
-    all_patches = unikernel_patches(patches_dir) + expand_patch_paths(args.extra_patch)
+    use_full_series = args.all_series or not os.path.isdir(os.path.join(linux_dir, "arch", "wasm"))
+    base_patches = (
+        expand_patch_paths([patches_dir], require_series=True)
+        if use_full_series
+        else unikernel_patches(patches_dir)
+    )
+    all_patches = base_patches + expand_patch_paths(args.extra_patch)
     apply_series(linux_dir, all_patches)
 
     if args.extra_config:

@@ -24,11 +24,13 @@
   pkgs,
   rekernel,
   wasm2c,
+  kernelLld ? null,
   zig ? pkgs.zig,
 }:
 let
   lib = pkgs.lib;
   llvmPkgs = pkgs.llvmPackages_22 or pkgs.llvmPackages_21 or pkgs.llvmPackages;
+  lldPkg = if kernelLld != null then kernelLld else llvmPkgs.lld;
 
   normalizeApp = item:
     if builtins.isPath item || builtins.isString item then
@@ -123,7 +125,7 @@ let
 
   wasmClangBin = if wasmClang != null then "${wasmClang}" else "${llvmPkgs.clang-unwrapped}/bin/clang";
   wasmLdExplicit = if wasmLd != null then "${wasmLd}" else "";
-  wasmLdFallback = "${llvmPkgs.lld}/bin/wasm-ld";
+  wasmLdFallback = "${lldPkg}/bin/wasm-ld";
   hostCcBin = if hostCc != null then "${hostCc}" else "${llvmPkgs.clang}/bin/clang";
 
   outTarget =
@@ -162,7 +164,7 @@ pkgs.stdenv.mkDerivation {
   dontStrip = !strip;
 
   nativeBuildInputs =
-    [ rekernel llvmPkgs.clang-unwrapped llvmPkgs.lld ]
+    [ rekernel llvmPkgs.clang-unwrapped lldPkg ]
     ++ lib.optionals (!isWeb) [ wasm2c zig ]
     ++ lib.optional hasPgoWorkload llvmPkgs.llvm
     ++ pgoNativeBuildInputs;

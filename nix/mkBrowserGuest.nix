@@ -5,17 +5,17 @@
 #
 # Produces a combined output directory with:
 #   - `$out/kernel.wasm`       — `--target web` Linux 7.4 SMP browser kernel with `init` fused in
-#                                (when `kitDir` or `linuxSrc` is provided; omitted if neither is set)
+#                                (uses rekernel's standard Linux 7.4 kernelKit by default when
+#                                neither `kitDir` nor `linuxSrc` is given; omit with `buildKernel = false`)
 #   - `$out/tools.kwsparse.gz` — gzipped KWSPARS1 sparse ext4 tools disk for OPFS caching
 #   - `$out/tools.img`         — raw sparse ext4 tools disk (for local Node tests / debugfs)
 #
-# Also exposes `.kernel` and `.toolsDisk` via `passthru` so either artifact can be built standalone.
+# Also exposes `.kernel`, `.kernelKit`, and `.toolsDisk` via `passthru` so either artifact can be built standalone.
 #
 # Example (from a downstream flake with `rekernel` as an input):
 #
 #   guest = rekernel.lib.${system}.mkBrowserGuest {
 #     name = "my-browser-guest";
-#     kitDir = myLinux74Kit; # or linuxSrc = ...;
 #     init = ./guest/init.c;
 #     programs = p: [
 #       p.gnuBash
@@ -38,6 +38,7 @@
   pkgs,
   distroPackages,
   sysroot,
+  defaultKernelKit,
   mkKernelKit,
   mkUnikernel,
   mkBrowserToolsDisk,
@@ -76,9 +77,12 @@ in
 {
   name ? "rekernel-browser-guest",
 
-  # Kernel inputs: pass either a prebuilt Linux 7.4 `kitDir` (with `kernel/`, `sysroot/`,
-  # `uapi-headers/`) or `linuxSrc` (compiled via `mkKernelKit` with `baseKitDir = sysroot`).
-  # If both are null, only the tools disk is built (`$out/tools.kwsparse.gz`, `$out/tools.img`).
+  # Kernel inputs:
+  # By default (`buildKernel = true`, `kitDir = null`, `linuxSrc = null`), rekernel builds and
+  # reuses its standard Linux 7.4 kernelKit (with patched lld + fake-llvm + musl 1.2.6 sysroot).
+  # Pass `kitDir` to reuse a prebuilt kit, `linuxSrc` / `extraKernel*` to customize the kernel,
+  # or `buildKernel = false` to build only the tools disk.
+  buildKernel ? true,
   kitDir ? null,
   linuxSrc ? null,
   extraKernelPatches ? [ ],
@@ -138,25 +142,38 @@ let
     setuidPaths = allSetuidPaths;
   };
 
-  hasKernel = kitDir != null || linuxSrc != null;
+  hasKernel = buildKernel;
+
+  hasCustomKernelKit =
+    linuxSrc != null
+    || extraKernelPatches != [ ]
+    || extraKernelConfig != { }
+    || extraKernelConfigFragments != [ ]
+    || kernelLlvmBinDir != null
+    || kernelFakeLlvmDir != null
+    || kernelPostPatch != "";
 
   effectiveKitDir =
-    if kitDir != null then
+    if !hasKernel then
+      null
+    else if kitDir != null then
       kitDir
-    else if linuxSrc != null then
-      mkKernelKit {
-        name = "${name}-kernel-kit";
-        inherit linuxSrc;
-        baseKitDir = sysroot;
-        extraPatches = extraKernelPatches;
-        extraConfig = extraKernelConfig;
-        extraConfigFragments = extraKernelConfigFragments;
-        llvmBinDir = kernelLlvmBinDir;
-        fakeLlvmDir = kernelFakeLlvmDir;
-        postPatch = kernelPostPatch;
-      }
+    else if !hasCustomKernelKit then
+      defaultKernelKit
     else
-      null;
+      mkKernelKit (
+        {
+          name = "${name}-kernel-kit";
+          baseKitDir = sysroot;
+          extraPatches = extraKernelPatches;
+          extraConfig = extraKernelConfig;
+          extraConfigFragments = extraKernelConfigFragments;
+          llvmBinDir = kernelLlvmBinDir;
+          postPatch = kernelPostPatch;
+        }
+        // lib.optionalAttrs (linuxSrc != null) { inherit linuxSrc; }
+        // lib.optionalAttrs (kernelFakeLlvmDir != null) { fakeLlvmDir = kernelFakeLlvmDir; }
+      );
 
   kernel =
     if hasKernel then
