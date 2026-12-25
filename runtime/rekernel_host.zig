@@ -3971,6 +3971,19 @@ export fn kw_w2c_set_cpus(vm_opt: ?*KwW2cVm, cpus: u32) callconv(.c) void {
 
 export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
     ensureWasmRtInit();
+    if (!cfg.is_smp) return createVm(cfg_opt);
+    // The host processes of a VM's CPUs have its memory at one address: one VM at a time.
+    if (uk_meta_open_cow() != 0) {
+        perror("rekernel-host: no file for the guest's private memory");
+        return null;
+    }
+    return createVm(cfg_opt) orelse {
+        uk_meta_close_cow();
+        return null;
+    };
+}
+
+fn createVm(cfg_opt: ?*const KwW2cConfig) ?*KwW2cVm {
     const raw = calloc(1, @sizeOf(KwW2cVm)) orelse return null;
     const vm: *KwW2cVm = @ptrCast(@alignCast(raw));
     vm.* = .{};
@@ -4066,11 +4079,6 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
         sc.* = .{};
         vm.smp_ctrl = sc;
         vm.det = &sc.det;
-        if (uk_meta_open_cow() != 0) {
-            perror("rekernel-host: no file for the guest's private memory");
-            kw_w2c_destroy(vm);
-            return null;
-        }
     } else {
         vm.num_cpus = 1;
         vm.det = &vm.det_local;

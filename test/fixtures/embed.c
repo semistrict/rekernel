@@ -2,7 +2,8 @@
 // Copyright (C) 2026 rekernel contributors
 //
 // A program with an image as a library in it (`emitLib`): boots it twice in one process, each time
-// with the arguments that it was given, and prints PASS if both ended well.
+// with the arguments that it was given, and prints PASS if both ended well. While there is a VM
+// there can be no other, and to ask for one does nothing to the first.
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +26,10 @@ int main(int argc, char **argv)
 
 		if (!vm) {
 			fprintf(stderr, "boot %d: no VM\n", boot);
+			return 1;
+		}
+		if (kw_w2c_create(&config)) {
+			fprintf(stderr, "boot %d: two VMs\n", boot);
 			return 1;
 		}
 		status = kw_w2c_run(vm);

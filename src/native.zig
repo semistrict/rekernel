@@ -1035,7 +1035,8 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\}
         \\/* Before the sandbox, which lets no file be opened. */
         \\int uk_meta_open_cow(void) {
-        \\  if (uk_meta_cow_fd < 0) uk_meta_cow_fd = uk_meta_create_shared_mem_fd(0);
+        \\  if (uk_meta_cow_fd >= 0) { errno = EBUSY; return -1; }
+        \\  uk_meta_cow_fd = uk_meta_create_shared_mem_fd(0);
         \\  return uk_meta_cow_fd >= 0 ? 0 : -1;
         \\}
         \\/* The next VM of this process has memory of its own. */
