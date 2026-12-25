@@ -310,6 +310,10 @@ fn buildIncbinAsm(gpa: std.mem.Allocator, sym: []const u8, bin_path: []const u8)
     , .{ sym, sym, escaped });
 }
 
+/// For wabt's wasm-rt-*.c. They allocate the signal stack that traps are handled on with SIGSTKSZ,
+/// which glibc otherwise keeps at 8 KiB: too little where the kernel saves AVX-512 state there too.
+pub const wasm_rt_defines = if (builtin.os.tag == .linux) [_][]const u8{"-D_DYNAMIC_STACK_SIZE_SOURCE=1"} else [_][]const u8{};
+
 const CompileJob = struct {
     argv: []const []const u8,
     cwd: ?[]const u8 = null,
@@ -798,12 +802,14 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\  return off;
         \\}
         \\static _Thread_local wasm_rt_jmp_buf uk_meta_trap_jmp;
+        \\/* Not inlined: the trap handler runs on the signal stack, which has little room for this buffer. */
+        \\__attribute__((noinline)) static void uk_meta_write_trap_backtrace(void) {
+        \\  char msg[4096];
+        \\  size_t n = uk_meta_format_backtrace(msg, sizeof(msg), 0, 0);
+        \\  if (n > 0) (void)write(STDERR_FILENO, msg, n);
+        \\}
         \\void uk_meta_trap_handler(wasm_rt_trap_t code) {
-        \\  if (getenv("REKERNEL_TRAP_BT")) {
-        \\    char msg[4096];
-        \\    size_t n = uk_meta_format_backtrace(msg, sizeof(msg), 0, 0);
-        \\    if (n > 0) (void)write(STDERR_FILENO, msg, n);
-        \\  }
+        \\  if (getenv("REKERNEL_TRAP_BT")) uk_meta_write_trap_backtrace();
         \\  WASM_RT_LONGJMP(uk_meta_trap_jmp, code);
         \\}
         \\extern const unsigned char uk_embedded_initrd[];
@@ -1816,6 +1822,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         var extra: std.ArrayList([]const u8) = .empty;
         try extra.appendSlice(a, c_only_flags.items);
         try extra.appendSlice(a, host_harden_flags.items);
+        try extra.appendSlice(a, &wasm_rt_defines);
         try extra.appendSlice(a, darwin_warn);
         try addJob(a, &jobs, &objs, cc, base_flags.items, extra.items, src, try std.fmt.allocPrint(a, "{s}/rt_{d}.o", .{ tmp, i }), true);
     }

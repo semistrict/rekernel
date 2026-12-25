@@ -52,6 +52,7 @@ emulation, and zero Node.js dependency.
 - `nix/mkGuestToolchain.nix` — standalone guest `rekernel-toolchain` multicall driver (`cc`/`c++`/`ld`/`ar`/`pkg-config`)
 - `nix/mkZigWasm64.nix` & `scripts/patch-zig-wasm64.py` — self-hosted Zig 0.17.1 (`zig` + patched `lib/zig` for `wasm64-linux-musl`)
 - `nix/mkRustWasm64.nix` — Rust programs run from files (patched `std` and crates: `examples/codex-wasm64/patches`)
+- `nix/rustToolchain.nix` — the pinned Rust release (official binaries + `rust-src`) that `mkRustWasm64` uses
 - `nix/mkGuestTools.nix` & `nix/kwbox.c` — `kwjs`/`node`, `kwwasi`, `kwexecd`, `kwbox` for browser and Node.js guests
 - `nix/overlay.nix` — self-contained Nixpkgs cross-overlay (multi-process `MAP_SHARED` `postgresql_17`, `redis`, `lua5_4`, `sqlite`, `jq`, `curl`, `openssl`, `python3Minimal`, `git`, GNU userland)
 - `nix/mkUnikernel.nix` — declarative Nix unikernel builder invoking `rekernel seal --spec`

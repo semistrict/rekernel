@@ -2,8 +2,8 @@
 # Copyright (C) 2026 rekernel contributors
 #
 # Hermetic Nix builder for pure-Wasm64 Linux (wasm64-unknown-linux-musl) Rust
-# binaries using `pkgs.rustc` + `pkgs.rustPlatform.rustLibSrc` + vendored Cargo
-# dependencies (`fetchCargoVendor`) + the `rekernel _toolchain` linker. The result
+# binaries using the pinned Rust release of rustToolchain.nix + its std, patched + vendored
+# Cargo dependencies (`fetchCargoVendor`) + the `rekernel _toolchain` linker. The result
 # is a program that the kernel runs from a file; `sysroot` is a `pic` one.
 # Zero network access, zero rustup, zero ~/.cargo leakage inside the Nix sandbox.
 {
@@ -16,6 +16,7 @@
 }:
 let
   lib = pkgs.lib;
+  rust = import ./rustToolchain.nix { inherit pkgs; };
   llvmPkgs = pkgs.llvmPackages_22 or pkgs.llvmPackages_21 or pkgs.llvmPackages;
   clangBin = "${llvmPkgs.clang-unwrapped}/bin/clang";
   llvmBin = "${llvmPkgs.llvm}/bin";
@@ -40,7 +41,7 @@ in
   env ? { },
 }:
 let
-  cargoVendor = pkgs.rustPlatform.fetchCargoVendor {
+  cargoVendor = rust.rustPlatform.fetchCargoVendor {
     inherit pname version src patches cargoRoot;
     hash = cargoHash;
   };
@@ -49,8 +50,8 @@ pkgs.stdenv.mkDerivation {
   inherit pname version src patches env;
 
   nativeBuildInputs = extraNativeBuildInputs ++ [
-    pkgs.rustc
-    pkgs.cargo
+    rust.rustc
+    rust.cargo
     pkgs.python3
     pkgs.patch
     driver
@@ -90,12 +91,12 @@ EOF
     ln -sf wasm64-ar "$WORK/bin/rekernel-wasm64-ar"
     export PATH="$WORK/bin:$PATH"
 
-    # 2. Prepare writable, patched rust-std from nixpkgs' rustLibSrc.
-    cp -r "${pkgs.rustPlatform.rustLibSrc}/." "$WORK/rust-std/"
+    # 2. Prepare writable, patched rust-std.
+    cp -r "${rust.libSrc}/." "$WORK/rust-std/"
     chmod -R u+w "$WORK/rust-std"
     for p in "${patchesDir}/rust-std/"*.patch; do
       [ -f "$p" ] || continue
-      patch -d "$WORK/rust-std" -p1 < "$p"
+      patch -d "$WORK/rust-std" -p1 --fuzz=0 < "$p"
     done
 
     # 3. Prepare writable vendored crates and apply wasm64 compatibility patches.
@@ -140,7 +141,7 @@ for queue in sorted(os.listdir(patches_dir)):
         if not re.match(re.escape(queue) + r"[-.][0-9]", os.path.basename(d)):
             continue
         for p in sorted(glob.glob(os.path.join(patches_dir, queue, "*.patch"))):
-            if subprocess.run(["patch", "-d", d, "-p1", "--forward"], stdin=open(p, "rb")).returncode != 0:
+            if subprocess.run(["patch", "-d", d, "-p1", "--fuzz=0", "--forward"], stdin=open(p, "rb")).returncode != 0:
                 raise SystemExit(f"failed to patch {d}")
         clear_checksum(d)
 
@@ -187,13 +188,15 @@ $(sed "s|@vendor@|$WORK/vendor|g" "$WORK/vendor/.cargo/config.toml")
 [target.wasm64-unknown-linux-musl]
 linker = "$WORK/bin/wasm64-cc"
 ar = "$WORK/bin/wasm64-ar"
+# The musl of the sysroot is newer than what the libc crate assumes without being told. Its
+# versions want to be told differently: from 0.2.190, 0.2.189, and older (below).
+rustflags = ["--cfg=libc_unstable_musl_v1_2", "--cfg=libc_unstable_musl_v1_2_3"]
 EOF
 
     export CC_wasm64_unknown_linux_musl="$WORK/bin/wasm64-cc"
     export AR_wasm64_unknown_linux_musl="$WORK/bin/wasm64-ar"
     export RANLIB_wasm64_unknown_linux_musl="${llvmBin}/llvm-ranlib"
     export RUSTC_BOOTSTRAP=1
-    # The musl of the sysroot is newer than what the libc crate assumes without being told.
     export RUST_LIBC_UNSTABLE_MUSL_V1_2_3=1
     export __CARGO_TESTS_ONLY_SRC_ROOT="$WORK/rust-std"
     export CARGO_HOME="$WORK/cargo-home"

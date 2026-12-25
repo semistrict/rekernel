@@ -434,6 +434,11 @@ JIT + Process-Split SMP COW `fork()` + Host OS Sandbox (macOS Seatbelt / Linux
 `rekernel` is licensed under the **GNU General Public License v2.0 or later**
 (`GPL-2.0-or-later`); see [LICENSE](LICENSE).
 
+The Rust `std` and `libc` patches in
+[`examples/codex-wasm64/patches/rust-std`](examples/codex-wasm64/patches/rust-std)
+and [`examples/codex-wasm64/patches/libc`](examples/codex-wasm64/patches/libc)
+are under `MIT OR Apache-2.0`, as Rust itself is.
+
 Submodules retain their own upstream licenses:
 
 - [`unkernel/`](unkernel/) — `GPL-2.0-or-later` (with Linux kernel patches
