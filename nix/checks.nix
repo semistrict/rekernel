@@ -56,6 +56,11 @@ in
     run cpus-8 "$image" --cpus 8
     run cpus-32 "$image" --cpus 32
 
+    # The host makes no more processes: counted in a user namespace of its own, where the limit
+    # is not one of the builder's other processes too.
+    run refused unshare --user bash -c 'ulimit -u 40; exec "$@"' bash \
+      "$image" --cpus 32 -- refused 24
+
     run args "$image" -- args 1000 $(seq -f argument-%g 1000)
     if "$image" -- args 5000 $(seq -f argument-%g 5000) > too-long.log 2>&1; then
       echo "not ok too-long: more arguments than fit were taken" >&2

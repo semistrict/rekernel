@@ -26,6 +26,11 @@
 //        cow-fork-stress args COUNT argument-1 argument-2 ... argument-COUNT
 //
 // checks that the first program gets all of its arguments from the host.
+//
+//        cow-fork-stress refused MAX
+//
+// forks until the host makes no more processes, which has to be before there
+// are MAX (run it under `ulimit -u`), and checks that nothing is lost by that.
 
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -433,6 +438,54 @@ static int first_args(int count, char **args)
 	return 0;
 }
 
+/* ---- refused */
+
+/* Forks children that wait to be killed until fork() fails; the number of them. */
+static int fork_all(pid_t *pids, int max)
+{
+	int count = 0;
+
+	while (count < max) {
+		pid_t pid = fork();
+
+		if (pid == 0)
+			for (;;)
+				pause();
+		if (pid < 0)
+			break;
+		pids[count++] = pid;
+	}
+	return count;
+}
+
+static int refused(int max)
+{
+	pid_t *pids = calloc(max, sizeof(*pids));
+	int first = 0;
+
+	CHECK(max > 0 && max < cpus);
+	for (int round = 0; round < 5; round++) {
+		int count = fork_all(pids, max);
+
+		CHECK(errno == EAGAIN || errno == ENOMEM);
+		CHECK(count > 0 && count < max);
+		if (round == 0)
+			first = count;
+		/* Each of these takes a CPU of the guest before the host is asked. */
+		for (int i = 0; i < 2 * cpus; i++)
+			CHECK(fork_all(pids + count, 1) == 0);
+		for (int i = 0; i < count; i++) {
+			CHECK(kill(pids[i], SIGKILL) == 0);
+			CHECK(reap(pids[i]) == 128 + SIGKILL);
+		}
+		/* No child that never ran is left to wait for. */
+		CHECK(waitpid(-1, NULL, __WALL) == -1 && errno == ECHILD);
+	}
+	printf("refused after %d processes\n", first);
+	puts("PASS");
+	return 0;
+}
+
 static const struct {
 	const char *name;
 	void (*run)(void);
@@ -456,6 +509,8 @@ int main(int argc, char **argv)
 	if (argc > 2 && strcmp(argv[1], "args") == 0)
 		return first_args(atoi(argv[2]), argv + 3);
 	cpus = possible_cpus();
+	if (argc == 3 && strcmp(argv[1], "refused") == 0)
+		return refused(atoi(argv[2]));
 	mkdir("/proc", 0755);
 	(void)mount("proc", "/proc", "proc", 0, NULL);
 	for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
