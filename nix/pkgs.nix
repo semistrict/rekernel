@@ -8,7 +8,8 @@
 # that the kernel runs from files (`linkMode`).
 {
   nixpkgs,
-  rekernel,
+  # `rekernel-toolchain`, the compiler driver.
+  driver,
   localSystem ? builtins.currentSystem,
   kitDir,
   cxxSysroot ? null,
@@ -31,7 +32,7 @@ let
       clangBin = if clang != null then "${clang}" else "${llvmPkgs.clang-unwrapped}/bin/clang";
       llvmToolsDir = if llvmBin != null then "${llvmBin}" else "${llvmPkgs.llvm}/bin";
       pkgConfigBin = "${buildPackages.pkg-config-unwrapped}/bin/pkg-config";
-      rekernelBin = "${rekernel}/bin/rekernel";
+      driverBin = "${driver}/bin/rekernel-toolchain";
       kitStr = "${kitDir}";
       wasmLdStr = if wasmLd != null then "${wasmLd}" else "${llvmPkgs.lld}/bin/wasm-ld";
 
@@ -45,7 +46,7 @@ let
         export REKERNEL_LLVM_BIN="${llvmToolsDir}"
         export REKERNEL_PKG_CONFIG="${pkgConfigBin}"
         export REKERNEL_LINK_MODE="''${REKERNEL_LINK_MODE:-${linkMode}}"
-        exec "${rekernelBin}" _toolchain "${mode}" "$@"
+        exec "${driverBin}" "${mode}" "$@"
         EOF
         chmod +x "$out/bin/${targetPrefix}${mode}"
       '';

@@ -137,7 +137,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, sub, "_toolchain")) {
         if (rest.len < 1) {
-            try std.Io.File.stderr().writeStreamingAll(io, "usage: rekernel _toolchain <cc|c++|ld|ar|ranlib|nm|strip|objdump|readelf|pkg-config> [args...]\n");
+            try std.Io.File.stderr().writeStreamingAll(io, "usage: rekernel _toolchain " ++ toolchain.MODES ++ " [args...]\n");
             c._exit(2);
         }
         const rc = try toolchain.runToolchainCommand(arena, io, env_map, rest[0], rest[1..]);

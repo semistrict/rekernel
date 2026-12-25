@@ -51,8 +51,38 @@
             '';
           };
 
-          # What compiles everything for the guest, with only what that needs: all of it is built
-          # again when this changes.
+          # What compiles everything for the guest, from only the sources that it needs: all of it,
+          # LLVM among it, is built again when this changes.
+          compilerDriver = pkgs.stdenv.mkDerivation {
+            pname = "rekernel-toolchain";
+            version = "0.2.0";
+            src = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = pkgs.lib.fileset.unions [
+                ./src/toolchain.zig
+                ./src/toolchain_host_main.zig
+                ./src/toolchain_guest_main.zig
+                ./src/tc_os.zig
+                ./src/tc_guest_posix.c
+                ./src/wasm_obj.zig
+                ./src/wasm_pic.zig
+                ./src/wasm_fork.zig
+                ./src/wasm_mmu.zig
+              ];
+            };
+            nativeBuildInputs = [ pkgs.zig ];
+            dontConfigure = true;
+            buildPhase = ''
+              export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-cache"
+              export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local"
+              mkdir -p "$out/bin"
+              zig build-exe -OReleaseSafe -lc -femit-bin="$out/bin/rekernel-toolchain" src/toolchain_host_main.zig
+            '';
+            installPhase = "true";
+            meta.mainProgram = "rekernel-toolchain";
+          };
+
+          # The `rekernel` that builds images.
           toolchain = pkgs.stdenv.mkDerivation {
             pname = "rekernel";
             version = "0.2.0";
@@ -276,7 +306,7 @@
           };
         in
         {
-          inherit rekernel toolchain wasm2c kernelLld kernelKit sysroot programSysroot libcxx llvmWasm64 guestToolchain zigWasm64 python gnuUserland codex guestTools postgresql_17 redis distroDisk selfHostDisk selfHostImage;
+          inherit rekernel toolchain compilerDriver wasm2c kernelLld kernelKit sysroot programSysroot libcxx llvmWasm64 guestToolchain zigWasm64 python gnuUserland codex guestTools postgresql_17 redis distroDisk selfHostDisk selfHostImage;
           default = rekernel;
         });
 
@@ -338,25 +368,25 @@
 
           mkLlvmWasm64 = import ./nix/mkLlvmWasm64.nix {
             inherit pkgs;
-            rekernel = pkgSet.toolchain;
+            driver = pkgSet.compilerDriver;
           };
 
           mkGuestToolchain = import ./nix/mkGuestToolchain.nix {
             inherit pkgs;
-            rekernel = pkgSet.toolchain;
-            src = pkgSet.toolchain.src;
+            driver = pkgSet.compilerDriver;
+            src = pkgSet.compilerDriver.src;
           };
 
           mkZigWasm64 = import ./nix/mkZigWasm64.nix {
             inherit pkgs;
-            rekernel = pkgSet.toolchain;
+            driver = pkgSet.compilerDriver;
             patchZigWasm64 = ./scripts/patch-zig-wasm64.py;
           };
 
           mkUnikernelPkgs = args:
             import ./nix/pkgs.nix ({
               inherit nixpkgs;
-              rekernel = pkgSet.toolchain;
+              driver = pkgSet.compilerDriver;
               localSystem = system;
               kitDir = pkgSet.sysroot;
             } // args);
@@ -366,7 +396,7 @@
           mkDistroPkgs = args:
             import ./nix/pkgs.nix ({
               inherit nixpkgs;
-              rekernel = pkgSet.toolchain;
+              driver = pkgSet.compilerDriver;
               localSystem = system;
               kitDir = pkgSet.programSysroot;
               cxxSysroot = pkgSet.libcxx;
@@ -416,7 +446,7 @@
 
           mkRustWasm64 = import ./nix/mkRustWasm64.nix {
             inherit pkgs;
-            rekernel = pkgSet.toolchain;
+            driver = pkgSet.compilerDriver;
             sysroot = pkgSet.programSysroot;
             targetSpec = ./examples/codex-wasm64/wasm64-unknown-linux-musl.json;
             patchesDir = ./examples/codex-wasm64/patches;

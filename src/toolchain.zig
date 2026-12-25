@@ -1161,6 +1161,9 @@ fn handleBinutil(
     return tc_os.execOrRun(arena, io, env_map, cmd.items, &.{});
 }
 
+/// What runToolchainCommand() can be, for a usage text.
+pub const MODES = "<cc|c++|ld|ar|ranlib|nm|strip|objdump|readelf|pkg-config>";
+
 pub fn runToolchainCommand(
     arena: std.mem.Allocator,
     io: tc_os.Io,

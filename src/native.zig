@@ -420,6 +420,15 @@ fn runJob(ctx: *PoolCtx, a: std.mem.Allocator, job: CompileJob) !void {
     cache.?.store(a, ctx.io, key, out.?) catch {};
 }
 
+/// Compilers to run at once: as many as Nix allows (`--cores`), or one per CPU.
+fn maxJobs() usize {
+    if (c.getenv("NIX_BUILD_CORES")) |cores| {
+        const n = std.fmt.parseInt(usize, std.mem.span(cores), 10) catch 0;
+        if (n > 0) return n;
+    }
+    return std.Thread.getCpuCount() catch 4;
+}
+
 pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions) !NativeBuildResult {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -1736,6 +1745,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
     var c_only_flags: std.ArrayList([]const u8) = .empty;
     var link_flags: std.ArrayList([]const u8) = .empty;
     const is_clang = std.mem.indexOf(u8, cc, "clang") != null;
+    const max_jobs = maxJobs();
     if (opts.lto) {
         try c_only_flags.append(a, "-flto=thin");
         try link_flags.append(a, "-flto=thin");
@@ -1748,8 +1758,14 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
             try link_flags.append(a, try std.fmt.allocPrint(a, "--ld-path={s}", .{lld_path}));
             try link_flags.append(a, "-Wl,--icf=safe");
             try link_flags.append(a, "-Wl,-z,keep-text-section-prefix");
-            if (opts.lto and std.mem.eql(u8, opts.opt, "O3")) {
-                try link_flags.append(a, "-Wl,--lto-O3");
+            if (opts.lto) {
+                try link_flags.append(a, try std.fmt.allocPrint(a, "-Wl,--thinlto-jobs={d}", .{max_jobs}));
+                if (std.mem.eql(u8, opts.opt, "O3")) try link_flags.append(a, "-Wl,--lto-O3");
+                // Code generation happens in the linker, which keeps its own cache of it.
+                if (opts.obj_cache_dir) |dir| {
+                    try link_flags.append(a, try std.fmt.allocPrint(a, "-Wl,--thinlto-cache-dir={s}/thinlto", .{dir}));
+                    try link_flags.append(a, try std.fmt.allocPrint(a, "-Wl,--thinlto-cache-policy=cache_size_bytes={d}", .{obj_cache.default_max_bytes}));
+                }
             }
             if (opts.lto and opts.pgo_use != null and builtin.cpu.arch == .x86_64) {
                 try link_flags.append(a, "-Wl,-mllvm,-split-machine-functions");
@@ -1935,8 +1951,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
 
     // 5. Compile all C/S files in parallel across CPU cores.
     timer.lap(a, "prep");
-    const cpu_count = std.Thread.getCpuCount() catch 4;
-    const worker_count = @min(cpu_count, jobs.items.len);
+    const worker_count = @min(max_jobs, jobs.items.len);
     const durations_ns = try a.alloc(i96, jobs.items.len);
     @memset(durations_ns, 0);
     var cache_state: ?obj_cache.ObjCache = null;

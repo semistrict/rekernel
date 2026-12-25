@@ -7,7 +7,8 @@
 # zero `fork()` overhead).
 {
   pkgs,
-  rekernel,
+  # `rekernel-toolchain`, the compiler driver.
+  driver,
   src,
 }:
 let
@@ -31,7 +32,7 @@ pkgs.stdenv.mkDerivation {
     llvmPkgs.clang-unwrapped
     llvmPkgs.llvm
     llvmPkgs.lld
-    rekernel
+    driver
   ];
 
   dontConfigure = true;
@@ -57,8 +58,8 @@ pkgs.stdenv.mkDerivation {
     export REKERNEL_LLVM_BIN="${llvmBin}"
     export REKERNEL_LINK_MODE="${linkMode}"
 
-    "${rekernel}/bin/rekernel" _toolchain cc -O2 -c src/tc_guest_posix.c -o "$TMPDIR/tc_guest_posix.o"
-    "${rekernel}/bin/rekernel" _toolchain cc \
+    "${driver}/bin/rekernel-toolchain" cc -O2 -c src/tc_guest_posix.c -o "$TMPDIR/tc_guest_posix.o"
+    "${driver}/bin/rekernel-toolchain" cc \
       "$TMPDIR/toolchain_zig.o" "$TMPDIR/tc_guest_posix.o" \
       -o "$out/bin/rekernel-toolchain"
     chmod 0755 "$out/bin/rekernel-toolchain"

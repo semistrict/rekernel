@@ -13,7 +13,8 @@
 #   $dev/lib/lib{LLVM,clang,lld}*.a + $dev/include/{llvm,clang,lld} (for Zig)
 {
   pkgs,
-  rekernel,
+  # `rekernel-toolchain`, the compiler driver.
+  driver,
 }:
 let
   llvmPkgs = pkgs.llvmPackages_22 or pkgs.llvmPackages_21 or pkgs.llvmPackages;
@@ -48,7 +49,7 @@ pkgs.stdenv.mkDerivation {
     llvmPkgs.llvm
     llvmPkgs.lld
     llvmPkgs.tblgen
-    rekernel
+    driver
   ];
 
   dontConfigure = true;
@@ -132,7 +133,7 @@ export REKERNEL_WASM_CLANG="${clangBin}"
 export REKERNEL_WASM_LD="${wasmLdBin}"
 export REKERNEL_LLVM_BIN="${llvmBin}"
 export REKERNEL_LINK_MODE="\''${REKERNEL_LINK_MODE:-${linkMode}}"
-exec "${rekernel}/bin/rekernel" _toolchain "$mode" "\$@"
+exec "${driver}/bin/rekernel-toolchain" "$mode" "\$@"
 EOF
       chmod +x "$WORK/tc/$mode"
     done

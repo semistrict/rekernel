@@ -8,7 +8,8 @@
 # Zero network access, zero rustup, zero ~/.cargo leakage inside the Nix sandbox.
 {
   pkgs,
-  rekernel,
+  # `rekernel-toolchain`, the compiler driver.
+  driver,
   sysroot,
   targetSpec,
   patchesDir,
@@ -52,7 +53,7 @@ pkgs.stdenv.mkDerivation {
     pkgs.cargo
     pkgs.python3
     pkgs.patch
-    rekernel
+    driver
     llvmPkgs.clang-unwrapped
     llvmPkgs.lld
     llvmPkgs.llvm
@@ -76,13 +77,13 @@ export REKERNEL_WASM_LD="${wasmLdBin}"
 export REKERNEL_WASM_CLANG="${clangBin}"
 export REKERNEL_LLVM_BIN="${llvmBin}"
 export REKERNEL_LINK_MODE="${linkMode}"
-exec "${rekernel}/bin/rekernel" _toolchain cc "\$@"
+exec "${driver}/bin/rekernel-toolchain" cc "\$@"
 EOF
     cat > "$WORK/bin/wasm64-ar" <<EOF
 #!${pkgs.runtimeShell}
 export REKERNEL_KIT="${sysroot}"
 export REKERNEL_LLVM_BIN="${llvmBin}"
-exec "${rekernel}/bin/rekernel" _toolchain ar "\$@"
+exec "${driver}/bin/rekernel-toolchain" ar "\$@"
 EOF
     chmod +x "$WORK/bin/wasm64-cc" "$WORK/bin/wasm64-ar"
     ln -sf wasm64-cc "$WORK/bin/rekernel-wasm64-cc"

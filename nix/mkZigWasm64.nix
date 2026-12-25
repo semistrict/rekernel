@@ -7,7 +7,8 @@
 # `llvmWasm64.dev` + `libcxx`).
 {
   pkgs,
-  rekernel,
+  # `rekernel-toolchain`, the compiler driver.
+  driver,
   patchZigWasm64,
 }:
 let
@@ -40,7 +41,7 @@ pkgs.stdenv.mkDerivation {
     llvmPkgs.clang-unwrapped
     llvmPkgs.llvm
     llvmPkgs.lld
-    rekernel
+    driver
   ];
 
   dontConfigure = true;
@@ -157,10 +158,10 @@ CEOF
 
     CXX_FLAGS="-O2 -std=c++17 -fno-exceptions -fno-rtti -DCLANG_BUILD_STATIC -D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS -DNDEBUG -I${llvmWasm64.dev}/include"
     for f in zig_llvm.cpp zig_llvm-ar.cpp zig_clang_driver.cpp zig_clang_cc1_main.cpp zig_clang_cc1as_main.cpp; do
-      "${rekernel}/bin/rekernel" _toolchain c++ $CXX_FLAGS -c "$PWD/src/$f" -o "$WORK/''${f%.cpp}.o" &
+      "${driver}/bin/rekernel-toolchain" c++ $CXX_FLAGS -c "$PWD/src/$f" -o "$WORK/''${f%.cpp}.o" &
     done
-    "${rekernel}/bin/rekernel" _toolchain c++ $CXX_FLAGS -c "$WORK/zig_wasm64_stubs.cpp" -o "$WORK/zig_wasm64_stubs.o" &
-    "${rekernel}/bin/rekernel" _toolchain cc -O2 -c "$WORK/nofork.c" -o "$WORK/nofork.o" &
+    "${driver}/bin/rekernel-toolchain" c++ $CXX_FLAGS -c "$WORK/zig_wasm64_stubs.cpp" -o "$WORK/zig_wasm64_stubs.o" &
+    "${driver}/bin/rekernel-toolchain" cc -O2 -c "$WORK/nofork.c" -o "$WORK/nofork.o" &
 
     # 4. Compile Zig compiler main.zig to wasm64-linux-musl relocatable object.
     zig build-obj \
@@ -181,7 +182,7 @@ CEOF
     wait
 
     # 5. Link with compact pic-mmu (full 4 GiB virtual memory, no wasm_fork bloat).
-    "${rekernel}/bin/rekernel" _toolchain c++ \
+    "${driver}/bin/rekernel-toolchain" c++ \
       -Wl,--gc-sections -Wl,--wrap=fork \
       "$WORK/zig.o" \
       "$WORK/zig_llvm.o" \
