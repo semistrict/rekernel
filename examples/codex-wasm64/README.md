@@ -29,3 +29,9 @@ The libc crate has to be told that musl is 1.2 or later: `--cfg=libc_unstable_mu
 2. In a copy of the new `library/`: `patches.sh apply rust-std DIR`, resolve what conflicts, `patches.sh export rust-std DIR`. The same for `libc`, in the new `library/vendor/libc-VERSION`.
 3. `patches.sh verify libc DIR` with the version of the libc crate that `codex` locks too.
 4. `nix build .#codex`, and `test/e2e/codex-guest.test.ts` with it.
+
+## License
+
+The patches in `patches/rust-std` and `patches/libc` are licensed as Rust is, under `MIT OR Apache-2.0` ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)), and each says so in its message.
+Keep that line in the message of a patch added to either queue.
+Everything else here is under rekernel's own license.

@@ -4,6 +4,7 @@ Date: Mon, 21 Dec 2026 23:44:49 +0200
 Subject: [PATCH] Start children on wasm64 with clone(CLONE_VM | CLONE_VFORK)
  where fork is needed
 
+SPDX-License-Identifier: MIT OR Apache-2.0
 
 diff --git a/std/src/sys/env/unix.rs b/std/src/sys/env/unix.rs
 index f9ecec0..b2213fc 100644

@@ -8,6 +8,8 @@ std refuses a target of the wasm family what a unix has: thread-locals' destruct
 from pthread keys, main()'s arguments, and duplicating file descriptors. Nothing
 changes for a target whose only family is unix, or for wasm32.
 
+SPDX-License-Identifier: MIT OR Apache-2.0
+
 diff --git a/std/src/os/fd/owned.rs b/std/src/os/fd/owned.rs
 index fa775a9..81eab5a 100644
 --- a/std/src/os/fd/owned.rs

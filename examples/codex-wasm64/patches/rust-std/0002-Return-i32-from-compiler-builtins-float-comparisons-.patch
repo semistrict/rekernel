@@ -7,6 +7,8 @@ Subject: [PATCH] Return i32 from compiler-builtins' float comparisons on
 LLVM expects that of every wasm target, but a target may be wasm64 without being
 of the wasm family.
 
+SPDX-License-Identifier: MIT OR Apache-2.0
+
 diff --git a/compiler-builtins/compiler-builtins/src/float/cmp.rs b/compiler-builtins/compiler-builtins/src/float/cmp.rs
 index a5ce9a2..dda3db3 100644
 --- a/compiler-builtins/compiler-builtins/src/float/cmp.rs

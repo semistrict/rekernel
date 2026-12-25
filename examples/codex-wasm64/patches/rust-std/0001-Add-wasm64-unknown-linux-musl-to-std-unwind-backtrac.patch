@@ -7,6 +7,8 @@ Subject: [PATCH] Add wasm64-unknown-linux-musl to std, unwind, backtrace and
 wasm64 Linux takes aarch64's ABI, as unkernel's musl does. Each condition holds
 whether the target's families are only unix or unix and wasm.
 
+SPDX-License-Identifier: MIT OR Apache-2.0
+
 diff --git a/backtrace/src/backtrace/mod.rs b/backtrace/src/backtrace/mod.rs
 index 2a36214..5ff7b8e 100644
 --- a/backtrace/src/backtrace/mod.rs
