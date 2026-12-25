@@ -18,6 +18,7 @@
 //             other children of clone() share it
 //   toobig    execve() refuses more arguments than fit, and returns
 //   orphan    a process outlives its parent
+//   busy      processes come and go while others compute, and make no system call
 //
 // Usage: cow-fork-stress [TEST...] (default: all). Prints "ok NAME" per test
 // and "PASS" at the end.
@@ -37,6 +38,11 @@
 // forks until the host makes no more processes, which has to be before there
 // are MAX (run it under `ulimit -u`), and checks that nothing is lost by that,
 // and that the host keeps none of a process that has ended.
+//
+//        cow-fork-stress calls DISK
+//
+// lets a CPU wait for the answers of others that compute, while more go down.
+// DISK has a file system (ext4) that the test may write to.
 
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -52,6 +58,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
@@ -826,6 +833,124 @@ static int refused(int max)
 	return 0;
 }
 
+/* ---- busy */
+
+/*
+ * The CPU of a process that only computes takes no interrupt until its next
+ * system call: whatever waits for that, waits for the program. Nobody waits
+ * for ever, so that the test fails and does not hang.
+ */
+struct busy {
+	atomic_int computing;
+	atomic_int stop;
+	atomic_int gave_up;
+};
+
+static void compute(struct busy *busy)
+{
+	atomic_fetch_add(&busy->computing, 1);
+	for (uint64_t i = 0; i < 20000000000; i++)
+		if (atomic_load_explicit(&busy->stop, memory_order_relaxed))
+			_exit(0);
+	atomic_store(&busy->gave_up, 1);
+	_exit(1);
+}
+
+static void test_busy(void)
+{
+	struct busy *busy = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	pid_t computing[2];
+
+	CHECK(busy != MAP_FAILED);
+	for (int i = 0; i < 2; i++) {
+		computing[i] = xfork();
+		if (computing[i] == 0)
+			compute(busy);
+	}
+	while (atomic_load(&busy->computing) < 2)
+		usleep(1000);
+	/* More than there are CPUs, so that those of ended ones are used again. */
+	for (int i = 0; i < 2 * cpus; i++) {
+		pid_t pid = xfork();
+
+		if (pid == 0)
+			_exit(7);
+		CHECK(reap(pid) == 7);
+	}
+	CHECK(!atomic_load(&busy->gave_up));
+	atomic_store(&busy->stop, 1);
+	for (int i = 0; i < 2; i++)
+		CHECK(reap(computing[i]) == 0);
+	munmap(busy, 4096);
+}
+
+/* ---- calls */
+
+/*
+ * A flush of a disk calls every CPU that holds buffers of it, and waits for the
+ * answers without letting anything else run on its own. A CPU that goes down
+ * meanwhile stops the others, and has to wait for the flush, as that does for
+ * the CPUs of processes that compute: these come into the kernel and have to
+ * answer, although the others are to stop.
+ */
+static void hold_buffers(int number, atomic_int *stop)
+{
+	char name[32];
+
+	snprintf(name, sizeof(name), "/disk/%d", number);
+	while (!atomic_load(stop)) {
+		CHECK(mkdir(name, 0755) == 0);
+		CHECK(rmdir(name) == 0);
+		for (int i = 0; i < 300000; i++)
+			(void)atomic_load_explicit(stop, memory_order_relaxed);
+	}
+	_exit(0);
+}
+
+static void flush(const char *disk, atomic_int *stop)
+{
+	int fd = open(disk, O_RDONLY | O_CLOEXEC), count = 0;
+
+	CHECK(fd >= 0);
+	for (; !atomic_load(stop); count++)
+		CHECK(ioctl(fd, BLKFLSBUF, 0) == 0);
+	printf("%d flushes\n", count);
+	_exit(0);
+}
+
+static int calls(const char *disk)
+{
+	atomic_int *stop = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	pid_t pids[3];
+
+	CHECK(stop != MAP_FAILED);
+	mkdir("/dev", 0755);
+	(void)mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
+	CHECK(mkdir("/disk", 0755) == 0);
+	CHECK(mount(disk, "/disk", "ext4", 0, NULL) == 0);
+	for (int i = 0; i < 3; i++) {
+		pids[i] = xfork();
+		if (pids[i] == 0) {
+			if (i == 0)
+				flush(disk, stop);
+			hold_buffers(i, stop);
+		}
+	}
+	for (int i = 0; i < 2000; i++) {
+		pid_t pid = xfork();
+
+		if (pid == 0)
+			_exit(7);
+		CHECK(reap(pid) == 7);
+	}
+	atomic_store(stop, 1);
+	for (int i = 0; i < 3; i++)
+		CHECK(reap(pids[i]) == 0);
+	CHECK(umount("/disk") == 0);
+	puts("PASS");
+	return 0;
+}
+
 static const struct {
 	const char *name;
 	void (*run)(void);
@@ -833,7 +958,7 @@ static const struct {
 	{ "killed", test_killed }, { "threads", test_threads }, { "deep", test_deep },
 	{ "exec", test_exec }, { "execth", test_execth }, { "execlive", test_execlive },
 	{ "state", test_state }, { "spawn", test_spawn }, { "toobig", test_toobig },
-	{ "orphan", test_orphan }, { "churn", test_churn },
+	{ "orphan", test_orphan }, { "busy", test_busy }, { "churn", test_churn },
 };
 
 static int is_test(const char *name)
@@ -863,6 +988,8 @@ int main(int argc, char **argv)
 	cpus = possible_cpus();
 	if (argc == 3 && strcmp(argv[1], "refused") == 0)
 		return refused(atoi(argv[2]));
+	if (argc == 3 && strcmp(argv[1], "calls") == 0)
+		return calls(argv[2]);
 	for (int k = 1; k < argc; k++) {
 		if (!is_test(argv[k])) {
 			fprintf(stderr, "no test %s\n", argv[k]);

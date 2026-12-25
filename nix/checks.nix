@@ -39,7 +39,7 @@ let
   # A test script, with `run NAME IMAGE ARGUMENT...`: the image has to end well and print PASS,
   # and nothing that a kernel in trouble does.
   mkCheck = name: script: pkgs.runCommand "rekernel-check-${name}" {
-    nativeBuildInputs = lib.optional isLinux pkgs.util-linux; # unshare
+    nativeBuildInputs = [ pkgs.e2fsprogs ] ++ lib.optional isLinux pkgs.util-linux; # unshare
   } ''
     export HOME="$TMPDIR"
     finish() { # NAME STATUS
@@ -68,7 +68,11 @@ in
     run cpus-8 "$image" --cpus 8
     run cpus-32 "$image" --cpus 32
     # As a library, with the CPUs that it has when nobody says how many, and without a sandbox.
-    run library ${embedded} killed threads deep exec execlive state spawn orphan
+    run library ${embedded} killed threads deep exec execlive state spawn orphan busy
+
+    truncate -s 64M disk.img
+    mke2fs -q -t ext4 disk.img
+    run calls "$image" --cpus 8 --disk "$PWD/disk.img" -- calls /dev/wda
 
     ${lib.optionalString isLinux ''
       # The host makes no more processes, though the guest has CPUs for them: counted in a user
