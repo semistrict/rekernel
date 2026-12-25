@@ -6,7 +6,7 @@ Subject: [PATCH] Start children on wasm64 with clone(CLONE_VM | CLONE_VFORK)
 
 
 diff --git a/std/src/sys/env/unix.rs b/std/src/sys/env/unix.rs
-index f9ecec0c..b2213fcb 100644
+index f9ecec0..b2213fc 100644
 --- a/std/src/sys/env/unix.rs
 +++ b/std/src/sys/env/unix.rs
 @@ -68,6 +68,11 @@ pub fn env_read_lock() -> impl Drop {
@@ -22,7 +22,7 @@ index f9ecec0c..b2213fcb 100644
  /// environment variables of the current process.
  pub fn env() -> Env {
 diff --git a/std/src/sys/process/unix/unix.rs b/std/src/sys/process/unix/unix.rs
-index 34bf78e8..14cab7a0 100644
+index d1262ba..383ffcc 100644
 --- a/std/src/sys/process/unix/unix.rs
 +++ b/std/src/sys/process/unix/unix.rs
 @@ -51,14 +51,14 @@ cfg_select! {

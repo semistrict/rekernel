@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rekernel <rekernel@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 21:32:05 +0200
+Subject: [PATCH] Treat wasm64 Linux as a unix where its families are unix and
+ wasm
+
+std refuses a target of the wasm family what a unix has: thread-locals' destructors
+from pthread keys, main()'s arguments, and duplicating file descriptors. Nothing
+changes for a target whose only family is unix, or for wasm32.
+
+diff --git a/std/src/os/fd/owned.rs b/std/src/os/fd/owned.rs
+index fa775a9..81eab5a 100644
+--- a/std/src/os/fd/owned.rs
++++ b/std/src/os/fd/owned.rs
+@@ -14,7 +14,7 @@ use crate::macros::rustdoc_skip_body;
+ use crate::marker::PhantomData;
+ use crate::mem::ManuallyDrop;
+ #[cfg(not(any(
+-    all(target_family = "wasm", not(target_os = "emscripten")),
++    all(target_family = "wasm", not(any(target_os = "emscripten", target_arch = "wasm64"))),
+     target_env = "sgx",
+     target_os = "hermit",
+     target_os = "trusty",
+@@ -127,7 +127,7 @@ impl BorrowedFd<'_> {
+     /// Creates a new `OwnedFd` instance that shares the same underlying file
+     /// description as the existing `BorrowedFd` instance.
+     #[cfg(not(any(
+-        all(target_family = "wasm", not(target_os = "emscripten")),
++        all(target_family = "wasm", not(any(target_os = "emscripten", target_arch = "wasm64"))),
+         target_os = "hermit",
+         target_os = "trusty",
+         target_os = "motor"
+@@ -156,7 +156,7 @@ impl BorrowedFd<'_> {
+     /// Creates a new `OwnedFd` instance that shares the same underlying file
+     /// description as the existing `BorrowedFd` instance.
+     #[cfg(any(
+-        all(target_family = "wasm", not(target_os = "emscripten")),
++        all(target_family = "wasm", not(any(target_os = "emscripten", target_arch = "wasm64"))),
+         target_os = "hermit",
+         target_os = "trusty"
+     ))]
+diff --git a/std/src/os/unix/io/mod.rs b/std/src/os/unix/io/mod.rs
+index 7804c43..6e8e393 100644
+--- a/std/src/os/unix/io/mod.rs
++++ b/std/src/os/unix/io/mod.rs
+@@ -218,7 +218,7 @@ fn replace_stdio_fd(this: BorrowedFd<'_>, other: OwnedFd) -> io::Result<()> {
+                 .map(|_| ())
+         }
+         not(any(
+-            all(target_family = "wasm", not(target_os = "emscripten")),
++            all(target_family = "wasm", not(any(target_os = "emscripten", target_arch = "wasm64"))),
+             target_os = "hermit",
+             target_os = "trusty",
+             target_os = "motor"
+diff --git a/std/src/sys/args/mod.rs b/std/src/sys/args/mod.rs
+index c8011a6..8fb65ec 100644
+--- a/std/src/sys/args/mod.rs
++++ b/std/src/sys/args/mod.rs
+@@ -18,7 +18,7 @@ cfg_select! {
+         all(
+             target_family = "unix",
+             not(any(
+-                all(target_family = "wasm", target_os = "linux"),
++                all(target_arch = "wasm32", target_os = "linux"),
+                 target_os = "espidf",
+                 target_os = "vita"
+             ))
+@@ -52,7 +52,7 @@ cfg_select! {
+         mod wasi;
+         pub use wasi::*;
+     }
+-    all(target_family = "wasm", target_os = "linux") => {
++    all(target_arch = "wasm32", target_os = "linux") => {
+         mod wali;
+         pub use wali::*;
+     }
+diff --git a/std/src/sys/thread_local/mod.rs b/std/src/sys/thread_local/mod.rs
+index 1c137e5..ece116e 100644
+--- a/std/src/sys/thread_local/mod.rs
++++ b/std/src/sys/thread_local/mod.rs
+@@ -114,7 +114,10 @@ pub(crate) mod guard {
+             pub(crate) use retained::{LOCAL_POINTER_NEEDS_DTOR, cleanup_pending};
+         }
+         any(
+-            all(target_family = "wasm", not(target_os = "wasi")),
++            all(
++                target_family = "wasm",
++                not(any(target_os = "wasi", all(target_arch = "wasm64", target_os = "linux"))),
++            ),
+             target_os = "uefi",
+             target_os = "zkvm",
+             target_os = "trusty",
+@@ -166,6 +169,7 @@ pub(crate) mod key {
+     cfg_select! {
+         any(
+             all(not(target_vendor = "apple"), not(target_family = "wasm"), target_family = "unix"),
++            all(target_arch = "wasm64", target_os = "linux"),
+             all(not(target_thread_local), target_vendor = "apple"),
+             target_os = "teeos",
+             target_os = "wasi",
