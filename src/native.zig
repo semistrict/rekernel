@@ -1003,6 +1003,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\}
         \\/* The private memory of the VM's processes, and the file with what is in it at the start of a
         \\ * program. */
+        \\static int uk_meta_cow_taken = 0; /* by a VM */
         \\static int uk_meta_cow_fd = -1;
         \\static uint8_t *uk_meta_cow_base = NULL;
         \\static uint64_t uk_meta_cow_offset = 0;
@@ -1033,12 +1034,6 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\  dl_iterate_phdr(uk_meta_text_hp_cb, NULL);
         \\#endif
         \\}
-        \\/* Before the sandbox, which lets no file be opened. */
-        \\int uk_meta_open_cow(void) {
-        \\  if (uk_meta_cow_fd >= 0) { errno = EBUSY; return -1; }
-        \\  uk_meta_cow_fd = uk_meta_create_shared_mem_fd(0);
-        \\  return uk_meta_cow_fd >= 0 ? 0 : -1;
-        \\}
         \\/* The next VM of this process has memory of its own. */
         \\void uk_meta_close_cow(void) {
         \\  if (uk_meta_cow_fd >= 0) close(uk_meta_cow_fd);
@@ -1046,6 +1041,17 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\  uk_meta_cow_base = NULL;
         \\  uk_meta_cow_offset = uk_meta_cow_size = uk_meta_cow_last_nz_end = 0;
         \\  uk_meta_cow_heap_off = uk_meta_cow_heap_len = 0;
+        \\  __atomic_store_n(&uk_meta_cow_taken, 0, __ATOMIC_RELEASE);
+        \\}
+        \\/* Before the sandbox, which lets no file be opened. Fails while another VM has it. */
+        \\int uk_meta_open_cow(void) {
+        \\  if (__atomic_exchange_n(&uk_meta_cow_taken, 1, __ATOMIC_ACQUIRE)) { errno = EBUSY; return -1; }
+        \\  uk_meta_cow_fd = uk_meta_create_shared_mem_fd(0);
+        \\  if (uk_meta_cow_fd >= 0) return 0;
+        \\  int e = errno;
+        \\  uk_meta_close_cow();
+        \\  errno = e;
+        \\  return -1;
         \\}
         \\static int uk_meta_pwrite_all(int fd, const uint8_t *buf, size_t len, off_t off) {
         \\  size_t done = 0;

@@ -2963,7 +2963,7 @@ export fn w2c_unkernel_wasm_uk_fork(
     // -> cpu_startup_entry(CPUHP_AP_ONLINE_IDLE), which schedules child_task and fiberSwaps
     // directly back to fiber 0 below!
     if (!prepareIdleFiber(&vm.fibers[1], idle_task)) {
-        @atomicStore(i32, &sc.cpu_dead[child_cpu], 1, .release);
+        reportCpuDead(vm, child_cpu);
         c._exit(254);
     }
     g_fork_idle_start = .{ .vm = vm, .idle_task = idle_task };
@@ -2982,13 +2982,8 @@ export fn w2c_unkernel_wasm_uk_fork(
     return vm.switch_prev_result;
 }
 
-export fn w2c_unkernel_wasm_uk_cpu_dead(uk: *W2cUnkernel, cpu: u32) callconv(.c) void {
-    const vm = uk.vm.?;
-    if (c.getenv("REKERNEL_FORK_TRACE") != null) {
-        var b: [128]u8 = undefined;
-        const s = std.fmt.bufPrint(&b, "[fork-trace] cpu_dead cpu={d}\n", .{cpu}) catch "";
-        writeStderr(s);
-    }
+/// This process, which runs `cpu`, is about to end: others may wait for that, or for their turn.
+fn reportCpuDead(vm: *KwW2cVm, cpu: u32) void {
     if (vm.smp_ctrl) |sc| {
         if (cpu > 0 and cpu < KW_MAX_CPUS) {
             @atomicStore(i32, &sc.cpu_dead[cpu], 1, .release);
@@ -3003,6 +2998,16 @@ export fn w2c_unkernel_wasm_uk_cpu_dead(uk: *W2cUnkernel, cpu: u32) callconv(.c)
         }
         detScheduleNext(vm, det, true);
     }
+}
+
+export fn w2c_unkernel_wasm_uk_cpu_dead(uk: *W2cUnkernel, cpu: u32) callconv(.c) void {
+    const vm = uk.vm.?;
+    if (c.getenv("REKERNEL_FORK_TRACE") != null) {
+        var b: [128]u8 = undefined;
+        const s = std.fmt.bufPrint(&b, "[fork-trace] cpu_dead cpu={d}\n", .{cpu}) catch "";
+        writeStderr(s);
+    }
+    reportCpuDead(vm, cpu);
     uk_meta_pgo_flush();
     c._exit(0);
 }
@@ -4032,7 +4037,7 @@ fn createVm(cfg_opt: ?*const KwW2cConfig) ?*KwW2cVm {
     };
     vm.cmdline.append(cSpan(cmd_z)) catch {
         _ = cmdlineTooLong();
-        kw_w2c_destroy(vm);
+        destroyVm(vm);
         return null;
     };
 
@@ -4072,7 +4077,7 @@ fn createVm(cfg_opt: ?*const KwW2cConfig) ?*KwW2cVm {
     stopKwnetBroker();
     stopExecBroker();
     stopEgressBroker();
-    kw_w2c_destroy(vm);
+    destroyVm(vm);
             return null;
         }
         const sc: *SmpCtrl = @ptrCast(@alignCast(sc_raw));
@@ -4093,20 +4098,20 @@ fn createVm(cfg_opt: ?*const KwW2cConfig) ?*KwW2cVm {
         const mfd = uk_meta_create_shared_mem_fd(pages * 65536);
         if (mfd < 0) {
             stopEgressBroker();
-            kw_w2c_destroy(vm);
+            destroyVm(vm);
             return null;
         }
         vm.env.mem = uk_meta_alloc_mem_fd(pages, alloc_max, mfd) orelse {
             _ = c.close(mfd);
             stopEgressBroker();
-            kw_w2c_destroy(vm);
+            destroyVm(vm);
             return null;
         };
         g_exec_mem_fd = mfd;
     } else {
         vm.env.mem = uk_meta_alloc_mem(pages, alloc_max) orelse {
             stopEgressBroker();
-            kw_w2c_destroy(vm);
+            destroyVm(vm);
             return null;
         };
     }
@@ -4127,7 +4132,7 @@ fn createVm(cfg_opt: ?*const KwW2cConfig) ?*KwW2cVm {
     stopKwnetBroker();
     stopExecBroker();
     stopEgressBroker();
-    kw_w2c_destroy(vm);
+    destroyVm(vm);
                     return null;
                 }
                 const raw_size = fdFileSize(spec.fd) orelse {
@@ -4136,7 +4141,7 @@ fn createVm(cfg_opt: ?*const KwW2cConfig) ?*KwW2cVm {
     stopKwnetBroker();
     stopExecBroker();
     stopEgressBroker();
-    kw_w2c_destroy(vm);
+    destroyVm(vm);
                     return null;
                 };
                 const disk_size: u64 = raw_size & ~(dax_ps - 1);
@@ -4146,7 +4151,7 @@ fn createVm(cfg_opt: ?*const KwW2cConfig) ?*KwW2cVm {
     stopKwnetBroker();
     stopExecBroker();
     stopEgressBroker();
-    kw_w2c_destroy(vm);
+    destroyVm(vm);
                     return null;
                 }
                 const window_len: u64 = (disk_size + KWDAX_SUBSECTION_SIZE - 1) & ~(KWDAX_SUBSECTION_SIZE - 1);
@@ -4157,7 +4162,7 @@ fn createVm(cfg_opt: ?*const KwW2cConfig) ?*KwW2cVm {
     stopKwnetBroker();
     stopExecBroker();
     stopEgressBroker();
-    kw_w2c_destroy(vm);
+    destroyVm(vm);
                     return null;
                 }
                 if (uk_meta_map_dax(vm.env.mem.?, next_base, disk_size, window_len, spec.fd, spec.ro) != 0) {
@@ -4166,7 +4171,7 @@ fn createVm(cfg_opt: ?*const KwW2cConfig) ?*KwW2cVm {
     stopKwnetBroker();
     stopExecBroker();
     stopEgressBroker();
-    kw_w2c_destroy(vm);
+    destroyVm(vm);
                     return null;
                 }
                 vm.dax_devs[di] = .{
@@ -4197,7 +4202,7 @@ fn createVm(cfg_opt: ?*const KwW2cConfig) ?*KwW2cVm {
             stopKwnetBroker();
             stopExecBroker();
             stopEgressBroker();
-            kw_w2c_destroy(vm);
+            destroyVm(vm);
             return null;
         }
         vm.mem_data = uk_meta_mem_data(vm.env.mem.?);
@@ -4218,7 +4223,7 @@ fn createVm(cfg_opt: ?*const KwW2cConfig) ?*KwW2cVm {
     stopKwnetBroker();
     stopExecBroker();
     stopEgressBroker();
-    kw_w2c_destroy(vm);
+    destroyVm(vm);
             return null;
         }
     }
@@ -4228,7 +4233,7 @@ fn createVm(cfg_opt: ?*const KwW2cConfig) ?*KwW2cVm {
     stopKwnetBroker();
     stopExecBroker();
     stopEgressBroker();
-    kw_w2c_destroy(vm);
+    destroyVm(vm);
         return null;
     };
     uk_meta_instantiate(vm.inst.?, &vm.env, &vm.uk_env, &vm.wasi_env);
@@ -4334,7 +4339,11 @@ export fn kw_w2c_run(vm_opt: ?*KwW2cVm) callconv(.c) c_int {
 }
 
 export fn kw_w2c_destroy(vm_opt: ?*KwW2cVm) callconv(.c) void {
-    const vm = vm_opt orelse return;
+    destroyVm(vm_opt orelse return);
+    if (cfg.is_smp) uk_meta_close_cow();
+}
+
+fn destroyVm(vm: *KwW2cVm) void {
     reapSmpChildren(vm);
     freeAllFibers(vm);
     uk_meta_jit_cleanup();
@@ -4358,7 +4367,6 @@ export fn kw_w2c_destroy(vm_opt: ?*KwW2cVm) callconv(.c) void {
         _ = c.munmap(@ptrCast(@alignCast(sc)), @sizeOf(SmpCtrl));
         vm.smp_ctrl = null;
     }
-    if (cfg.is_smp) uk_meta_close_cow();
     _ = pthread_mutex_lock(&vm.vsock_mu);
     var p = vm.vsock_rx_head;
     while (p) |node| {
