@@ -81,6 +81,7 @@ emulation, and zero Node.js dependency.
 - `src/container.zig` — Docker-like real-disk container lifecycle & Unix control socket supervisor
 - `src/seal.zig` — orchestrates asset packing, pure-Wasm64 unikernel linking, and `wasm2c` AOT sealing
 - `scripts/apply-kernel-patches.py` — applies guest kernel patches from `unkernel/kernel/patches/linux/` + downstream `--extra-patch` / `--extra-config`
+- `scripts/bench-selfhost.sh` — times a CMake + Ninja build in `selfHostImage` against native toolchains
 - `scripts/build-program-test.sh` — builds the kernel of `unkernel/test/programs.test.ts` (programs run from files)
 - `SECURITY.md` — Wasm SFI + process-split SMP COW + Seatbelt/seccomp security model
 - `runtime/` — host runtimes (`rekernel_host.zig`, `rekernel-snapshot-host.c`)

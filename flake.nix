@@ -303,6 +303,9 @@
               { pkg = fusedPkgs.findutils; bins = [ "find" "xargs" ]; }
               { pkg = fusedPkgs.diffutils; bins = [ "diff" "cmp" ]; }
             ];
+            pgoWorkload = ''
+              "$REKERNEL_PGO_BIN" --cpus 32 -- -c "$(cat ${./test/fixtures/selfhost-build.sh})" < /dev/null
+            '';
           };
         in
         {
