@@ -4,6 +4,7 @@ Date: Mon, 21 Dec 2026 23:55:39 +0200
 Subject: [PATCH] Pass the arguments of syscall() and prctl() as longs on
  wasm64
 
+SPDX-License-Identifier: MIT OR Apache-2.0
 
 diff --git a/src/lib.rs b/src/lib.rs
 index 7afa57a..82012a5 100644
@@ -46,7 +47,7 @@ index 1475631..e10cb6d 100644
          pub use self::mips64::*;
 diff --git a/src/unix/linux_like/linux/musl/b64/wasm64.rs b/src/unix/linux_like/linux/musl/b64/wasm64.rs
 new file mode 100644
-index 0000000..a8ba8e8
+index 0000000..09a7f9d
 --- /dev/null
 +++ b/src/unix/linux_like/linux/musl/b64/wasm64.rs
 @@ -0,0 +1,83 @@

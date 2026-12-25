@@ -1,3 +1,4 @@
-0001-Add-wasm64-unknown-linux-musl-support-to-std-unwind-.patch
-0002-Enable-wasm64-ABI-i32-CmpResult-in-compiler-builtins.patch
-0003-Start-children-on-wasm64-with-clone-CLONE_VM-CLONE_V.patch
+0001-Add-wasm64-unknown-linux-musl-to-std-unwind-backtrac.patch
+0002-Return-i32-from-compiler-builtins-float-comparisons-.patch
+0003-Treat-wasm64-Linux-as-a-unix-where-its-families-are-.patch
+0004-Start-children-on-wasm64-with-clone-CLONE_VM-CLONE_V.patch

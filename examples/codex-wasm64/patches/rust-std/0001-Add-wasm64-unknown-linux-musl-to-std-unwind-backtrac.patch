@@ -1,9 +1,13 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: rekernel <rekernel@users.noreply.github.com>
-Date: Sun, 20 Dec 2026 17:29:13 +0200
-Subject: [PATCH] Add wasm64-unknown-linux-musl support to std, unwind,
- backtrace, and core_arch
+Date: Fri, 25 Dec 2026 21:31:50 +0200
+Subject: [PATCH] Add wasm64-unknown-linux-musl to std, unwind, backtrace and
+ core_arch
 
+wasm64 Linux takes aarch64's ABI, as unkernel's musl does. Each condition holds
+whether the target's families are only unix or unix and wasm.
+
+SPDX-License-Identifier: MIT OR Apache-2.0
 
 diff --git a/backtrace/src/backtrace/mod.rs b/backtrace/src/backtrace/mod.rs
 index 2a36214..5ff7b8e 100644
@@ -35,7 +39,7 @@ index 6f2da15..44fc0ce 100644
      all(doc, target_arch = "arm64ec")
  ))]
 diff --git a/std/src/sys/personality/mod.rs b/std/src/sys/personality/mod.rs
-index 31bd457..95f982e 100644
+index be79643..6d0a52a 100644
 --- a/std/src/sys/personality/mod.rs
 +++ b/std/src/sys/personality/mod.rs
 @@ -14,7 +14,7 @@ mod dwarf;
@@ -43,15 +47,15 @@ index 31bd457..95f982e 100644
  #[cfg(not(any(test, doctest)))]
  cfg_select! {
 -    any(target_env = "msvc", target_family = "wasm") => {
-+    any(target_env = "msvc", any(target_family = "wasm", target_arch = "wasm64")) => {
++    any(target_env = "msvc", target_family = "wasm", target_arch = "wasm64") => {
          // This is required by the compiler to exist (e.g., it's a lang item),
          // but it's never actually called by the compiler because
          // __CxxFrameHandler3 (msvc) / __gxx_wasm_personality_v0 (wasm) is the
 diff --git a/stdarch/crates/core_arch/src/mod.rs b/stdarch/crates/core_arch/src/mod.rs
-index 2483d07..2dd9d6a 100644
+index d19ed25..7817425 100644
 --- a/stdarch/crates/core_arch/src/mod.rs
 +++ b/stdarch/crates/core_arch/src/mod.rs
-@@ -221,7 +221,7 @@ pub mod arch {
+@@ -224,7 +224,7 @@ pub mod arch {
      /// Platform-specific intrinsics for the `wasm` target family.
      ///
      /// See the [module documentation](../index.html) for more details.
@@ -60,7 +64,7 @@ index 2483d07..2dd9d6a 100644
      #[doc(cfg(target_family = "wasm"))]
      #[unstable(feature = "simd_wasm64", issue = "90599")]
      pub mod wasm {
-@@ -357,7 +357,7 @@ mod riscv32;
+@@ -362,7 +362,7 @@ mod riscv32;
  #[doc(cfg(any(target_arch = "riscv64")))]
  mod riscv64;
  
@@ -70,15 +74,15 @@ index 2483d07..2dd9d6a 100644
  mod wasm32;
  
 diff --git a/unwind/src/types.rs b/unwind/src/types.rs
-index 7634052..6dbc5c3 100644
+index d299d8e..a470d04 100644
 --- a/unwind/src/types.rs
 +++ b/unwind/src/types.rs
-@@ -38,7 +38,7 @@ pub const unwinder_private_data_size: usize = cfg_select! {
-     any(target_arch = "riscv64", target_arch = "riscv32") => 2,
-     target_family = "wasm" => 2,
-     target_arch = "hexagon" => 5,
--    any(target_arch = "loongarch32", target_arch = "loongarch64") => 2,
-+    any(target_arch = "loongarch32", target_arch = "loongarch64", target_arch = "wasm64") => 2,
- };
+@@ -39,7 +39,7 @@ pub const unwinder_private_data_size: usize =
+         any(target_arch = "riscv64", target_arch = "riscv32") => 2,
+         target_family = "wasm" => 2,
+         target_arch = "hexagon" => 5,
+-        any(target_arch = "loongarch32", target_arch = "loongarch64") => 2,
++        any(target_arch = "loongarch32", target_arch = "loongarch64", target_arch = "wasm64") => 2,
+     };
  
  #[repr(C)]

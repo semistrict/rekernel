@@ -4,6 +4,7 @@ Date: Sun, 20 Dec 2026 17:29:13 +0200
 Subject: [PATCH] Add wasm64-unknown-linux-musl target definitions
  (aarch64-compatible ABI)
 
+SPDX-License-Identifier: MIT OR Apache-2.0
 
 diff --git a/src/unix/linux_like/linux/mod.rs b/src/unix/linux_like/linux/mod.rs
 index 2c93147..8dc58bc 100644
