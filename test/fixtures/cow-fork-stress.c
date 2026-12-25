@@ -572,8 +572,13 @@ static int vfork_child(void *argv)
 }
 
 /* A child in the memory of its parent, which does not wait, and with its descriptors. */
+static int go_on[2];
+
 static int sharing_child(void *argv)
 {
+	char c;
+
+	CHECK(read(go_on[0], &c, 1) == 1);
 	data_word = 98;
 	CHECK(close(9) == 0);
 	CHECK(execv(self, argv) == -1 && errno == ENOSYS);
@@ -594,6 +599,7 @@ static void test_spawn(void)
 	pid_t pid;
 
 	CHECK(signal(SIGUSR2, SIG_IGN) != SIG_ERR);
+	CHECK(pipe2(go_on, O_CLOEXEC) == 0);
 	CHECK(posix_spawn_file_actions_init(&actions) == 0);
 	/* One of them is where the child would report an error. */
 	for (int fd = 3; fd < 10; fd++)
@@ -631,6 +637,8 @@ static void test_spawn(void)
 		CHECK(dup2(1, 9) == 9);
 		CHECK((pid = clone(sharing_child, stack + sizeof(stack),
 				   CLONE_VM | CLONE_FILES | SIGCHLD, plain)) > 0);
+		CHECK(execv(self, plain) == -1 && errno == ENOSYS);
+		CHECK(write(go_on[1], "", 1) == 1);
 		CHECK(reap(pid) == 8);
 		CHECK(data_word == 98);
 		CHECK(fcntl(9, F_GETFD) == -1 && errno == EBADF);
@@ -642,6 +650,8 @@ static void test_spawn(void)
 	posix_spawn_file_actions_destroy(&actions);
 	posix_spawn_file_actions_destroy(&bad);
 	posix_spawnattr_destroy(&attr);
+	close(go_on[0]);
+	close(go_on[1]);
 }
 
 /* ---- toobig */
