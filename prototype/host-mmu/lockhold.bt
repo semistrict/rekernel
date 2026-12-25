@@ -1,0 +1,11 @@
+// How long each mmap()/munmap() of the job model keeps the address space locked for writing, in ns.
+// A property of the work done under the lock, so far less sensitive to a busy host than wall time is.
+tracepoint:mmap_lock:mmap_lock_acquire_returned /comm == "rk-jobs" && args->write/ { @from[tid] = nsecs; }
+tracepoint:mmap_lock:mmap_lock_released /comm == "rk-jobs" && args->write && @from[tid]/ {
+  @hold_ns = hist(nsecs - @from[tid]); @held = stats(nsecs - @from[tid]); delete(@from[tid]);
+}
+tracepoint:mmap_lock:mmap_lock_start_locking /comm == "rk-jobs" && args->write/ { @start[tid] = nsecs; }
+tracepoint:mmap_lock:mmap_lock_acquire_returned /comm == "rk-jobs" && args->write && @start[tid]/ {
+  @wait_ns = hist(nsecs - @start[tid]); delete(@start[tid]);
+}
+END { clear(@from); clear(@start); }
