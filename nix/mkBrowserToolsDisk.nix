@@ -27,9 +27,19 @@ in
   label ? "rktools",
   # Where the guest mounts the disk.
   mountPoint ? "/opt/w64",
-  # List of wasm64-unknown-linux-musl packages whose `bin/`, `lib/`, `libexec/`, `share/`
+  # List of wasm64-unknown-linux-musl packages whose `bin/`, `include/`, `lib/`, `libexec/`, `share/`
   # are copied to the disk.
   wasm64Packages ? [ ],
+  # Optional list of multi-output dev library packages (e.g. zlib, openssl, ncurses, readline,
+  # sqlite, curl) whose `dev`, `lib`/`out`, and `static` outputs' `include/`, `lib/`, `share/`
+  # are staged on the disk for self-hosted builds inside the guest.
+  devPackages ? [ ],
+  # Optional wasm64 sysroot kit directory (from `mkSysroot { pic = true; }`) staged at
+  # `$STAGE/sysroot` and `$STAGE/uapi-headers` preserving relative symlinks.
+  sysrootDir ? null,
+  # Optional wasm64 libc++ directory (from `mkLibcxx { ... }`) staged at `$STAGE/include/c++/v1`
+  # and `$STAGE/lib/libc++*.a`.
+  libcxxDir ? null,
   # Attrset of standalone wasm32-wasip1 binaries: { tsgo = "${tsgoWasi}/bin/tsgo.wasm"; }
   # Installed to `share/<name>/<name>.wasm` with a `kwwasi` wrapper in `bin/<name>`.
   wasiPrograms ? { },
@@ -96,6 +106,11 @@ JS_WRAP_EOF
     chmod 0755 "$STAGE/bin/${cmd}"
   '') jsTools;
 
+  devPackageDirs = lib.unique (lib.concatMap (p:
+    [ (lib.getDev p) (lib.getLib p) ]
+    ++ lib.optional (p ? static) p.static
+  ) devPackages);
+
   extraFileEntries = lib.mapAttrsToList (dest: src: ''
     dst="$STAGE/${lib.removePrefix "/" dest}"
     mkdir -p "$(dirname "$dst")"
@@ -120,16 +135,46 @@ pkgs.stdenv.mkDerivation {
   buildPhase = ''
     runHook preBuild
     STAGE="$TMPDIR/stage"
-    mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/libexec" "$STAGE/share" "$STAGE/etc"
+    mkdir -p "$STAGE/bin" "$STAGE/include" "$STAGE/lib" "$STAGE/libexec" "$STAGE/share" "$STAGE/etc"
 
     # 1. Stage pure-wasm64 OS core & GNU distro packages, preserving intra-package
     #    relative symlinks AND deduplicating symlinkJoin absolute symlinks to the same
     #    real target binary (e.g. coreutils single-binary applets) into relative symlinks.
-    python3 - "$STAGE" ${lib.escapeShellArg mountPoint} ${lib.concatMapStringsSep " " (p: lib.escapeShellArg "${p}") wasm64Packages} <<'STAGE_PY'
+    python3 - "$STAGE" ${lib.escapeShellArg mountPoint} \
+      --pkgs ${lib.concatMapStringsSep " " (p: lib.escapeShellArg "${p}") wasm64Packages} \
+      --dev ${lib.concatMapStringsSep " " (p: lib.escapeShellArg "${p}") devPackageDirs} \
+      ${lib.optionalString (sysrootDir != null) "--sysroot ${lib.escapeShellArg "${sysrootDir}"}"} \
+      ${lib.optionalString (libcxxDir != null) "--libcxx ${lib.escapeShellArg "${libcxxDir}"}"} \
+      <<'STAGE_PY'
 import os, re, shutil, subprocess, sys
 
 stage, mount_point = sys.argv[1:3]
-pkgs_dirs = sys.argv[3:]
+pkgs_dirs = []
+dev_dirs = []
+sysroot_dir = None
+libcxx_dir = None
+mode = None
+i = 3
+while i < len(sys.argv):
+    arg = sys.argv[i]
+    if arg == "--pkgs":
+        mode = "pkgs"
+    elif arg == "--dev":
+        mode = "dev"
+    elif arg == "--sysroot":
+        i += 1
+        sysroot_dir = sys.argv[i]
+        mode = None
+    elif arg == "--libcxx":
+        i += 1
+        libcxx_dir = sys.argv[i]
+        mode = None
+    elif mode == "pkgs":
+        pkgs_dirs.append(arg)
+    elif mode == "dev":
+        dev_dirs.append(arg)
+    i += 1
+
 bin_dir = os.path.join(stage, "bin")
 
 # Map realpath(src) -> staged filename in bin so multi-call binaries (coreutils)
@@ -138,19 +183,21 @@ real_to_name = {}
 
 # First pass: stage real files (and symlink targets whose basename matches their realpath)
 # so canonical names like "coreutils" claim the real binary first.
+# Later packages in `wasm64Packages` intentionally override earlier ones on name collision
+# (e.g. wasm64 LLVM/rekernel toolchain overriding GNU ELF binutils).
 entries = []
-for pkg in pkgs_dirs:
+for idx, pkg in enumerate(pkgs_dirs):
     bdir = os.path.join(pkg, "bin")
     if os.path.isdir(bdir):
         for name in sorted(os.listdir(bdir)):
-            entries.append((os.path.join(bdir, name), name))
+            entries.append((idx, os.path.join(bdir, name), name))
 
-def is_canonical(pair):
-    src, name = pair
+def sort_key(item):
+    idx, src, name = item
     rp = os.path.realpath(src)
-    return 0 if os.path.basename(rp) == name else 1
+    return (idx, 0 if os.path.basename(rp) == name else 1, name)
 
-for src, name in sorted(entries, key=is_canonical):
+for _, src, name in sorted(entries, key=sort_key):
     dst = os.path.join(bin_dir, name)
     if os.path.lexists(dst):
         os.unlink(dst)
@@ -174,39 +221,111 @@ for src, name in sorted(entries, key=is_canonical):
         real_to_name[rp] = name
 
 def copy_tree(src, dst):
-    """Copy what `src` has, following its links except relative ones between files of the package."""
+    """Copy what `src` has, preserving relative symlinks (including directory symlinks)."""
     os.makedirs(dst, exist_ok=True)
     for name in sorted(os.listdir(src)):
         s, d = os.path.join(src, name), os.path.join(dst, name)
+        if os.path.islink(s) and not os.path.isabs(os.readlink(s)):
+            if os.path.lexists(d):
+                if os.path.isdir(d) and not os.path.islink(d):
+                    shutil.rmtree(d)
+                else:
+                    os.unlink(d)
+            os.symlink(os.readlink(s), d)
+            continue
         if os.path.isdir(s):
+            if os.path.islink(d):
+                os.unlink(d)
             copy_tree(s, d)
             continue
         if os.path.lexists(d):
-            os.unlink(d)
-        if os.path.islink(s) and not os.path.isabs(os.readlink(s)):
-            os.symlink(os.readlink(s), d)
-        elif os.path.exists(s):
+            if os.path.isdir(d) and not os.path.islink(d):
+                shutil.rmtree(d)
+            else:
+                os.unlink(d)
+        if os.path.exists(s):
             shutil.copy2(s, d)
 
 for pkg in pkgs_dirs:
-    for sub in ("lib", "libexec", "share"):
+    for sub in ("include", "lib", "libexec", "share"):
         sdir = os.path.join(pkg, sub)
         if os.path.isdir(sdir):
             copy_tree(sdir, os.path.join(stage, sub))
 
-# Programs go without the names of their functions, which only debuggers read (120 MB of codex).
-# Scripts name their interpreters, and Python its shell, by their paths in the Nix store: the
-# guest has them where the disk is mounted.
+for pkg in dev_dirs:
+    for sub in ("include", "lib", "share"):
+        sdir = os.path.join(pkg, sub)
+        if os.path.isdir(sdir):
+            copy_tree(sdir, os.path.join(stage, sub))
+
+if sysroot_dir:
+    for sub in ("sysroot", "uapi-headers"):
+        sdir = os.path.join(sysroot_dir, sub)
+        if os.path.isdir(sdir):
+            copy_tree(sdir, os.path.join(stage, sub))
+
+if libcxx_dir:
+    for sub in ("include", "lib"):
+        sdir = os.path.join(libcxx_dir, sub)
+        if os.path.isdir(sdir):
+            copy_tree(sdir, os.path.join(stage, sub))
+
+def has_wasm_linking_section(data):
+    """Return True if a Wasm module contains a relocatable `linking` custom section."""
+    pos = 8
+    n = len(data)
+    while pos < n:
+        sec_id = data[pos]
+        pos += 1
+        sec_len = 0
+        shift = 0
+        while pos < n:
+            b = data[pos]
+            pos += 1
+            sec_len |= (b & 0x7f) << shift
+            if not (b & 0x80):
+                break
+            shift += 7
+        sec_end = pos + sec_len
+        if sec_end > n:
+            break
+        if sec_id == 0:
+            name_len = 0
+            shift = 0
+            p = pos
+            while p < sec_end:
+                b = data[p]
+                p += 1
+                name_len |= (b & 0x7f) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+            if p + name_len <= sec_end and data[p:p + name_len] == b"linking":
+                return True
+        pos = sec_end
+    return False
+
+# Strip function names from linked wasm executables (never relocatable .o or .a archives!),
+# drop stale libtool .la files, and rewrite /nix/store paths in text scripts and .pc files.
 STORE_PATH = re.compile(rb"/nix/store/[0-9a-z]{32}-[0-9A-Za-z+._?=-]+")
+SKIP_EXTS = (".a", ".o", ".rlib", ".lo", ".bc")
 for folder, _, names in os.walk(stage):
     for path in (os.path.join(folder, name) for name in names):
         if os.path.islink(path):
             continue
+        if path.endswith(".la"):
+            os.unlink(path)
+            continue
+        if path.endswith(SKIP_EXTS):
+            continue
         os.chmod(path, os.stat(path).st_mode | 0o200)
         with open(path, "rb") as f:
             data = f.read()
+        if data.startswith((b"!<arch>\n", b"!<thin>\n")):
+            continue
         if data.startswith(b"\0asm"):
-            subprocess.run(["llvm-strip", "--strip-all", path], check=True)
+            if not has_wasm_linking_section(data):
+                subprocess.run(["llvm-strip", "--strip-all", path], check=True)
             continue
         if b"\0" in data or not STORE_PATH.search(data):
             continue

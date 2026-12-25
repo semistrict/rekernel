@@ -105,6 +105,16 @@
           # For programs that are fused into the kernel, and for those that it runs from files.
           sysroot = self.lib.${system}.mkSysroot { };
           programSysroot = self.lib.${system}.mkSysroot { pic = true; };
+          libcxx = self.lib.${system}.mkLibcxx { sysroot = programSysroot; };
+          llvmWasm64 = self.lib.${system}.mkLlvmWasm64 {
+            sysroot = programSysroot;
+            inherit libcxx;
+          };
+          guestToolchain = self.lib.${system}.mkGuestToolchain { sysroot = programSysroot; };
+          zigWasm64 = self.lib.${system}.mkZigWasm64 {
+            sysroot = programSysroot;
+            inherit libcxx llvmWasm64;
+          };
 
           distroPkgs = self.lib.${system}.mkDistroPkgs { };
 
@@ -187,9 +197,47 @@
               "/etc/ssl/certs/ca-certificates.crt" = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
             };
           };
+
+          selfHostBuildPackages = [
+            distroPkgs.gnum4
+            distroPkgs.bison
+            distroPkgs.flex
+            distroPkgs.pkgconf-unwrapped
+            distroPkgs.readline
+            distroPkgs.bc
+            distroPkgs.file
+            distroPkgs.e2fsprogs
+            distroPkgs.perl
+            distroPkgs.ninja
+            distroPkgs.cmake
+            llvmWasm64
+            guestToolchain
+            zigWasm64
+          ];
+
+          selfHostDisk = self.lib.${system}.mkBrowserToolsDisk {
+            name = "rekernel-wasm64-selfhost";
+            sizeMiB = 1536;
+            wasm64Packages = gnuUserlandPackages ++ [
+              guestTools
+            ] ++ selfHostBuildPackages;
+            devPackages = [
+              distroPkgs.zlib
+              distroPkgs.openssl
+              distroPkgs.ncurses
+              distroPkgs.readline
+              distroPkgs.sqlite
+              distroPkgs.curl
+            ];
+            sysrootDir = programSysroot;
+            libcxxDir = libcxx;
+            extraFiles = {
+              "/etc/ssl/certs/ca-certificates.crt" = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+            };
+          };
         in
         {
-          inherit rekernel toolchain wasm2c sysroot programSysroot python gnuUserland codex guestTools postgresql_17 redis distroDisk;
+          inherit rekernel toolchain wasm2c sysroot programSysroot libcxx llvmWasm64 guestToolchain zigWasm64 python gnuUserland codex guestTools postgresql_17 redis distroDisk selfHostDisk;
           default = rekernel;
         });
 
@@ -227,7 +275,7 @@
           ];
         in
         distroPkgs // {
-          inherit (pkgSet) python codex guestTools gnuUserland postgresql_17 redis;
+          inherit (pkgSet) python codex guestTools gnuUserland postgresql_17 redis libcxx llvmWasm64 guestToolchain zigWasm64;
           inherit gnuUserlandPackages;
         });
 
@@ -240,6 +288,25 @@
           distroPackages = self.legacyPackages.${system};
 
           mkSysroot = import ./nix/mkSysroot.nix { inherit pkgs; unikernel = unkernelDir "unikernel"; };
+
+          mkLibcxx = import ./nix/mkLibcxx.nix { inherit pkgs; };
+
+          mkLlvmWasm64 = import ./nix/mkLlvmWasm64.nix {
+            inherit pkgs;
+            rekernel = pkgSet.toolchain;
+          };
+
+          mkGuestToolchain = import ./nix/mkGuestToolchain.nix {
+            inherit pkgs;
+            rekernel = pkgSet.toolchain;
+            src = pkgSet.toolchain.src;
+          };
+
+          mkZigWasm64 = import ./nix/mkZigWasm64.nix {
+            inherit pkgs;
+            rekernel = pkgSet.toolchain;
+            patchZigWasm64 = ./scripts/patch-zig-wasm64.py;
+          };
 
           mkUnikernelPkgs = args:
             import ./nix/pkgs.nix ({
@@ -257,6 +324,7 @@
               rekernel = pkgSet.toolchain;
               localSystem = system;
               kitDir = pkgSet.programSysroot;
+              cxxSysroot = pkgSet.libcxx;
               linkMode = "pic-mmu";
             } // args);
 

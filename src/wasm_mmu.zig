@@ -47,9 +47,14 @@ const max_group_span: u32 = 2048;
 const max_live_pbs: usize = 32;
 const max_hoisted_per_loop: usize = 3;
 /// Functions larger than this (or `__wasm_apply_data_relocs`) use compact helper
-/// calls so huge generated functions (e.g. Rust/codex reloc tables) never exceed
-/// V8's 7,654,321-byte per-function limit.
-const compact_func_threshold: usize = 1024 * 1024;
+/// calls so huge generated functions (e.g. Rust/codex reloc tables, PostgreSQL
+/// parsers/executors) stay well below V8's per-function limit and `mmu-verify.ts`'s
+/// live snapshot/work budgets.
+const compact_func_threshold: usize = 64 * 1024;
+/// Functions with at least this many original locals also use compact helper
+/// calls so large state-machine / `wasm_fork` functions avoid emitting inline
+/// `PB`/epoch snapshots that multiply by deep control-flow nesting in `mmu-verify.ts`.
+const compact_locals_threshold: u32 = 256;
 /// Pad cold helpers past V8's default `--wasm-inlining-max-size=500` so TurboFan
 /// never inlines cold fault/cross-page loops into hot functions.
 const noinline_pad_nops: usize = 520;
@@ -572,6 +577,25 @@ const Helpers = struct {
     f_store128: u32,
     f_xlate_r: u32,
     f_xlate_w: u32,
+    // Tiny (~42-76 byte), branch-hinted, TurboFan-inlinable fast-path helpers for compact mode
+    // (no `emitNoInlinePad` — hot functions tier up and inline these while keeping cold slow
+    // helpers out-of-line, and offset helpers eliminate per-site `emitVaAddOffset` hi-mask bloat).
+    f_load8_u_fast: u32,
+    f_load16_u_fast: u32,
+    f_load32_fast: u32,
+    f_load64_fast: u32,
+    f_store8_fast: u32,
+    f_store16_fast: u32,
+    f_store32_fast: u32,
+    f_store64_fast: u32,
+    f_load8_u_off_fast: u32,
+    f_load16_u_off_fast: u32,
+    f_load32_off_fast: u32,
+    f_load64_off_fast: u32,
+    f_store8_off_fast: u32,
+    f_store16_off_fast: u32,
+    f_store32_off_fast: u32,
+    f_store64_off_fast: u32,
     g_mmu_epoch: u32,
     g_memory_base: ?u32,
     t_clone: u32,
@@ -933,30 +957,62 @@ fn emitSingleScalarOp(
     const size = scalarAccessSize(item.opcode);
     const loc_val = if (is_store) val_locs[storeValTypeIndex(item.opcode)] else 0;
 
-    // Compact mode (for giant functions like __wasm_apply_data_relocs):
-    // When mem.offset == 0 and opcode maps 1:1 to a helper, emit a 3-byte call!
+    // Compact mode (for giant functions like __wasm_apply_data_relocs and huge >24 MiB modules
+    // like self-hosted zig/lld): emit a zero-spill 3-byte call (offset == 0) or 5-byte call
+    // (`i32.const off; call *_off_fast` for `0 < offset < 4 GiB`) to tiny (~42-76 byte),
+    // branch-hinted, TurboFan-inlinable fast-path helpers.
     if (compact) {
-        if (item.mem.offset == 0) {
-            if (!is_store and (item.opcode == 0x28 or item.opcode == 0x29 or item.opcode == 0x2d or item.opcode == 0x2f)) {
+        if (item.mem.offset < 0x1_0000_0000) {
+            const has_off = item.mem.offset != 0;
+            const off_i32: i32 = @bitCast(@as(u32, @intCast(item.mem.offset)));
+            if (!is_store) {
+                if (has_off) {
+                    try code.byte(op.i32_const);
+                    try code.sleb(off_i32);
+                }
+                const fn_idx = switch (item.opcode) {
+                    0x2c, 0x2d, 0x30, 0x31 => if (has_off) h.f_load8_u_off_fast else h.f_load8_u_fast,
+                    0x2e, 0x2f, 0x32, 0x33 => if (has_off) h.f_load16_u_off_fast else h.f_load16_u_fast,
+                    0x28, 0x2a, 0x34, 0x35 => if (has_off) h.f_load32_off_fast else h.f_load32_fast,
+                    0x29, 0x2b => if (has_off) h.f_load64_off_fast else h.f_load64_fast,
+                    else => return error.UnknownWasmInstruction,
+                };
                 try code.byte(op.call);
-                try code.uleb(switch (item.opcode) {
-                    0x2d => h.f_load8_u,
-                    0x2f => h.f_load16_u,
-                    0x28 => h.f_load32,
-                    0x29 => h.f_load64,
+                try code.uleb(fn_idx);
+                switch (item.opcode) {
+                    0x2c => try code.byte(op.i32_extend8_s),
+                    0x2e => try code.byte(op.i32_extend16_s),
+                    0x30 => try code.bytes(&.{ op.i64_extend_i32_u, op.i64_extend8_s }),
+                    0x31, 0x33, 0x35 => try code.byte(op.i64_extend_i32_u),
+                    0x32 => try code.bytes(&.{ op.i64_extend_i32_u, op.i64_extend16_s }),
+                    0x34 => try code.bytes(&.{ op.i64_extend_i32_u, op.i64_extend32_s }),
+                    0x2a => try code.byte(op.f32_reinterpret_i32),
+                    0x2b => try code.byte(op.f64_reinterpret_i64),
+                    0x28, 0x29, 0x2d, 0x2f => {},
                     else => unreachable,
-                });
+                }
                 return;
-            }
-            if (is_store and (item.opcode == 0x36 or item.opcode == 0x37 or item.opcode == 0x3a or item.opcode == 0x3b)) {
-                try code.byte(op.call);
-                try code.uleb(switch (item.opcode) {
-                    0x3a => h.f_store8,
-                    0x3b => h.f_store16,
-                    0x36 => h.f_store32,
-                    0x37 => h.f_store64,
+            } else {
+                switch (item.opcode) {
+                    0x3c, 0x3d, 0x3e => try code.byte(op.i32_wrap_i64),
+                    0x38 => try code.byte(op.i32_reinterpret_f32),
+                    0x39 => try code.byte(op.i64_reinterpret_f64),
+                    0x36, 0x37, 0x3a, 0x3b => {},
+                    else => return error.UnknownWasmInstruction,
+                }
+                if (has_off) {
+                    try code.byte(op.i32_const);
+                    try code.sleb(off_i32);
+                }
+                const fn_idx = switch (item.opcode) {
+                    0x3a, 0x3c => if (has_off) h.f_store8_off_fast else h.f_store8_fast,
+                    0x3b, 0x3d => if (has_off) h.f_store16_off_fast else h.f_store16_fast,
+                    0x36, 0x38, 0x3e => if (has_off) h.f_store32_off_fast else h.f_store32_fast,
+                    0x37, 0x39 => if (has_off) h.f_store64_off_fast else h.f_store64_fast,
                     else => unreachable,
-                });
+                };
+                try code.byte(op.call);
+                try code.uleb(fn_idx);
                 return;
             }
         }
@@ -1504,7 +1560,19 @@ fn planFunction(
                     if (a_expr != null and b_expr != null) {
                         const ae = a_expr.?;
                         const be = b_expr.?;
-                        if (ae.local != const_sentinel and be.local == const_sentinel) {
+                        if (ae.local == mem_base_sentinel) {
+                            // Match mmu-verify.ts: only `mem_base_plus + non_neg_const < max_static_fast_offset`
+                            // (with `__memory_base` on the left and non-negative constant on the right).
+                            if (c == 0x7c and be.local == const_sentinel and be.offset >= 0) {
+                                const sum = @addWithOverflow(ae.offset, be.offset);
+                                if (sum[1] == 0 and sum[0] >= 0 and @as(u64, @intCast(sum[0])) < max_static_fast_offset) {
+                                    res = .{ .local = mem_base_sentinel, .offset = sum[0], .ok = ae.ok, .from_sp = ae.from_sp };
+                                }
+                            }
+                        } else if (be.local == mem_base_sentinel) {
+                            // `const + __memory_base` is not tracked as `mem_base_plus` by mmu-verify.ts.
+                            res = null;
+                        } else if (ae.local != const_sentinel and be.local == const_sentinel) {
                             const sum = if (c == 0x7c) @addWithOverflow(ae.offset, be.offset) else @subWithOverflow(ae.offset, be.offset);
                             if (sum[1] == 0) res = .{ .local = ae.local, .offset = sum[0], .ok = ae.ok, .from_sp = ae.from_sp };
                         } else if (c == 0x7c and ae.local == const_sentinel and be.local != const_sentinel) {
@@ -2624,6 +2692,143 @@ fn buildStore128Helper(arena: std.mem.Allocator, f_store64: u32) ![]u8 {
     return buildHelperBody(arena, &decls, c.out.items);
 }
 
+/// Build a tiny (~42-76 byte), branch-hinted, TurboFan-inlinable fast-path helper
+/// for compact mode scalar loads/stores. On the rare miss (unmapped/CoW page,
+/// `va >= 4 GiB`, wraparound, or cross-page straddle), delegates to the padded
+/// cold `slow_helper` so TurboFan inlines the fast path into hot loops while
+/// keeping cold fault/cross-page loops strictly out-of-line.
+fn buildCompactFastScalarHelper(
+    arena: std.mem.Allocator,
+    slow_helper: u32,
+    nbytes: u32,
+    is_store: bool,
+    has_off: bool,
+    hints_out: *std.ArrayList(u32),
+) ![]u8 {
+    // Param layouts:
+    //   !is_store, !has_off: (0: va:i64) -> val              | locals: 1:va32, 2:p [, 3:pgoff]
+    //    is_store, !has_off: (0: va:i64, 1: val) -> ()       | locals: 2:va32, 3:p [, 4:pgoff]
+    //   !is_store,  has_off: (0: base:i64, 1: off:i32) -> val| locals: 2:a:i64, 3:va32, 4:p [, 5:pgoff]
+    //    is_store,  has_off: (0: base:i64, 1: val, 2: off:i32)->() | locals: 3:a:i64, 4:va32, 5:p [, 6:pgoff]
+    const n_i32_locs: u8 = if (nbytes > 1) 3 else 2;
+    const decls_no_off = [_]u8{ 1, n_i32_locs, op.val_i32 };
+    const decls_with_off = [_]u8{ 2, 1, op.val_i64, n_i32_locs, op.val_i32 };
+    const decls: []const u8 = if (has_off) &decls_with_off else &decls_no_off;
+
+    const first_loc: u32 = (if (is_store) @as(u32, 2) else @as(u32, 1)) + (if (has_off) @as(u32, 1) else @as(u32, 0));
+    const loc_off_param: u32 = if (is_store) 2 else 1;
+    const loc_a: u32 = if (has_off) first_loc else 0;
+    const loc_va32: u32 = first_loc + (if (has_off) @as(u32, 1) else @as(u32, 0));
+    const loc_p: u32 = loc_va32 + 1;
+    const loc_pgoff: u32 = loc_va32 + 2;
+
+    var c: Writer = .{ .gpa = arena };
+    if (has_off) {
+        try c.byte(op.local_get);
+        try c.uleb(0); // base
+        try c.byte(op.local_get);
+        try c.uleb(loc_off_param);
+        try c.bytes(&.{ op.i64_extend_i32_u, op.i64_add, op.local_tee });
+        try c.uleb(loc_a);
+    } else {
+        try c.bytes(&.{ op.local_get, 0 });
+    }
+
+    // p = pt[(va32 >> 12) << 2]
+    try c.byte(op.i32_wrap_i64);
+    try c.byte(op.local_tee);
+    try c.uleb(loc_va32);
+    try c.byte(op.i32_const);
+    try c.sleb(page_shift);
+    try c.bytes(&.{ op.i32_shr_u, op.i32_const, 2, op.i32_shl, op.i32_load });
+    try c.memarg(2, 1, if (is_store) pt_write_offset else 0);
+    try c.byte(op.local_tee);
+    try c.uleb(loc_p);
+    try c.byte(op.i32_eqz);
+
+    // bad |= (loc_a >> 32)
+    try c.byte(op.local_get);
+    try c.uleb(loc_a);
+    try c.bytes(&.{ op.i64_const, 32, op.i64_shr_u, op.i32_wrap_i64, op.i32_or });
+
+    // Wraparound guard when adding unsigned 32-bit offset: bad |= (base >> 32)
+    if (has_off) {
+        try c.bytes(&.{ op.local_get, 0, op.i64_const, 32, op.i64_shr_u, op.i32_wrap_i64, op.i32_or });
+    }
+
+    // Cross-page guard when nbytes > 1: bad |= ((pgoff + (nbytes - 1)) >> 12)
+    if (nbytes > 1) {
+        try c.byte(op.local_get);
+        try c.uleb(loc_va32);
+        try c.byte(op.i32_const);
+        try c.sleb(page_mask);
+        try c.byte(op.i32_and);
+        try c.byte(op.local_tee);
+        try c.uleb(loc_pgoff);
+        try c.byte(op.i32_const);
+        try c.sleb(nbytes - 1);
+        try c.bytes(&.{ op.i32_add, op.i32_const });
+        try c.sleb(page_shift);
+        try c.bytes(&.{ op.i32_shr_u, op.i32_or });
+    }
+
+    const blk_type: u8 = if (is_store) op.void_block else if (nbytes == 8) op.val_i64 else op.val_i32;
+    try emitIfUnlikely(&c, hints_out, decls.len, blk_type);
+
+    // Cold path: call padded slow helper (preserve base high bits if base >= 4 GiB wrapped a)
+    try c.byte(op.local_get);
+    try c.uleb(loc_a);
+    if (has_off) {
+        try c.bytes(&.{ op.local_get, 0, op.i64_const });
+        try c.sleb(@bitCast(@as(u64, 0xFFFF_FFFF_0000_0000)));
+        try c.bytes(&.{ op.i64_and, op.i64_or });
+    }
+    if (is_store) {
+        try c.bytes(&.{ op.local_get, 1 });
+    }
+    try c.byte(op.call);
+    try c.uleb(slow_helper);
+
+    // Hot path: direct single-page physical access
+    try c.byte(op.@"else");
+    try c.byte(op.local_get);
+    try c.uleb(loc_p);
+    try c.bytes(&.{ op.i64_extend_i32_u, op.i64_const });
+    try c.sleb(page_shift);
+    try c.byte(op.i64_shl);
+    if (nbytes > 1) {
+        try c.byte(op.local_get);
+        try c.uleb(loc_pgoff);
+    } else {
+        try c.byte(op.local_get);
+        try c.uleb(loc_va32);
+        try c.byte(op.i32_const);
+        try c.sleb(page_mask);
+        try c.byte(op.i32_and);
+    }
+    try c.bytes(&.{ op.i64_extend_i32_u, op.i64_or });
+    if (is_store) {
+        try c.bytes(&.{ op.local_get, 1 });
+    }
+    const mem_op: u8 = if (is_store) switch (nbytes) {
+        1 => op.i32_store8,
+        2 => op.i32_store16,
+        4 => op.i32_store,
+        8 => op.i64_store,
+        else => unreachable,
+    } else switch (nbytes) {
+        1 => op.i32_load8_u,
+        2 => op.i32_load16_u,
+        4 => op.i32_load,
+        8 => op.i64_load,
+        else => unreachable,
+    };
+    try c.byte(mem_op);
+    try c.memarg(0, 0, 0);
+    try c.byte(op.end);
+    return buildHelperBody(arena, decls, c.out.items);
+}
+
 fn buildMemsetHelper(arena: std.mem.Allocator, f_fault_wrap: u32) ![]u8 {
     // params: 0: dst (i64), 1: val (i32), 2: len (i64)
     // locals: 3: p (i32), 4: chunk (i64)
@@ -3136,6 +3341,10 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
     const t_store_i32 = try ensureType(arena, &types, &.{ op.val_i64, op.val_i32 }, &.{});
     const t_store_i64 = try ensureType(arena, &types, &.{ op.val_i64, op.val_i64 }, &.{});
     const t_store_v128 = try ensureType(arena, &types, &.{ op.val_i64, op.val_v128 }, &.{});
+    const t_load_off_i32 = try ensureType(arena, &types, &.{ op.val_i64, op.val_i32 }, &.{op.val_i32});
+    const t_load_off_i64 = try ensureType(arena, &types, &.{ op.val_i64, op.val_i32 }, &.{op.val_i64});
+    const t_store_off_i32 = try ensureType(arena, &types, &.{ op.val_i64, op.val_i32, op.val_i32 }, &.{});
+    const t_store_off_i64 = try ensureType(arena, &types, &.{ op.val_i64, op.val_i64, op.val_i32 }, &.{});
 
     // Helper function indices (after all orig imports + 1 new fault import + all orig defs).
     const new_nimpf = orig_nimpf + 1;
@@ -3161,6 +3370,22 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
         .f_store128 = hbase + 16,
         .f_xlate_r = hbase + 17,
         .f_xlate_w = hbase + 18,
+        .f_load8_u_fast = hbase + 19,
+        .f_load16_u_fast = hbase + 20,
+        .f_load32_fast = hbase + 21,
+        .f_load64_fast = hbase + 22,
+        .f_store8_fast = hbase + 23,
+        .f_store16_fast = hbase + 24,
+        .f_store32_fast = hbase + 25,
+        .f_store64_fast = hbase + 26,
+        .f_load8_u_off_fast = hbase + 27,
+        .f_load16_u_off_fast = hbase + 28,
+        .f_load32_off_fast = hbase + 29,
+        .f_load64_off_fast = hbase + 30,
+        .f_store8_off_fast = hbase + 31,
+        .f_store16_off_fast = hbase + 32,
+        .f_store32_off_fast = hbase + 33,
+        .f_store64_off_fast = hbase + 34,
         .g_mmu_epoch = g_mmu_epoch,
         .g_memory_base = g_memory_base,
         .t_clone = t_clone,
@@ -3168,11 +3393,16 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
         .t_sigaction = t_sigaction,
     };
     const helper_types = [_]u32{
-        t_fault,           t_void,        t_call_clone,      t_call_sighandler,
-        t_call_sigaction,  t_memcpy,      t_memset,          t_load_i32,
-        t_load_i32,        t_load_i32,    t_load_i64,        t_load_v128,
-        t_store_i32,       t_store_i32,   t_store_i32,       t_store_i64,
-        t_store_v128,      t_load_i64,    t_load_i64,
+        t_fault,          t_void,          t_call_clone,    t_call_sighandler,
+        t_call_sigaction, t_memcpy,        t_memset,        t_load_i32,
+        t_load_i32,       t_load_i32,      t_load_i64,      t_load_v128,
+        t_store_i32,      t_store_i32,     t_store_i32,     t_store_i64,
+        t_store_v128,     t_load_i64,      t_load_i64,
+        // Fast-path compact helpers (zero-offset, then +i32 offset)
+        t_load_i32,       t_load_i32,      t_load_i32,      t_load_i64,
+        t_store_i32,      t_store_i32,     t_store_i32,     t_store_i64,
+        t_load_off_i32,   t_load_off_i32,  t_load_off_i32,  t_load_off_i64,
+        t_store_off_i32,  t_store_off_i32, t_store_off_i32, t_store_off_i64,
     };
 
     // 4. Parse original code bodies & compute leaf-no-kernel fixed point.
@@ -3180,7 +3410,6 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
     var orig_bodies_decls_full_len = try arena.alloc(usize, n_orig_defs);
     var orig_bodies_groups = try arena.alloc(u32, n_orig_defs);
     var orig_bodies_nlocals = try arena.alloc(u32, n_orig_defs);
-    var orig_bodies_ops = try arena.alloc([]ParsedOp, n_orig_defs);
     var orig_bodies_code = try arena.alloc([]const u8, n_orig_defs);
     var found_code = false;
     var in_hints: [][]u32 = try arena.alloc([]u32, n_orig_defs);
@@ -3216,7 +3445,6 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
             orig_bodies_decls_full_len[fi] = br.pos;
             orig_bodies_nlocals[fi] = nloc;
             orig_bodies_code[fi] = body[br.pos..];
-            orig_bodies_ops[fi] = try parseOps(arena, orig_bodies_code[fi]);
         }
     }
     if (!found_code and n_orig_defs > 0) return error.MalformedWasmCode;
@@ -3226,10 +3454,15 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
     // NO indirect calls — hence cannot fault, preempt, or mutate `env.pt`.
     const leaf_no_kernel_defs = try arena.alloc(bool, n_orig_defs);
     var callees = try arena.alloc(std.ArrayList(u32), n_orig_defs);
+    var fn_arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer fn_arena_state.deinit();
     for (0..n_orig_defs) |fi| {
+        _ = fn_arena_state.reset(.retain_capacity);
+        const fn_arena = fn_arena_state.allocator();
         leaf_no_kernel_defs[fi] = true;
         callees[fi] = .empty;
-        for (orig_bodies_ops[fi]) |item| {
+        const scan_ops = try parseOps(fn_arena, orig_bodies_code[fi]);
+        for (scan_ops) |item| {
             const c = item.opcode;
             if ((c >= 0x28 and c <= 0x3e) or
                 (c == 0xfc and (item.subop == 8 or item.subop == 10 or item.subop == 11)) or
@@ -3276,11 +3509,20 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
     }
 
     // 6. Rewrite every original function body and collect branch hints!
+    var total_orig_code_bytes: usize = 0;
+    for (orig_bodies_code) |bc| total_orig_code_bytes += bc.len;
+    // Huge compiler/linker binaries (> 24 MiB of input code, e.g. self-hosted lld/zig)
+    // use compact out-of-line MMU helpers across the module so the output stays compact
+    // (well below V8/unkernel module cache budgets).
+    const module_compact = total_orig_code_bytes > 24 * 1024 * 1024;
+
     var stats: Stats = .{};
-    var code_sec_w: Writer = .{ .gpa = arena };
+    var code_sec_w: Writer = .{ .gpa = gpa };
+    defer code_sec_w.out.deinit(gpa);
     try code_sec_w.uleb(n_orig_defs + helper_types.len);
     var all_hints: std.ArrayList(BranchHintEntry) = .empty;
     var resolved_inval: std.ArrayList(u32) = .empty;
+    defer resolved_inval.deinit(gpa);
 
     const resolveLive = struct {
         fn f(a: std.mem.Allocator, out_list: *std.ArrayList(u32), cur_idx: usize, lc: LiveCaches, groups: []const Group) ![]const u32 {
@@ -3294,11 +3536,13 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
     }.f;
 
     for (0..n_orig_defs) |fi| {
-        const ops = orig_bodies_ops[fi];
+        _ = fn_arena_state.reset(.retain_capacity);
+        const fn_arena = fn_arena_state.allocator();
         const orig_code = orig_bodies_code[fi];
+        const ops = try parseOps(fn_arena, orig_code);
         const nparams: u32 = @intCast(types.items[def_func_types.items[fi]].params.len);
         const is_apply_relocs = apply_relocs_orig != null and (orig_nimpf + @as(u32, @intCast(fi))) == apply_relocs_orig.?;
-        const compact = is_apply_relocs or orig_code.len >= compact_func_threshold;
+        const compact = module_compact or is_apply_relocs or orig_code.len >= compact_func_threshold or orig_bodies_nlocals[fi] >= compact_locals_threshold;
 
         // Check if this function has ANY memory op at all.
         var has_mem_op = false;
@@ -3315,7 +3559,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
         if (compact and has_mem_op) stats.compact_funcs += 1;
 
         var plan: FuncPlan = if (has_mem_op and !compact)
-            try planFunction(arena, ops, orig_code, imp_func_types.items, def_func_types.items, types.items, leaf_no_kernel_defs, f_preempt, g_memory_base, g_stack_pointer, nparams)
+            try planFunction(fn_arena, ops, orig_code, imp_func_types.items, def_func_types.items, types.items, leaf_no_kernel_defs, f_preempt, g_memory_base, g_stack_pointer, nparams)
         else .{
             .sites = &.{},
             .groups = &.{},
@@ -3355,7 +3599,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
         var any_real_epoch_check = false;
         if (plan.has_epoch_checks) {
             for (plan.epoch_check_after, 0..) |ec, ec_idx| {
-                const locs = try resolveLive(arena, &resolved_inval, ec_idx, ec, plan.groups);
+                const locs = try resolveLive(gpa, &resolved_inval, ec_idx, ec, plan.groups);
                 if (locs.len > 0) {
                     any_real_epoch_check = true;
                     break;
@@ -3368,7 +3612,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
             break :blk loc;
         } else 0;
 
-        var decls_w: Writer = .{ .gpa = arena };
+        var decls_w: Writer = .{ .gpa = fn_arena };
         if (has_mem_op) {
             const extra_groups: u32 = if (extra_i64 > 0) 6 else 5;
             try decls_w.uleb(orig_bodies_groups[fi] + extra_groups);
@@ -3385,7 +3629,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
         }
         const decls_len = decls_w.out.items.len;
 
-        var fcode: Writer = .{ .gpa = arena };
+        var fcode: Writer = .{ .gpa = fn_arena };
         var fhints: std.ArrayList(u32) = .empty;
         const fi_in_hints = in_hints[fi];
         var in_hi: usize = 0;
@@ -3415,19 +3659,19 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
                 while (in_hi < fi_in_hints.len and (fi_in_hints[in_hi] & ~HINT_LIKELY_BIT) < orig_off) : (in_hi += 1) {}
                 if (in_hi < fi_in_hints.len and (fi_in_hints[in_hi] & ~HINT_LIKELY_BIT) == orig_off) {
                     const out_off: u32 = @intCast(decls_len + fcode.out.items.len);
-                    try fhints.append(arena, out_off | (fi_in_hints[in_hi] & HINT_LIKELY_BIT));
+                    try fhints.append(fn_arena, out_off | (fi_in_hints[in_hi] & HINT_LIKELY_BIT));
                     emitted_hint_here = true;
                     in_hi += 1;
                 }
             }
             // Annotate wasm_pic's 1-in-4096 preempt poll `if` as unlikely (0) if not already hinted.
             if (!emitted_hint_here and plan.poll_ifs.len > idx and plan.poll_ifs[idx]) {
-                try fhints.append(arena, @intCast(decls_len + fcode.out.items.len));
+                try fhints.append(fn_arena, @intCast(decls_len + fcode.out.items.len));
             }
 
             const c = item.opcode;
             const live_here: []const u32 = if (plan.inval_at.len > idx)
-                try resolveLive(arena, &resolved_inval, idx, plan.inval_at[idx], plan.groups)
+                try resolveLive(gpa, &resolved_inval, idx, plan.inval_at[idx], plan.groups)
             else
                 &.{};
 
@@ -3459,7 +3703,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
                         try emitInvalidateLocals(&fcode, live_here, null);
                     }
                 } else if (c == op.call and plan.epoch_check_after.len > idx) {
-                    const ec_locs = try resolveLive(arena, &resolved_inval, idx, plan.epoch_check_after[idx], plan.groups);
+                    const ec_locs = try resolveLive(gpa, &resolved_inval, idx, plan.epoch_check_after[idx], plan.groups);
                     if (ec_locs.len > 0) {
                         stats.epoch_checks += 1;
                         try fcode.byte(op.global_get);
@@ -3490,7 +3734,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
             } else if (c == op.call_indirect) {
                 try fcode.bytes(orig_code[item.start..item.end]);
                 if (plan.epoch_check_after.len > idx) {
-                    const ec_locs = try resolveLive(arena, &resolved_inval, idx, plan.epoch_check_after[idx], plan.groups);
+                    const ec_locs = try resolveLive(gpa, &resolved_inval, idx, plan.epoch_check_after[idx], plan.groups);
                     if (ec_locs.len > 0) {
                         stats.epoch_checks += 1;
                         try fcode.byte(op.global_get);
@@ -3580,7 +3824,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
             stats.branch_hints += fhints.items.len;
             try all_hints.append(arena, .{
                 .func_idx = new_nimpf + @as(u32, @intCast(fi)),
-                .offsets = try fhints.toOwnedSlice(arena),
+                .offsets = try arena.dupe(u32, fhints.items),
             });
         }
     }
@@ -3616,6 +3860,40 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
     try cw3.byte(0);
     const b_call_sigaction = try buildHelperBody(arena, &.{0}, cw3.out.items);
 
+    const fast_specs = [_]struct {
+        func_idx: u32,
+        slow_idx: u32,
+        nbytes: u32,
+        is_store: bool,
+        has_off: bool,
+    }{
+        .{ .func_idx = h.f_load8_u_fast, .slow_idx = h.f_load8_u, .nbytes = 1, .is_store = false, .has_off = false },
+        .{ .func_idx = h.f_load16_u_fast, .slow_idx = h.f_load16_u, .nbytes = 2, .is_store = false, .has_off = false },
+        .{ .func_idx = h.f_load32_fast, .slow_idx = h.f_load32, .nbytes = 4, .is_store = false, .has_off = false },
+        .{ .func_idx = h.f_load64_fast, .slow_idx = h.f_load64, .nbytes = 8, .is_store = false, .has_off = false },
+        .{ .func_idx = h.f_store8_fast, .slow_idx = h.f_store8, .nbytes = 1, .is_store = true, .has_off = false },
+        .{ .func_idx = h.f_store16_fast, .slow_idx = h.f_store16, .nbytes = 2, .is_store = true, .has_off = false },
+        .{ .func_idx = h.f_store32_fast, .slow_idx = h.f_store32, .nbytes = 4, .is_store = true, .has_off = false },
+        .{ .func_idx = h.f_store64_fast, .slow_idx = h.f_store64, .nbytes = 8, .is_store = true, .has_off = false },
+        .{ .func_idx = h.f_load8_u_off_fast, .slow_idx = h.f_load8_u, .nbytes = 1, .is_store = false, .has_off = true },
+        .{ .func_idx = h.f_load16_u_off_fast, .slow_idx = h.f_load16_u, .nbytes = 2, .is_store = false, .has_off = true },
+        .{ .func_idx = h.f_load32_off_fast, .slow_idx = h.f_load32, .nbytes = 4, .is_store = false, .has_off = true },
+        .{ .func_idx = h.f_load64_off_fast, .slow_idx = h.f_load64, .nbytes = 8, .is_store = false, .has_off = true },
+        .{ .func_idx = h.f_store8_off_fast, .slow_idx = h.f_store8, .nbytes = 1, .is_store = true, .has_off = true },
+        .{ .func_idx = h.f_store16_off_fast, .slow_idx = h.f_store16, .nbytes = 2, .is_store = true, .has_off = true },
+        .{ .func_idx = h.f_store32_off_fast, .slow_idx = h.f_store32, .nbytes = 4, .is_store = true, .has_off = true },
+        .{ .func_idx = h.f_store64_off_fast, .slow_idx = h.f_store64, .nbytes = 8, .is_store = true, .has_off = true },
+    };
+    var fast_bodies: [fast_specs.len][]const u8 = undefined;
+    for (fast_specs, 0..) |fs, i| {
+        var fh: std.ArrayList(u32) = .empty;
+        fast_bodies[i] = try buildCompactFastScalarHelper(arena, fs.slow_idx, fs.nbytes, fs.is_store, fs.has_off, &fh);
+        if (fh.items.len > 0) {
+            stats.branch_hints += fh.items.len;
+            try all_hints.append(arena, .{ .func_idx = fs.func_idx, .offsets = try fh.toOwnedSlice(arena) });
+        }
+    }
+
     const helper_bodies = [_][]const u8{
         try buildFaultWrapHelper(arena, h.f_fault, h.g_mmu_epoch),
         b_init_data,
@@ -3640,6 +3918,10 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
     for (helper_bodies) |hb| {
         try code_sec_w.uleb(hb.len);
         try code_sec_w.bytes(hb);
+    }
+    for (fast_bodies) |fb| {
+        try code_sec_w.uleb(fb.len);
+        try code_sec_w.bytes(fb);
     }
 
     // 8. Assemble output module in valid Wasm section order!
@@ -4177,4 +4459,96 @@ test "instrumentProgram uses static fast path for single __memory_base + K acces
     try testing.expectEqual(@as(usize, 1), res.stats.static_fast_accesses);
     // Static single-page access elides cross-page guard completely!
     try testing.expectEqual(@as(usize, 0), res.stats.cross_page_guarded);
+}
+
+test "instrumentProgram skips static fast path for const + __memory_base and __memory_base - const" {
+    const gpa = testing.allocator;
+    // Commuted add: `i64.const 16; global.get 0 (__memory_base); i64.add; i32.load 0`
+    // Must NOT use static_page_off because mmu-verify.ts only tracks `mem_base_plus + const`.
+    const commuted_body = [_]u8{
+        op.i64_const, 16, op.global_get, 0, op.i64_add, op.i32_load, 2, 0, op.end,
+    };
+    const mod1 = try buildMinimalPicModule(gpa, &commuted_body);
+    defer gpa.free(mod1);
+    const res1 = try instrumentProgram(gpa, mod1);
+    defer gpa.free(res1.bytes);
+    try testing.expectEqual(@as(usize, 0), res1.stats.static_fast_accesses);
+    try testing.expectEqual(@as(usize, 1), res1.stats.cross_page_guarded);
+
+    // Subtraction: `global.get 0 (__memory_base); i64.const 16; i64.sub; i32.load 0`
+    const sub_body = [_]u8{
+        op.global_get, 0, op.i64_const, 16, op.i64_sub, op.i32_load, 2, 0, op.end,
+    };
+    const mod2 = try buildMinimalPicModule(gpa, &sub_body);
+    defer gpa.free(mod2);
+    const res2 = try instrumentProgram(gpa, mod2);
+    defer gpa.free(res2.bytes);
+    try testing.expectEqual(@as(usize, 0), res2.stats.static_fast_accesses);
+    try testing.expectEqual(@as(usize, 1), res2.stats.cross_page_guarded);
+}
+
+test "instrumentProgram emits compact offset fast helpers without hi-mask bloat" {
+    const gpa = testing.allocator;
+    // Build a function with >= compact_locals_threshold locals doing offset loads and stores
+    // so it uses compact mode with `f_load*_off_fast` / `f_store*_off_fast`.
+    var body: Writer = .{ .gpa = gpa };
+    defer body.out.deinit(gpa);
+    try body.bytes(&.{
+        op.local_get, 0, op.i32_load,  2, 16,
+        op.local_get, 0, op.i32_const, 42, op.i32_store, 2, 24,
+        op.end,
+    });
+    // Build a minimal PIC module with 260 extra locals on function 0.
+    var mod: Writer = .{ .gpa = gpa };
+    defer mod.out.deinit(gpa);
+    try mod.bytes("\x00asm\x01\x00\x00\x00");
+    // Type section: (i64) -> (i32)
+    try mod.section(.type, &.{ 1, 0x60, 1, op.val_i64, 1, op.val_i32 });
+    // Import section: env.memory (memory64) + env.__memory_base (i64 immut)
+    var imp: Writer = .{ .gpa = gpa };
+    defer imp.out.deinit(gpa);
+    try imp.uleb(2);
+    try imp.bytes(&.{ 3, 'e', 'n', 'v', 6, 'm', 'e', 'm', 'o', 'r', 'y', 2, 0x04, 1 });
+    try imp.bytes(&.{ 3, 'e', 'n', 'v', 13, '_', '_', 'm', 'e', 'm', 'o', 'r', 'y', '_', 'b', 'a', 's', 'e', 3, op.val_i64, 0 });
+    try mod.section(.import, imp.out.items);
+    // Function section: 1 func of type 0
+    try mod.section(.function, &.{ 1, 0 });
+    // Code section: 1 body with 260 i32 locals
+    var fb: Writer = .{ .gpa = gpa };
+    defer fb.out.deinit(gpa);
+    try fb.uleb(1); // 1 local group
+    try fb.uleb(260);
+    try fb.byte(op.val_i32);
+    try fb.bytes(body.out.items);
+    var cs: Writer = .{ .gpa = gpa };
+    defer cs.out.deinit(gpa);
+    try cs.uleb(1);
+    try cs.uleb(fb.out.items.len);
+    try cs.bytes(fb.out.items);
+    try mod.section(.code, cs.out.items);
+
+    const res = try instrumentProgram(gpa, mod.out.items);
+    defer gpa.free(res.bytes);
+
+    try testing.expectEqual(@as(usize, 1), res.stats.compact_funcs);
+    // Extract rewritten function 0 body and verify it has NO 0xFFFF_FFFF_0000_0000 hi_mask!
+    var r: Reader = .{ .buf = res.bytes, .pos = 8 };
+    var fn0: ?[]const u8 = null;
+    while (!r.atEnd()) {
+        const sid = try r.byte();
+        const slen = try r.uleb(usize);
+        const send = r.pos + slen;
+        if (sid == 10) {
+            _ = try r.uleb(u32);
+            const blen = try r.uleb(usize);
+            fn0 = try r.take(blen);
+            break;
+        }
+        r.pos = send;
+    }
+    const fn0_bytes = fn0 orelse return error.TestUnexpectedResult;
+    const hi_mask_seq = [_]u8{ op.i64_const, 0x80, 0x80, 0x80, 0x80, 0x70 };
+    try testing.expect(std.mem.indexOf(u8, fn0_bytes, &hi_mask_seq) == null);
+    // All 16 fast-path helpers contribute 1 branch hint each (plus any in fn0).
+    try testing.expect(res.stats.branch_hints >= 16);
 }
