@@ -16,8 +16,19 @@
 //
 // Usage: cow-fork-stress [TEST...] (default: all). Prints "ok NAME" per test
 // and "PASS" at the end.
+//
+//        cow-fork-stress inetd PORT COUNT
+//
+// answers COUNT connections, each by a program that it executes with the
+// connection as its descriptor: the kernel's sockets of published ports are
+// the host's, and what it knows of them is the process's.
+//
+//        cow-fork-stress args COUNT argument-1 argument-2 ... argument-COUNT
+//
+// checks that the first program gets all of its arguments from the host.
 
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
@@ -27,6 +38,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -351,6 +363,76 @@ static void test_orphan(void)
 	close(p[0]);
 }
 
+/* ---- inetd */
+
+/* As the new program: argv is "exec-socket" and the descriptor of a connection. */
+static int exec_socket(int fd)
+{
+	char line[256];
+	size_t len = 0;
+
+	CHECK(data_word == 1);
+	while (len == 0 || line[len - 1] != '\n') {
+		ssize_t n = read(fd, line + len, sizeof(line) - 1 - len);
+
+		CHECK(n > 0);
+		len += (size_t)n;
+	}
+	line[len] = 0;
+	CHECK(dprintf(fd, "exec: %s", line) == (int)len + 6);
+	return 0;
+}
+
+static int inetd(int port, int count)
+{
+	struct sockaddr_in addr = {
+		.sin_family = AF_INET,
+		.sin_port = htons((uint16_t)port),
+		.sin_addr.s_addr = htonl(INADDR_ANY),
+	};
+	int one = 1, listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+
+	CHECK(listener >= 0);
+	CHECK(setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0);
+	CHECK(bind(listener, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+	CHECK(listen(listener, 16) == 0);
+	puts("listening");
+	for (int i = 0; i < count; i++) {
+		int conn = accept(listener, NULL, NULL);
+		char fd[16];
+		pid_t pid;
+
+		CHECK(conn >= 0);
+		snprintf(fd, sizeof(fd), "%d", conn);
+		pid = xfork();
+		if (pid == 0) {
+			data_word = 99;
+			execl(self, "exec-socket", fd, (char *)NULL);
+			CHECK(!"execl returned");
+		}
+		close(conn);
+		CHECK(reap(pid) == 0);
+	}
+	puts("PASS");
+	return 0;
+}
+
+/* ---- args */
+
+static int first_args(int count, char **args)
+{
+	char want[32];
+
+	for (int i = 0; i < count; i++) {
+		CHECK(args[i]);
+		snprintf(want, sizeof(want), "argument-%d", i + 1);
+		CHECK(strcmp(args[i], want) == 0);
+	}
+	CHECK(args[count] == NULL);
+	puts("PASS");
+	return 0;
+}
+
 static const struct {
 	const char *name;
 	void (*run)(void);
@@ -364,9 +446,15 @@ int main(int argc, char **argv)
 {
 	if (argc > 1 && strcmp(argv[0], "exec-child") == 0)
 		return exec_child(argc, argv);
+	if (argc == 2 && strcmp(argv[0], "exec-socket") == 0)
+		return exec_socket(atoi(argv[1]));
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	self = argv[0];
+	if (argc == 4 && strcmp(argv[1], "inetd") == 0)
+		return inetd(atoi(argv[2]), atoi(argv[3]));
+	if (argc > 2 && strcmp(argv[1], "args") == 0)
+		return first_args(atoi(argv[2]), argv + 3);
 	cpus = possible_cpus();
 	mkdir("/proc", 0755);
 	(void)mount("proc", "/proc", "proc", 0, NULL);

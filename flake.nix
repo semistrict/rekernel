@@ -244,11 +244,47 @@
               "/etc/ssl/certs/ca-certificates.crt" = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
             };
           };
+
+          # The same tools, but fused into a native image with a kernel, which builds what goes into
+          # the next one: LLVM runs at native speed, on as many CPUs as there are.
+          fusedLibcxx = self.lib.${system}.mkLibcxx { inherit sysroot; pic = false; };
+          fusedPkgs = self.lib.${system}.mkUnikernelPkgs { cxxSysroot = fusedLibcxx; };
+          selfHostImage = self.lib.${system}.mkSelfHostImage {
+            name = "rekernel-selfhost";
+            kitDir = kernelKit;
+            inherit sysroot;
+            libcxx = fusedLibcxx;
+            llvm = self.lib.${system}.mkLlvmWasm64 {
+              inherit sysroot;
+              libcxx = fusedLibcxx;
+              linkMode = "relocatable";
+              buildDevLibs = false;
+            };
+            guestToolchain = self.lib.${system}.mkGuestToolchain { inherit sysroot; linkMode = "relocatable"; };
+            programs = [
+              { pkg = fusedPkgs.gnuBash; bins = [ "bash" ]; }
+              { pkg = fusedPkgs.coreutils; bins = [ "coreutils" ]; }
+              { pkg = fusedPkgs.gnumake; bins = [ "make" ]; }
+              { pkg = fusedPkgs.ninja; bins = [ "ninja" ]; }
+              { pkg = fusedPkgs.cmakeMinimal; bins = [ "cmake" ]; }
+              { pkg = fusedPkgs.gnused; bins = [ "sed" ]; }
+              { pkg = fusedPkgs.gnugrep; bins = [ "grep" ]; }
+              { pkg = fusedPkgs.gawk; bins = [ "gawk" ]; }
+              { pkg = fusedPkgs.findutils; bins = [ "find" "xargs" ]; }
+              { pkg = fusedPkgs.diffutils; bins = [ "diff" "cmp" ]; }
+            ];
+          };
         in
         {
-          inherit rekernel toolchain wasm2c kernelLld kernelKit sysroot programSysroot libcxx llvmWasm64 guestToolchain zigWasm64 python gnuUserland codex guestTools postgresql_17 redis distroDisk selfHostDisk;
+          inherit rekernel toolchain wasm2c kernelLld kernelKit sysroot programSysroot libcxx llvmWasm64 guestToolchain zigWasm64 python gnuUserland codex guestTools postgresql_17 redis distroDisk selfHostDisk selfHostImage;
           default = rekernel;
         });
+
+      checks = forAllSystems (system: import ./nix/checks.nix {
+        pkgs = import nixpkgs { inherit system; };
+        inherit (self.lib.${system}) mkUnikernel;
+        inherit (self.packages.${system}) kernelKit selfHostImage;
+      });
 
       # Individual pure-wasm64 distro packages (every package from `mkDistroPkgs`, plus
       # the overridden `python`, `codex`, `guestTools`, `gnuUserland`, and `gnuUserlandPackages`)
@@ -342,6 +378,11 @@
             rekernel = pkgSet.toolchain;
             wasm2c = pkgSet.wasm2c;
             kernelLld = pkgSet.kernelLld;
+          };
+
+          mkSelfHostImage = import ./nix/mkSelfHostImage.nix {
+            inherit pkgs;
+            inherit (self.lib.${system}) mkUnikernel;
           };
 
           mkKernelKit = import ./nix/mkKernelKit.nix {
