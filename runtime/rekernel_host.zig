@@ -100,7 +100,7 @@ const WASM_RT_TRAP_EXHAUSTION: c_int = 10;
 
 const MAX_OPEN_FILES: usize = 16;
 const MAX_FIBERS: usize = 1024;
-const FIBER_STACK_SIZE: usize = 1024 * 1024;
+const FIBER_STACK_SIZE: usize = 4 * 1024 * 1024;
 const VSOCK_RX_MAX_PACKETS: usize = 4096;
 const VSOCK_RX_MAX_BYTES: usize = 32 * 1024 * 1024;
 const KW_MAX_CPUS: usize = 64;
@@ -182,7 +182,9 @@ extern "c" fn uk_meta_set_det_atomic_hooks(
 ) void;
 extern "c" fn uk_meta_futex_wait32(addr: *anyopaque, expected: u32, timeout_ns: i64) u32;
 extern "c" fn uk_meta_futex_wake32(addr: *anyopaque, count: u32) u32;
+extern "c" fn uk_meta_preopen_cow_fd() c_int;
 extern "c" fn uk_meta_configure_cow(mem: *anyopaque, cow_offset: u64, cow_size: u64) c_int;
+extern "c" fn uk_meta_reset_cow(reset_offset: u64, reset_size: u64) c_int;
 extern "c" fn uk_meta_map_dax(mem: *anyopaque, phys_base: u64, map_len: u64, window_len: u64, fd: c_int, ro: c_int) c_int;
 extern "c" fn uk_meta_format_backtrace(buf: [*]u8, cap: usize, stack_lo: usize, stack_hi: usize) usize;
 extern "c" fn uk_meta_instantiate(inst: *anyopaque, env: *anyopaque, uk: *anyopaque, wasi: *anyopaque) void;
@@ -2897,6 +2899,12 @@ export fn w2c_unkernel_wasm_uk_cow_init(uk: *W2cUnkernel, cow_start: u64, cow_si
     return if (rc == 0) 0 else @bitCast(-KW_EINVAL);
 }
 
+export fn w2c_unkernel_wasm_uk_cow_reset(uk: *W2cUnkernel, reset_offset: u64, reset_size: u64) callconv(.c) u32 {
+    _ = uk;
+    if (!cfg.is_smp) return 0;
+    return if (uk_meta_reset_cow(reset_offset, reset_size) == 0) 0 else @bitCast(-KW_EINVAL);
+}
+
 export fn w2c_unkernel_wasm_uk_fork(
     uk: *W2cUnkernel,
     child_cpu: u32,
@@ -3053,6 +3061,7 @@ export fn w2c_unkernel_wasm_stack_drop(uk: *W2cUnkernel, task: u64) callconv(.c)
     const idx = findFiber(vm, task);
     if (idx >= 0 and idx != vm.cur_fiber) {
         vm.fibers[@intCast(idx)].dead = true;
+        vm.has_dead_fibers = true;
     }
 }
 
@@ -7386,6 +7395,7 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     }
 
     uk_meta_pgo_init();
+    if (cfg.is_smp) _ = uk_meta_preopen_cow_fd();
 
     if (kw_w2c_apply_sandbox() != 0) {
         perror("rekernel-host: sandbox failed");

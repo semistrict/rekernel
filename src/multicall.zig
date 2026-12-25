@@ -83,7 +83,7 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\/* Main-process Wasm TLS block (lives in .uk.user.bss -> COW-private per fork). */
         \\static unsigned char __uk_main_tls[65536] __attribute__((aligned(64)));
         \\
-        \\static void rk_init_wasm_tls(void) {
+        \\void rk_init_wasm_tls(void) {
         \\    if (__wasm_init_tls) __wasm_init_tls(__uk_main_tls);
         \\}
         \\
@@ -686,10 +686,181 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\    }
         \\}
         \\
+        \\#ifdef RK_COW_FORK
+        \\__attribute__((import_module("unkernel"), import_name("wasm_uk_cow_reset")))
+        \\extern uint32_t rk_wasm_uk_cow_reset(uint64_t reset_offset, uint64_t reset_size);
+        \\/* The process's private heap ends at the first; from there to the second is its main stack. */
+        \\extern unsigned long kw_uk_priv_heap_end __attribute__((weak));
+        \\extern unsigned long kw_uk_cow_heap_end __attribute__((weak));
+        \\extern long kw_uk_call_on_stack(long (*fn)(void *), void *arg, unsigned long sp);
+        \\/* The kernel's part of a process's private memory that is its descriptors', which stay. */
+        \\extern void *const kw_uk_exec_keep __attribute__((weak));
+        \\extern const unsigned long kw_uk_exec_keep_size __attribute__((weak));
+        \\#endif
+        \\
         \\extern long kw_sys_execve(long path, long argv, long envp);
         \\
+        \\/* Resolve symlinks on disk (e.g. /usr/libexec/llvm/clang++ -> llvm,
+        \\ * /usr/bin/cc -> rekernel-toolchain, /bin/sh -> bash) to find fused multicall
+        \\ * applets while preserving the caller's argv[0]. */
+        \\static const kw_prog_entry_t *kw_multicall_lookup_symlink(const char *path) {
+        \\    if (!path || !path[0]) return NULL;
+        \\    char cur[512];
+        \\    size_t plen = strlen(path);
+        \\    if (plen >= sizeof(cur)) return NULL;
+        \\    memcpy(cur, path, plen + 1);
+        \\    int followed = 0;
+        \\    for (int depth = 0; depth < 8; depth++) {
+        \\        char linkbuf[512];
+        \\        ssize_t n = readlink(cur, linkbuf, sizeof(linkbuf) - 1);
+        \\        if (n <= 0) break;
+        \\        followed = 1;
+        \\        linkbuf[n] = '\0';
+        \\        char next[512];
+        \\        if (linkbuf[0] == '/') {
+        \\            if ((size_t)n >= sizeof(next)) break;
+        \\            memcpy(next, linkbuf, (size_t)n + 1);
+        \\        } else {
+        \\            const char *slash = strrchr(cur, '/');
+        \\            size_t dir_len = slash ? (size_t)(slash - cur + 1) : 0;
+        \\            if (dir_len + (size_t)n >= sizeof(next)) break;
+        \\            if (dir_len > 0) memcpy(next, cur, dir_len);
+        \\            memcpy(next + dir_len, linkbuf, (size_t)n + 1);
+        \\        }
+        \\        memcpy(cur, next, strlen(next) + 1);
+        \\        const kw_prog_entry_t *e = kw_multicall_lookup_exact(cur);
+        \\        if (e) return e;
+        \\    }
+        \\    return followed ? kw_multicall_lookup(cur) : NULL;
+        \\}
+        \\
+        \\static void rk_close_cloexec_fds(void) {
+        \\    for (int cfd = 3; cfd < 256; cfd++) {
+        \\        int fl = fcntl(cfd, F_GETFD);
+        \\        if (fl > 0 && (fl & FD_CLOEXEC)) close(cfd);
+        \\    }
+        \\}
+        \\
+        \\/* Per POSIX execve(): reset caught signal handlers to SIG_DFL in the kernel
+        \\ * while recording SIG_IGN signals so they remain ignored after COW reset. */
+        \\static uint64_t rk_flush_caught_signals(void) {
+        \\    uint64_t ign_mask = 0;
+        \\    struct sigaction cur, dfl;
+        \\    memset(&dfl, 0, sizeof(dfl));
+        \\    dfl.sa_handler = SIG_DFL;
+        \\    for (int sig = 1; sig <= 64; sig++) {
+        \\        if (sig == SIGKILL || sig == SIGSTOP) continue;
+        \\        if (sigaction(sig, NULL, &cur) == 0) {
+        \\            if (cur.sa_handler == SIG_IGN) {
+        \\                ign_mask |= (1ULL << (unsigned)(sig - 1));
+        \\            } else if (cur.sa_handler != SIG_DFL) {
+        \\                (void)sigaction(sig, &dfl, NULL);
+        \\            }
+        \\        }
+        \\    }
+        \\    return ign_mask;
+        \\}
+        \\
+        \\static void rk_restore_ignored_signals(uint64_t ign_mask) {
+        \\    if (!ign_mask) return;
+        \\    struct sigaction ign;
+        \\    memset(&ign, 0, sizeof(ign));
+        \\    ign.sa_handler = SIG_IGN;
+        \\    for (int sig = 1; sig <= 64; sig++) {
+        \\        if ((ign_mask & (1ULL << (unsigned)(sig - 1))) != 0) {
+        \\            (void)sigaction(sig, &ign, NULL);
+        \\        }
+        \\    }
+        \\}
+        \\
+        \\#ifdef RK_COW_FORK
+        \\/* A new program's arguments, on their way to the top of the main stack, where
+        \\ * its pointers already point (at self). */
+        \\struct rk_exec {
+        \\    struct rk_exec *self;
+        \\    size_t size; /* of all, the strings included */
+        \\    kw_prog_tramp_t tramp;
+        \\    uint64_t ign_mask;
+        \\    size_t argc;
+        \\    size_t words[]; /* argv, 0, envp, 0, auxv; then the strings */
+        \\};
+        \\
+        \\/* The rest of execve(), on the main stack just below from->self: from the copy
+        \\ * on, nothing of the old program's is used, whose stacks, heap and static data go. */
+        \\static long rk_exec_start(void *from) {
+        \\    struct rk_exec *x = ((struct rk_exec *)from)->self;
+        \\    memcpy(x, from, ((struct rk_exec *)from)->size);
+        \\    (void)munmap(from, x->size);
+        \\    char **argv = (char **)x->words;
+        \\    uintptr_t start = (uintptr_t)__uk_cow_start, end = (uintptr_t)_end;
+        \\    uintptr_t keep = &kw_uk_exec_keep ? (uintptr_t)kw_uk_exec_keep : end;
+        \\    uintptr_t resume = &kw_uk_exec_keep ? keep + kw_uk_exec_keep_size : end;
+        \\    /* Bit 62: the heap too. */
+        \\    if (rk_wasm_uk_cow_reset(start, (keep - start) | (1ULL << 62)) != 0 ||
+        \\        rk_wasm_uk_cow_reset(resume, end - resume) != 0) {
+        \\        _exit(127);
+        \\    }
+        \\    __init_libc(argv + x->argc + 1, argv[0]);
+        \\    rk_init_wasm_tls();
+        \\    __uk_run_user_ctors();
+        \\    rk_restore_ignored_signals(x->ign_mask);
+        \\    rk_close_cloexec_fds();
+        \\    exit(x->tramp((int)x->argc, argv, environ));
+        \\}
+        \\
+        \\/* Replace the process's program. Returns only on failure, with the old one intact. */
+        \\static int rk_exec_replace(kw_prog_tramp_t tramp, int argc, char *const *argv, int envc, char *const *envp) {
+        \\    uintptr_t stack_top = (uintptr_t)kw_uk_cow_heap_end;
+        \\    size_t stack_size = stack_top - (uintptr_t)kw_uk_priv_heap_end;
+        \\    size_t words = (size_t)argc + 1 + (size_t)envc + 1 + 2 * 7;
+        \\    size_t size = sizeof(struct rk_exec) + words * sizeof(size_t) + 16; /* AT_RANDOM's */
+        \\    for (int i = 0; i < argc; i++) size += strlen(argv[i]) + 1;
+        \\    for (int i = 0; i < envc; i++) size += strlen(envp[i]) + 1;
+        \\    if (size > stack_size / 4) { /* As on Linux. */
+        \\        errno = E2BIG;
+        \\        return -1;
+        \\    }
+        \\    /* Shared memory, as the reset leaves alone, and the old program's arguments
+        \\     * may be where the new one's go. */
+        \\    struct rk_exec *x = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        \\    if (x == MAP_FAILED) return -1;
+        \\    x->self = (struct rk_exec *)((stack_top - size) & ~(uintptr_t)15);
+        \\    x->size = size;
+        \\    x->tramp = tramp;
+        \\    x->argc = (size_t)argc;
+        \\    intptr_t move = (char *)x->self - (char *)x;
+        \\    size_t *w = x->words;
+        \\    char *str = (char *)(x->words + words);
+        \\    size_t random = (size_t)(str + move);
+        \\    for (size_t k = 0; k < 16; k++) *str++ = (char)(0x5a ^ (k * 41) ^ (unsigned)getpid());
+        \\    for (int i = 0; i < argc; i++) {
+        \\        *w++ = (size_t)(str + move);
+        \\        str = stpcpy(str, argv[i]) + 1;
+        \\    }
+        \\    *w++ = 0;
+        \\    for (int i = 0; i < envc; i++) {
+        \\        *w++ = (size_t)(str + move);
+        \\        str = stpcpy(str, envp[i]) + 1;
+        \\    }
+        \\    *w++ = 0;
+        \\    *w++ = AT_PAGESZ; *w++ = 4096;
+        \\    *w++ = AT_UID;    *w++ = getuid();
+        \\    *w++ = AT_EUID;   *w++ = geteuid();
+        \\    *w++ = AT_GID;    *w++ = getgid();
+        \\    *w++ = AT_EGID;   *w++ = getegid();
+        \\    *w++ = AT_RANDOM; *w++ = random;
+        \\    *w++ = AT_NULL;   *w++ = 0;
+        \\    x->ign_mask = rk_flush_caught_signals();
+        \\    (void)kw_uk_call_on_stack(rk_exec_start, x, (unsigned long)x->self);
+        \\    __builtin_unreachable();
+        \\}
+        \\#endif
         \\int execve(const char *path, char *const argv[], char *const envp[]) {
         \\    const kw_prog_entry_t *entry = kw_multicall_lookup_exact(path);
+        \\    if (!entry) {
+        \\        /* Check symlink targets on disk before falling through to kernel/broker execve. */
+        \\        entry = kw_multicall_lookup_symlink(path);
+        \\    }
         \\    if (!entry) {
         \\        /* A position-independent program or a script: returns only if the kernel cannot run
         \\         * it, as on a native host, which compiles no Wasm at run time (-ENOSYS). */
@@ -727,13 +898,182 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\    int argc = 0;
         \\    if (argv) while (argv[argc] != NULL) argc++;
         \\    char *fallback_argv[2] = { (char *)entry->name, NULL };
-        \\    char **call_argv = (argc > 0 && argv) ? (char **)argv : fallback_argv;
+        \\    char *const *src_argv = (argc > 0 && argv) ? argv : fallback_argv;
         \\    int call_argc = (argc > 0 && argv) ? argc : 1;
-        \\    if (envp) environ = (char **)envp;
+        \\    char *const *src_envp = envp ? envp : (char *const *)environ;
+        \\    int envc = 0;
+        \\    if (src_envp) while (src_envp[envc] != NULL) envc++;
         \\    fflush(NULL);
-        \\    int rc = entry->tramp(call_argc, call_argv, environ);
+        \\    kw_prog_tramp_t tramp = entry->tramp;
+        \\#ifdef RK_COW_FORK
+        \\    /* Unless the kernel had no memory for a main stack apart from the heap. */
+        \\    if (__uk_cow_start && _end > __uk_cow_start && &kw_uk_priv_heap_end && &kw_uk_cow_heap_end &&
+        \\        kw_uk_priv_heap_end && kw_uk_priv_heap_end < kw_uk_cow_heap_end) {
+        \\        return rk_exec_replace(tramp, call_argc, src_argv, envc, src_envp);
+        \\    }
+        \\#endif
+        \\    (void)rk_flush_caught_signals();
+        \\    rk_close_cloexec_fds();
+        \\    if (envp) environ = (char **)envp;
+        \\    int rc = tramp(call_argc, (char **)src_argv, environ);
         \\    exit(rc);
         \\}
+        \\
+        \\#ifdef RK_COW_FORK
+        \\/* In process-split COW-fork mode, vfork() / musl's CLONE_VM posix_spawn()
+        \\ * would share the parent host process's MAP_PRIVATE .uk.user.* region and
+        \\ * let userland execve()'s COW reset clobber the parent. Route vfork(),
+        \\ * posix_spawn(), and posix_spawnp() through hardware-COW fork() instead. */
+        \\pid_t vfork(void) {
+        \\    return fork();
+        \\}
+        \\
+        \\#define RK_FDOP_CLOSE  1
+        \\#define RK_FDOP_DUP2   2
+        \\#define RK_FDOP_OPEN   3
+        \\#define RK_FDOP_CHDIR  4
+        \\#define RK_FDOP_FCHDIR 5
+        \\struct rk_fdop {
+        \\    struct rk_fdop *next, *prev;
+        \\    int cmd, fd, srcfd, oflag;
+        \\    mode_t mode;
+        \\    char path[];
+        \\};
+        \\
+        \\static int rk_posix_spawn_impl(
+        \\    pid_t *restrict res,
+        \\    const char *restrict path,
+        \\    const posix_spawn_file_actions_t *fa,
+        \\    const posix_spawnattr_t *restrict attr,
+        \\    char *const argv[restrict],
+        \\    char *const envp[restrict],
+        \\    int use_path
+        \\) {
+        \\    int p[2];
+        \\    if (pipe2(p, O_CLOEXEC) != 0) return errno;
+        \\    pid_t pid = fork();
+        \\    if (pid < 0) {
+        \\        int e = errno;
+        \\        close(p[0]);
+        \\        close(p[1]);
+        \\        return e;
+        \\    }
+        \\    if (pid == 0) {
+        \\        close(p[0]);
+        \\        int errfd = p[1];
+        \\        if (attr) {
+        \\            short flags = 0;
+        \\            posix_spawnattr_getflags(attr, &flags);
+        \\            if (flags & POSIX_SPAWN_SETPGROUP) {
+        \\                pid_t pg = 0;
+        \\                posix_spawnattr_getpgroup(attr, &pg);
+        \\                if (setpgid(0, pg) != 0) goto child_fail;
+        \\            }
+        \\            if (flags & POSIX_SPAWN_SETSIGDEF) {
+        \\                sigset_t sd;
+        \\                posix_spawnattr_getsigdefault(attr, &sd);
+        \\                struct sigaction sa;
+        \\                memset(&sa, 0, sizeof(sa));
+        \\                sa.sa_handler = SIG_DFL;
+        \\                for (int sig = 1; sig < 65; sig++) {
+        \\                    if (sigismember(&sd, sig) == 1) (void)sigaction(sig, &sa, NULL);
+        \\                }
+        \\            }
+        \\            if (flags & POSIX_SPAWN_SETSIGMASK) {
+        \\                sigset_t sm;
+        \\                posix_spawnattr_getsigmask(attr, &sm);
+        \\                sigprocmask(SIG_SETMASK, &sm, NULL);
+        \\            }
+        \\        }
+        \\        if (fa && fa->__actions) {
+        \\            struct rk_fdop *op = (struct rk_fdop *)fa->__actions;
+        \\            while (op->next) op = op->next;
+        \\            for (; op; op = op->prev) {
+        \\                if (op->fd == errfd && op->cmd != RK_FDOP_CHDIR && op->cmd != RK_FDOP_FCHDIR) {
+        \\                    int nf = fcntl(errfd, F_DUPFD_CLOEXEC, 3);
+        \\                    if (nf < 0) goto child_fail;
+        \\                    close(errfd);
+        \\                    errfd = nf;
+        \\                }
+        \\                switch (op->cmd) {
+        \\                case RK_FDOP_CLOSE:
+        \\                    close(op->fd);
+        \\                    break;
+        \\                case RK_FDOP_DUP2: {
+        \\                    int sfd = op->srcfd;
+        \\                    if (sfd != op->fd) {
+        \\                        if (dup2(sfd, op->fd) < 0) goto child_fail;
+        \\                    } else {
+        \\                        int fl = fcntl(sfd, F_GETFD);
+        \\                        if (fl < 0) goto child_fail;
+        \\                        fcntl(sfd, F_SETFD, fl & ~FD_CLOEXEC);
+        \\                    }
+        \\                    break;
+        \\                }
+        \\                case RK_FDOP_OPEN: {
+        \\                    int ofd = open(op->path, op->oflag, op->mode);
+        \\                    if (ofd < 0) goto child_fail;
+        \\                    if (ofd != op->fd) {
+        \\                        if (dup2(ofd, op->fd) < 0) { close(ofd); goto child_fail; }
+        \\                        close(ofd);
+        \\                    }
+        \\                    break;
+        \\                }
+        \\                case RK_FDOP_CHDIR:
+        \\                    if (chdir(op->path) != 0) goto child_fail;
+        \\                    break;
+        \\                case RK_FDOP_FCHDIR:
+        \\                    if (fchdir(op->fd) != 0) goto child_fail;
+        \\                    break;
+        \\                }
+        \\            }
+        \\        }
+        \\        if (use_path) {
+        \\            execvpe(path, argv, envp ? envp : environ);
+        \\        } else {
+        \\            execve(path, argv, envp ? envp : environ);
+        \\        }
+        \\    child_fail:;
+        \\        int e = errno ? errno : ENOENT;
+        \\        (void)write(errfd, &e, sizeof(e));
+        \\        _exit(127);
+        \\    }
+        \\    close(p[1]);
+        \\    int child_err = 0;
+        \\    ssize_t nr;
+        \\    while ((nr = read(p[0], &child_err, sizeof(child_err))) < 0 && errno == EINTR) {}
+        \\    close(p[0]);
+        \\    if (nr == (ssize_t)sizeof(child_err) && child_err != 0) {
+        \\        int st = 0;
+        \\        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        \\        return child_err;
+        \\    }
+        \\    if (res) *res = pid;
+        \\    return 0;
+        \\}
+        \\
+        \\int posix_spawn(
+        \\    pid_t *restrict res,
+        \\    const char *restrict path,
+        \\    const posix_spawn_file_actions_t *fa,
+        \\    const posix_spawnattr_t *restrict attr,
+        \\    char *const argv[restrict],
+        \\    char *const envp[restrict]
+        \\) {
+        \\    return rk_posix_spawn_impl(res, path, fa, attr, argv, envp, 0);
+        \\}
+        \\
+        \\int posix_spawnp(
+        \\    pid_t *restrict res,
+        \\    const char *restrict file,
+        \\    const posix_spawn_file_actions_t *fa,
+        \\    const posix_spawnattr_t *restrict attr,
+        \\    char *const argv[restrict],
+        \\    char *const envp[restrict]
+        \\) {
+        \\    return rk_posix_spawn_impl(res, file, fa, attr, argv, envp, 1);
+        \\}
+        \\#endif /* RK_COW_FORK */
         \\#endif /* !RK_MULTICALL_NO_EXEC */
         \\
         \\int kw_unikernel_main(int argc, char **argv, char **envp) {
@@ -892,9 +1232,34 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\#ifdef RK_HAS_DIRECT_SYS
         \\extern long kw_sys_getrandom(long buf, long buflen, long flags);
         \\#endif
+        \\#ifdef RK_COW_FORK
+        \\extern unsigned char __uk_cow_start[] __attribute__((weak));
+        \\extern unsigned char _end[] __attribute__((weak));
+        \\extern unsigned long kw_uk_cow_heap_end __attribute__((weak));
+        \\extern unsigned long kw_uk_priv_heap_end __attribute__((weak));
+        \\__attribute__((import_module("unkernel"), import_name("wasm_uk_cow_reset")))
+        \\extern uint32_t rk_wasm_uk_cow_reset_entry(uint64_t reset_offset, uint64_t reset_size);
+        \\#endif
         \\
         \\__attribute__((visibility("default")))
         \\int kw_unikernel_entry(int argc, char **argv, char **envp) {
+        \\#ifdef RK_COW_FORK
+        \\    /* Snapshot static [.uk.user.data .. _end] now that kernel uk_priv_init()
+        \\     * has initialized uk_priv_cur/uk_priv_end inside .uk.user.bss, before
+        \\     * __init_libc() or user constructors mutate any userland globals. */
+        \\    if (__uk_cow_start && _end && _end > __uk_cow_start) {
+        \\        uint64_t cow_off = (uint64_t)(uintptr_t)__uk_cow_start;
+        \\        uint64_t cow_len = (uint64_t)(size_t)(_end - __uk_cow_start);
+        \\        uint64_t stack_res_64k = 0;
+        \\        if (&kw_uk_cow_heap_end && &kw_uk_priv_heap_end &&
+        \\            kw_uk_priv_heap_end > 0 && kw_uk_cow_heap_end > kw_uk_priv_heap_end) {
+        \\            uint64_t res = (uint64_t)(kw_uk_cow_heap_end - kw_uk_priv_heap_end);
+        \\            stack_res_64k = (res + 65535ULL) >> 16;
+        \\            if (stack_res_64k > 0x1fffULL) stack_res_64k = 0x1fffULL;
+        \\        }
+        \\        (void)rk_wasm_uk_cow_reset_entry(cow_off, cow_len | (1ULL << 63) | (stack_res_64k << 48));
+        \\    }
+        \\#endif
         \\    size_t block[MAX_ENV + 1 + 16];
         \\    unsigned char rand_bytes[16];
         \\    size_t n_env = 0;

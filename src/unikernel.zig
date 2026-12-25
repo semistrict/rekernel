@@ -361,8 +361,9 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
             break;
         }
     }
-    const disp_noexec_src = try std.fmt.allocPrint(a, "{s}#define RK_MULTICALL_NO_EXEC 1\n{s}", .{
+    const disp_noexec_src = try std.fmt.allocPrint(a, "{s}{s}#define RK_MULTICALL_NO_EXEC 1\n{s}", .{
         if (has_direct_sys) "#define RK_HAS_DIRECT_SYS 1\n" else "",
+        if (cow_fork) "#define RK_COW_FORK 1\n" else "",
         disp_src,
     });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = disp_c, .data = disp_noexec_src });
@@ -376,24 +377,33 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
             const exec_body = disp_src[sidx + exec_marker.len .. sidx + rel_eidx];
             const exec_src = try std.fmt.allocPrint(a,
                 \\#define _GNU_SOURCE
+                \\{s}#include <elf.h>
                 \\#include <errno.h>
                 \\#include <fcntl.h>
+                \\#include <signal.h>
+                \\#include <spawn.h>
                 \\#include <stdint.h>
                 \\#include <stdio.h>
                 \\#include <stdlib.h>
                 \\#include <string.h>
                 \\#include <sys/mman.h>
                 \\#include <sys/stat.h>
+                \\#include <sys/wait.h>
                 \\#include <unistd.h>
                 \\#include "kw_unikernel.h"
                 \\extern char **environ;
+                \\extern void __init_libc(char **envp, char *pn);
+                \\extern void rk_init_wasm_tls(void);
+                \\extern void __uk_run_user_ctors(void);
+                \\extern unsigned char __uk_cow_start[] __attribute__((weak));
+                \\extern unsigned char _end[] __attribute__((weak));
                 \\typedef int (*kw_prog_tramp_t)(int, char **, char **);
                 \\typedef struct {{ const char *path; const char *name; kw_prog_tramp_t tramp; }} kw_prog_entry_t;
                 \\extern const kw_prog_entry_t *kw_multicall_lookup(const char *arg);
                 \\extern const kw_prog_entry_t *kw_multicall_lookup_exact(const char *arg);
                 \\{s}
                 \\
-            , .{exec_body});
+            , .{ if (cow_fork) "#define RK_COW_FORK 1\n" else "", exec_body });
             try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = exec_c, .data = exec_src });
             try compileWasmC(a, io, clang, sysroot_inc, exec_c, exec_o, opts.opt, is_smp, opts.lto, opts.pgo_use);
             has_exec_obj = true;

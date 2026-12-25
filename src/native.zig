@@ -673,6 +673,10 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\#include <sys/prctl.h>
         \\#include <sys/syscall.h>
         \\#endif
+        \\#if defined(__linux__)
+        \\#include <link.h>
+        \\#include <sched.h>
+        \\#endif
         \\#if defined(__APPLE__) || defined(__linux__)
         \\#include <dlfcn.h>
         \\#include <stdarg.h>
@@ -859,7 +863,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\  }
         \\#endif
         \\#if defined(__linux__) && defined(MADV_HUGEPAGE)
-        \\  if (mem_fd < 0) madvise((void *)m->data, m->size, MADV_HUGEPAGE);
+        \\  madvise((void *)m->data, m->size, MADV_HUGEPAGE);
         \\#endif
         \\  return m;
         \\}
@@ -988,11 +992,65 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\  (void)addr; (void)count; return 0;
         \\#endif
         \\}
+        \\static int uk_meta_cow_fd = -1;
+        \\static uint8_t *uk_meta_cow_base = NULL;
+        \\static uint64_t uk_meta_cow_offset = 0;
+        \\static uint64_t uk_meta_cow_size = 0;
+        \\static uint64_t uk_meta_cow_last_nz_end = 0;
+        \\static uint64_t uk_meta_cow_heap_off = 0;
+        \\static uint64_t uk_meta_cow_heap_len = 0;
+        \\#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        \\static int uk_meta_text_hp_cb(struct dl_phdr_info *info, size_t size, void *data) {
+        \\  (void)size; (void)data;
+        \\  if (info->dlpi_name && info->dlpi_name[0] != '\0') return 0;
+        \\  long ps = sysconf(_SC_PAGESIZE);
+        \\  if (ps <= 0) return 0;
+        \\  for (ElfW(Half) i = 0; i < info->dlpi_phnum; i++) {
+        \\    const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        \\    if (ph->p_type == PT_LOAD && (ph->p_flags & PF_X) && ph->p_memsz >= (2u << 20)) {
+        \\      uintptr_t start = (uintptr_t)(info->dlpi_addr + ph->p_vaddr) & ~((uintptr_t)ps - 1u);
+        \\      uintptr_t end = ((uintptr_t)(info->dlpi_addr + ph->p_vaddr + ph->p_memsz) + (uintptr_t)ps - 1u) & ~((uintptr_t)ps - 1u);
+        \\      if (end > start) (void)madvise((void *)start, (size_t)(end - start), MADV_HUGEPAGE);
+        \\    }
+        \\  }
+        \\  return 0;
+        \\}
+        \\#endif
+        \\int uk_meta_preopen_cow_fd(void) {
+        \\#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        \\  dl_iterate_phdr(uk_meta_text_hp_cb, NULL);
+        \\#endif
+        \\  if (uk_meta_cow_fd < 0) {
+        \\    uk_meta_cow_fd = uk_meta_create_shared_mem_fd(0);
+        \\  }
+        \\  return uk_meta_cow_fd >= 0 ? 0 : -1;
+        \\}
+        \\static int uk_meta_pwrite_all(int fd, const uint8_t *buf, size_t len, off_t off) {
+        \\  size_t done = 0;
+        \\  while (done < len) {
+        \\    ssize_t n = pwrite(fd, buf + done, len - done, off + (off_t)done);
+        \\    if (n < 0) {
+        \\      if (errno == EINTR) continue;
+        \\      return -1;
+        \\    }
+        \\    if (n == 0) return -1;
+        \\    done += (size_t)n;
+        \\  }
+        \\  return 0;
+        \\}
+        \\static int uk_meta_page_nonzero(const uint8_t *p, size_t len) {
+        \\  const uint64_t *w = (const uint64_t *)p;
+        \\  size_t nw = len / sizeof(uint64_t);
+        \\  for (size_t i = 0; i < nw; i++) {
+        \\    if (w[i] != 0) return 1;
+        \\  }
+        \\  for (size_t i = nw * sizeof(uint64_t); i < len; i++) {
+        \\    if (p[i] != 0) return 1;
+        \\  }
+        \\  return 0;
+        \\}
         \\int uk_meta_configure_cow(void *mem, uint64_t cow_offset, uint64_t cow_size) {
         \\#ifdef WASM_SMP
-        \\  if (uk_meta_shared_mem_fd < 0) {
-        \\    return wasm_rt_configure_cow_region_shared((wasm_rt_shared_memory_t *)mem, cow_offset, cow_size);
-        \\  }
         \\  wasm_rt_shared_memory_t *m = (wasm_rt_shared_memory_t *)mem;
         \\  if (!m || !m->data || cow_size == 0) return -1;
         \\  uint64_t ram_bytes = (m->ram_size != 0 && m->ram_size <= m->size) ? m->ram_size : m->size;
@@ -1000,6 +1058,51 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\  long ps = sysconf(_SC_PAGESIZE);
         \\  if (ps <= 0 || (cow_offset % (uint64_t)ps) != 0 || (cow_size % (uint64_t)ps) != 0) return -1;
         \\  uint8_t *base = (uint8_t *)m->data;
+        \\  if (uk_meta_cow_fd >= 0) {
+        \\    /* Populate sparse pristine COW backing fd: skip all-zero .uk.user.bss pages
+        \\     * except the final page (so file size == cow_size) so BSS stays sparse in tmpfs. */
+        \\    size_t step = (size_t)ps;
+        \\    uint64_t last_nz_end = cow_offset;
+        \\    for (uint64_t off = 0; off < cow_size; off += step) {
+        \\      int is_last = (off + step >= cow_size);
+        \\      int nz = uk_meta_page_nonzero(base + cow_offset + off, step);
+        \\      if (nz) last_nz_end = cow_offset + off + step;
+        \\      if (is_last || nz) {
+        \\        if (uk_meta_pwrite_all(uk_meta_cow_fd, base + cow_offset + off, step, (off_t)off) != 0) {
+        \\          return -1;
+        \\        }
+        \\      }
+        \\    }
+        \\    if (mmap(base + cow_offset, (size_t)cow_size, PROT_READ | PROT_WRITE,
+        \\             MAP_PRIVATE | MAP_FIXED, uk_meta_cow_fd, 0) != (void *)(base + cow_offset)) {
+        \\      return -1;
+        \\    }
+        \\    uk_meta_cow_base = base + cow_offset;
+        \\    uk_meta_cow_offset = cow_offset;
+        \\    uk_meta_cow_size = cow_size;
+        \\    uk_meta_cow_last_nz_end = last_nz_end;
+        \\    uk_meta_cow_heap_off = 0;
+        \\    uk_meta_cow_heap_len = 0;
+        \\#if defined(__APPLE__)
+        \\    if (uk_meta_shared_mem_fd >= 0) {
+        \\      if (cow_offset > 0) {
+        \\        if (mmap(base, (size_t)cow_offset, PROT_READ | PROT_WRITE,
+        \\                 MAP_SHARED | MAP_FIXED, uk_meta_shared_mem_fd, 0) != (void *)base) return -1;
+        \\      }
+        \\      uint64_t tail_off = cow_offset + cow_size;
+        \\      if (tail_off < ram_bytes) {
+        \\        if (mmap(base + tail_off, (size_t)(ram_bytes - tail_off), PROT_READ | PROT_WRITE,
+        \\                 MAP_SHARED | MAP_FIXED, uk_meta_shared_mem_fd, (off_t)tail_off) != (void *)(base + tail_off)) return -1;
+        \\      }
+        \\      close(uk_meta_shared_mem_fd);
+        \\      uk_meta_shared_mem_fd = -1;
+        \\    }
+        \\#endif
+        \\    return 0;
+        \\  }
+        \\  if (uk_meta_shared_mem_fd < 0) {
+        \\    return wasm_rt_configure_cow_region_shared(m, cow_offset, cow_size);
+        \\  }
         \\  uint8_t *saved = (uint8_t *)mmap(NULL, (size_t)cow_size, PROT_READ | PROT_WRITE,
         \\                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         \\  if (saved == MAP_FAILED) return -1;
@@ -1029,6 +1132,86 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\  return 0;
         \\#else
         \\  (void)mem; (void)cow_offset; (void)cow_size; return -1;
+        \\#endif
+        \\}
+        \\/* Give [reset_offset, +size) of the private memory back as it was in the snapshot.
+        \\ * reset_size: bits 0-47 the size, bit 62 the heap too, bit 63 take the snapshot
+        \\ * instead, with bits 48-60 the main stack's size in 64 KiB (it is not heap). */
+        \\int uk_meta_reset_cow(uint64_t reset_offset, uint64_t reset_size) {
+        \\#ifdef WASM_SMP
+        \\  if (!uk_meta_cow_base || uk_meta_cow_size == 0 || uk_meta_cow_fd < 0) return -1;
+        \\  long ps = sysconf(_SC_PAGESIZE);
+        \\  if (ps <= 0) return -1;
+        \\  int is_snapshot = ((reset_size & (1ULL << 63)) != 0);
+        \\  int reset_heap = ((reset_size & (1ULL << 62)) != 0);
+        \\  uint64_t stack_reserve = is_snapshot ? (((reset_size >> 48) & 0x1fffULL) << 16) : 0ULL;
+        \\  uint64_t raw_size = reset_size & ((1ULL << 48) - 1ULL);
+        \\  uint64_t cow_end = uk_meta_cow_offset + uk_meta_cow_size;
+        \\  uint64_t lo = reset_offset;
+        \\  uint64_t hi = reset_offset + raw_size;
+        \\  if (lo < uk_meta_cow_offset) lo = uk_meta_cow_offset;
+        \\  if (hi > cow_end) hi = cow_end;
+        \\  lo &= ~((uint64_t)ps - 1ULL);
+        \\  hi = (hi + (uint64_t)ps - 1ULL) & ~((uint64_t)ps - 1ULL);
+        \\  if (hi > cow_end) hi = cow_end;
+        \\  if (raw_size == 0 || hi < lo) hi = lo;
+        \\  uint64_t rel = lo - uk_meta_cow_offset;
+        \\  size_t len = (size_t)(hi - lo);
+        \\  uint8_t *addr = uk_meta_cow_base + rel;
+        \\  if (is_snapshot) {
+        \\    /* Refresh pristine snapshot in uk_meta_cow_fd (captures post-uk_priv_init
+        \\     * kernel state such as uk_priv_cur/uk_priv_end before userland starts). */
+        \\    size_t step = (size_t)ps;
+        \\    for (size_t off = 0; off < len; off += step) {
+        \\      if (uk_meta_page_nonzero(addr + off, step)) {
+        \\        if (uk_meta_pwrite_all(uk_meta_cow_fd, addr + off, step, (off_t)(rel + off)) != 0) {
+        \\          return -1;
+        \\        }
+        \\      }
+        \\    }
+        \\    /* Remap the all-zero dynamic COW heap [hstart .. hend) as MAP_PRIVATE | MAP_ANONYMOUS
+        \\     * with MADV_HUGEPAGE so parallel forked children allocate 2 MiB THPs with zero
+        \\     * shared memfd inode contention or 4 KiB page-fault storms. Exclude the top
+        \\     * stack_reserve region [hend .. cow_end) where PID 1's live user stack sits. */
+        \\    uint64_t hstart = hi > uk_meta_cow_last_nz_end ? hi : uk_meta_cow_last_nz_end;
+        \\    hstart = (hstart + 65535ULL) & ~65535ULL;
+        \\    uint64_t hend = (stack_reserve < cow_end) ? (cow_end - stack_reserve) : cow_end;
+        \\    if (hstart < hend) {
+        \\      uint64_t hlen = hend - hstart;
+        \\      uint8_t *haddr = uk_meta_cow_base + (hstart - uk_meta_cow_offset);
+        \\      if (mmap(haddr, (size_t)hlen, PROT_READ | PROT_WRITE,
+        \\               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == (void *)haddr) {
+        \\#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        \\        (void)madvise(haddr, (size_t)hlen, MADV_HUGEPAGE);
+        \\#endif
+        \\        uk_meta_cow_heap_off = hstart;
+        \\        uk_meta_cow_heap_len = hlen;
+        \\      }
+        \\    }
+        \\    return 0;
+        \\  }
+        \\  int rc = len == 0 ? 0 : -1;
+        \\#if defined(__linux__) && defined(MADV_DONTNEED)
+        \\  if (rc != 0 && madvise(addr, len, MADV_DONTNEED) == 0) rc = 0;
+        \\#endif
+        \\  if (rc != 0) {
+        \\    void *mapped = mmap(addr, len, PROT_READ | PROT_WRITE,
+        \\                        MAP_PRIVATE | MAP_FIXED, uk_meta_cow_fd, (off_t)rel);
+        \\    rc = (mapped == (void *)addr) ? 0 : -1;
+        \\  }
+        \\  if (rc == 0 && reset_heap && uk_meta_cow_heap_len > 0) {
+        \\    uint8_t *haddr = uk_meta_cow_base + (uk_meta_cow_heap_off - uk_meta_cow_offset);
+        \\#if defined(__linux__) && defined(MADV_DONTNEED)
+        \\    (void)madvise(haddr, (size_t)uk_meta_cow_heap_len, MADV_DONTNEED);
+        \\#else
+        \\    (void)mmap(haddr, (size_t)uk_meta_cow_heap_len, PROT_READ | PROT_WRITE,
+        \\               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        \\#endif
+        \\  }
+        \\  return rc;
+        \\#else
+        \\  (void)reset_offset; (void)reset_size;
+        \\  return -1;
         \\#endif
         \\}
         \\int uk_meta_apply_cc_sandbox(const char *job_dir) {
@@ -1335,7 +1518,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\extern void __llvm_profile_set_filename(const char *Name);
         \\extern int __llvm_profile_set_file_object(FILE *File, int EnableMerge);
         \\extern int __llvm_profile_write_file(void);
-        \\#define UK_PGO_MAX_SLOTS 32
+        \\#define UK_PGO_MAX_SLOTS 256
         \\static FILE *uk_pgo_files[UK_PGO_MAX_SLOTS];
         \\static volatile int *uk_pgo_slot = NULL;
         \\void uk_meta_pgo_init(void) {
@@ -1347,7 +1530,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         \\  *uk_pgo_slot = 0;
         \\  for (int i = 0; i < UK_PGO_MAX_SLOTS; i++) {
         \\    char buf[512];
-        \\    snprintf(buf, sizeof(buf), "%s/rk-%02d.profraw", dir, i);
+        \\    snprintf(buf, sizeof(buf), "%s/rk-%03d.profraw", dir, i);
         \\    uk_pgo_files[i] = fopen(buf, "wb");
         \\  }
         \\}
@@ -1567,6 +1750,9 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
             try link_flags.append(a, "-Wl,-z,keep-text-section-prefix");
             if (opts.lto and std.mem.eql(u8, opts.opt, "O3")) {
                 try link_flags.append(a, "-Wl,--lto-O3");
+            }
+            if (opts.lto and opts.pgo_use != null and builtin.cpu.arch == .x86_64) {
+                try link_flags.append(a, "-Wl,-mllvm,-split-machine-functions");
             }
         }
     }
