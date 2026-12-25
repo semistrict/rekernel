@@ -32,8 +32,16 @@ struct w2c_wasi__snapshot__preview1 { struct cpu *cpu; };
 
 // ---- State ----
 
+struct instance {  // of a program, for one task: its globals hold the state of a call stack being copied
+  struct w2c_env env;
+  const struct program *program;
+  uint64_t handle_id;
+  char wasm[] __attribute__((aligned(64)));
+};
+
 struct fiber {
   struct ctx ctx;
+  struct instance *instance;  // of the last program it ran
   uint64_t task;
   struct fiber *next;  // in its bucket, or free
   char *stack;         // NULL: the thread's own
@@ -47,17 +55,11 @@ struct window {
   bool used;
 };
 
-struct instance {  // of a program, on one CPU
-  struct w2c_env env;
-  const struct program *program;
-  void *wasm;
-};
-
 struct handle {
   bool used;
+  uint64_t id;  // never the same again
   const struct program *program;
   struct window *window;
-  struct instance *on[MAX_CPUS];
   char *file;  // until compiled
   size_t file_size;
 };
@@ -75,7 +77,7 @@ struct cpu {
   uint64_t boot_prev, boot_next, switched_from;
   struct slot slots[MAX_HANDLES];
   uint32_t first_slot;
-  uint64_t faults, demoted, switches;
+  uint64_t faults, demoted, switches, maps, mapped, flushes;
 };
 
 static struct cpu *cpus[MAX_CPUS];
@@ -92,6 +94,7 @@ static double started;
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static struct handle handles[MAX_HANDLES];
+static uint64_t handle_ids;
 static struct window windows[MAX_WINDOWS];
 static struct { uint64_t id; const struct program *program; } published[MAX_HANDLES];
 
@@ -108,11 +111,14 @@ _Noreturn void missing_import(const char *name) { fatal("the program called %s, 
 
 static _Noreturn void finish(int code) {
   if (getenv("GUEST_STATS")) {
-    uint64_t faults = 0, demoted = 0, switches = 0;
+    struct cpu t = {0};
     for (int i = 0; i < cpu_count; i++)
-      if (cpus[i]) faults += cpus[i]->faults, demoted += cpus[i]->demoted, switches += cpus[i]->switches;
-    fprintf(stderr, "host: %.3f s, %lu page faults in windows, %lu writes to read-only pages, %lu switches\n",
-            (now_us() - started) / 1e6, faults, demoted, switches);
+      if (cpus[i]) {
+        t.faults += cpus[i]->faults, t.demoted += cpus[i]->demoted, t.switches += cpus[i]->switches;
+        t.maps += cpus[i]->maps, t.mapped += cpus[i]->mapped, t.flushes += cpus[i]->flushes;
+      }
+    fprintf(stderr, "host: %.3f s; in windows %lu page faults, %lu writes to read-only pages, %lu mappings of %lu pages, %lu flushes; %lu switches\n",
+            (now_us() - started) / 1e6, t.faults, t.demoted, t.maps, t.mapped, t.flushes, t.switches);
   }
   _exit(code);
 }
@@ -172,8 +178,16 @@ void w2c_unkernel_wasm_mmu_set_pte(struct w2c_unkernel *uk, u32 pt, u32 vpn, u32
   if (pa >= ram_bytes) fatal("page %lx is not RAM", pa);
   must_map(w->base + vpn * PAGE, PAGE, w_ ? PROT_READ | PROT_WRITE : PROT_READ, MAP_SHARED | MAP_FIXED, ram_fd, (off_t)pa);
 }
+void w2c_unkernel_wasm_mmu_map_range(struct w2c_unkernel *uk, u32 pt, u32 vpn, u32 count, u32 pfn, u32 write) {
+  struct window *w = window_of(pt);
+  if ((pfn + (uint64_t)count) * PAGE > ram_bytes || vpn + (uint64_t)count > WINDOW_BYTES / PAGE) fatal("bad mapping: %x at %x", pfn, vpn);
+  uk->cpu->maps++;
+  uk->cpu->mapped += count;
+  must_map(w->base + vpn * PAGE, count * PAGE, write ? PROT_READ | PROT_WRITE : PROT_READ, MAP_SHARED | MAP_FIXED, ram_fd, (off_t)(pfn * PAGE));
+}
 void w2c_unkernel_wasm_mmu_clear_range(struct w2c_unkernel *uk, u32 pt, u32 vpn, u32 count, u32 write_only) {
-  (void)uk, (void)write_only;
+  (void)write_only;
+  uk->cpu->flushes++;
   if (count) window_empty(window_of(pt), vpn * PAGE, count * PAGE);
   else window_empty(window_of(pt), 0, WINDOW_BYTES);
 }
@@ -191,6 +205,7 @@ static u32 handle_new(const struct program *program) {
   if (h < MAX_HANDLES) {
     memset(&handles[h], 0, sizeof handles[h]);
     handles[h].used = true;
+    handles[h].id = ++handle_ids;
     handles[h].program = program;
   }
   pthread_mutex_unlock(&lock);
@@ -269,11 +284,6 @@ void w2c_unkernel_wasm_program_unpublish(struct w2c_unkernel *uk, u64 id) {
 void w2c_unkernel_wasm_program_close(struct w2c_unkernel *uk, u32 h) {
   (void)uk;
   struct handle *p = handle_of(h);
-  for (int i = 0; i < cpu_count; i++)
-    if (p->on[i]) {
-      free(p->on[i]->wasm);
-      free(p->on[i]);
-    }
   free(p->file);
   __atomic_store_n(&p->used, false, __ATOMIC_RELEASE);
 }
@@ -289,18 +299,19 @@ u32 w2c_unkernel_wasm_program_start_mmu(struct w2c_unkernel *uk, u32 h, u32 pt, 
   return 0;
 }
 
-// The program's instance on this CPU: wasm2c keeps what belongs to a running program's CPU in it, such as
-// the address of the kernel's per-CPU globals.
+// The current task's instance of the program.
 static struct instance *instance_of(struct slot *s) {
   struct handle *p = handle_of(s->handle);
-  struct instance *in = p->on[s->cpu->id];
-  if (!in) {
-    in = calloc(1, sizeof *in);
+  struct instance *in = s->cpu->cur->instance;
+  if (!in || in->handle_id != p->id) {
+    free(in);
+    in = aligned_alloc(64, (sizeof *in + p->program->instance_size + 63) & ~(size_t)63);
+    memset(in, 0, sizeof *in + p->program->instance_size);
     in->program = p->program;
+    in->handle_id = p->id;
     in->env = (struct w2c_env){s->cpu, s->cpu->kernel, &p->window->memory, 0x100000, 1};
-    in->wasm = calloc(1, p->program->instance_size);
     p->program->instantiate(in->wasm, &in->env);
-    p->on[s->cpu->id] = in;
+    s->cpu->cur->instance = in;
   }
   return in;
 }
@@ -365,6 +376,8 @@ static struct fiber *fiber_take(struct cpu *c, uint64_t task) {
 }
 static void fiber_free(struct cpu *c, struct fiber *f) {
   if (!f) return;
+  free(f->instance);
+  f->instance = NULL;
   if (!f->stack) {
     free(f);
     return;
