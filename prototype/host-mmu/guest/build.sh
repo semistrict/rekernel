@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Build OUT/guest: a real guest kernel whose programs run in host-MMU windows (host.c). Linux only.
 #
-#   build.sh OUT NAME=PROGRAM.c|PROGRAM.wasm...    e.g. build.sh /tmp/out mmu=unkernel/test/programs/mmu.c
+#   build.sh OUT NAME=PROGRAM[@GUEST_PATH]...    e.g. build.sh /tmp/out mmu=unkernel/test/programs/mmu.c
 #
+#   PROGRAM is a .c file, or a program linked with REKERNEL_LINK_MODE=pic-fork-window. GUEST_PATH: /bin/NAME
+#   ASSETS="HOST_PATH:GUEST_PATH..."   more files and directories for the guest
 #   REKERNEL_KIT, REKERNEL_PROGRAM_KIT   nix build .#kernelKit .#programSysroot
 #   REKERNEL_WASM_CLANG, REKERNEL_WASM_LD, REKERNEL_LLVM_BIN   LLVM 22, with the lld that `nix build .#kernelKit` patches
-#   WASM2C   the wasm2c of wabt/   KERNEL_WASM   a kernel linked before   SEGUE=1   windows through %gs   OPT=-O2
+#   WASM2C   the wasm2c of wabt/   KERNEL_WASM   a kernel linked before   SEGUE=1   windows through %gs
+#   OPT="-O2 -march=native"   LINK=--ld-path=...
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../../.." && pwd)"
@@ -13,7 +16,7 @@ rekernel="$repo/zig-out/bin/rekernel"
 out="$1"; shift
 mkdir -p "$out/bin" "$out/obj"
 out="$(cd "$out" && pwd)"
-opt="${OPT:--O2}"
+opt="${OPT:--O2 -march=native}"
 
 # The guest's file of a program holds only the name of the code that is linked into the host.
 stub() { # NAME FILE
@@ -38,8 +41,10 @@ translate() { # MODULE SHARDS WASM: only what changed
 }
 
 names=() generated=() assets=()
+for asset in ${ASSETS:-}; do assets+=(--asset "$asset"); done
 for program in "$@"; do
-	name="${program%%=*}" source="${program#*=}"
+	name="${program%%=*}" source="${program#*=}" path="/bin/${program%%=*}"
+	[[ "$source" != *@* ]] || { path="${source#*@}" source="${source%%@*}"; }
 	names+=("$name")
 	if [[ "$source" == *.c ]]; then
 		REKERNEL_LINK_MODE=pic-fork-window REKERNEL_KIT="$REKERNEL_PROGRAM_KIT" \
@@ -49,7 +54,7 @@ for program in "$@"; do
 	fi
 	stub "$name" "$out/bin/$name"
 	generated+=("$out/bin/$name.wasm:$out/$name")
-	assets+=(--asset "$out/bin/$name:/bin/$name")
+	assets+=(--asset "$out/bin/$name:$path")
 done
 "$rekernel" seal --target web --kit "$REKERNEL_KIT" --app "init=$repo/unkernel/test/programs/init.c" --cmd init \
 	"${assets[@]}" --mem "${GUEST_MEM:-1024}" -o "$out/kernel.wasm"
@@ -65,15 +70,14 @@ wait
 python3 "$here/gen.py" "$out/programs.c.new" "$out/uk" "$here/host.c" "${generated[@]}"
 cmp -s "$out/programs.c.new" "$out/programs.c" || cp "$out/programs.c.new" "$out/programs.c"
 
-flags="$opt -march=native -fomit-frame-pointer -fno-math-errno -w -I$out/uk -I$repo/wabt/wasm2c -I$repo/wabt/third_party/simde -I$here
+flags="$opt -fomit-frame-pointer -fno-math-errno -w -I$out/uk -I$repo/wabt/wasm2c -I$repo/wabt/third_party/simde -I$here
  -D_GNU_SOURCE -DWASM_RT_TRAP_HANDLER=host_trap -DWASM_SMP=1 -DWASM_RT_FAST_SHARED_MEM=1 -DWASM_RT_MEM64_GUARD_PAGES=1
  -DWASM_RT_MEM64_VIRTUAL_GUARD=1 -DWASM_RT_FIXED_MEMORY_SIZE=1 -DWASM_RT_SKIP_SIGNAL_RECOVERY=1
  -DWASM_RT_NONCONFORMING_UNCHECKED_STACK_EXHAUSTION=1 -D_DYNAMIC_STACK_SIZE_SOURCE=1"
 kernel_flags="-DWASM_RT_SINGLE_GLOBAL_MEM_BASE=1"
-program_flags=""
+program_flags="" # also for the runtime
 if [ "${SEGUE:-0}" = 1 ]; then
 	program_flags="-DWASM_RT_ALLOW_SEGUE=1 -DWASM_RT_SEGUE_FREE_SEGMENT=1 -mfsgsbase"
-	kernel_flags+=" -DGUEST_SEGUE=1 -mfsgsbase"
 fi
 cc="${CC:-clang}"
 {
@@ -84,15 +88,18 @@ cc="${CC:-clang}"
 		objects+=("$object")
 		printf '%s: %s\n\t%s %s %s -c %s -o %s\n' "$object" "$1" "$cc" "$(echo $flags)" "$2" "$1" "$object"
 	}
-	for f in "$out"/uk/uk_*.c "$here/host.c" "$out/programs.c" "$repo"/wabt/wasm2c/wasm-rt-{impl,mem-impl,exceptions-impl}.c; do
+	for f in "$out"/uk/uk_*.c; do
 		rule "$f" "$kernel_flags"
+	done
+	for f in "$here/host.c" "$out/programs.c" "$repo"/wabt/wasm2c/wasm-rt-{impl,mem-impl,exceptions-impl}.c; do
+		rule "$f" "$kernel_flags $program_flags"
 	done
 	for name in "${names[@]}"; do
 		for f in "$out/$name/$name"_*.c "$out/$name/$name.c"; do
 			[ ! -e "$f" ] || rule "$f" "$program_flags"
 		done
 	done
-	printf '%s: %s\n\t%s -o $@ $^ -lpthread -lm\n' "$out/guest" "${objects[*]}" "$cc"
+	printf '%s: %s\n\t%s %s -o $@ $^ -lpthread -lm\n' "$out/guest" "${objects[*]}" "$cc" "${LINK:-}"
 	echo "$out/obj/host.o $out/obj/programs.o: $here/host.h $here/../hostmmu.h $here/../swap.h $out/uk/uk.h"
 } >"$out/Makefile"
 echo "$flags|$kernel_flags|$program_flags|$cc" >"$out/flags.new"

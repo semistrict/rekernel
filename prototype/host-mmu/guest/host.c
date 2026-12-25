@@ -6,9 +6,12 @@
 #include "host.h"
 #include "../swap.h"
 #include <execinfo.h>
+#include <link.h>
 #include <linux/futex.h>
+#include <sched.h>
 #include <stdarg.h>
 #include <stdlib.h>
+#include <sys/mount.h>
 #include <sys/random.h>
 #include <sys/syscall.h>
 #include <sys/ucontext.h>
@@ -18,6 +21,7 @@
 #define MAX_WINDOWS 4096
 #define PAGE 4096ull
 // wasm2c checks addresses against this and leaves the rest to guard pages (WASM_RT_MEM64_VIRTUAL_SIZE).
+#define HUGE (2ull << 20)
 #define RESERVED ((16ull << 30) + (64ull << 20))
 #define STACK (16ull << 20)
 #define STACK_GUARD (64ull << 10)
@@ -183,7 +187,9 @@ void w2c_unkernel_wasm_mmu_map_range(struct w2c_unkernel *uk, u32 pt, u32 vpn, u
   if ((pfn + (uint64_t)count) * PAGE > ram_bytes || vpn + (uint64_t)count > WINDOW_BYTES / PAGE) fatal("bad mapping: %x at %x", pfn, vpn);
   uk->cpu->maps++;
   uk->cpu->mapped += count;
-  must_map(w->base + vpn * PAGE, count * PAGE, write ? PROT_READ | PROT_WRITE : PROT_READ, MAP_SHARED | MAP_FIXED, ram_fd, (off_t)(pfn * PAGE));
+  // The guest's kernel has just used these pages: with MAP_POPULATE the host maps them now, not at a fault of each.
+  must_map(w->base + vpn * PAGE, count * PAGE, write ? PROT_READ | PROT_WRITE : PROT_READ, MAP_SHARED | MAP_FIXED | MAP_POPULATE,
+           ram_fd, (off_t)(pfn * PAGE));
 }
 void w2c_unkernel_wasm_mmu_clear_range(struct w2c_unkernel *uk, u32 pt, u32 vpn, u32 count, u32 write_only) {
   (void)write_only;
@@ -409,7 +415,7 @@ u64 w2c_unkernel_wasm_switch_to(struct w2c_unkernel *uk, u64 prev, u64 next, u32
     *bucket(c, prev) = from;
   }
   from->unwind = wasm_rt_get_unwind_target();
-#if GUEST_SEGUE
+#if WASM_RT_USE_SEGUE
   from->gs = wasm_rt_last_segment_val;
 #endif
   if (prev_dead) c->dead = fiber_take(c, prev);
@@ -432,7 +438,7 @@ u64 w2c_unkernel_wasm_switch_to(struct w2c_unkernel *uk, u64 prev, u64 next, u32
   rk_swap(&from->ctx, &to->ctx);
   after_switch(c);
   wasm_rt_set_unwind_target(from->unwind);
-#if GUEST_SEGUE
+#if WASM_RT_USE_SEGUE
   if (from->gs != wasm_rt_last_segment_val) {
     __builtin_ia32_wrgsbase64(from->gs);
     wasm_rt_last_segment_val = from->gs;
@@ -730,6 +736,37 @@ static void read_initrd(const char *path) {
   close(fd);
 }
 
+// The guest's RAM as a file of 2 MiB host pages: a tmpfs of this process's own can have them on any host that lets
+// users have namespaces, whatever its setting for memfds.
+static int huge_ram_file(size_t bytes) {
+  uid_t uid = getuid();
+  gid_t gid = getgid();
+  char map[64];
+  if (unshare(CLONE_NEWUSER | CLONE_NEWNS)) return -1;
+  const char *const files[] = {"/proc/self/setgroups", "/proc/self/uid_map", "/proc/self/gid_map"};
+  for (int i = 0; i < 3; i++) {
+    int len = i ? snprintf(map, sizeof map, "%u %u 1", i == 1 ? uid : gid, i == 1 ? uid : gid) : snprintf(map, sizeof map, "deny");
+    int fd = open(files[i], O_WRONLY);
+    if (fd < 0 || write(fd, map, (size_t)len) != len) return -1;
+    close(fd);
+  }
+  snprintf(map, sizeof map, "huge=always,mode=700,size=%zu", bytes);
+  if (mount("none", "/", NULL, MS_REC | MS_PRIVATE, NULL) || mount("guest-ram", "/tmp", "tmpfs", 0, map)) return -1;
+  int fd = open("/tmp", O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+  if (fd >= 0 && ftruncate(fd, (off_t)bytes)) die("ftruncate");
+  return fd;
+}
+static int huge_code(struct dl_phdr_info *info, size_t size, void *unused) {
+  (void)size, (void)unused;
+  for (int i = 0; i < info->dlpi_phnum; i++) {
+    const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+    if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_X) || ph->p_memsz < HUGE) continue;
+    uintptr_t from = (info->dlpi_addr + ph->p_vaddr) & ~(PAGE - 1), to = info->dlpi_addr + ph->p_vaddr + ph->p_memsz;
+    madvise((void *)from, (to - from + PAGE - 1) & ~(PAGE - 1), MADV_HUGEPAGE);
+  }
+  return 0;
+}
+
 int main(int argc, char **argv) {
   started = now_us();
   for (int i = 1; i < argc; i++) {
@@ -741,9 +778,12 @@ int main(int argc, char **argv) {
   if (cpu_count < 1 || cpu_count > MAX_CPUS) cpu_count = MAX_CPUS;
 
   wasm_rt_init();
-  ram_fd = ram_file(ram_bytes);
+  dl_iterate_phdr(huge_code, NULL);
+  ram_fd = getenv("GUEST_SMALL_PAGES") ? -1 : huge_ram_file(ram_bytes);
+  if (ram_fd < 0) ram_fd = ram_file(ram_bytes);
   empty_fd = memfd_create("nothing", MFD_CLOEXEC);
-  char *base = must_map(NULL, RESERVED, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  char *base = must_map(NULL, RESERVED + HUGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  base = (char *)(((uintptr_t)base + HUGE - 1) & ~(HUGE - 1));
   must_map(base, ram_bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED | MAP_NORESERVE, ram_fd, 0);
   ram = (wasm_rt_shared_memory_t){.data = (void *)base, .page_size = 65536, .pages = ram_bytes >> 16,
                                   .max_pages = wasm2c_uk_max_env_memory, .size = ram_bytes, .is64 = true,
