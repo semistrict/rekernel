@@ -380,23 +380,24 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
                 \\{s}#include <elf.h>
                 \\#include <errno.h>
                 \\#include <fcntl.h>
+                \\#include <limits.h>
                 \\#include <signal.h>
-                \\#include <spawn.h>
                 \\#include <stdint.h>
                 \\#include <stdio.h>
                 \\#include <stdlib.h>
                 \\#include <string.h>
                 \\#include <sys/mman.h>
+                \\#include <sys/random.h>
                 \\#include <sys/stat.h>
-                \\#include <sys/wait.h>
                 \\#include <unistd.h>
                 \\#include "kw_unikernel.h"
                 \\extern char **environ;
                 \\extern void __init_libc(char **envp, char *pn);
-                \\extern void rk_init_wasm_tls(void);
+                \\#define RK_AUXV_WORDS 20
+                \\extern size_t *rk_write_auxv(size_t *w, size_t random);
+                \\extern int rk_describe_tls(size_t *auxv);
                 \\extern void __uk_run_user_ctors(void);
-                \\extern unsigned char __uk_cow_start[] __attribute__((weak));
-                \\extern unsigned char _end[] __attribute__((weak));
+                \\extern unsigned char __uk_cow_start[], _end[]; /* with RK_COW_FORK */
                 \\typedef int (*kw_prog_tramp_t)(int, char **, char **);
                 \\typedef struct {{ const char *path; const char *name; kw_prog_tramp_t tramp; }} kw_prog_entry_t;
                 \\extern const kw_prog_entry_t *kw_multicall_lookup(const char *arg);
@@ -559,6 +560,7 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
 }
 
 /// Patch `vmlinux.lds` for SMP (`--shared-memory`) builds:
+/// - Place the programs' thread-local data, which a kernel has none of, in one section.
 /// - When `cow_fork` is true (native process-split COW host), inject `__uk_cow_start`
 ///   and `.uk.user.*` COW segments and strip any pre-`__uk_cow_start` `.bss..uk_user`.
 /// - When `cow_fork` is false (threaded shared-memory hosts such as `--target web`),
@@ -586,6 +588,7 @@ pub fn patchSmpLinkerScript(a: std.mem.Allocator, lds_text: []const u8, cow_fork
         cur = out.items;
     }
 
+    const end_marker = "\n _end = .;";
     if (cow_fork and std.mem.indexOf(u8, cur, "__uk_cow_start") == null) {
         if (std.mem.indexOf(u8, cur, ".bss..uk_user")) |uk_pos| {
             if (std.mem.indexOfPos(u8, cur, uk_pos, "}")) |close_pos| {
@@ -593,16 +596,11 @@ pub fn patchSmpLinkerScript(a: std.mem.Allocator, lds_text: []const u8, cow_fork
                 modified = true;
             }
         }
-        if (std.mem.indexOf(u8, cur, "\n _end = .;")) |end_pos| {
-            const needle = "\n _end = .;";
-            const tdata_line: []const u8 = if (std.mem.indexOf(u8, cur, ".tdata :") == null)
-                "\n .tdata : { *(.tdata .tdata.* .tbss .tbss.*) }"
-            else
-                "";
+        if (std.mem.indexOf(u8, cur, end_marker)) |end_pos| {
             cur = try std.fmt.allocPrint(
                 a,
-                "{s}{s}\n . = ALIGN(65536);\n __uk_cow_start = .;\n .uk.user.data : AT(ADDR(.uk.user.data) - 0) {{ *(.uk.user.data .uk.user.data.* .data.uk_*) }}\n .uk.user.bss  : AT(ADDR(.uk.user.bss)  - 0) {{ *(.uk.user.bss  .uk.user.bss.*) }}\n . = ALIGN(65536);\n _end = .;{s}",
-                .{ cur[0..end_pos], tdata_line, cur[end_pos + needle.len ..] },
+                "{s}\n . = ALIGN(65536);\n __uk_cow_start = .;\n .uk.user.data : AT(ADDR(.uk.user.data) - 0) {{ *(.uk.user.data .uk.user.data.* .data.uk_*) }}\n .uk.user.bss  : AT(ADDR(.uk.user.bss)  - 0) {{ *(.uk.user.bss  .uk.user.bss.*) }}\n . = ALIGN(65536);\n _end = .;{s}",
+                .{ cur[0..end_pos], cur[end_pos + end_marker.len ..] },
             );
             modified = true;
         }
@@ -631,8 +629,8 @@ pub fn patchSmpLinkerScript(a: std.mem.Allocator, lds_text: []const u8, cow_fork
             var out_line = line;
             if (std.mem.indexOf(u8, line, ".uk.user.") != null and
                 (std.mem.indexOf(u8, line, " .tdata .tdata.*") != null or
-                std.mem.indexOf(u8, line, " .tbss  .tbss.*") != null or
-                std.mem.indexOf(u8, line, " .tbss .tbss.*") != null))
+                    std.mem.indexOf(u8, line, " .tbss  .tbss.*") != null or
+                    std.mem.indexOf(u8, line, " .tbss .tbss.*") != null))
             {
                 const s1 = try std.mem.replaceOwned(u8, a, out_line, " .tdata .tdata.*", "");
                 const s2 = try std.mem.replaceOwned(u8, a, s1, " .tbss  .tbss.*", "");
@@ -644,16 +642,22 @@ pub fn patchSmpLinkerScript(a: std.mem.Allocator, lds_text: []const u8, cow_fork
             try cleaned.appendSlice(a, out_line);
         }
         if (stripped_tls) {
-            cur = if (std.mem.indexOf(u8, cleaned.items, ".tdata :") == null)
-                try std.mem.replaceOwned(
-                    u8,
-                    a,
-                    cleaned.items,
-                    "__uk_cow_start = .;",
-                    ".tdata : { *(.tdata .tdata.* .tbss .tbss.*) }\n __uk_cow_start = .;",
-                )
-            else
-                cleaned.items;
+            cur = cleaned.items;
+            modified = true;
+        }
+    }
+
+    // Before the memory that fork() copies: what is linked is only what a thread's copy starts as.
+    if (std.mem.indexOf(u8, cur, ".tdata :") == null) {
+        const cow_pos = std.mem.indexOf(u8, cur, "\n __uk_cow_start = .;");
+        if (cow_pos orelse std.mem.indexOf(u8, cur, end_marker)) |pos| {
+            // That memory starts on a page of any host.
+            const alignment = if (cow_pos != null) "\n . = ALIGN(65536);" else "";
+            cur = try std.fmt.allocPrint(
+                a,
+                "{s}\n .tdata : {{ *(.tdata .tdata.* .tbss .tbss.*) }}{s}{s}",
+                .{ cur[0..pos], alignment, cur[pos..] },
+            );
             modified = true;
         }
     }
@@ -669,21 +673,31 @@ test "patchSmpLinkerScript omits __uk_cow_start when cow_fork is disabled (--tar
 
     const sample_lds =
         \\SECTIONS {
+        \\ __init_end = .;
         \\ .bss : { *(.bss) }
         \\ .bss..uk_user : { *(.uk.user.bss) }
         \\ _end = .;
         \\}
     ;
 
-    // --target web passes cow_fork = false: must NOT inject __uk_cow_start.
-    const web_patched = try patchSmpLinkerScript(a, sample_lds, false);
-    try std.testing.expect(web_patched == null);
+    // --target web passes cow_fork = false: must NOT inject __uk_cow_start, only .tdata.
+    const web_patched = (try patchSmpLinkerScript(a, sample_lds, false)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(
+        \\SECTIONS {
+        \\ __init_end = .;
+        \\ .bss : { *(.bss) }
+        \\ .bss..uk_user : { *(.uk.user.bss) }
+        \\ .tdata : { *(.tdata .tdata.* .tbss .tbss.*) }
+        \\ _end = .;
+        \\}
+    , web_patched);
+    try std.testing.expect(try patchSmpLinkerScript(a, web_patched, false) == null);
 
     // Native process-split COW host passes cow_fork = true: must inject __uk_cow_start,
     // preserve .tbss inside .tdata, and strip the pre-__uk_cow_start .bss..uk_user catch-all.
     const native_patched = (try patchSmpLinkerScript(a, sample_lds, true)) orelse return error.TestUnexpectedResult;
     try std.testing.expect(std.mem.indexOf(u8, native_patched, "__uk_cow_start = .;") != null);
-    try std.testing.expect(std.mem.indexOf(u8, native_patched, ".tdata : { *(.tdata .tdata.* .tbss .tbss.*) }") != null);
+    try std.testing.expect(std.mem.indexOf(u8, native_patched, ".tdata : { *(.tdata .tdata.* .tbss .tbss.*) }\n . = ALIGN(65536);\n __uk_cow_start = .;") != null);
     try std.testing.expect(std.mem.indexOf(u8, native_patched, ".bss..uk_user") == null);
     try std.testing.expect(std.mem.indexOf(u8, native_patched, ".uk.user.data") != null);
 
