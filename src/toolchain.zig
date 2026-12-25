@@ -12,6 +12,7 @@ const wasm_obj = @import("wasm_obj.zig");
 const wasm_pic = @import("wasm_pic.zig");
 const wasm_fork = @import("wasm_fork.zig");
 const wasm_mmu = @import("wasm_mmu.zig");
+const wasm_window = @import("wasm_window.zig");
 
 const TARGET_TRIPLE = "wasm64-unknown-linux-musl";
 const CLANG_TARGET = "wasm64-unknown-unknown";
@@ -92,13 +93,16 @@ const LinkMode = enum {
     @"pic-mmu",
     /// Alias for `pic-mmu` (kept for compatibility).
     @"pic-fork-mmu",
+    /// Program with an address space of its own from the host's MMU, for prototype/host-mmu:
+    /// `rekernel` itself cannot run it yet.
+    @"pic-fork-window",
 
     fn isPic(mode: LinkMode) bool {
         return mode != .relocatable;
     }
 
     fn usesFork(mode: LinkMode) bool {
-        return mode == .@"pic-fork" or mode == .@"pic-mmu" or mode == .@"pic-fork-mmu";
+        return mode == .@"pic-fork" or mode == .@"pic-mmu" or mode == .@"pic-fork-mmu" or mode == .@"pic-fork-window";
     }
 
     fn usesMmu(mode: LinkMode) bool {
@@ -188,7 +192,7 @@ fn resolveToolchainEnv(arena: std.mem.Allocator, io: tc_os.Io, env_map: *const t
         const bad = getEnvOpt(env_map, "REKERNEL_LINK_MODE") orelse "";
         const msg = try std.fmt.allocPrint(
             arena,
-            "wasm64-unknown-linux-musl-cc: error: invalid REKERNEL_LINK_MODE '{s}' (expected 'relocatable', 'pic', 'pic-fork', 'pic-mmu' or 'pic-fork-mmu')\n",
+            "wasm64-unknown-linux-musl-cc: error: invalid REKERNEL_LINK_MODE '{s}' (expected 'relocatable', 'pic', 'pic-fork', 'pic-mmu', 'pic-fork-mmu' or 'pic-fork-window')\n",
             .{bad},
         );
         try tc_os.writeStderr(io, msg);
@@ -603,11 +607,12 @@ fn linkRelocatableOutput(
             cur = try tc_os.readFileAlloc(gpa, io, out_path);
         }
         const mmu = tc.link_mode.usesMmu();
+        const window = tc.link_mode == .@"pic-fork-window";
         // Fork unwind/rewind comes after wasm_pic (a poll must not switch tasks while unwound)
         // and before wasm_mmu (so wasm_mmu translates the 10 push/pop helpers once instead of
         // per call site). Free each pass's input buffer immediately to keep peak RSS low.
         {
-            const program = try wasm_pic.finalizeProgram(gpa, cur);
+            const program = try wasm_pic.finalizeProgram(gpa, cur, if (window) wasm_window.load_address else .{});
             gpa.free(cur);
             cur = program.bytes;
         }
@@ -620,6 +625,11 @@ fn linkRelocatableOutput(
             const mmu_res = try wasm_mmu.instrumentProgram(gpa, cur);
             gpa.free(cur);
             cur = mmu_res.bytes;
+        }
+        if (window) {
+            const program = try wasm_window.finalizeProgram(gpa, cur);
+            gpa.free(cur);
+            cur = program;
         }
         try tc_os.writeFile(arena, io, out_path, cur);
         tc_os.chmodExec(arena, io, out_path);

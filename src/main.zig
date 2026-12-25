@@ -16,6 +16,7 @@ pub const wasm_obj = @import("wasm_obj.zig");
 pub const wasm_pic = @import("wasm_pic.zig");
 pub const wasm_fork = @import("wasm_fork.zig");
 pub const wasm_mmu = @import("wasm_mmu.zig");
+pub const wasm_window = @import("wasm_window.zig");
 pub const multicall = @import("multicall.zig");
 pub const unikernel = @import("unikernel.zig");
 pub const toolchain = @import("toolchain.zig");

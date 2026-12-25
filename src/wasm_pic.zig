@@ -18,6 +18,9 @@
 //     switches with the task (`kw_uk_tls`), so reads of `__tls_base` become
 //     `kw_uk_tls + offset`.
 //
+// A program that has an address space of its own is always at the same address
+// (`Options`), so its reads of `__memory_base` and `__table_base` become constants.
+//
 // A program that uses fork() (link mode `pic-fork`) goes through Binaryen's
 // Asyncify after this. It imports the functions that unwind its call stack and
 // wind it up again, which Asyncify then puts in it. Here that means:
@@ -32,6 +35,8 @@ const std = @import("std");
 
 pub const preempt_import = "kw_uk_preempt";
 pub const thread_pointer_import = "kw_uk_tls";
+pub const memory_base_import = "__memory_base";
+pub const table_base_import = "__table_base";
 pub const tls_base_export = "__tls_base";
 pub const tls_size_export = "__tls_size";
 pub const tls_align_export = "__tls_align";
@@ -58,41 +63,53 @@ pub const Result = struct {
     stats: Stats,
 };
 
-const Section = enum(u8) {
+/// Where the program is loaded, if that is known when it is linked.
+pub const Options = struct {
+    memory_base: ?i64 = null,
+    table_base: ?i64 = null,
+};
+
+pub const Section = enum(u8) {
     custom = 0,
     type = 1,
     import = 2,
     function = 3,
+    table = 4,
+    memory = 5,
     global = 6,
     @"export" = 7,
+    start = 8,
+    element = 9,
     code = 10,
+    data = 11,
+    datacount = 12,
     tag = 13,
     _,
 };
 
-const ExternalKind = enum(u8) { func = 0, table = 1, memory = 2, global = 3, tag = 4, _ };
+pub const ExternalKind = enum(u8) { func = 0, table = 1, memory = 2, global = 3, tag = 4, _ };
 
-const Reader = struct {
+pub const Reader = struct {
     buf: []const u8,
     pos: usize = 0,
 
-    fn atEnd(r: *const Reader) bool {
+    pub fn atEnd(r: *const Reader) bool {
         return r.pos >= r.buf.len;
     }
 
-    fn byte(r: *Reader) !u8 {
+    pub fn byte(r: *Reader) !u8 {
         if (r.pos >= r.buf.len) return error.TruncatedWasm;
         defer r.pos += 1;
         return r.buf[r.pos];
     }
 
-    fn take(r: *Reader, n: usize) ![]const u8 {
+    pub fn take(r: *Reader, n: usize) ![]const u8 {
         if (n > r.buf.len - r.pos) return error.TruncatedWasm;
         defer r.pos += n;
         return r.buf[r.pos..][0..n];
     }
 
-    fn uleb(r: *Reader, comptime T: type) !T {
+    pub fn uleb(r: *Reader, comptime T: type) !T {
         var v: u64 = 0;
         var shift: u32 = 0;
         while (true) : (shift += 7) {
@@ -104,7 +121,7 @@ const Reader = struct {
         return std.math.cast(T, v) orelse error.Leb128Overflow;
     }
 
-    fn sleb64(r: *Reader) !i64 {
+    pub fn sleb64(r: *Reader) !i64 {
         var v: u64 = 0;
         var shift: u32 = 0;
         while (true) {
@@ -119,36 +136,36 @@ const Reader = struct {
     }
 
     /// Skip a LEB128 number of either signedness.
-    fn skipLeb(r: *Reader) !void {
+    pub fn skipLeb(r: *Reader) !void {
         while (try r.byte() & 0x80 != 0) {}
     }
 
-    fn name(r: *Reader) ![]const u8 {
+    pub fn name(r: *Reader) ![]const u8 {
         return r.take(try r.uleb(usize));
     }
 
-    fn skipLimits(r: *Reader) !void {
+    pub fn skipLimits(r: *Reader) !void {
         const flags = try r.byte();
         try r.skipLeb();
         if (flags & 0x01 != 0) try r.skipLeb();
     }
 
-    fn skipMemarg(r: *Reader) !void {
+    pub fn skipMemarg(r: *Reader) !void {
         const alignment = try r.uleb(u32);
         if (alignment & 0x40 != 0) try r.skipLeb();
         try r.skipLeb();
     }
 };
 
-const Writer = struct {
+pub const Writer = struct {
     gpa: std.mem.Allocator,
     out: std.ArrayList(u8) = .empty,
 
-    fn bytes(w: *Writer, b: []const u8) !void {
+    pub fn bytes(w: *Writer, b: []const u8) !void {
         try w.out.appendSlice(w.gpa, b);
     }
 
-    fn uleb(w: *Writer, value: u64) !void {
+    pub fn uleb(w: *Writer, value: u64) !void {
         var v = value;
         while (true) {
             const low: u8 = @intCast(v & 0x7f);
@@ -158,7 +175,7 @@ const Writer = struct {
         }
     }
 
-    fn sleb(w: *Writer, value: i64) !void {
+    pub fn sleb(w: *Writer, value: i64) !void {
         var v = value;
         while (true) {
             const low: u8 = @intCast(v & 0x7f);
@@ -169,48 +186,48 @@ const Writer = struct {
         }
     }
 
-    fn section(w: *Writer, id: Section, payload: []const u8) !void {
+    pub fn section(w: *Writer, id: Section, payload: []const u8) !void {
         try w.bytes(&.{@backingInt(id)});
         try w.uleb(payload.len);
         try w.bytes(payload);
     }
 };
 
-const op = struct {
-    const block = 0x02;
-    const loop = 0x03;
-    const @"if" = 0x04;
-    const @"else" = 0x05;
-    const @"try" = 0x06;
-    const end = 0x0b;
-    const br = 0x0c;
-    const br_if = 0x0d;
-    const br_table = 0x0e;
-    const @"return" = 0x0f;
-    const call = 0x10;
-    const call_indirect = 0x11;
-    const return_call = 0x12;
-    const return_call_indirect = 0x13;
-    const drop = 0x1a;
-    const try_table = 0x1f;
-    const local_get = 0x20;
-    const local_set = 0x21;
-    const local_tee = 0x22;
-    const global_get = 0x23;
-    const global_set = 0x24;
-    const i32_const = 0x41;
-    const i64_const = 0x42;
-    const i32_eqz = 0x45;
-    const i32_add = 0x6a;
-    const i32_and = 0x71;
-    const i64_add = 0x7c;
-    const ref_null = 0xd0;
-    const void_block = 0x40;
-    const exnref = 0x69;
+pub const op = struct {
+    pub const block = 0x02;
+    pub const loop = 0x03;
+    pub const @"if" = 0x04;
+    pub const @"else" = 0x05;
+    pub const @"try" = 0x06;
+    pub const end = 0x0b;
+    pub const br = 0x0c;
+    pub const br_if = 0x0d;
+    pub const br_table = 0x0e;
+    pub const @"return" = 0x0f;
+    pub const call = 0x10;
+    pub const call_indirect = 0x11;
+    pub const return_call = 0x12;
+    pub const return_call_indirect = 0x13;
+    pub const drop = 0x1a;
+    pub const try_table = 0x1f;
+    pub const local_get = 0x20;
+    pub const local_set = 0x21;
+    pub const local_tee = 0x22;
+    pub const global_get = 0x23;
+    pub const global_set = 0x24;
+    pub const i32_const = 0x41;
+    pub const i64_const = 0x42;
+    pub const i32_eqz = 0x45;
+    pub const i32_add = 0x6a;
+    pub const i32_and = 0x71;
+    pub const i64_add = 0x7c;
+    pub const ref_null = 0xd0;
+    pub const void_block = 0x40;
+    pub const exnref = 0x69;
 };
 
 /// Skip the immediates of the instruction whose first byte was `opcode`.
-fn skipImmediates(r: *Reader, opcode: u8) !void {
+pub fn skipImmediates(r: *Reader, opcode: u8) !void {
     switch (opcode) {
         // block, loop, if, try: a block type
         0x02, 0x03, 0x04, 0x06 => try r.skipLeb(),
@@ -311,6 +328,16 @@ const Module = struct {
     thread_pointer: ?u32 = null,
     tls_base: ?u32 = null,
     tls_align: ?u32 = null,
+    /// The imported globals that Options makes constants.
+    memory_base: ?u32 = null,
+    table_base: ?u32 = null,
+    options: Options = .{},
+
+    fn constantOf(m: *const Module, global: u32) ?i64 {
+        if (m.memory_base == global) return m.options.memory_base;
+        if (m.table_base == global) return m.options.table_base;
+        return null;
+    }
 
     fn parseTypes(m: *Module, gpa: std.mem.Allocator, r: *Reader) !void {
         for (0..try r.uleb(usize)) |_| {
@@ -414,6 +441,8 @@ const Module = struct {
                     try r.skipLeb();
                     _ = try r.byte();
                     if (std.mem.eql(u8, field, thread_pointer_import)) m.thread_pointer = m.imported_globals;
+                    if (std.mem.eql(u8, field, memory_base_import)) m.memory_base = m.imported_globals;
+                    if (std.mem.eql(u8, field, table_base_import)) m.table_base = m.imported_globals;
                     m.imported_globals += 1;
                 },
                 .tag => {
@@ -604,6 +633,13 @@ fn rewriteBody(gpa: std.mem.Allocator, m: *const Module, params: u32, body: []co
                 try code.sleb(try m.tlsOffset());
                 try code.bytes(&.{op.i64_add});
                 continue;
+            }
+            if (opcode == op.global_get) {
+                if (m.constantOf(index)) |value| {
+                    try code.bytes(&.{op.i64_const});
+                    try code.sleb(value);
+                    continue;
+                }
             }
             try code.bytes(body[start..r.pos]);
             continue;
@@ -863,13 +899,13 @@ fn rewriteExports(gpa: std.mem.Allocator, payload: []const u8, out: *Writer) !vo
 
 /// Rewrite a linked PIC program so that the kernel can preempt it and its
 /// threads each see their own TLS. The caller owns `bytes`.
-pub fn finalizeProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
+pub fn finalizeProgram(gpa: std.mem.Allocator, wasm: []const u8, options: Options) !Result {
     if (wasm.len < 8 or !std.mem.eql(u8, wasm[0..8], "\x00asm\x01\x00\x00\x00")) return error.InvalidWasmMagic;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var m: Module = .{};
+    var m: Module = .{ .options = options };
     var stats: Stats = .{};
     var out: Writer = .{ .gpa = gpa };
     errdefer out.out.deinit(gpa);
@@ -986,7 +1022,7 @@ fn expectBody(body: []const u8, tls_align: u8, want: []const u8, want_stats: Sta
     const gpa = testing.allocator;
     const module = try testModule(gpa, body, tls_align);
     defer gpa.free(module);
-    const res = try finalizeProgram(gpa, module);
+    const res = try finalizeProgram(gpa, module, .{});
     defer gpa.free(res.bytes);
     try testing.expectEqual(want_stats, res.stats);
     // The code section is the last one: section id, sizes and count all fit one byte here.
@@ -1021,12 +1057,28 @@ test "finalizeProgram polls the kernel in functions that call others" {
     }, .{ .polled_functions = 1 });
 }
 
+test "finalizeProgram knows the address of a program that has a window of its own" {
+    const gpa = testing.allocator;
+    var w: Writer = .{ .gpa = gpa };
+    defer w.out.deinit(gpa);
+    try w.bytes("\x00asm\x01\x00\x00\x00");
+    try w.section(.type, "\x01\x60\x00\x00");
+    try w.section(.import, "\x02" ++ "\x03env\x0d__memory_base\x03\x7e\x00" ++ "\x03env\x0c__table_base\x03\x7e\x00");
+    try w.section(.function, "\x01\x00");
+    const code = [_]u8{ op.i64_add, op.drop, op.end };
+    try w.section(.code, &([_]u8{ 1, 8, 0, op.global_get, 0, op.global_get, 1 } ++ code));
+    const res = try finalizeProgram(gpa, w.out.items, .{ .memory_base = 0x100000, .table_base = 1 });
+    defer gpa.free(res.bytes);
+    const want = [_]u8{ 1, 11, 0, op.i64_const, 0x80, 0x80, 0xc0, 0x00, op.i64_const, 1 } ++ code;
+    try testing.expectEqualSlices(u8, &want, res.bytes[res.bytes.len - want.len ..]);
+}
+
 /// Function 1 is Asyncify's start_unwind, 2 the module's own.
 fn expectForkingBody(body: []const u8, want: []const u8) !void {
     const gpa = testing.allocator;
     const module = try testModuleImporting(gpa, "\x03", "\x08asyncify\x0cstart_unwind\x00\x00", body, 1);
     defer gpa.free(module);
-    const res = try finalizeProgram(gpa, module);
+    const res = try finalizeProgram(gpa, module, .{});
     defer gpa.free(res.bytes);
     try testing.expectEqualSlices(u8, want, res.bytes[res.bytes.len - want.len ..]);
 }
@@ -1114,7 +1166,7 @@ test "finalizeProgram rewrites try_table catch_all_ref to explicit module tag ca
     try code.bytes(&body);
     try w.section(.code, code.out.items);
 
-    const res = try finalizeProgram(gpa, w.out.items);
+    const res = try finalizeProgram(gpa, w.out.items, .{});
     defer gpa.free(res.bytes);
     try testing.expectEqual(@as(usize, 1), res.stats.rewritten_catch_all);
     // Expected rewritten body:
@@ -1158,15 +1210,15 @@ test "finalizeProgram drops the exports made for it and rejects foreign input" {
     const gpa = testing.allocator;
     const module = try testModule(gpa, &.{op.end}, 1);
     defer gpa.free(module);
-    const res = try finalizeProgram(gpa, module);
+    const res = try finalizeProgram(gpa, module, .{});
     defer gpa.free(res.bytes);
     try testing.expect(std.mem.indexOf(u8, res.bytes, tls_base_export) == null);
     try testing.expect(std.mem.indexOf(u8, res.bytes, tls_align_export) == null);
     try testing.expect(std.mem.indexOf(u8, res.bytes, "start") != null);
 
-    try testing.expectError(error.InvalidWasmMagic, finalizeProgram(gpa, "\x7fELF0000"));
-    try testing.expectError(error.TruncatedWasm, finalizeProgram(gpa, module[0 .. module.len - 2]));
+    try testing.expectError(error.InvalidWasmMagic, finalizeProgram(gpa, "\x7fELF0000", .{}));
+    try testing.expectError(error.TruncatedWasm, finalizeProgram(gpa, module[0 .. module.len - 2], .{}));
     const unknown = try testModule(gpa, &.{ 0xff, op.end }, 1);
     defer gpa.free(unknown);
-    try testing.expectError(error.UnknownWasmInstruction, finalizeProgram(gpa, unknown));
+    try testing.expectError(error.UnknownWasmInstruction, finalizeProgram(gpa, unknown, .{}));
 }
