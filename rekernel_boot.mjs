@@ -1253,55 +1253,449 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
     setProgress("Launching T3 Code", "Linux 7.4 (" + bootMs + " ms) · Server (" + serverReadyMs + " ms)", 96);
     await import(MAIN_ENTRY);
 
-    // Floating bottom-right toolbar: Tailscale (BYO exit node / tailnet) + Host Folders (9P)
+    // Native Dockyard 7-styled bottom-right utility dock: Tailscale + Host Folders (9P)
     if (typeof document !== "undefined") {
+      if (!document.getElementById("rekernel-toolbar-styles")) {
+        const style = document.createElement("style");
+        style.id = "rekernel-toolbar-styles";
+        style.textContent = `
+          #rekernel-toolbar {
+            position: fixed;
+            right: 12px;
+            bottom: 12px;
+            z-index: 2147483000;
+            display: flex;
+            flex-direction: column;
+            align-items: flex-end;
+            gap: 8px;
+            font-family: var(--font-sans, "Archivo Variable", ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif);
+            font-size: 12px;
+            color: var(--popover-foreground, #eaecef);
+            -webkit-font-smoothing: antialiased;
+          }
+          .rk-dock {
+            display: inline-flex;
+            align-items: center;
+            height: 28px;
+            background: var(--popover, #101829);
+            border: 1px solid var(--border, #22304d);
+            border-radius: var(--radius-lg, 4px);
+            box-shadow: 0 2px 10px rgba(0, 0, 0, 0.28);
+            overflow: hidden;
+          }
+          .rk-dock-sep {
+            width: 1px;
+            height: 16px;
+            background: var(--border, #22304d);
+            flex-shrink: 0;
+          }
+          .rk-dock-btn {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            height: 100%;
+            padding: 0 10px;
+            border: none;
+            background: transparent;
+            color: var(--muted-foreground, #7f8fa8);
+            font-family: inherit;
+            font-size: 11.5px;
+            font-weight: 500;
+            letter-spacing: -0.005em;
+            cursor: pointer;
+            transition: background 120ms ease, color 120ms ease;
+            white-space: nowrap;
+          }
+          .rk-dock-btn:hover,
+          .rk-dock-btn[aria-expanded="true"] {
+            background: var(--accent, #182540);
+            color: var(--accent-foreground, #f2f5fa);
+          }
+          .rk-dock-btn:focus-visible {
+            outline: 1.5px solid var(--ring, #3b6ef5);
+            outline-offset: -1.5px;
+          }
+          .rk-dock-btn svg {
+            width: 13px;
+            height: 13px;
+            flex-shrink: 0;
+            opacity: 0.85;
+          }
+          .rk-dock-btn:hover svg,
+          .rk-dock-btn[aria-expanded="true"] svg {
+            opacity: 1;
+          }
+          .rk-dot {
+            width: 6px;
+            height: 6px;
+            border-radius: 999px;
+            flex-shrink: 0;
+          }
+          .rk-count {
+            font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+            font-size: 10px;
+            line-height: 1;
+            padding: 2px 5px;
+            border-radius: var(--radius-sm, 2px);
+            background: var(--secondary, #152036);
+            color: var(--secondary-foreground, #dce4f2);
+            border: 1px solid var(--border, #22304d);
+          }
+          .rk-count-warn {
+            background: rgba(245, 158, 11, 0.14);
+            color: #fbbf24;
+            border-color: rgba(245, 158, 11, 0.35);
+          }
+          .rk-panel {
+            display: none;
+            width: 316px;
+            background: var(--popover, #101829);
+            color: var(--popover-foreground, #eaecef);
+            border: 1px solid var(--border, #22304d);
+            border-radius: var(--radius-xl, 4px);
+            box-shadow: 0 12px 32px rgba(0, 0, 0, 0.44);
+            overflow: hidden;
+          }
+          .rk-panel-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            padding: 9px 12px;
+            border-bottom: 1px solid var(--border, #22304d);
+            background: var(--card, #121b2e);
+          }
+          .rk-panel-title {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            font-size: 12px;
+            font-weight: 600;
+            color: var(--foreground, #eaecef);
+          }
+          .rk-panel-title svg {
+            width: 13px;
+            height: 13px;
+            color: var(--muted-foreground, #7f8fa8);
+          }
+          .rk-badge {
+            font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+            font-size: 10px;
+            color: var(--muted-foreground, #7f8fa8);
+            padding: 2px 6px;
+            border-radius: var(--radius-sm, 2px);
+            background: var(--background, #0c1220);
+            border: 1px solid var(--border, #22304d);
+          }
+          .rk-panel-body {
+            padding: 11px 12px;
+            display: flex;
+            flex-direction: column;
+            gap: 9px;
+          }
+          .rk-desc {
+            font-size: 11.5px;
+            line-height: 1.45;
+            color: var(--muted-foreground, #7f8fa8);
+            word-break: break-word;
+          }
+          .rk-label {
+            display: block;
+            font-size: 11px;
+            font-weight: 500;
+            color: var(--muted-foreground, #7f8fa8);
+            margin-bottom: 4px;
+          }
+          .rk-input, .rk-select {
+            width: 100%;
+            box-sizing: border-box;
+            height: 28px;
+            padding: 0 8px;
+            border-radius: var(--radius-md, 3px);
+            border: 1px solid var(--input, #22304d);
+            background: var(--background, #0c1220);
+            color: var(--foreground, #eaecef);
+            font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+            font-size: 11px;
+            outline: none;
+            transition: border-color 120ms ease;
+          }
+          .rk-select {
+            font-family: inherit;
+            font-size: 11.5px;
+          }
+          .rk-input:focus, .rk-select:focus {
+            border-color: var(--ring, #3b6ef5);
+          }
+          .rk-check-row {
+            display: flex;
+            align-items: center;
+            gap: 7px;
+            font-size: 11.5px;
+            color: var(--secondary-foreground, #dce4f2);
+            cursor: pointer;
+            user-select: none;
+          }
+          .rk-check-row input[type="checkbox"] {
+            accent-color: var(--primary, #3b6ef5);
+            width: 13px;
+            height: 13px;
+            margin: 0;
+            cursor: pointer;
+          }
+          .rk-details summary {
+            font-size: 11px;
+            color: var(--muted-foreground, #7f8fa8);
+            cursor: pointer;
+            user-select: none;
+            list-style: none;
+          }
+          .rk-details summary::-webkit-details-marker { display: none; }
+          .rk-details summary::before {
+            content: "▸ ";
+            font-size: 10px;
+          }
+          .rk-details[open] summary::before {
+            content: "▾ ";
+          }
+          .rk-details-fields {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            margin-top: 7px;
+          }
+          .rk-btn-row {
+            display: flex;
+            gap: 6px;
+          }
+          .rk-btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 6px;
+            height: 29px;
+            padding: 0 10px;
+            border-radius: var(--radius-md, 3px);
+            border: 1px solid var(--border, #22304d);
+            background: var(--secondary, #152036);
+            color: var(--secondary-foreground, #dce4f2);
+            font-family: inherit;
+            font-size: 11.5px;
+            font-weight: 500;
+            cursor: pointer;
+            text-decoration: none;
+            box-sizing: border-box;
+            transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+          }
+          .rk-btn:hover:not(:disabled) {
+            background: var(--accent, #182540);
+            color: var(--accent-foreground, #f2f5fa);
+          }
+          .rk-btn:disabled {
+            opacity: 0.55;
+            cursor: default;
+          }
+          .rk-btn-primary {
+            background: var(--primary, #3b6ef5);
+            border-color: var(--primary, #3b6ef5);
+            color: var(--primary-foreground, #ffffff);
+          }
+          .rk-btn-primary:hover:not(:disabled) {
+            filter: brightness(1.08);
+            background: var(--primary, #3b6ef5);
+            color: var(--primary-foreground, #ffffff);
+          }
+          .rk-btn-danger {
+            background: transparent;
+            border-color: rgba(248, 113, 113, 0.3);
+            color: var(--destructive-foreground, #f87171);
+          }
+          .rk-btn-danger:hover:not(:disabled) {
+            background: rgba(229, 83, 75, 0.14);
+            border-color: rgba(248, 113, 113, 0.5);
+            color: var(--destructive-foreground, #f87171);
+          }
+          .rk-btn-warn {
+            background: rgba(245, 158, 11, 0.12);
+            border-color: rgba(245, 158, 11, 0.35);
+            color: #fbbf24;
+          }
+          .rk-btn-warn:hover:not(:disabled) {
+            background: rgba(245, 158, 11, 0.2);
+            color: #fde68a;
+          }
+          .rk-btn-sm {
+            height: 22px;
+            padding: 0 7px;
+            font-size: 10.5px;
+          }
+          .rk-btn-icon {
+            height: 22px;
+            width: 22px;
+            padding: 0;
+            background: transparent;
+            border-color: transparent;
+            color: var(--muted-foreground, #7f8fa8);
+          }
+          .rk-btn-icon:hover:not(:disabled) {
+            background: var(--accent, #182540);
+            color: var(--foreground, #eaecef);
+          }
+          .rk-list {
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+          }
+          .rk-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 6px;
+            padding: 5px 7px;
+            border-radius: var(--radius-md, 3px);
+            background: var(--background, #0c1220);
+            border: 1px solid var(--border, #22304d);
+          }
+          .rk-row-pending {
+            border-color: rgba(245, 158, 11, 0.3);
+            background: rgba(245, 158, 11, 0.05);
+          }
+          .rk-path-btn {
+            background: none;
+            border: none;
+            color: var(--foreground, #eaecef);
+            cursor: pointer;
+            font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+            font-size: 11px;
+            padding: 0;
+            text-align: left;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            flex: 1;
+          }
+          .rk-path-btn:hover {
+            color: var(--primary, #3b6ef5);
+          }
+          .rk-path-pending {
+            color: #fde68a;
+            font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+            font-size: 11px;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            flex: 1;
+          }
+          .rk-empty {
+            font-size: 11px;
+            color: var(--muted-foreground, #7f8fa8);
+            padding: 2px 0;
+          }
+          .rk-hint {
+            font-size: 11px;
+            color: #fbbf24;
+            line-height: 1.4;
+          }
+          .rk-status {
+            font-size: 11px;
+            color: var(--muted-foreground, #7f8fa8);
+            word-break: break-word;
+            display: none;
+          }
+          .rk-divider {
+            height: 1px;
+            background: var(--border, #22304d);
+            margin: 1px 0;
+          }
+        `;
+        document.head.appendChild(style);
+      }
+
+      const ICON_FOLDER = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>`;
+      const ICON_FOLDER_PLUS = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 10v6"/><path d="M9 13h6"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>`;
+      const ICON_TAILSCALE = `<svg viewBox="0 0 24 24" fill="currentColor"><circle cx="5.5" cy="5.5" r="2" opacity="0.45"/><circle cx="12" cy="5.5" r="2" opacity="0.45"/><circle cx="18.5" cy="5.5" r="2" opacity="0.45"/><circle cx="5.5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="18.5" cy="12" r="2"/><circle cx="5.5" cy="18.5" r="2" opacity="0.45"/><circle cx="12" cy="18.5" r="2"/><circle cx="18.5" cy="18.5" r="2" opacity="0.45"/></svg>`;
+      const ICON_X = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:12px;height:12px;"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>`;
+
       const bar = document.createElement("div");
       bar.id = "rekernel-toolbar";
-      bar.style.cssText = "position:fixed;right:14px;bottom:14px;z-index:2147483000;display:flex;align-items:flex-end;gap:8px;font-family:ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;font-size:12px;color:#e4e4e7;";
 
-      // --- Tailscale Pill & Popover ---
-      const tsWrap = document.createElement("div");
-      tsWrap.id = "rekernel-tailscale";
-      tsWrap.style.cssText = "position:relative;display:flex;flex-direction:column;align-items:flex-end;";
+      const dock = document.createElement("div");
+      dock.className = "rk-dock";
 
+      let openPanel = null;
+      const setOpenPanel = (nextPanel, nextBtn) => {
+        if (openPanel && openPanel.panel !== nextPanel) {
+          openPanel.panel.style.display = "none";
+          openPanel.btn.setAttribute("aria-expanded", "false");
+        }
+        if (!nextPanel || (openPanel && openPanel.panel === nextPanel)) {
+          if (openPanel) {
+            openPanel.panel.style.display = "none";
+            openPanel.btn.setAttribute("aria-expanded", "false");
+            openPanel = null;
+          }
+          return false;
+        }
+        nextPanel.style.display = "block";
+        nextBtn.setAttribute("aria-expanded", "true");
+        openPanel = { panel: nextPanel, btn: nextBtn };
+        return true;
+      };
+
+      document.addEventListener("pointerdown", (ev) => {
+        if (openPanel && !bar.contains(ev.target)) setOpenPanel(null, null);
+      });
+      document.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape" && openPanel) setOpenPanel(null, null);
+      });
+
+      // --- Tailscale Panel & Dock Button ---
       const tsPanel = document.createElement("div");
       tsPanel.id = "rekernel-tailscale-panel";
-      tsPanel.style.cssText = "display:none;margin-bottom:8px;width:310px;background:#141519;border:1px solid rgba(255,255,255,0.14);border-radius:10px;box-shadow:0 12px 32px rgba(0,0,0,0.45);padding:10px;";
+      tsPanel.className = "rk-panel";
 
       const tsPill = document.createElement("button");
       tsPill.type = "button";
       tsPill.id = "rekernel-tailscale-pill";
-      tsPill.style.cssText = "display:inline-flex;align-items:center;gap:6px;padding:6px 11px;border-radius:999px;border:1px solid rgba(255,255,255,0.15);background:rgba(20,21,25,0.92);backdrop-filter:blur(8px);color:#e4e4e7;cursor:pointer;font-size:12px;font-weight:500;box-shadow:0 4px 16px rgba(0,0,0,0.35);";
+      tsPill.className = "rk-dock-btn";
+      tsPill.setAttribute("aria-expanded", "false");
 
       const tsHead = document.createElement("div");
-      tsHead.style.cssText = "display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;";
+      tsHead.className = "rk-panel-head";
+      const tsTitle = document.createElement("span");
+      tsTitle.className = "rk-panel-title";
+      tsTitle.innerHTML = `${ICON_TAILSCALE}<span>Tailscale</span>`;
       const tsBadge = document.createElement("span");
-      tsBadge.style.cssText = "font-size:11px;color:#a1a1aa;";
-      tsHead.innerHTML = `<span style="font-weight:600;color:#f4f4f5;">Tailscale (BYO Network)</span>`;
-      tsHead.appendChild(tsBadge);
+      tsBadge.className = "rk-badge";
+      tsHead.append(tsTitle, tsBadge);
+
+      const tsBody = document.createElement("div");
+      tsBody.className = "rk-panel-body";
 
       const tsInfo = document.createElement("div");
-      tsInfo.style.cssText = "font-size:11px;color:#a1a1aa;margin-bottom:8px;line-height:1.45;word-break:break-word;";
+      tsInfo.className = "rk-desc";
 
       const tsLoginBtn = document.createElement("a");
       tsLoginBtn.target = "_blank";
       tsLoginBtn.rel = "noopener noreferrer";
       tsLoginBtn.textContent = "Sign in to Tailscale →";
-      tsLoginBtn.style.cssText = "display:none;text-align:center;text-decoration:none;width:100%;box-sizing:border-box;padding:7px 10px;margin-bottom:8px;border-radius:7px;background:#2563eb;color:#ffffff;font-weight:600;font-size:12px;";
+      tsLoginBtn.className = "rk-btn rk-btn-primary";
+      tsLoginBtn.style.cssText = "display:none;width:100%;";
 
+      const tsExitGroup = document.createElement("div");
       const tsExitLabel = document.createElement("label");
-      tsExitLabel.style.cssText = "display:block;font-size:11px;color:#a1a1aa;margin-bottom:4px;";
-      tsExitLabel.textContent = "Exit node (routes all traffic via your device):";
-
+      tsExitLabel.className = "rk-label";
+      tsExitLabel.textContent = "Exit node";
       const tsExitSelect = document.createElement("select");
       tsExitSelect.id = "rekernel-tailscale-exit";
-      tsExitSelect.style.cssText = "width:100%;box-sizing:border-box;padding:5px 8px;margin-bottom:8px;border-radius:6px;border:1px solid rgba(255,255,255,0.14);background:#09090b;color:#f4f4f5;font-size:11px;outline:none;";
+      tsExitSelect.className = "rk-select";
       tsExitSelect.onchange = () => {
         window.__rekernel.tailscale.setExitNode(tsExitSelect.value);
       };
+      tsExitGroup.append(tsExitLabel, tsExitSelect);
 
       const tsOnlyRow = document.createElement("label");
-      tsOnlyRow.style.cssText = "display:flex;align-items:center;gap:6px;font-size:11px;color:#d4d4d8;margin-bottom:8px;cursor:pointer;user-select:none;";
+      tsOnlyRow.className = "rk-check-row";
       const tsOnlyCheck = document.createElement("input");
       tsOnlyCheck.type = "checkbox";
       tsOnlyCheck.checked = Boolean(readTailscaleCfg().only);
@@ -1312,42 +1706,46 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
         renderTailscale();
       };
       const tsOnlyText = document.createElement("span");
-      tsOnlyText.textContent = "Tailscale-only (disable Cloudflare proxy on reload)";
+      tsOnlyText.textContent = "Tailscale-only (bypass Cloudflare proxy)";
       tsOnlyRow.append(tsOnlyCheck, tsOnlyText);
 
       const tsAdvDetails = document.createElement("details");
-      tsAdvDetails.style.cssText = "margin-bottom:8px;";
+      tsAdvDetails.className = "rk-details";
       const tsAdvSummary = document.createElement("summary");
-      tsAdvSummary.textContent = "Advanced (auth key / Headscale)";
-      tsAdvSummary.style.cssText = "font-size:11px;color:#71717a;cursor:pointer;user-select:none;";
+      tsAdvSummary.textContent = "Auth key / Headscale";
+      const tsAdvFields = document.createElement("div");
+      tsAdvFields.className = "rk-details-fields";
       const tsAuthInput = document.createElement("input");
       tsAuthInput.type = "password";
-      tsAuthInput.placeholder = "Optional tskey-auth-... (leave blank for browser login)";
+      tsAuthInput.className = "rk-input";
+      tsAuthInput.placeholder = "tskey-auth-... (optional)";
       tsAuthInput.value = readTailscaleCfg().authKey || "";
-      tsAuthInput.style.cssText = "width:100%;box-sizing:border-box;padding:5px 8px;margin-top:6px;border-radius:6px;border:1px solid rgba(255,255,255,0.14);background:#09090b;color:#f4f4f5;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;outline:none;";
       const tsCtrlInput = document.createElement("input");
       tsCtrlInput.type = "text";
-      tsCtrlInput.placeholder = "Optional Headscale URL (e.g. https://hs.example.com)";
+      tsCtrlInput.className = "rk-input";
+      tsCtrlInput.placeholder = "Headscale URL (optional)";
       tsCtrlInput.value = readTailscaleCfg().controlURL || "";
-      tsCtrlInput.style.cssText = "width:100%;box-sizing:border-box;padding:5px 8px;margin-top:5px;border-radius:6px;border:1px solid rgba(255,255,255,0.14);background:#09090b;color:#f4f4f5;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;outline:none;";
       const tsPubInput = document.createElement("input");
       tsPubInput.type = "text";
-      tsPubInput.placeholder = "Optional Headscale public key (mkey:...)";
+      tsPubInput.className = "rk-input";
+      tsPubInput.placeholder = "Headscale public key mkey:... (optional)";
       tsPubInput.value = readTailscaleCfg().controlPublicKey || "";
-      tsPubInput.style.cssText = "width:100%;box-sizing:border-box;padding:5px 8px;margin-top:5px;border-radius:6px;border:1px solid rgba(255,255,255,0.14);background:#09090b;color:#f4f4f5;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;outline:none;";
-      tsAdvDetails.append(tsAdvSummary, tsAuthInput, tsCtrlInput, tsPubInput);
+      tsAdvFields.append(tsAuthInput, tsCtrlInput, tsPubInput);
+      tsAdvDetails.append(tsAdvSummary, tsAdvFields);
 
       const tsActions = document.createElement("div");
-      tsActions.style.cssText = "display:flex;gap:6px;";
+      tsActions.className = "rk-btn-row";
 
       const tsPrimaryBtn = document.createElement("button");
       tsPrimaryBtn.type = "button";
-      tsPrimaryBtn.style.cssText = "flex:1;padding:6px 10px;border-radius:7px;border:1px solid rgba(255,255,255,0.16);background:#27272a;color:#f4f4f5;cursor:pointer;font-size:12px;font-weight:500;";
+      tsPrimaryBtn.className = "rk-btn rk-btn-primary";
+      tsPrimaryBtn.style.flex = "1";
 
       const tsLogoutBtn = document.createElement("button");
       tsLogoutBtn.type = "button";
       tsLogoutBtn.textContent = "Log out";
-      tsLogoutBtn.style.cssText = "display:none;padding:6px 10px;border-radius:7px;border:1px solid rgba(248,113,113,0.35);background:none;color:#fca5a5;cursor:pointer;font-size:12px;";
+      tsLogoutBtn.className = "rk-btn rk-btn-danger";
+      tsLogoutBtn.style.display = "none";
 
       tsPrimaryBtn.onclick = () => {
         const cur = readTailscaleCfg();
@@ -1358,20 +1756,16 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
         if (cu) cur.controlURL = cu; else delete cur.controlURL;
         if (pk) cur.controlPublicKey = pk; else delete cur.controlPublicKey;
         cur.only = tsOnlyCheck.checked;
-        if (!tsEnabled) {
-          cur.enabled = true;
-          writeTailscaleCfg(cur);
-          location.reload();
-        } else {
-          writeTailscaleCfg(cur);
-          location.reload();
-        }
+        if (!tsEnabled) cur.enabled = true;
+        writeTailscaleCfg(cur);
+        location.reload();
       };
       tsLogoutBtn.onclick = () => {
         void window.__rekernel.tailscale.disable({ logout: true });
       };
       tsActions.append(tsPrimaryBtn, tsLogoutBtn);
-      tsPanel.append(tsHead, tsInfo, tsLoginBtn, tsExitLabel, tsExitSelect, tsOnlyRow, tsAdvDetails, tsActions);
+      tsBody.append(tsInfo, tsLoginBtn, tsExitGroup, tsOnlyRow, tsAdvDetails, tsActions);
+      tsPanel.append(tsHead, tsBody);
 
       function renderTailscale() {
         const st = vm.tailscale?.status?.() ?? tsUiState.status;
@@ -1379,61 +1773,60 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
         const savedExit = cur.exitNode || "";
         const ip = st?.addresses?.[0] || "";
         const stateStr = !tsEnabled ? "off" : (st?.state || (tsUiState.authUrl ? "needs-login" : "connecting"));
-        let dotColor = "#71717a";
+        let dotColor = "";
         let label = "Tailscale";
         if (tsEnabled) {
           if (tsUiState.authUrl) {
             dotColor = "#f59e0b";
-            label = "Tailscale · Sign in";
+            label = "Sign in";
           } else if (stateStr === "running" && ip) {
             dotColor = st?.exitNode?.usable ? "#22c55e" : (savedExit ? "#f59e0b" : "#38bdf8");
-            label = st?.exitNode?.usable ? `Tailscale · Exit: ${st.exitNode.name || savedExit}` : `Tailscale · ${ip}`;
+            label = st?.exitNode?.usable ? (st.exitNode.name || savedExit) : ip;
           } else if (tsUiState.error || st?.error) {
             dotColor = "#ef4444";
-            label = "Tailscale · Error";
+            label = "Tailscale";
           } else {
             dotColor = "#f59e0b";
-            label = "Tailscale · Connecting";
+            label = "Connecting";
           }
         }
-        tsPill.innerHTML = `<span style="width:7px;height:7px;border-radius:999px;background:${dotColor};display:inline-block;"></span><span>${label}</span>`;
-        tsBadge.textContent = !tsEnabled ? "off" : (tsOnly ? `${stateStr} · no proxy` : stateStr);
+        const dotHtml = dotColor ? `<span class="rk-dot" style="background:${dotColor};"></span>` : "";
+        tsPill.innerHTML = `${ICON_TAILSCALE}${dotHtml}<span>${label}</span>`;
+        tsBadge.textContent = !tsEnabled ? "off" : (tsOnly ? `${stateStr} · direct` : stateStr);
 
         if (!tsEnabled) {
-          tsInfo.textContent = "Connect your Tailscale tailnet and choose an Exit Node to route all Linux + Node/OpenCode TLS traffic through your own network instead of Cloudflare.";
+          tsInfo.textContent = "Connect your tailnet and choose an exit node to route Linux + Codex TLS traffic through your own network.";
           tsLoginBtn.style.display = "none";
-          tsExitLabel.style.display = "none";
-          tsExitSelect.style.display = "none";
-          tsPrimaryBtn.textContent = "Connect Tailscale & Reload";
+          tsExitGroup.style.display = "none";
+          tsPrimaryBtn.textContent = "Connect & Reload";
           tsLogoutBtn.style.display = "none";
         } else {
           const lines = [];
-          if (ip) lines.push(`IP: ${ip}${st?.relay ? ` · DERP ${st.relay}` : ""}`);
+          if (ip) lines.push(`${ip}${st?.relay ? ` · DERP ${st.relay}` : ""}`);
           if (st?.exitNode) {
             lines.push(st.exitNode.usable
-              ? `Exit node active: ${st.exitNode.name || savedExit} (all traffic encrypted via WireGuard)`
-              : `Exit node '${savedExit}' unavailable: ${st.exitNode.reason || "offline"} (internet blocked)`);
+              ? `Exit node: ${st.exitNode.name || savedExit} (WireGuard)`
+              : `Exit node '${savedExit}' unavailable (${st.exitNode.reason || "offline"})`);
           } else if (stateStr === "running") {
             lines.push(tsOnly
-              ? "Connected to tailnet (Cloudflare proxy disabled). Pick an Exit Node below for internet access."
-              : "Connected to tailnet. Pick an Exit Node below to route all internet traffic through your own device.");
+              ? "Tailnet active (Cloudflare proxy off). Select an exit node for internet access."
+              : "Tailnet active. Select an exit node to route traffic via your own device.");
           } else if (tsUiState.authUrl) {
-            lines.push("Click below to authorize this browser session on your Tailscale account.");
+            lines.push("Authorize this browser session on your Tailscale account.");
           } else {
-            lines.push("Connecting to Tailscale control plane over WebSocket...");
+            lines.push("Connecting to Tailscale control plane…");
           }
           if (tsUiState.error || st?.error) lines.push(`Error: ${tsUiState.error || st.error}`);
-          tsInfo.textContent = lines.join(" ");
+          tsInfo.textContent = lines.join(" · ");
 
           if (tsUiState.authUrl) {
             tsLoginBtn.href = tsUiState.authUrl;
-            tsLoginBtn.style.display = "block";
+            tsLoginBtn.style.display = "inline-flex";
           } else {
             tsLoginBtn.style.display = "none";
           }
 
-          tsExitLabel.style.display = "block";
-          tsExitSelect.style.display = "block";
+          tsExitGroup.style.display = "block";
           const exitNodes = Array.isArray(st?.exitNodes) ? st.exitNodes : [];
           const prevVal = savedExit;
           tsExitSelect.innerHTML = "";
@@ -1460,224 +1853,238 @@ async function fetchWithProgress(origFetch, url, label, pctStart, pctEnd) {
           tsExitSelect.value = prevVal;
 
           tsPrimaryBtn.textContent = cur.only !== tsOnly ? "Apply & Reload" : "Reconnect";
-          tsLogoutBtn.style.display = "inline-block";
+          tsLogoutBtn.style.display = "inline-flex";
         }
       }
 
       tsPill.onclick = () => {
-        const opening = tsPanel.style.display === "none";
-        tsPanel.style.display = opening ? "block" : "none";
-        if (opening) renderTailscale();
+        if (setOpenPanel(tsPanel, tsPill)) renderTailscale();
       };
       tsUiState.listeners.add(renderTailscale);
       renderTailscale();
-      tsWrap.append(tsPanel, tsPill);
-      bar.appendChild(tsWrap);
+      bar.appendChild(tsPanel);
 
-      // --- Host Folder Mount Pill & Popover (9P2000.L over AF_VSOCK) ---
+      // --- Host Folder Mount Panel & Dock Button (9P2000.L over AF_VSOCK) ---
       if (hostDirectoryPickerAvailable()) {
-      const wrap = document.createElement("div");
-      wrap.id = "rekernel-host-mounts";
-      wrap.style.cssText = "position:relative;display:flex;flex-direction:column;align-items:flex-end;";
+        const panel = document.createElement("div");
+        panel.id = "rekernel-host-mounts";
+        panel.className = "rk-panel";
 
-      const panel = document.createElement("div");
-      panel.style.cssText = "display:none;margin-bottom:8px;width:290px;background:#141519;border:1px solid rgba(255,255,255,0.14);border-radius:10px;box-shadow:0 12px 32px rgba(0,0,0,0.45);padding:10px;";
+        const headerEl = document.createElement("div");
+        headerEl.className = "rk-panel-head";
+        headerEl.innerHTML = `<span class="rk-panel-title">${ICON_FOLDER}<span>Host Folders</span></span><span class="rk-badge">9p · rw</span>`;
 
-      const listEl = document.createElement("div");
-      listEl.style.cssText = "display:flex;flex-direction:column;gap:6px;margin-bottom:8px;";
+        const bodyEl = document.createElement("div");
+        bodyEl.className = "rk-panel-body";
 
-      const statusEl = document.createElement("div");
-      statusEl.style.cssText = "font-size:11px;color:#a1a1aa;margin-top:6px;word-break:break-word;display:none;";
+        const listEl = document.createElement("div");
+        listEl.className = "rk-list";
 
-      const pathLabel = document.createElement("label");
-      pathLabel.style.cssText = "display:block;font-size:11px;color:#a1a1aa;margin-bottom:4px;";
-      pathLabel.textContent = "Host parent dir (browsers hide full paths):";
+        const dividerEl = document.createElement("div");
+        dividerEl.className = "rk-divider";
 
-      const pathInput = document.createElement("input");
-      pathInput.type = "text";
-      pathInput.id = "rekernel-mount-base-input";
-      pathInput.value = defaultHostBaseDir();
-      pathInput.placeholder = "/Users/you/src";
-      pathInput.style.cssText = "width:100%;box-sizing:border-box;padding:5px 8px;margin-bottom:8px;border-radius:6px;border:1px solid rgba(255,255,255,0.14);background:#09090b;color:#f4f4f5;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;outline:none;";
-      pathInput.onchange = () => {
-        pathInput.value = saveHostBaseDir(pathInput.value);
-      };
+        const pathGroup = document.createElement("div");
+        const pathLabel = document.createElement("label");
+        pathLabel.className = "rk-label";
+        pathLabel.textContent = "Parent path in Linux";
 
-      const addBtn = document.createElement("button");
-      addBtn.type = "button";
-      addBtn.textContent = "+ Mount local folder";
-      addBtn.style.cssText = "width:100%;padding:6px 10px;border-radius:7px;border:1px solid rgba(255,255,255,0.16);background:#27272a;color:#f4f4f5;cursor:pointer;font-size:12px;font-weight:500;";
-      addBtn.onclick = async () => {
-        statusEl.style.display = "block";
-        statusEl.style.color = "#a1a1aa";
-        statusEl.textContent = "Choose a folder to mount read-write at its host path...";
-        try {
-          const baseDir = saveHostBaseDir(pathInput.value);
-          pathInput.value = baseDir;
-          const res = await mountHostFolder({ baseDir });
-          statusEl.style.color = "#4ade80";
-          statusEl.textContent = `Mounted ${res.path}`;
-        } catch (e) {
-          if (e && e.name === "AbortError") {
-            statusEl.style.display = "none";
-          } else {
-            statusEl.style.color = "#f87171";
-            statusEl.textContent = String(e?.message || e);
-          }
-        }
-      };
+        const pathInput = document.createElement("input");
+        pathInput.type = "text";
+        pathInput.id = "rekernel-mount-base-input";
+        pathInput.className = "rk-input";
+        pathInput.value = defaultHostBaseDir();
+        pathInput.placeholder = "/Users/you/src";
+        pathInput.onchange = () => {
+          pathInput.value = saveHostBaseDir(pathInput.value);
+        };
+        pathGroup.append(pathLabel, pathInput);
 
-      const headerEl = document.createElement("div");
-      headerEl.style.cssText = "display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;";
-      headerEl.innerHTML = `<span style="font-weight:600;color:#f4f4f5;">Host Folders (9P)</span><span style="font-size:11px;color:#71717a;">live rw</span>`;
+        const statusEl = document.createElement("div");
+        statusEl.className = "rk-status";
 
-      panel.append(headerEl, listEl, pathLabel, pathInput, addBtn, statusEl);
-
-      const pill = document.createElement("button");
-      pill.type = "button";
-      pill.id = "rekernel-mount-pill";
-      pill.style.cssText = "display:inline-flex;align-items:center;gap:6px;padding:6px 11px;border-radius:999px;border:1px solid rgba(255,255,255,0.15);background:rgba(20,21,25,0.92);backdrop-filter:blur(8px);color:#e4e4e7;cursor:pointer;font-size:12px;font-weight:500;box-shadow:0 4px 16px rgba(0,0,0,0.35);";
-      pill.onclick = () => {
-        panel.style.display = panel.style.display === "none" ? "block" : "none";
-      };
-
-      function renderMounts() {
-        const items = listHostMounts();
-        const pending = listPendingHostMounts();
-        if (pending.length > 0 && items.length > 0) {
-          pill.innerHTML = `<span style="width:7px;height:7px;border-radius:999px;background:#f59e0b;display:inline-block;"></span><span>Host Folders (${items.length} · ${pending.length} paused)</span>`;
-        } else if (pending.length > 0) {
-          pill.innerHTML = `<span style="width:7px;height:7px;border-radius:999px;background:#f59e0b;display:inline-block;"></span><span>Reconnect Folders (${pending.length})</span>`;
-        } else if (items.length > 0) {
-          pill.innerHTML = `<span style="width:7px;height:7px;border-radius:999px;background:#22c55e;display:inline-block;"></span><span>Host Folders (${items.length})</span>`;
-        } else {
-          pill.textContent = "Mount Folder";
-        }
-        listEl.innerHTML = "";
-        if (!items.length && !pending.length) {
-          const empty = document.createElement("div");
-          empty.style.cssText = "font-size:11px;color:#71717a;padding:4px 2px;";
-          empty.textContent = "No host folders mounted yet.";
-          listEl.appendChild(empty);
-          return;
-        }
-        for (const item of items) {
-          const row = document.createElement("div");
-          row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:6px;padding:5px 7px;border-radius:6px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);";
-          const pathBtn = document.createElement("button");
-          pathBtn.type = "button";
-          pathBtn.title = "Copy mount path";
-          pathBtn.textContent = item.path;
-          pathBtn.style.cssText = "background:none;border:none;color:#93c5fd;cursor:pointer;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;padding:0;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;";
-          pathBtn.onclick = async () => {
-            try { await navigator.clipboard?.writeText(item.path); } catch {}
-            statusEl.style.display = "block";
-            statusEl.style.color = "#93c5fd";
-            statusEl.textContent = `Copied ${item.path}`;
-          };
-          const umBtn = document.createElement("button");
-          umBtn.type = "button";
-          umBtn.textContent = "Unmount";
-          umBtn.style.cssText = "background:none;border:1px solid rgba(248,113,113,0.35);border-radius:5px;color:#fca5a5;cursor:pointer;font-size:11px;padding:2px 6px;";
-          umBtn.onclick = async () => {
-            try {
-              await unmountHostFolder(item.path);
-              statusEl.style.display = "block";
-              statusEl.style.color = "#a1a1aa";
-              statusEl.textContent = `Unmounted ${item.path}`;
-            } catch (e) {
-              statusEl.style.display = "block";
-              statusEl.style.color = "#f87171";
+        const addBtn = document.createElement("button");
+        addBtn.type = "button";
+        addBtn.className = "rk-btn rk-btn-primary";
+        addBtn.style.width = "100%";
+        addBtn.innerHTML = `${ICON_FOLDER_PLUS}<span>Mount local folder</span>`;
+        addBtn.onclick = async () => {
+          statusEl.style.display = "block";
+          statusEl.style.color = "var(--muted-foreground, #7f8fa8)";
+          statusEl.textContent = "Choose a folder to mount read-write…";
+          try {
+            const baseDir = saveHostBaseDir(pathInput.value);
+            pathInput.value = baseDir;
+            const res = await mountHostFolder({ baseDir });
+            statusEl.style.color = "#4ade80";
+            statusEl.textContent = `Mounted ${res.path}`;
+          } catch (e) {
+            if (e && e.name === "AbortError") {
+              statusEl.style.display = "none";
+            } else {
+              statusEl.style.color = "var(--destructive-foreground, #f87171)";
               statusEl.textContent = String(e?.message || e);
             }
-          };
-          row.append(pathBtn, umBtn);
-          listEl.appendChild(row);
-        }
-        if (pending.length > 0) {
-          const hint = document.createElement("div");
-          hint.style.cssText = "font-size:11px;color:#fbbf24;padding:4px 2px 2px;line-height:1.35;";
-          hint.textContent = "Saved from last session — click Reconnect (choose “Allow on every visit” to auto-mount on reload):";
-          listEl.appendChild(hint);
-
-          if (pending.length > 1) {
-            const allBtn = document.createElement("button");
-            allBtn.type = "button";
-            allBtn.textContent = `Reconnect all (${pending.length})`;
-            allBtn.style.cssText = "width:100%;padding:5px 8px;border-radius:6px;border:1px solid rgba(251,191,36,0.4);background:rgba(251,191,36,0.12);color:#fde68a;cursor:pointer;font-size:11px;font-weight:600;";
-            allBtn.onclick = async () => {
-              allBtn.disabled = true;
-              statusEl.style.display = "block";
-              statusEl.style.color = "#a1a1aa";
-              statusEl.textContent = "Requesting folder permission...";
-              try {
-                const res = await reconnectAllHostFolders();
-                if (res.failed.length === 0) {
-                  statusEl.style.color = "#4ade80";
-                  statusEl.textContent = `Reconnected ${res.mounted.length} folder(s)`;
-                } else {
-                  statusEl.style.color = "#fbbf24";
-                  statusEl.textContent = `Reconnected ${res.mounted.length}, ${res.failed.length} failed`;
-                }
-              } finally {
-                allBtn.disabled = false;
-              }
-            };
-            listEl.appendChild(allBtn);
           }
+        };
 
-          for (const item of pending) {
+        bodyEl.append(listEl, dividerEl, pathGroup, addBtn, statusEl);
+        panel.append(headerEl, bodyEl);
+        bar.appendChild(panel);
+
+        const pill = document.createElement("button");
+        pill.type = "button";
+        pill.id = "rekernel-mount-pill";
+        pill.className = "rk-dock-btn";
+        pill.setAttribute("aria-expanded", "false");
+        pill.onclick = () => {
+          setOpenPanel(panel, pill);
+        };
+
+        function renderMounts() {
+          const items = listHostMounts();
+          const pending = listPendingHostMounts();
+          if (pending.length > 0 && items.length > 0) {
+            pill.innerHTML = `${ICON_FOLDER}<span>Folders</span><span class="rk-count rk-count-warn">${items.length} · ${pending.length} paused</span>`;
+          } else if (pending.length > 0) {
+            pill.innerHTML = `${ICON_FOLDER}<span class="rk-dot" style="background:#f59e0b;"></span><span>Reconnect</span><span class="rk-count rk-count-warn">${pending.length}</span>`;
+          } else if (items.length > 0) {
+            pill.innerHTML = `${ICON_FOLDER}<span>Folders</span><span class="rk-count">${items.length}</span>`;
+          } else {
+            pill.innerHTML = `${ICON_FOLDER}<span>Mount</span>`;
+          }
+          listEl.innerHTML = "";
+          if (!items.length && !pending.length) {
+            const empty = document.createElement("div");
+            empty.className = "rk-empty";
+            empty.textContent = "No local folders mounted.";
+            listEl.appendChild(empty);
+            return;
+          }
+          for (const item of items) {
             const row = document.createElement("div");
-            row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:5px;padding:5px 7px;border-radius:6px;background:rgba(251,191,36,0.06);border:1px solid rgba(251,191,36,0.22);";
-            const pathSpan = document.createElement("span");
-            pathSpan.title = item.error ? `${item.path} (${item.error})` : item.path;
-            pathSpan.textContent = item.path;
-            pathSpan.style.cssText = "color:#fde68a;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;";
-
-            const recBtn = document.createElement("button");
-            recBtn.type = "button";
-            recBtn.textContent = "Reconnect";
-            recBtn.style.cssText = "background:rgba(37,99,235,0.25);border:1px solid rgba(96,165,250,0.45);border-radius:5px;color:#bfdbfe;cursor:pointer;font-size:11px;font-weight:500;padding:2px 7px;";
-            recBtn.onclick = async () => {
-              recBtn.disabled = true;
+            row.className = "rk-row";
+            const pathBtn = document.createElement("button");
+            pathBtn.type = "button";
+            pathBtn.className = "rk-path-btn";
+            pathBtn.title = "Copy mount path";
+            pathBtn.textContent = item.path;
+            pathBtn.onclick = async () => {
+              try { await navigator.clipboard?.writeText(item.path); } catch {}
               statusEl.style.display = "block";
-              statusEl.style.color = "#a1a1aa";
-              statusEl.textContent = `Reconnecting ${item.path}...`;
+              statusEl.style.color = "var(--primary, #3b6ef5)";
+              statusEl.textContent = `Copied ${item.path}`;
+            };
+            const umBtn = document.createElement("button");
+            umBtn.type = "button";
+            umBtn.className = "rk-btn rk-btn-icon";
+            umBtn.title = `Unmount ${item.path}`;
+            umBtn.innerHTML = ICON_X;
+            umBtn.onclick = async () => {
               try {
-                const res = await reconnectHostFolder(item.path);
-                statusEl.style.color = "#4ade80";
-                statusEl.textContent = `Reconnected ${res.path}`;
+                await unmountHostFolder(item.path);
+                statusEl.style.display = "block";
+                statusEl.style.color = "var(--muted-foreground, #7f8fa8)";
+                statusEl.textContent = `Unmounted ${item.path}`;
               } catch (e) {
-                statusEl.style.color = "#f87171";
+                statusEl.style.display = "block";
+                statusEl.style.color = "var(--destructive-foreground, #f87171)";
                 statusEl.textContent = String(e?.message || e);
-              } finally {
-                recBtn.disabled = false;
               }
             };
-
-            const delBtn = document.createElement("button");
-            delBtn.type = "button";
-            delBtn.title = "Forget saved folder";
-            delBtn.textContent = "×";
-            delBtn.style.cssText = "background:none;border:1px solid rgba(255,255,255,0.14);border-radius:5px;color:#a1a1aa;cursor:pointer;font-size:12px;line-height:1;padding:2px 6px;";
-            delBtn.onclick = async () => {
-              await forgetHostFolder(item.path);
-              statusEl.style.display = "block";
-              statusEl.style.color = "#a1a1aa";
-              statusEl.textContent = `Forgot ${item.path}`;
-            };
-
-            row.append(pathSpan, recBtn, delBtn);
+            row.append(pathBtn, umBtn);
             listEl.appendChild(row);
           }
+          if (pending.length > 0) {
+            const hint = document.createElement("div");
+            hint.className = "rk-hint";
+            hint.textContent = "Saved from last session — reconnect to restore access (choose “Allow on every visit” to auto-mount):";
+            listEl.appendChild(hint);
+
+            if (pending.length > 1) {
+              const allBtn = document.createElement("button");
+              allBtn.type = "button";
+              allBtn.className = "rk-btn rk-btn-warn";
+              allBtn.style.width = "100%";
+              allBtn.textContent = `Reconnect all (${pending.length})`;
+              allBtn.onclick = async () => {
+                allBtn.disabled = true;
+                statusEl.style.display = "block";
+                statusEl.style.color = "var(--muted-foreground, #7f8fa8)";
+                statusEl.textContent = "Requesting folder permission…";
+                try {
+                  const res = await reconnectAllHostFolders();
+                  if (res.failed.length === 0) {
+                    statusEl.style.color = "#4ade80";
+                    statusEl.textContent = `Reconnected ${res.mounted.length} folder(s)`;
+                  } else {
+                    statusEl.style.color = "#fbbf24";
+                    statusEl.textContent = `Reconnected ${res.mounted.length}, ${res.failed.length} failed`;
+                  }
+                } finally {
+                  allBtn.disabled = false;
+                }
+              };
+              listEl.appendChild(allBtn);
+            }
+
+            for (const item of pending) {
+              const row = document.createElement("div");
+              row.className = "rk-row rk-row-pending";
+              const pathSpan = document.createElement("span");
+              pathSpan.className = "rk-path-pending";
+              pathSpan.title = item.error ? `${item.path} (${item.error})` : item.path;
+              pathSpan.textContent = item.path;
+
+              const recBtn = document.createElement("button");
+              recBtn.type = "button";
+              recBtn.className = "rk-btn rk-btn-primary rk-btn-sm";
+              recBtn.textContent = "Reconnect";
+              recBtn.onclick = async () => {
+                recBtn.disabled = true;
+                statusEl.style.display = "block";
+                statusEl.style.color = "var(--muted-foreground, #7f8fa8)";
+                statusEl.textContent = `Reconnecting ${item.path}…`;
+                try {
+                  const res = await reconnectHostFolder(item.path);
+                  statusEl.style.color = "#4ade80";
+                  statusEl.textContent = `Reconnected ${res.path}`;
+                } catch (e) {
+                  statusEl.style.color = "var(--destructive-foreground, #f87171)";
+                  statusEl.textContent = String(e?.message || e);
+                } finally {
+                  recBtn.disabled = false;
+                }
+              };
+
+              const delBtn = document.createElement("button");
+              delBtn.type = "button";
+              delBtn.className = "rk-btn rk-btn-icon";
+              delBtn.title = "Forget saved folder";
+              delBtn.innerHTML = ICON_X;
+              delBtn.onclick = async () => {
+                await forgetHostFolder(item.path);
+                statusEl.style.display = "block";
+                statusEl.style.color = "var(--muted-foreground, #7f8fa8)";
+                statusEl.textContent = `Forgot ${item.path}`;
+              };
+
+              row.append(pathSpan, recBtn, delBtn);
+              listEl.appendChild(row);
+            }
+          }
         }
+
+        mountListeners.add(renderMounts);
+        renderMounts();
+
+        const sep = document.createElement("div");
+        sep.className = "rk-dock-sep";
+        dock.append(tsPill, sep, pill);
+      } else {
+        dock.appendChild(tsPill);
       }
 
-      mountListeners.add(renderMounts);
-      renderMounts();
-      wrap.append(panel, pill);
-      bar.appendChild(wrap);
-      }
+      bar.appendChild(dock);
       document.body.appendChild(bar);
     }
 
