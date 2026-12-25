@@ -103,15 +103,18 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\int rk_describe_tls(size_t *auxv) {
         \\#ifdef __wasm_atomics__ /* Otherwise nothing is thread-local. */
         \\    static Elf64_Phdr phdr;
-        \\    const size_t size = __builtin_wasm_tls_size();
+        \\    const size_t size = __builtin_wasm_tls_size(), align = __builtin_wasm_tls_align();
         \\    if (size == 0) return 0;
-        \\    void *image = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        \\    char *image = mmap(NULL, size + align, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         \\    if (image == MAP_FAILED) return -1;
+        \\    /* Only for one that is aligned does musl put the copies where the kernel has the threads
+        \\     * look for them (kw_uk_tls_store()). */
+        \\    image += -(size_t)image & (align - 1);
         \\    __wasm_init_tls(image);
         \\    phdr.p_type = PT_TLS;
         \\    phdr.p_vaddr = (size_t)image;
         \\    phdr.p_filesz = phdr.p_memsz = size;
-        \\    phdr.p_align = __builtin_wasm_tls_align();
+        \\    phdr.p_align = align;
         \\    for (; auxv[0] != AT_NULL; auxv += 2) {
         \\        if (auxv[0] == AT_PHDR) auxv[1] = (size_t)&phdr;
         \\        if (auxv[0] == AT_PHNUM) auxv[1] = 1;
@@ -796,12 +799,7 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\    size_t *w = x->words;
         \\    char *str = (char *)(x->words + words);
         \\    size_t random = (size_t)(str + move);
-        \\    if (getrandom(str, 16, GRND_INSECURE) != 16) {
-        \\        int e = errno;
-        \\        (void)munmap(x, size);
-        \\        errno = e;
-        \\        return -1;
-        \\    }
+        \\    if (getrandom(str, 16, GRND_INSECURE) != 16) goto fail;
         \\    str += 16;
         \\    for (int i = 0; i < argc; i++) {
         \\        *w++ = (size_t)(str + move);
@@ -815,9 +813,19 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\    *w++ = 0;
         \\    x->auxv = (size_t)((char *)w - (char *)x);
         \\    (void)rk_write_auxv(w, random);
-        \\    if (kw_uk_begin_exec() != 0) _exit(127); /* Too late to go back. */
+        \\    long failed = kw_uk_begin_exec();
+        \\    if (failed == -ENOSYS) { /* The memory is the parent's, too. */
+        \\        errno = ENOSYS;
+        \\        goto fail;
+        \\    }
+        \\    if (failed != 0) _exit(127); /* Too late to go back. */
         \\    (void)kw_uk_call_on_stack(rk_exec_start, x, (unsigned long)x->self);
         \\    __builtin_unreachable();
+        \\fail:;
+        \\    int e = errno;
+        \\    (void)munmap(x, size);
+        \\    errno = e;
+        \\    return -1;
         \\}
         \\#else
         \\/* All programs are in one memory, which stays as it is. */

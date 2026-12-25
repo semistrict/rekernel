@@ -14,7 +14,8 @@
 //   execth    execve() in the child of a thread, whose stack is in the heap
 //   execlive  execve() ends the other threads, whichever one calls it
 //   state     what of a process's descriptors, signals and streams stays over execve()
-//   spawn     posix_spawn() and vfork_call() leave their caller's memory alone
+//   spawn     posix_spawn() and vfork_call() leave their caller's memory alone, and
+//             other children of clone() share it
 //   toobig    execve() refuses more arguments than fit, and returns
 //   orphan    a process outlives its parent
 //
@@ -46,6 +47,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -70,9 +72,12 @@
 
 static const char *self;
 static int cpus;
-static int data_word = 1; /* a program sees it as linked, whatever the one before did */
+/* A program sees them as linked, whatever the one before did. */
+static volatile int data_word = 1;
+static atomic_int live_word = 1; /* threads write it when the next one comes */
 /* So does each thread, and of all of it. */
-static _Alignas(256) _Thread_local struct {
+#define DATA_ALIGN 8192 /* more than a page */
+static _Alignas(DATA_ALIGN) _Thread_local struct {
 	int first;
 	char middle[100000];
 	int last;
@@ -80,8 +85,8 @@ static _Alignas(256) _Thread_local struct {
 
 static int thread_data_is_new(void)
 {
-	int is_new = (uintptr_t)&thread_data % 256 == 0 && thread_data.first == 1 &&
-		     thread_data.last == 2;
+	int is_new = (uintptr_t)&thread_data % DATA_ALIGN == 0 &&
+		     thread_data.first == 1 && thread_data.last == 2;
 
 	for (size_t i = 0; i < sizeof(thread_data.middle); i++)
 		is_new &= thread_data.middle[i] == 0;
@@ -418,7 +423,7 @@ static int exec_state(char **argv)
 {
 	sigset_t blocked;
 
-	CHECK(data_word == 1);
+	CHECK(data_word == 1 && live_word == 1);
 	CHECK(sigprocmask(SIG_BLOCK, NULL, &blocked) == 0);
 	for (argv++; *argv; argv++) {
 		char *number = strchr(*argv, '=');
@@ -462,9 +467,9 @@ static void *busy_thread(void *arg)
 	volatile char *heap = malloc(1 << 20);
 
 	(void)arg;
-	for (int i = 0;; i++) {
+	for (unsigned int i = 0;; i++) {
 		heap[i & ((1 << 20) - 1)] = (char)i;
-		data_word = i | 2;
+		atomic_store_explicit(&live_word, i | 2, memory_order_relaxed);
 		if (i % 1000 == 0)
 			sched_yield();
 	}
@@ -554,13 +559,25 @@ static void test_state(void)
 
 /* ---- spawn */
 
+/* Leaves a file, and long after its parent could go on. */
 static int vfork_child(void *argv)
 {
 	data_word = 99;
+	usleep(20000);
+	CHECK(close(open("/vforked", O_CREAT | O_WRONLY, 0600)) == 0);
 	if (!argv)
 		return 7;
 	execv(self, argv);
 	return 1;
+}
+
+/* A child in the memory of its parent, which does not wait, and with its descriptors. */
+static int sharing_child(void *argv)
+{
+	data_word = 98;
+	CHECK(close(9) == 0);
+	CHECK(execv(self, argv) == -1 && errno == ENOSYS);
+	return 8;
 }
 
 static void test_spawn(void)
@@ -570,6 +587,7 @@ static void test_spawn(void)
 		"exec-state", "open=1", "open=3", "open=4", "open=5", "open=6", "open=7", "open=8",
 		"closed=9", "leader=1", "blocked=15", "default=12", NULL,
 	};
+	static _Alignas(16) char stack[65536];
 	posix_spawn_file_actions_t actions, bad;
 	posix_spawnattr_t attr;
 	sigset_t set;
@@ -603,11 +621,21 @@ static void test_spawn(void)
 		CHECK(posix_spawn(&pid, "/no/such-program", NULL, NULL, plain, environ) == ENOENT);
 
 		CHECK((pid = vfork_call(vfork_child, plain)) > 0);
+		CHECK(unlink("/vforked") == 0);
 		CHECK(reap(pid) == 42);
 		CHECK((pid = vfork_call(vfork_child, NULL)) > 0);
+		CHECK(unlink("/vforked") == 0);
 		CHECK(reap(pid) == 7);
-		CHECK(waitpid(-1, NULL, __WALL) == -1 && errno == ECHILD);
 		CHECK(data_word == 5);
+
+		CHECK(dup2(1, 9) == 9);
+		CHECK((pid = clone(sharing_child, stack + sizeof(stack),
+				   CLONE_VM | CLONE_FILES | SIGCHLD, plain)) > 0);
+		CHECK(reap(pid) == 8);
+		CHECK(data_word == 98);
+		CHECK(fcntl(9, F_GETFD) == -1 && errno == EBADF);
+		data_word = 5;
+		CHECK(waitpid(-1, NULL, __WALL) == -1 && errno == ECHILD);
 	}
 	data_word = 1;
 	CHECK(signal(SIGUSR2, SIG_DFL) != SIG_ERR);
