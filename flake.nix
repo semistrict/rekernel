@@ -102,6 +102,15 @@
             '';
           };
 
+          # Host LLVM 22 lld patched with unkernel's kernel/patches/llvm (GNU ld script support for vmlinux.lds).
+          kernelLld = import ./nix/mkKernelLld.nix {
+            inherit pkgs;
+            llvmPatches = unkernelDir "kernel/patches/llvm";
+          };
+
+          # Standard Linux 7.4 SMP pure-wasm64 kernel kit (vmlinux.o + sysroot + patched wasm-ld).
+          kernelKit = self.lib.${system}.mkKernelKit { };
+
           # For programs that are fused into the kernel, and for those that it runs from files.
           sysroot = self.lib.${system}.mkSysroot { };
           programSysroot = self.lib.${system}.mkSysroot { pic = true; };
@@ -237,8 +246,46 @@
           };
         in
         {
-          inherit rekernel toolchain wasm2c sysroot programSysroot libcxx llvmWasm64 guestToolchain zigWasm64 gnuUserland codex guestTools postgresql_17 redis distroDisk selfHostDisk;
+          inherit rekernel toolchain wasm2c kernelLld kernelKit sysroot programSysroot libcxx llvmWasm64 guestToolchain zigWasm64 python gnuUserland codex guestTools postgresql_17 redis distroDisk selfHostDisk;
           default = rekernel;
+        });
+
+      # Individual pure-wasm64 distro packages (every package from `mkDistroPkgs`, plus
+      # the overridden `python`, `codex`, `guestTools`, `gnuUserland`, and `gnuUserlandPackages`)
+      # so downstream flakes can pick packages one by one.
+      legacyPackages = forAllSystems (system:
+        let
+          pkgSet = self.packages.${system};
+          distroPkgs = self.lib.${system}.mkDistroPkgs { };
+          gnuUserlandPackages = [
+            distroPkgs.gnuBash
+            distroPkgs.coreutils
+            distroPkgs.gnugrep
+            distroPkgs.gnused
+            distroPkgs.gawk
+            distroPkgs.diffutils
+            distroPkgs.gnupatch
+            distroPkgs.gnutar
+            distroPkgs.gzip
+            distroPkgs.findutils
+            distroPkgs.gnumake
+            distroPkgs.jq
+            distroPkgs.curl
+            distroPkgs.procps
+            distroPkgs.which
+            distroPkgs.unzip
+            distroPkgs.less
+            distroPkgs.ncurses
+            distroPkgs.util-linuxMinimal
+            distroPkgs.binutils-unwrapped
+            distroPkgs.vim
+            distroPkgs.git
+            pkgSet.python
+          ];
+        in
+        distroPkgs // {
+          inherit (pkgSet) python codex guestTools gnuUserland postgresql_17 redis libcxx llvmWasm64 guestToolchain zigWasm64;
+          inherit gnuUserlandPackages;
         });
 
       lib = forAllSystems (system:
@@ -247,6 +294,8 @@
           pkgSet = self.packages.${system};
         in
         {
+          distroPackages = self.legacyPackages.${system};
+
           mkSysroot = import ./nix/mkSysroot.nix { inherit pkgs; unikernel = unkernelDir "unikernel"; };
 
           mkLibcxx = import ./nix/mkLibcxx.nix { inherit pkgs; };
@@ -292,17 +341,32 @@
             inherit pkgs;
             rekernel = pkgSet.toolchain;
             wasm2c = pkgSet.wasm2c;
+            kernelLld = pkgSet.kernelLld;
           };
 
           mkKernelKit = import ./nix/mkKernelKit.nix {
             inherit pkgs;
             applyPatches = ./scripts/apply-kernel-patches.py;
             kernelPatches = unkernelDir "kernel/patches/linux";
+            kernelLld = pkgSet.kernelLld;
+            fakeLlvmSrc = unkernelDir "kernel/tools/fake-llvm";
+            defaultSysroot = pkgSet.sysroot;
           };
 
           mkBrowserToolsDisk = import ./nix/mkBrowserToolsDisk.nix {
             inherit pkgs;
             rekernel = pkgSet.toolchain;
+          };
+
+          mkBrowserGuest = import ./nix/mkBrowserGuest.nix {
+            inherit pkgs;
+            distroPackages = self.legacyPackages.${system};
+            sysroot = pkgSet.sysroot;
+            defaultKernelKit = pkgSet.kernelKit;
+            mkKernelKit = self.lib.${system}.mkKernelKit;
+            mkUnikernel = self.lib.${system}.mkUnikernel;
+            mkBrowserToolsDisk = self.lib.${system}.mkBrowserToolsDisk;
+            guestSrc = unkernelDir "guest/src";
           };
 
           mkWasiGoPackage = import ./nix/mkWasiGoPackage.nix {

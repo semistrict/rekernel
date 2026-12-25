@@ -49,6 +49,9 @@ in
   jsTools ? { },
   # Extra files/directories copied into the disk root: { "/etc/ssl/certs/ca-certificates.crt" = ...; }
   extraFiles ? { },
+  # List of guest paths inside the ext4 image (e.g. [ "/bin/sudo" ]) to stamp as
+  # setuid-root (uid 0, gid 0, mode 04755) via debugfs after mke2fs.
+  setuidPaths ? [ ],
   # Optional shell snippet run on `$STAGE` before packing ext4.
   extraCommands ? "",
 }:
@@ -349,7 +352,59 @@ STAGE_PY
     mkdir -p "$out"
     IMG="$out/tools.img"
     truncate -s ${toString sizeMiB}M "$IMG"
-    mke2fs -t ext4 -d "$STAGE" -L ${lib.escapeShellArg label} -O ^has_journal,^metadata_csum -b 4096 -F "$IMG"
+    mke2fs -t ext4 -d "$STAGE" -E root_owner=0:0 -L ${lib.escapeShellArg label} -O ^has_journal,^metadata_csum -b 4096 -F "$IMG"
+
+    # Normalize ownership of all staged entries to root:root (0:0) so the build host's
+    # unprivileged UID (e.g. nixbld or uid 1000) never leaks into the guest ext4 image,
+    # and stamp any requested setuid-root binaries (04755, uid 0, gid 0).
+    python3 - "$STAGE" "$IMG" ${lib.concatMapStringsSep " " lib.escapeShellArg setuidPaths} <<'CHOWN_PY'
+import os, re, subprocess, sys
+
+stage, img = sys.argv[1:3]
+setuid_paths = ["/" + p.lstrip("/") for p in sys.argv[3:] if p]
+
+def qpath(p):
+    return '"' + p.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+cmds = []
+staged_setuid = set()
+for root, dirs, files in os.walk(stage, followlinks=False):
+    for name in sorted(dirs) + sorted(files):
+        full = os.path.join(root, name)
+        rel = "/" + os.path.relpath(full, stage)
+        q = qpath(rel)
+        cmds.append(f"set_inode_field {q} uid 0")
+        cmds.append(f"set_inode_field {q} gid 0")
+        if not os.path.islink(full) and os.path.isfile(full):
+            mode = os.stat(full).st_mode & 0o7777
+            if mode & 0o6000:
+                cmds.append(f"set_inode_field {q} mode 010{mode:04o}")
+                staged_setuid.add(rel)
+
+for sp in setuid_paths:
+    full = os.path.join(stage, sp.lstrip("/"))
+    if not os.path.isfile(full) or os.path.islink(full):
+        raise SystemExit(f"mkBrowserToolsDisk: setuidPath {sp!r} must be a regular file in stage")
+    q = qpath(sp)
+    cmds.append(f"set_inode_field {q} uid 0")
+    cmds.append(f"set_inode_field {q} gid 0")
+    cmds.append(f"set_inode_field {q} mode 0104755")
+
+if cmds:
+    subprocess.run(
+        ["debugfs", "-w", img],
+        input="\n".join(cmds) + "\n",
+        text=True,
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+
+# Verify every requested setuidPath actually landed with root:root and mode 04755.
+for sp in setuid_paths:
+    out = subprocess.check_output(["debugfs", "-R", f"stat {qpath(sp)}", img], text=True)
+    if not re.search(r"Mode:\s+04755\b", out) or not re.search(r"User:\s+0\b", out) or not re.search(r"Group:\s+0\b", out):
+        raise SystemExit(f"mkBrowserToolsDisk: setuid verification failed for {sp}:\n{out}")
+CHOWN_PY
 
     # Encode as KWSPARS1 + gzip for fast browser OPFS download & caching
     python3 - "$IMG" "$out/tools.kwsparse" <<'PYEOF'
