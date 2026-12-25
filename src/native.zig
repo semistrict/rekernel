@@ -420,6 +420,17 @@ fn runJob(ctx: *PoolCtx, a: std.mem.Allocator, job: CompileJob) !void {
     cache.?.store(a, ctx.io, key, out.?) catch {};
 }
 
+/// C files to split a module into. A compiler needs about 1 GB for the C of 3 MiB of wasm, and as
+/// many of them run at once as there are CPUs. More files than that only cost time: each includes
+/// the declarations of the whole module.
+fn defaultShards(wasm_size: u64) u32 {
+    const mib = 1024 * 1024;
+    // wasm2c has all of its files open at once, and macOS lets a process have 256.
+    const by_size: u32 = @intCast(@min(wasm_size / (3 * mib), 240));
+    const at_least: u32 = if (wasm_size >= 12 * mib) 32 else if (wasm_size >= 4 * mib) 16 else 8;
+    return @max(at_least, by_size);
+}
+
 /// Compilers to run at once: as many as Nix allows (`--cores`), or one per CPU.
 fn maxJobs() usize {
     if (c.getenv("NIX_BUILD_CORES")) |cores| {
@@ -444,8 +455,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
 
     // Determine shard count from wasm file size.
     const wasm_stat = try std.Io.Dir.cwd().statFile(io, opts.wasm_path, .{});
-    const default_shards: u32 = if (wasm_stat.size >= 12 * 1024 * 1024) 32 else if (wasm_stat.size >= 4 * 1024 * 1024) 16 else 8;
-    const shards: u32 = @max(@as(u32, 1), opts.shards orelse default_shards);
+    const shards: u32 = @max(@as(u32, 1), opts.shards orelse defaultShards(wasm_stat.size));
 
     const tmp = try makeTempDir(a, io, "rekernel-native");
     defer std.Io.Dir.cwd().deleteTree(io, tmp) catch {};
@@ -2085,4 +2095,14 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         .jit_obj_hits = jit_prep.cache_hits,
         .jit_obj_compiled = jit_prep.compiled_new,
     };
+}
+
+test "a large module is split into more C files" {
+    const mib = 1024 * 1024;
+    try std.testing.expectEqual(8, defaultShards(1 * mib));
+    try std.testing.expectEqual(16, defaultShards(4 * mib));
+    try std.testing.expectEqual(32, defaultShards(12 * mib));
+    try std.testing.expectEqual(32, defaultShards(96 * mib));
+    try std.testing.expectEqual(132, defaultShards(396 * mib));
+    try std.testing.expectEqual(240, defaultShards(4096 * mib));
 }
