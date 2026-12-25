@@ -452,6 +452,7 @@ pub fn buildDynHostLib(
             "-DWASM_RT_TRAP_HANDLER=dyn_glue_trap_handler",
             try std.fmt.allocPrint(a, "-I{s}", .{runtime_dir}),
         });
+        try cargv.appendSlice(a, &native.wasm_rt_defines);
         if (native.fileExists(io, simde_dir)) {
             try cargv.append(a, try std.fmt.allocPrint(a, "-I{s}", .{simde_dir}));
         }
