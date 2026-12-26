@@ -128,6 +128,82 @@ slightly slower on the Mac (7.1-7.3 ms for `tree` with fixed 64 KiB blocks). A c
 | 64 KiB | 1.3 / 1.9 ms | 4.3 / 18.7 ms | 12.2% |
 | 2 MiB | 0.57 / 0.86 ms | 2.0 / 3.1 ms | 1.1% |
 
+## Phase B: a real guest kernel
+
+`guest/` runs a real guest kernel as threads of one host process, with programs that are built apart from the kernel.
+`guest/host.c` is the host (Linux only, about 900 lines). `guest/kernel.patch` is what the kernel needed.
+
+### What works
+
+- `proof.c`: page faults, `fork()` with copy-on-write, `execve()`, `posix_spawn()`, two threads of one program
+  computing in parallel, and 400 sleeping processes on 32 CPUs. In today's image, more live processes than CPUs fail.
+- All 15 tests of `unkernel/test/programs/mmu.c`, on 1, 4 and 32 CPUs.
+- `interrupts.c`: signal handlers in the middle of computations, of exceptions and around `fork()`; spinning threads
+  that share a CPU; `kill()` of an endless loop.
+- bash, cmake, ninja and clang: they build wabt's `wasm2c`, with the same result as in today's image.
+
+### What it took
+
+- **No CPU for each process.** The kernel no longer ties a process to a CPU of its own (`prog->cpu`).
+- **Blocks.** Linux's own large folios (`thp_anon=16K-1M:always`) let a fault map 16 KiB to 1 MiB. The programs'
+  `malloc()` grows the heap a page at a time, so no block ever fitted into its mapping: one build took 658,000 faults,
+  and was a third slower than today. The kernel now grows that mapping 1 MiB at a time (`arch_brk_align()`), which
+  leaves 90,000.
+- **2 MiB host pages** behind the guest's RAM: a private tmpfs in a user namespace, where the host allows that.
+- **Interrupts by signal.** Programs from files poll for interrupts in every loop. For a window the pass leaves the
+  polls out. A signal stops the program's own code instead, every 4 ms of CPU time or when another CPU wants it.
+  `GUEST_TICK_US=50` does so far more often, for tests.
+- **Loads that nothing uses** still have to fault. The pass makes only those atomic, which the C compiler keeps.
+
+### How fast
+
+One real compile: cmake, then `ninja -j16`, of wabt's `wasm2c` with clang, on 32 guest CPUs in a 40-CPU VM. Both images
+are built with -O3, without LTO and PGO, and give the same result. "Today" is main's image with the newer kernel of the
+thread that works on that design (unkernel `4ac76645`). 10 rounds in turns:
+
+| | median | fastest | slowest |
+|---|---|---|---|
+| today | 19.9 s | 17.5 s | 24.0 s |
+| windows | 20.9 s | 18.2 s | 28.1 s |
+
+The median of the ratios within a round is 1.023 (0.93 to 1.32). The VM's host is shared, which explains the spread:
+an hour later the same image took 66-73 s, while other VMs took two to three times the CPU time the build itself used.
+
+With `ninja -j32`, today's image fails at once (`fork: no free SMP CPU slots`), and windows build it. There is no
+usable time for that: all runs were in that busy hour.
+
+`proof.c` in both designs, 32 guest CPUs, medians of 5 in turns:
+
+| | today | windows |
+|---|---|---|
+| system call | 0.039 us | 0.016 us |
+| first write to memory, per MiB | 64 us | 203 us |
+| `munmap()`, per MiB | 0.1 us | 14.7 us |
+| `fork()`, exit, wait | 17.3 ms | 5.8 ms |
+| `fork()`, `execve()` | 16.1 ms | 8.8 ms |
+| `posix_spawn()` | 16.4 ms | 2.7 ms |
+| the same work in 16 processes | 940 ms | 832 ms |
+| the same work in 16 threads of one program | 2,856 ms | 568 ms |
+| 100 sleeping processes | fails | works |
+
+Today, all threads of a program share one CPU. In windows each gets its own. In 6 runs on the same VM, 16 threads took
+438-837 ms in windows and 481-1,044 ms as a plain Linux program, on 16 CPUs in both; one thread took 160-173 and
+154-281 ms. So what keeps 16 threads from perfect scaling is that machine, not the windows.
+
+A build needs at most 10,369 mappings in the host process; Linux allows 65,530 by default. 40 of 40 builds passed with
+that default.
+
+### What is not done
+
+- **The sandbox.** This host has not run inside seccomp or Seatbelt. It needs `mmap()`, `timer_create()` and `tgkill()`
+  there, and `unshare()` and `mount()` before. Phase A ran only the fault and the overflow check in both sandboxes.
+- **macOS.** `guest/host.c` is for Linux. Phase A checked the single mechanisms on a Mac, not a guest.
+- **Devices** other than disk and console are stubs.
+- **LTO and PGO**, which main's shipped image has, are in neither image measured here.
+- **One failure without an explanation.** One build of an earlier version ended after 2.7 s, under `perf record`, with
+  "FAILED (exit status 0)". Its log is lost. It did not come back in over 200 later
+  runs, at least 54 of them builds with the final version.
+
 ## What the design gives up
 
 Programs of one container would share a host address space. What separates them is then the software bounds check and
@@ -147,3 +223,6 @@ the window, no longer the host's page tables. That exposes them to each other th
 `run.py single|many|jobs|forks|scale` builds and measures; `maps.c`, `sleep.c`, `overflow.c` and `switch.c` say in
 their first lines how to run them (`SANDBOX=1` puts `sleep` and `overflow` in the sandbox). `prog/build.sh` then
 `prog/run.sh` for real code, and `baseline-image.sh` for today's image.
+
+Phase B: `guest/build.sh` says how to build a guest from C files, `guest/selfhost.sh` how to build the self-hosting one,
+and `guest/boot.py` runs that with the command line of today's images, so that `scripts/bench-selfhost.sh` takes both.

@@ -97,7 +97,7 @@ cc="${CC:-clang -fbracket-depth=4096}"
 	printf '%s: %s\n\t%s %s -o $@ $^ -lpthread -lm\n' "$out/guest" "${objects[*]}" "$cc" "${LINK:-}"
 	echo "$out/obj/host.o $out/obj/programs.o: $here/host.h $here/../hostmmu.h $here/../swap.h $out/uk/uk.h"
 } >"$out/Makefile"
-echo "$flags|$kernel_flags|$program_flags|$cc" >"$out/flags.new"
+echo "${flags//$out/OUT}|$kernel_flags|$program_flags|$cc" >"$out/flags.new"
 cmp -s "$out/flags.new" "$out/flags" || { rm -f "$out"/obj/*.o; cp "$out/flags.new" "$out/flags"; }
 make -s -k -j "$(nproc)" -f "$out/Makefile"
 ls -la "$out/guest"

@@ -63,6 +63,31 @@ static void faults(size_t mib, int read_first) {
   result("  munmap", ok, "%.1f us per MiB", unmap / mib);
 }
 
+// As malloc() does: a page at a time. What was given back has to come as new memory again.
+static void heap(int mib) {
+  char *start = (char *)syscall(SYS_brk, 0), *end = start;
+  start += -(uintptr_t)start & 4095;
+  int ok = 1;
+  double t = 0;
+  for (int round = 0; round < 3; round++) {
+    double from = now_us();
+    for (end = start; ok && end < start + ((size_t)mib << 20); end += 4096) {
+      ok = (char *)syscall(SYS_brk, end + 4096) == end + 4096 && end[0] == 0 && end[4095] == 0;
+      memset(end, 5, 4096);
+    }
+    t = now_us() - from;
+    for (char *p = start; ok && p < end; p += 4096) ok = p[0] == 5 && p[4095] == 5;
+    char *keep = round ? start + 5 * 4096 : start + (((size_t)mib << 20) - 3 * 4096);
+    ok = ok && (char *)syscall(SYS_brk, keep) == keep && keep[-1] == 5;
+    for (char *p = keep; ok && p < end; p += 4096) {
+      ok = (char *)syscall(SYS_brk, p + 4096) == p + 4096 && p[0] == 0 && p[4095] == 0;
+      memset(p, 6, 4096);
+    }
+    ok = ok && (char *)syscall(SYS_brk, start) == start;
+  }
+  result("heap grown a page at a time", ok, "%.0f us per MiB", t / mib);
+}
+
 // ---- fork ----
 
 #define DEPTH 200
@@ -247,6 +272,7 @@ int main(int argc, char **argv) {
   faults(256, 0);
   faults(256, 0);  // RAM that the host has already given
   faults(256, 1);
+  heap(64);
   forks(100);
   execs(100);
   sleepers(asleep, 50);

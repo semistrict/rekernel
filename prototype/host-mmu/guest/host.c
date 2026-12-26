@@ -71,6 +71,7 @@ struct handle {
 
 struct slot { struct cpu *cpu; int handle; };
 
+enum { AREAS = 3, SIZES = 12 };
 struct cpu {
   int id;
   w2c_uk *kernel;
@@ -83,11 +84,15 @@ struct cpu {
   struct slot slots[MAX_HANDLES];
   uint32_t first_slot;
   uint64_t faults, demoted, switches, maps, mapped, flushes, interrupts;
+  uint64_t sizes[AREAS][2][SIZES];  // mappings: where, whether writable, log2 of their pages
   pid_t tid;
   volatile bool busy;  // makes an instance of a program
 };
 
 static struct cpu *cpus[MAX_CPUS];
+static int area(uint64_t address) {  // see the kernel's asm/processor.h
+  return address < 0x40000000 ? 0 : address < 0xD0000000 ? 1 : 2;
+}
 static int cpu_count = 4;
 static _Thread_local struct cpu *this_cpu;
 static wasm_rt_shared_memory_t ram;
@@ -127,6 +132,19 @@ static _Noreturn void finish(int code) {
       }
     fprintf(stderr, "host: %.3f s; in windows %lu page faults, %lu writes to read-only pages, %lu mappings of %lu pages, %lu flushes; %lu switches, %lu interrupts of programs\n",
             (now_us() - started) / 1e6, t.faults, t.demoted, t.maps, t.mapped, t.flushes, t.switches, t.interrupts);
+    static const char *const names[AREAS] = {"data and brk", "mmap", "stack"};
+    fprintf(stderr, "host: mappings by size   ");
+    for (int k = 0; k < SIZES; k++) fprintf(stderr, " %7dK", 4 << k);
+    for (int a = 0; a < AREAS; a++)
+      for (int w = 0; w < 2; w++) {
+        fprintf(stderr, "\nhost: %-12s %-9s", names[a], w ? "writable" : "read-only");
+        for (int k = 0; k < SIZES; k++) {
+          uint64_t n = 0;
+          for (int i = 0; i < cpu_count; i++) n += cpus[i] ? cpus[i]->sizes[a][w][k] : 0;
+          fprintf(stderr, " %8lu", n);
+        }
+      }
+    fputc('\n', stderr);
   }
   _exit(code);
 }
@@ -192,6 +210,7 @@ void w2c_unkernel_wasm_mmu_map_range(struct w2c_unkernel *uk, u32 pt, u32 vpn, u
   struct window *w = window_of(pt);
   if ((pfn + (uint64_t)count) * PAGE > ram_bytes || vpn + (uint64_t)count > WINDOW_BYTES / PAGE) fatal("bad mapping: %x at %x", pfn, vpn);
   uk->cpu->maps++;
+  uk->cpu->sizes[area(vpn * PAGE)][write != 0][31 - __builtin_clz(count | 1)]++;
   uk->cpu->mapped += count;
   // The guest's kernel has just used these pages: with MAP_POPULATE the host maps them now, not at a fault of each.
   must_map(w->base + vpn * PAGE, count * PAGE, write ? PROT_READ | PROT_WRITE : PROT_READ, MAP_SHARED | MAP_FIXED | MAP_POPULATE,

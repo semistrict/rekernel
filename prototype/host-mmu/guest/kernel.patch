@@ -38,7 +38,7 @@ index 71a7818..ef0439d 100644
  
  #include <linux/personality.h> /* for READ_IMPLIES_EXEC */
 diff --git a/arch/wasm/include/asm/pgtable.h b/arch/wasm/include/asm/pgtable.h
-index b86c187..51f0364 100644
+index b86c187..dfd568a 100644
 --- a/arch/wasm/include/asm/pgtable.h
 +++ b/arch/wasm/include/asm/pgtable.h
 @@ -400,6 +400,7 @@ static inline void pte_clear(struct mm_struct *mm, unsigned long addr,
@@ -49,13 +49,13 @@ index b86c187..51f0364 100644
  #define update_mmu_cache(vma, addr, ptep) \
  	update_mmu_cache_range(NULL, vma, addr, ptep, 1)
  
-@@ -490,6 +491,39 @@ static inline void ptep_set_wrprotect(struct mm_struct *mm,
+@@ -490,6 +491,45 @@ static inline void ptep_set_wrprotect(struct mm_struct *mm,
  }
  #endif
  
 +#ifdef CONFIG_TRANSPARENT_HUGEPAGE
 +/*
-+ * Only for folios smaller than a PMD (thp_anon=64K-1M:always
++ * Only for folios smaller than a PMD (thp_anon=16K-1M:always
 + * transparent_hugepage=never): the page tables always go down to the PTEs.
 + * What the generic code needs to compile:
 + */
@@ -85,6 +85,12 @@ index b86c187..51f0364 100644
 +/* A program in a window gets memory at the first read: another fault for the write costs more. */
 +bool uk_mmu_mm(struct mm_struct *mm);
 +#define mm_forbids_zeropage uk_mmu_mm
++/*
++ * Where the mapping of its heap ends. Its malloc() grows that a page at a time,
++ * and a block that a fault brings in has to fit into the mapping.
++ */
++#define UK_MMU_BRK_STEP		SZ_1M
++#define arch_brk_align(mm, brk)	(uk_mmu_mm(mm) ? ALIGN(brk, UK_MMU_BRK_STEP) : PAGE_ALIGN(brk))
 +
  /* --- swap entries (riscv layout) --------------------------------------- */
  /*
@@ -228,7 +234,7 @@ index d5241b4..90c9243 100644
  }
  
 diff --git a/arch/wasm/kernel/uk_mmu.c b/arch/wasm/kernel/uk_mmu.c
-index 87e6bb9..8c08842 100644
+index 87e6bb9..841c4e3 100644
 --- a/arch/wasm/kernel/uk_mmu.c
 +++ b/arch/wasm/kernel/uk_mmu.c
 @@ -4,18 +4,14 @@
@@ -474,7 +480,18 @@ index 87e6bb9..8c08842 100644
  }
  
  static size_t uk_mmu_nr_words(struct linux_binprm *bprm)
-@@ -336,97 +324,15 @@ int uk_mmu_setup_binary(struct linux_binprm *bprm, struct uk_program *prog)
+@@ -218,7 +206,9 @@ int uk_mmu_setup_binary(struct linux_binprm *bprm, struct uk_program *prog)
+ 	mm->mmap_base = UK_MMU_MMAP_BASE;
+ 	mm->mmap_legacy_base = 0x40000000UL;
+ 
+-	data_addr = vm_mmap(NULL, UK_MMU_DATA_BASE, prog->data_size,
++	/* The heap follows the data, in the same mapping (arch_brk_align()). */
++	data_addr = vm_mmap(NULL, UK_MMU_DATA_BASE,
++			    ALIGN(UK_MMU_DATA_BASE + prog->data_size, UK_MMU_BRK_STEP) - UK_MMU_DATA_BASE,
+ 			    PROT_READ | PROT_WRITE,
+ 			    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, 0);
+ 	if (IS_ERR_VALUE(data_addr))
+@@ -336,97 +326,15 @@ int uk_mmu_setup_binary(struct linux_binprm *bprm, struct uk_program *prog)
  /*
   * arch_dup_mmap() for an MMU program: Linux's dup_mmap() already copied all
   * VMAs and Sv48 page tables with CoW write-protection and flushed the parent's
@@ -574,7 +591,7 @@ index 87e6bb9..8c08842 100644
  	prog = kzalloc(sizeof(*prog), GFP_KERNEL);
  	if (!prog)
  		return -ENOMEM;
-@@ -436,44 +342,29 @@ int uk_mmu_fork(struct mm_struct *oldmm, struct mm_struct *mm)
+@@ -436,44 +344,29 @@ int uk_mmu_fork(struct mm_struct *oldmm, struct mm_struct *mm)
  	INIT_LIST_HEAD(&prog->views);
  	uk_space_init(&prog->space);
  	prog->mmu = true;
@@ -637,7 +654,7 @@ index 87e6bb9..8c08842 100644
  
  	mm->task_size = oldmm->task_size;
  	mm->mmap_base = oldmm->mmap_base;
-@@ -492,25 +383,8 @@ int uk_mmu_fork(struct mm_struct *oldmm, struct mm_struct *mm)
+@@ -492,25 +385,8 @@ int uk_mmu_fork(struct mm_struct *oldmm, struct mm_struct *mm)
  	return ret;
  }
  
@@ -923,3 +940,35 @@ index e30698c..cf16f60 100644
  unlock:
  	pte_unmap_unlock(vmf->pte, vmf->ptl);
  	return 0;
+diff --git a/mm/mmap.c b/mm/mmap.c
+index 7618e72..db64167 100644
+--- a/mm/mmap.c
++++ b/mm/mmap.c
+@@ -114,6 +114,10 @@ static int check_brk_limits(unsigned long addr, unsigned long len)
+ 	return mlock_future_ok(mm, is_def_locked, len) ? 0 : -EAGAIN;
+ }
+ 
++#ifndef arch_brk_align
++#define arch_brk_align(mm, brk)	PAGE_ALIGN(brk)
++#endif
++
+ SYSCALL_DEFINE1(brk, unsigned long, brk)
+ {
+ 	unsigned long newbrk, oldbrk, origbrk;
+@@ -152,8 +156,14 @@ SYSCALL_DEFINE1(brk, unsigned long, brk)
+ 			      mm->end_data, mm->start_data))
+ 		goto out;
+ 
+-	newbrk = PAGE_ALIGN(brk);
+-	oldbrk = PAGE_ALIGN(mm->brk);
++	newbrk = arch_brk_align(mm, brk);
++	oldbrk = arch_brk_align(mm, mm->brk);
++	/* What stays mapped above the new end is to be new memory again. */
++	if (PAGE_ALIGN(brk) < min(newbrk, PAGE_ALIGN(mm->brk))) {
++		brkvma = find_vma(mm, PAGE_ALIGN(brk));
++		if (brkvma && brkvma->vm_start <= PAGE_ALIGN(brk) && brkvma->vm_end >= newbrk)
++			zap_vma_range(brkvma, PAGE_ALIGN(brk), newbrk - PAGE_ALIGN(brk));
++	}
+ 	if (oldbrk == newbrk) {
+ 		mm->brk = brk;
+ 		goto success;

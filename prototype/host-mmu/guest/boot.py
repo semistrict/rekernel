@@ -42,7 +42,7 @@ def main():
         initrd.write(base + bytes(-len(base) % 4) + cpio(files))
         initrd.flush()
         kernel = (f"mem={mem}M {options.get('--cmdline', 'console=hvc0 quiet')} kw.smp=boot"
-                  f" {os.environ.get('ARGS', 'transparent_hugepage=never thp_anon=64K-1M:always')} rdinit=/init run=bash /run/start")
+                  f" {os.environ.get('ARGS', 'transparent_hugepage=never thp_anon=16K-1M:always')} rdinit=/init run=bash /run/start")
         return subprocess.call([guest, "--cpus", options.get("--cpus", "4"), "--mem", str(mem), "--initrd", initrd.name, kernel],
                                stdin=subprocess.DEVNULL)
 
