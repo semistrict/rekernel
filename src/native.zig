@@ -79,7 +79,7 @@ pub fn findInPath(gpa: std.mem.Allocator, io: std.Io, name: []const u8) ?[]u8 {
 }
 
 pub fn findCompiler(gpa: std.mem.Allocator, io: std.Io, override: ?[]const u8) ![]u8 {
-    if (override) |cc| return try gpa.dupe(u8, cc);
+    if (override) |cc| return findInPath(gpa, io, cc) orelse error.NoCompilerFound;
     if (c.getenv("CC")) |cc_c| {
         const s = std.mem.span(cc_c);
         if (s.len > 0) {
@@ -91,6 +91,14 @@ pub fn findCompiler(gpa: std.mem.Allocator, io: std.Io, override: ?[]const u8) !
         if (findInPath(gpa, io, cand)) |found| return found;
     }
     return error.NoCompilerFound;
+}
+
+/// Whether `cc` is a Clang, which its name need not tell: only Clang defines `__clang__`.
+fn isClang(gpa: std.mem.Allocator, io: std.Io, cc: []const u8) bool {
+    const res = std.process.run(gpa, io, .{ .argv = &.{ cc, "-dM", "-E", "-x", "c", "/dev/null" } }) catch return false;
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    return std.mem.indexOf(u8, res.stdout, "#define __clang__ ") != null;
 }
 
 pub fn findLld(gpa: std.mem.Allocator, io: std.Io, cc: []const u8) ?[]u8 {
@@ -450,12 +458,6 @@ fn absolutePath(a: std.mem.Allocator, io: std.Io, path: []const u8) ![]const u8 
     return std.fs.path.join(a, &.{ try std.process.currentPathAlloc(io, a), path });
 }
 
-/// The same for a command, which PATH finds where its name has no directory.
-fn absoluteCommand(a: std.mem.Allocator, io: std.Io, command: []const u8) ![]const u8 {
-    if (std.mem.indexOfScalar(u8, command, '/') == null) return command;
-    return absolutePath(a, io, command);
-}
-
 pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions) !NativeBuildResult {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -469,7 +471,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
     if (given.jit_cache) |dir| opts.jit_cache = try absolutePath(a, io, dir);
     var timer = PhaseTimer.init(io, opts.timings);
 
-    const cc = try absoluteCommand(a, io, try findCompiler(a, io, opts.cc_override));
+    const cc = try absolutePath(a, io, try findCompiler(a, io, opts.cc_override));
     const wasm2c_bin = try findWasm2c(a, io, opts.repo_root, opts.wasm2c_override);
     const wabt_dir = try std.fmt.allocPrint(a, "{s}/wabt", .{opts.repo_root});
     const runtime_dir = try std.fmt.allocPrint(a, "{s}/wasm2c", .{wabt_dir});
@@ -1762,7 +1764,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
 
     var c_only_flags: std.ArrayList([]const u8) = .empty;
     var link_flags: std.ArrayList([]const u8) = .empty;
-    const is_clang = std.mem.indexOf(u8, cc, "clang") != null;
+    const is_clang = isClang(a, io, cc);
     const max_jobs = maxJobs();
     if (opts.lto) {
         try c_only_flags.append(a, "-flto=thin");
@@ -2117,7 +2119,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
     };
 }
 
-test "a path is made absolute, and a command's name is not" {
+test "a relative path is made absolute" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -2129,11 +2131,32 @@ test "a path is made absolute, and a command's name is not" {
         try std.fmt.allocPrint(a, "{s}/merged.profdata", .{here}),
         try absolutePath(a, io, "merged.profdata"),
     );
-    try std.testing.expectEqualStrings(
-        try std.fmt.allocPrint(a, "{s}/bin/clang", .{here}),
-        try absoluteCommand(a, io, "bin/clang"),
-    );
-    try std.testing.expectEqualStrings("clang", try absoluteCommand(a, io, "clang"));
+}
+
+test "a compiler is a Clang by what it defines, not by its path" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "clang");
+    const compilers = [_]struct { path: []const u8, defines: []const u8, clang: bool }{
+        .{ .path = "clang/gcc", .defines = "__GNUC__ 15", .clang = false },
+        .{ .path = "cc", .defines = "__clang__ 1", .clang = true },
+    };
+    for (compilers) |compiler| {
+        try tmp.dir.writeFile(io, .{
+            .sub_path = compiler.path,
+            .data = try std.fmt.allocPrint(a, "#!/bin/sh\necho '#define {s}'\n", .{compiler.defines}),
+            .flags = .{ .permissions = .executable_file },
+        });
+        const cc = try tmp.dir.realPathFileAlloc(io, compiler.path, a);
+        try std.testing.expectEqual(compiler.clang, isClang(a, io, cc));
+        try std.testing.expectEqualStrings(cc, try findCompiler(a, io, cc));
+    }
+    try std.testing.expectError(error.NoCompilerFound, findCompiler(a, io, "no-such-compiler"));
 }
 
 test "a large module is split into more C files" {
