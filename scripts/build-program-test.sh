@@ -32,7 +32,12 @@ program_cc pic -c "$repo/unkernel/test/programs/prog.c" -o "$tmp/prog.o"
 "$rekernel" _toolchain ar rcs "$tmp/libprog.a" "$tmp/prog.o"
 program_cc pic "$tmp/libprog.a" -o "$tmp/prog"
 program_cc pic-fork "$repo/unkernel/test/programs/forks.c" -o "$tmp/forks"
-program_cc pic-fork-mmu "$repo/unkernel/test/programs/mmu.c" -o "$tmp/mmu"
+for program in mmu interrupts; do
+	program_cc pic-fork-mmu "$repo/unkernel/test/programs/$program.c" -o "$tmp/$program"
+done
+# The same tests of fork(), where a process has an address space.
+program_cc pic-fork-mmu -DOWN_ADDRESSES "$repo/unkernel/test/programs/forks.c" -o "$tmp/mmu-forks"
 "$rekernel" seal --target web --kit "$kit" \
 	--app "init=$repo/unkernel/test/programs/init.c" --cmd init \
-	--asset "$tmp/prog:/bin/prog" --asset "$tmp/forks:/bin/forks" --asset "$tmp/mmu:/bin/mmu" --mem 256 "$@" -o "$out"
+	--asset "$tmp/prog:/bin/prog" --asset "$tmp/forks:/bin/forks" --asset "$tmp/mmu:/bin/mmu" \
+	--asset "$tmp/mmu-forks:/bin/mmu-forks" --asset "$tmp/interrupts:/bin/interrupts" --mem 256 "$@" -o "$out"

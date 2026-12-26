@@ -20,6 +20,8 @@ pub const MulticallProgramSpec = struct {
 
 pub const MulticallDispatchOptions = struct {
     programs: []const MulticallProgramSpec,
+    /// `rk_init_main` (guest/init.c) runs a command that is none of `programs`, from its file.
+    has_init: bool = false,
     binary_name: []const u8,
     default_cmd: []const []const u8 = &.{},
     env: []const spec.EnvPair = &.{},
@@ -42,7 +44,7 @@ fn appendCEscaped(arena: std.mem.Allocator, out: *std.ArrayList(u8), s: []const 
 }
 
 pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispatchOptions) ![]u8 {
-    if (opts.programs.len == 0) return error.NoPrograms;
+    if (opts.programs.len == 0 and !opts.has_init) return error.NoPrograms;
     var out: std.ArrayList(u8) = .empty;
 
     try out.appendSlice(arena,
@@ -182,6 +184,12 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         }
     }
 
+    if (opts.has_init) try out.appendSlice(arena,
+        \\#define RK_HAS_INIT 1
+        \\extern int rk_init_finds(const char *command);
+        \\extern int rk_init_main(char **argv);
+        \\
+    );
     try out.appendSlice(arena, "\nstatic const kw_prog_entry_t kw_prog_table[] = {\n");
     for (opts.programs) |prog| {
         try out.appendSlice(arena, "    { ");
@@ -888,6 +896,10 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\        }
         \\        entry = kw_multicall_lookup(file);
         \\        if (!entry && file != path) entry = kw_multicall_lookup(path);
+        \\        if (!entry && caps == 0 && failed != -ENOSYS) {
+        \\            errno = (int)-failed;
+        \\            return -1;
+        \\        }
         \\        if (!entry) {
         \\            return rk_execve_dynamic_wasm(path, argv, envp);
         \\        }
@@ -926,15 +938,19 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\        }
         \\        const kw_prog_entry_t *sub_entry = kw_multicall_lookup(argv[1]);
         \\        if (sub_entry) return sub_entry->tramp(argc - 1, argv + 1, envp);
+        \\#ifdef RK_HAS_INIT
+        \\        if (KW_DEFAULT_ARGC == 0 || rk_init_finds(argv[1])) return rk_init_main(argv + 1);
+        \\#endif
         \\        if (KW_DEFAULT_ARGC > 0) {
+        \\            char *merged[argc + 1];
+        \\            merged[0] = kw_default_argv[0];
+        \\            for (int i = 1; i < argc; i++) merged[i] = argv[i];
+        \\            merged[argc] = NULL;
         \\            const kw_prog_entry_t *def_entry = kw_multicall_lookup(kw_default_argv[0]);
-        \\            if (def_entry) {
-        \\                char *merged[argc + 1];
-        \\                merged[0] = kw_default_argv[0];
-        \\                for (int i = 1; i < argc; i++) merged[i] = argv[i];
-        \\                merged[argc] = NULL;
-        \\                return def_entry->tramp(argc, merged, envp);
-        \\            }
+        \\            if (def_entry) return def_entry->tramp(argc, merged, envp);
+        \\#ifdef RK_HAS_INIT
+        \\            return rk_init_main(merged);
+        \\#endif
         \\        }
         \\        if (KW_PROG_COUNT == 1) return kw_prog_table[0].tramp(argc, argv, envp);
         \\        fprintf(stderr, "%s: unknown command '%s'\nAvailable commands:\n", kw_binary_name, argv[1]);
@@ -944,10 +960,15 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\    if (KW_DEFAULT_ARGC > 0) {
         \\        const kw_prog_entry_t *def_entry = kw_multicall_lookup(kw_default_argv[0]);
         \\        if (def_entry) return def_entry->tramp(KW_DEFAULT_ARGC, kw_default_argv, envp);
+        \\#ifdef RK_HAS_INIT
+        \\        return rk_init_main(kw_default_argv);
+        \\#endif
         \\    }
         \\    const kw_prog_entry_t *self_entry = kw_multicall_lookup(argv0_base);
         \\    if (self_entry) return self_entry->tramp(argc, argv, envp);
-        \\    return kw_prog_table[0].tramp(argc, argv, envp);
+        \\    if (KW_PROG_COUNT > 0) return kw_prog_table[0].tramp(argc, argv, envp);
+        \\    fprintf(stderr, "%s: no command\n", kw_binary_name);
+        \\    return 127;
         \\}
         \\
         \\static int kw_env_key_matches(const char *a, const char *b) {

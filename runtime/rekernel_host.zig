@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
 //
-// Native Zig host runtime for wasm2c-compiled Linux 7.3 unikernels & containers.
+// Native Zig host runtime for wasm2c-compiled Linux 7.4 unikernels & containers.
 // Implements the single-model security architecture documented in SECURITY.md:
 //   - WebAssembly AOT SFI + Typed CFI (wasm2c)
-//   - Process-Split Wasm SFI SMP: one host OS process per vCPU via fork() over
-//     MAP_SHARED Wasm64 linear memory (+ optional MAP_PRIVATE COW user region)
+//   - SMP over MAP_SHARED Wasm64 linear memory, in one of two ways:
+//     - an image of programs with address spaces of their own (cpu_threads.zig, program_host.zig): one host
+//       thread per vCPU, and a range of the host's addresses for each address space, which the host's MMU
+//       maps to the guest's memory (windows.zig)
+//     - any other image: one host OS process per vCPU via fork() (+ optional MAP_PRIVATE COW user region)
 //   - Host-private SMP control plane (PIDs, FDs, shutdown) OUTSIDE Wasm memory
 //   - Capability-only kwblk (/dev/wda..) and kwvsock (AF_VSOCK) I/O
 //   - Unconditional host OS sandbox: macOS Seatbelt / Linux seccomp-bpf (always enforced, sandbox.zig)
@@ -24,7 +27,11 @@ const jit_canon = @import("jit_canon.zig");
 const fibers = @import("fibers.zig");
 const Fibers = fibers.Fibers;
 const futex = @import("futex.zig");
+const cpu_threads = @import("cpu_threads.zig");
+const program_host = @import("program_host.zig");
+const programs = @import("programs.zig");
 const sandbox = @import("sandbox.zig");
+const windows = @import("windows.zig");
 
 const is_macos = builtin.os.tag == .macos;
 const is_linux = builtin.os.tag == .linux;
@@ -57,15 +64,17 @@ const WASI_OFLAGS_TRUNC: u32 = 8;
 const KW_ENOENT: i32 = 2;
 const KW_EINTR: i32 = 4;
 const KW_EIO: i32 = 5;
+pub const KW_ENOEXEC: i32 = 8;
 const KW_EBADF: i32 = 9;
 const KW_EAGAIN: i32 = 11;
+pub const KW_ENOMEM: i32 = 12;
 const KW_EACCES: i32 = 13;
 const KW_ENODEV: i32 = 19;
-const KW_EINVAL: i32 = 22;
+pub const KW_EINVAL: i32 = 22;
 const KW_EMFILE: i32 = 24;
 const KW_EROFS: i32 = 30;
 const KW_EPIPE: i32 = 32;
-const KW_ENOSYS: i32 = 38;
+pub const KW_ENOSYS: i32 = 38;
 const KW_EOPNOTSUPP: i32 = 95;
 const KW_EADDRINUSE: i32 = 98;
 const KW_ENETUNREACH: i32 = 101;
@@ -81,11 +90,11 @@ const KWBLK_OP_WRITE_ZEROES: u32 = 4;
 const KWBLK_MAX_SEGS: u32 = 256;
 
 const KW_W2C_MAX_DISKS: usize = 16;
-const KW_W2C_MAX_DAX: usize = 16;
+pub const KW_W2C_MAX_DAX: usize = 16;
 const KW_W2C_BLK_F_RO: u32 = 1 << 0;
 const KW_W2C_BLK_F_FLUSH: u32 = 1 << 1;
 const KWBLK_F_ANY_CPU: u32 = 1 << 4;
-const KWDAX_F_RO: u32 = 1 << 0;
+pub const KWDAX_F_RO: u32 = 1 << 0;
 const KWDAX_BASE_MIN: u64 = 4 * 1024 * 1024 * 1024;
 const KWDAX_SECTION_SIZE: u64 = 128 * 1024 * 1024;
 const KWDAX_SUBSECTION_SIZE: u64 = 2 * 1024 * 1024;
@@ -99,20 +108,27 @@ const KW_W2C_ERR_INVALID: c_int = -1;
 const KW_W2C_ERR_TRAP: c_int = -2;
 const KW_W2C_ERR_STOPPED: c_int = -3;
 
-const WASM_RT_TRAP_OOB: c_int = 1;
-const WASM_RT_TRAP_UNREACHABLE: c_int = 5;
-const WASM_RT_TRAP_EXHAUSTION: c_int = 10;
+pub const WASM_RT_TRAP_OOB: c_int = 1;
+pub const WASM_RT_TRAP_INT_OVERFLOW: c_int = 2;
+pub const WASM_RT_TRAP_DIV_BY_ZERO: c_int = 3;
+pub const WASM_RT_TRAP_INVALID_CONVERSION: c_int = 4;
+pub const WASM_RT_TRAP_UNREACHABLE: c_int = 5;
+pub const WASM_RT_TRAP_EXHAUSTION: c_int = 10;
 
+/// Of wasm2c's code: WASM_RT_MEM64_VIRTUAL_SIZE, and the pages behind that.
+pub const WASM_MEMORY_REACH: usize = (16 << 30) + (64 << 20);
+
+const FIRST_FILE_FD: u32 = 4;
 const MAX_OPEN_FILES: usize = 16;
 const VSOCK_RX_MAX_PACKETS: usize = 4096;
 const VSOCK_RX_MAX_BYTES: usize = 32 * 1024 * 1024;
-const KW_MAX_CPUS: usize = 64;
+pub const KW_MAX_CPUS: usize = 64;
 
 const SC_PAGESIZE: c_int = if (is_macos) 29 else 30;
 const SC_NPROCESSORS_ONLN: c_int = if (is_macos) 58 else 84;
 const TIOCGWINSZ: c_ulong = if (is_macos) 0x40087468 else 0x5413;
 
-// ---- C runtime & generated uk_embedded_meta.c bridge externs ----
+// ---- C runtime & generated embedded_meta.c bridge externs ----
 
 extern "c" fn malloc(size: usize) ?*anyopaque;
 extern "c" fn calloc(nmemb: usize, size: usize) ?*anyopaque;
@@ -153,13 +169,13 @@ extern "c" fn prctl(option: c_int, ...) c_int;
 
 // wasm-rt runtime functions
 extern "c" fn wasm_rt_init() void;
-extern "c" fn wasm_rt_init_thread() void;
-extern "c" fn wasm_rt_trap(code: c_int) noreturn;
+pub extern "c" fn wasm_rt_init_thread() void;
+pub extern "c" fn wasm_rt_trap(code: c_int) noreturn;
 
-// Generated uk_embedded_meta.c C-ABI bridge (hides w2c_uk layout, sigsetjmp, and
+// Generated embedded_meta.c C-ABI bridge (hides w2c_uk layout, sigsetjmp, and
 // C11 _Atomic volatile wasm_rt_shared_memory_t)
 extern "c" fn uk_meta_sizeof_inst() usize;
-extern "c" fn uk_meta_create_shared_mem_fd(size: u64) c_int;
+pub extern "c" fn uk_meta_create_shared_mem_fd(size: u64) c_int;
 extern "c" fn uk_meta_alloc_mem(pages: u64, max_pages: u64) ?*anyopaque;
 extern "c" fn uk_meta_alloc_mem_fd(pages: u64, max_pages: u64, mem_fd: c_int) ?*anyopaque;
 extern "c" fn uk_meta_free_mem(mem: *anyopaque) void;
@@ -187,6 +203,7 @@ extern "c" fn uk_meta_close_cow() void;
 extern "c" fn uk_meta_configure_cow(mem: *anyopaque, cow_offset: u64, cow_size: u64) c_int;
 extern "c" fn uk_meta_reset_cow(reset_offset: u64, reset_size: u64) c_int;
 extern "c" fn uk_meta_map_dax(mem: *anyopaque, phys_base: u64, map_len: u64, window_len: u64, fd: c_int, ro: c_int) c_int;
+pub extern "c" fn uk_meta_write_trap_backtrace() void;
 extern "c" fn uk_meta_format_backtrace(buf: [*]u8, cap: usize, stack_lo: usize, stack_hi: usize) usize;
 extern "c" fn uk_meta_instantiate(inst: *anyopaque, imports: *anyopaque) void;
 extern "c" fn uk_meta_free_inst(inst: *anyopaque) void;
@@ -409,9 +426,9 @@ var g_cluster_local_socks: u64 = 0;
 
 // What uk_meta_run_guarded() returns, but for 0 (the guest came back) and -1 (this process trapped):
 // how uk_meta_exit_longjmp() ended it.
-const RUN_EXITED: c_int = 1; // with an exit code
-const RUN_STOPPED: c_int = 2; // kw_w2c_request_stop()
-const RUN_TRAPPED: c_int = 3; // another CPU's process did, with a trap code
+pub const RUN_EXITED: c_int = 1; // with an exit code
+pub const RUN_STOPPED: c_int = 2; // kw_w2c_request_stop()
+pub const RUN_TRAPPED: c_int = 3; // another CPU's process did, with a trap code
 
 /// Host-private SMP control plane allocated via MAP_SHARED completely OUTSIDE
 /// Wasm linear memory (see SECURITY.md). Wasm code cannot read or forge PIDs.
@@ -450,31 +467,41 @@ const DaxDev = struct {
 const TaskState = struct {
     /// The innermost `try` of the code that it runs.
     unwind: ?*anyopaque = null,
+    /// Of the programs that it runs.
+    instances: ?*programs.Instance = null,
 
     pub fn leave(self: *TaskState) void {
         self.unwind = uk_meta_get_unwind_target();
+        if (cfg.has_programs) self.instances = tls_cpu.?.programs.instances;
     }
     pub fn enter(self: *TaskState) void {
         uk_meta_set_unwind_target(self.unwind);
+        if (cfg.has_programs) {
+            const cpu = tls_cpu.?;
+            cpu.vm.program_host.enterTask(cpu, self.instances);
+        }
     }
-    pub fn deinit(_: *TaskState) void {}
+    pub fn deinit(self: *TaskState) void {
+        if (cfg.has_programs) programs.Instance.destroyAll(self.instances);
+    }
 };
 
 /// One of the guest's CPUs: the kernel's instance that runs there, and the tasks. It is also what
 /// that instance gets as its `env`, `unkernel` and `wasi_snapshot_preview1`.
-const Cpu = struct {
+pub const Cpu = struct {
     vm: *KwW2cVm = undefined,
     id: u32 = 0,
     inst: ?*anyopaque = null,
     tasks: Fibers(TaskState) = .{},
+    programs: if (cfg.has_programs) programs.OnCpu else void = undefined,
 
     /// The first CPU starts the others, and returns from kw_w2c_run().
-    fn isFirst(self: *const Cpu) bool {
+    pub fn isFirst(self: *const Cpu) bool {
         return self.id == 0;
     }
 
     /// Give the CPU an instance of the kernel, on the guest's memory.
-    fn instantiate(self: *Cpu) error{OutOfMemory}!void {
+    pub fn instantiate(self: *Cpu) error{OutOfMemory}!void {
         const inst = calloc(1, uk_meta_sizeof_inst()) orelse return error.OutOfMemory;
         uk_meta_instantiate(inst, self);
         self.inst = inst;
@@ -490,13 +517,16 @@ const Cpu = struct {
     }
 };
 
-/// A machine. In the process of a CPU, the machine as that CPU sees it.
+/// A machine. In the process of a CPU, the machine as that CPU sees it. With programs in windows
+/// (program_host.zig), all CPUs are in one process.
 pub const KwW2cVm = struct {
     /// Guest memory, of the type that wasm2c's runtime has for it.
     mem: ?*anyopaque = null,
     num_cpus: u32 = 1,
-    /// The CPU that this process runs.
+    /// The CPU that this process runs, or the first one.
     cpu: Cpu = .{},
+    threads: if (cfg.has_programs) cpu_threads.CpuThreads else void = if (cfg.has_programs) .{} else {},
+    program_host: if (cfg.has_programs) *program_host.ProgramHost else void = undefined,
     smp_ctrl: ?*SmpCtrl = null,
     det: ?*DetState = null,
     det_local: DetState = .{},
@@ -521,6 +551,8 @@ pub const KwW2cVm = struct {
     cmdline: Cmdline = .{},
     initrd: ?[*]const u8 = null,
     initrd_len: usize = 0,
+    /// For `files`, of which each has the initrd.
+    files_mu: c.pthread_mutex_t = c.PTHREAD_MUTEX_INITIALIZER,
     files: [MAX_OPEN_FILES]OpenFile = @splat(.{}),
 
     disks: [KW_W2C_MAX_DISKS]KwW2cBlkOps = @splat(.{}),
@@ -549,10 +581,23 @@ pub const KwW2cVm = struct {
     trap_code: c_int = 0,
     trap_reported: bool = false, // by the process that trapped
     stop_requested: i32 = 0,
+
+    /// With `files_mu` held.
+    fn openFile(self: *KwW2cVm, fd: u32) ?*OpenFile {
+        if (fd < FIRST_FILE_FD or fd - FIRST_FILE_FD >= MAX_OPEN_FILES) return null;
+        const file = &self.files[fd - FIRST_FILE_FD];
+        return if (file.used) file else null;
+    }
+
+    /// Whether the code of the kernel can touch `address`, which may be beyond its RAM.
+    pub fn reaches(self: *const KwW2cVm, address: usize) bool {
+        const base = @intFromPtr(self.mem_data orelse return false);
+        return address -% base < WASM_MEMORY_REACH;
+    }
 };
 
 /// The CPU that this thread runs.
-threadlocal var tls_cpu: ?*Cpu = null;
+pub threadlocal var tls_cpu: ?*Cpu = null;
 var g_wasm_rt_inited: u32 = 0;
 
 fn ensureWasmRtInit() void {
@@ -564,7 +609,7 @@ fn ensureWasmRtInit() void {
     }
 }
 
-fn writeStderr(msg: []const u8) void {
+pub fn writeStderr(msg: []const u8) void {
     var off: usize = 0;
     while (off < msg.len) {
         const n = c.write(2, msg.ptr + off, msg.len - off);
@@ -579,7 +624,7 @@ fn cSpan(p: [*:0]const u8) []const u8 {
 
 // ---- Linear memory helpers (strict overflow-safe Wasm SFI bounds checks) ----
 
-inline fn memPtr(vm: *KwW2cVm, addr: u64, len: usize) [*]u8 {
+pub inline fn memPtr(vm: *KwW2cVm, addr: u64, len: usize) [*]u8 {
     const base = vm.mem_data orelse wasm_rt_trap(WASM_RT_TRAP_OOB);
     const sz = vm.mem_size;
     if (len > sz or addr > sz - len) wasm_rt_trap(WASM_RT_TRAP_OOB);
@@ -592,13 +637,13 @@ inline fn memWriteU16(vm: *KwW2cVm, addr: u64, v: u16) void {
     @memcpy(memPtr(vm, addr, 2)[0..2], &tmp);
 }
 
-inline fn memWriteU32(vm: *KwW2cVm, addr: u64, v: u32) void {
+pub inline fn memWriteU32(vm: *KwW2cVm, addr: u64, v: u32) void {
     var tmp: [4]u8 = undefined;
     std.mem.writeInt(u32, &tmp, v, .little);
     @memcpy(memPtr(vm, addr, 4)[0..4], &tmp);
 }
 
-inline fn memWriteU64(vm: *KwW2cVm, addr: u64, v: u64) void {
+pub inline fn memWriteU64(vm: *KwW2cVm, addr: u64, v: u64) void {
     var tmp: [8]u8 = undefined;
     std.mem.writeInt(u64, &tmp, v, .little);
     @memcpy(memPtr(vm, addr, 8)[0..8], &tmp);
@@ -1718,7 +1763,9 @@ fn guestMonoNs(vm: *const KwW2cVm) u64 {
     return vm.mono_snap_ns + delta;
 }
 
+/// The CPU stops here if the machine has ended. Threads go on until the process ends.
 fn checkExitRequested(vm: *KwW2cVm) void {
+    if (cfg.has_programs) return;
     if (@atomicLoad(i32, &vm.stop_requested, .acquire) != 0) {
         uk_meta_exit_longjmp(RUN_STOPPED, 0);
     }
@@ -1752,6 +1799,7 @@ fn raiseHostIrq(vm: *KwW2cVm, bit: u5) bool {
     const before = @atomicRmw(u32, irqs, .Or, @as(u32, 1) << bit, .release);
     // With others pending, the first CPU does not wait.
     if (before == 0) _ = uk_meta_atomic_notify(vm.mem.?, vm.irq_word_addr, 1);
+    if (cfg.has_programs) vm.program_host.kick(0);
     return true;
 }
 
@@ -1918,8 +1966,9 @@ export fn w2c_wasi__snapshot__preview1_fd_read(
         return if (total > 0) WASI_ESUCCESS else WASI_EAGAIN;
     }
 
-    if (fd < 4 or fd >= 4 + MAX_OPEN_FILES or !vm.files[fd - 4].used) return WASI_EBADF;
-    const f = &vm.files[fd - 4];
+    _ = pthread_mutex_lock(&vm.files_mu);
+    defer _ = pthread_mutex_unlock(&vm.files_mu);
+    const f = vm.openFile(fd) orelse return WASI_EBADF;
     const initrd = vm.initrd orelse return WASI_EBADF;
     for (0..iovs_len) |i| {
         const p = memReadU32(vm, iovs_ptr + @as(u64, i) * 8);
@@ -1939,8 +1988,10 @@ export fn w2c_wasi__snapshot__preview1_fd_read(
 
 export fn w2c_wasi__snapshot__preview1_fd_close(cpu: *Cpu, fd: u32) callconv(.c) u32 {
     const vm = cpu.vm;
-    if (fd < 4 or fd >= 4 + MAX_OPEN_FILES or !vm.files[fd - 4].used) return WASI_EBADF;
-    vm.files[fd - 4].used = false;
+    _ = pthread_mutex_lock(&vm.files_mu);
+    defer _ = pthread_mutex_unlock(&vm.files_mu);
+    const f = vm.openFile(fd) orelse return WASI_EBADF;
+    f.used = false;
     return WASI_ESUCCESS;
 }
 
@@ -1958,7 +2009,9 @@ export fn w2c_wasi__snapshot__preview1_fd_filestat_get(cpu: *Cpu, fd: u32, buf_p
         memWriteU64(vm, buf_ptr + 24, 1);
         return WASI_ESUCCESS;
     }
-    if (fd >= 4 and fd < 4 + MAX_OPEN_FILES and vm.files[fd - 4].used) {
+    _ = pthread_mutex_lock(&vm.files_mu);
+    defer _ = pthread_mutex_unlock(&vm.files_mu);
+    if (vm.openFile(fd) != null) {
         buf[16] = WASI_FILETYPE_REGULAR_FILE;
         memWriteU64(vm, buf_ptr + 24, 1);
         memWriteU64(vm, buf_ptr + 32, vm.initrd_len);
@@ -2015,13 +2068,13 @@ export fn w2c_wasi__snapshot__preview1_path_open(
     }
     if (vm.initrd == null or vm.initrd_len == 0 or !std.mem.eql(u8, p, "initrd")) return WASI_ENOENT;
 
-    for (0..MAX_OPEN_FILES) |i| {
-        if (!vm.files[i].used) {
-            vm.files[i] = .{ .used = true, .pos = 0 };
-            memWriteU32(vm, opened_fd_ptr, @intCast(4 + i));
-            return WASI_ESUCCESS;
-        }
-    }
+    _ = pthread_mutex_lock(&vm.files_mu);
+    defer _ = pthread_mutex_unlock(&vm.files_mu);
+    for (&vm.files, FIRST_FILE_FD..) |*file, fd| if (!file.used) {
+        file.* = .{ .used = true };
+        memWriteU32(vm, opened_fd_ptr, @intCast(fd));
+        return WASI_ESUCCESS;
+    };
     return WASI_EINVAL;
 }
 
@@ -2154,6 +2207,7 @@ export fn w2c_wasi__snapshot__preview1_sched_yield(cpu: *Cpu) callconv(.c) u32 {
 
 export fn w2c_wasi__snapshot__preview1_proc_exit(cpu: *Cpu, code: u32) callconv(.c) void {
     const vm = cpu.vm;
+    if (cfg.has_programs) vm.threads.leave(RUN_EXITED, @bitCast(code));
     if (cfg.is_smp and !vm.cpu.isFirst()) exitMachineFromCpuProcess(vm, @intCast(code));
     vm.exit_code = @intCast(code);
     uk_meta_exit_longjmp(RUN_EXITED, @intCast(code));
@@ -2485,7 +2539,8 @@ export fn w2c_unkernel_wasm_driver_vsock_recv(cpu: *Cpu, buf_ptr: u64, max: u32)
 //
 // Each is a host process, on guest memory that all of them share. The first one boots the kernel and
 // forks the others, whether the guest asks for a CPU (wasm_cpu_start) or for a process of a program
-// that is linked into the kernel (wasm_uk_fork), which gets a CPU to itself.
+// that is linked into the kernel (wasm_uk_fork), which gets a CPU to itself. With programs in
+// windows, each is a thread instead (cpu_threads.zig).
 
 fn traceFork(comptime format: []const u8, args: anytype) void {
     if (c.getenv("REKERNEL_FORK_TRACE") == null) return;
@@ -2547,18 +2602,28 @@ fn forkCpu(vm: *KwW2cVm, sc: *SmpCtrl, id: u32) error{NoProcess}!Forked {
     return .child;
 }
 
-const CpuStart = struct {
+/// What a CPU does from its start on.
+pub const CpuStart = struct {
     cpu: *Cpu,
-    idle: u64,
+    /// The task that idles there. Null for the first CPU, which boots the kernel.
+    idle: ?u64 = null,
 
-    fn run(arg: ?*anyopaque) callconv(.c) void {
-        const self: *CpuStart = @ptrCast(@alignCast(arg.?));
+    pub fn run(self: *const CpuStart) void {
         const inst = self.cpu.inst.?;
+        const idle = self.idle orelse {
+            return if (cfg.is_snapshot) uk_meta_resume(inst) else uk_meta_start(inst);
+        };
         if (cfg.is_snapshot and self.cpu.vm.in_snapshot_resume) {
-            uk_meta_secondary_resume(inst, self.idle);
+            uk_meta_secondary_resume(inst, idle);
         } else {
-            uk_meta_secondary_entry(inst, self.idle);
+            uk_meta_secondary_entry(inst, idle);
         }
+    }
+
+    /// For uk_meta_run_guarded().
+    fn runGuarded(arg: ?*anyopaque) callconv(.c) void {
+        const self: *const CpuStart = @ptrCast(@alignCast(arg.?));
+        self.run();
     }
 };
 
@@ -2578,6 +2643,10 @@ export fn w2c_unkernel_wasm_cpu_start(cpu: *Cpu, id: u32, idle: u64) callconv(.c
     const sc = vm.smp_ctrl orelse return @bitCast(-KW_EINVAL);
     if (!cpu.isFirst()) return @bitCast(-KW_EINVAL);
     if (id == 0 or id >= vm.num_cpus or id >= KW_MAX_CPUS) return @bitCast(-KW_EINVAL);
+    if (cfg.has_programs) {
+        vm.threads.startOther(vm, id, idle) catch |err| return @bitCast(if (err == error.Started) -KW_EINVAL else -KW_EAGAIN);
+        return 0;
+    }
     if (sc.cpu_pids[id] != 0) return @bitCast(-KW_EINVAL);
 
     const forked = forkCpu(vm, sc, id) catch return @bitCast(-KW_EAGAIN);
@@ -2593,8 +2662,13 @@ export fn w2c_unkernel_wasm_cpu_start(cpu: *Cpu, id: u32, idle: u64) callconv(.c
     var start: CpuStart = .{ .cpu = cpu, .idle = idle };
     var trap_code: c_int = 0;
     var exit_code: c_int = 0;
-    const status = uk_meta_run_guarded(CpuStart.run, &start, &trap_code, &exit_code);
+    const status = uk_meta_run_guarded(CpuStart.runGuarded, &start, &trap_code, &exit_code);
     endCpuProcess(vm, status, trap_code, exit_code);
+}
+
+pub fn reportCpuTrap(id: u32, trap_code: c_int) void {
+    var buf: [96]u8 = undefined;
+    writeStderr(std.fmt.bufPrint(&buf, "rekernel-host: cpu {d} wasm trap {d}\n", .{ id, trap_code }) catch "rekernel-host: cpu wasm trap\n");
 }
 
 /// The host process of a CPU ends with what uk_meta_run_guarded() returned in it. A trap ends the
@@ -2602,9 +2676,7 @@ export fn w2c_unkernel_wasm_cpu_start(cpu: *Cpu, id: u32, idle: u64) callconv(.c
 fn endCpuProcess(vm: *KwW2cVm, status: c_int, trap_code: c_int, exit_code: c_int) noreturn {
     switch (status) {
         -1 => {
-            var buf: [96]u8 = undefined;
-            const msg = std.fmt.bufPrint(&buf, "rekernel-host: cpu {d} wasm trap {d}\n", .{ vm.cpu.id, trap_code }) catch "rekernel-host: cpu wasm trap\n";
-            writeStderr(msg);
+            reportCpuTrap(vm.cpu.id, trap_code);
             if (vm.smp_ctrl) |sc| sc.trap_code = trap_code;
             exitMachineFromCpuProcess(vm, 254);
         },
@@ -2630,7 +2702,7 @@ fn exitMachineFromCpuProcess(vm: *KwW2cVm, code: c_int) noreturn {
 }
 
 export fn w2c_unkernel_wasm_uk_cow_init(cpu: *Cpu, cow_start: u64, cow_size: u64) callconv(.c) u32 {
-    if (!cfg.is_smp) return 0;
+    if (!cfg.is_smp or cfg.has_programs) return 0;
     const mem = cpu.vm.mem orelse return @bitCast(-KW_EINVAL);
     const rc = uk_meta_configure_cow(mem, cow_start, cow_size);
     traceFork("cow_init start=0x{x} size=0x{x} rc={d}", .{ cow_start, cow_size, rc });
@@ -2638,7 +2710,7 @@ export fn w2c_unkernel_wasm_uk_cow_init(cpu: *Cpu, cow_start: u64, cow_size: u64
 }
 
 export fn w2c_unkernel_wasm_uk_cow_reset(_: *Cpu, reset_offset: u64, reset_size: u64) callconv(.c) u32 {
-    if (!cfg.is_smp) return 0;
+    if (!cfg.is_smp or cfg.has_programs) return 0;
     if (uk_meta_reset_cow(reset_offset, reset_size) == 0) return 0;
     perror("rekernel-host: cannot give a program its private memory");
     return @bitCast(-KW_EINVAL);
@@ -2657,7 +2729,7 @@ fn startIdleTask() callconv(.c) void {
 /// of the program's private memory, and the native call stack that this runs on. It may outlive the
 /// process that forked it, as the guest's processes do.
 export fn w2c_unkernel_wasm_uk_fork(cpu: *Cpu, child_cpu: u32, idle_task: u64, child_task: u64, is_child_out_ptr: u64) callconv(.c) u64 {
-    if (!cfg.is_smp) return @bitCast(@as(i64, -KW_ENODEV));
+    if (!cfg.is_smp or cfg.has_programs) return @bitCast(@as(i64, -KW_ENODEV));
     const vm = cpu.vm;
     const sc = vm.smp_ctrl orelse return @bitCast(@as(i64, -KW_EINVAL));
     if (child_cpu == 0 or child_cpu >= KW_MAX_CPUS) return @bitCast(@as(i64, -KW_EINVAL));
@@ -2707,6 +2779,7 @@ fn reportCpuDead(vm: *KwW2cVm, id: u32) void {
 }
 
 export fn w2c_unkernel_wasm_uk_cpu_dead(cpu: *Cpu, id: u32) callconv(.c) void {
+    if (cfg.has_programs) return; // no process has a CPU to itself
     traceFork("cpu_dead cpu={d}", .{id});
     reportCpuDead(cpu.vm, id);
     uk_meta_pgo_flush();
@@ -3046,7 +3119,8 @@ export fn w2c_unkernel_kw_host_jit_compile(cpu: *Cpu, ptr: u64, len: u64, slot: 
 
 export fn w2c_unkernel_kw_host_jit_free(cpu: *Cpu, slot: u32) callconv(.c) void {
     const vm = cpu.vm;
-    if (uk_meta_jit_free(vm.cpu.inst.?, slot) == 0) {
+    if (g_jit_disabled) return;
+    if (uk_meta_jit_free(cpu.inst.?, slot) == 0) {
         jitCountAdd(vm, "jit_freed", 1);
     }
 }
@@ -3305,7 +3379,7 @@ fn spawnKwnetBroker(allow_specs: []const [*:0]const u8) bool {
             _ = prctl(PR_SET_PDEATHSIG, @as(c_long, @intFromEnum(c.SIG.KILL)), @as(c_long, 0), @as(c_long, 0), @as(c_long, 0));
         }
         _ = c.close(pair[1]);
-        if (g_exec_mem_fd >= 0) _ = c.close(g_exec_mem_fd);
+        if (g_ram_fd >= 0) _ = c.close(g_ram_fd);
         if (g_egress_fd >= 0) _ = c.close(g_egress_fd);
         if (g_display_shm) |shm| {
             _ = c.munmap(@ptrCast(@alignCast(shm)), disp.DISPLAY_SHM_TOTAL_BYTES);
@@ -3630,6 +3704,7 @@ export fn kw_w2c_vsock_notify(vm_opt: ?*KwW2cVm) callconv(.c) void {
 
 export fn kw_w2c_request_stop(vm_opt: ?*KwW2cVm) callconv(.c) void {
     const vm = vm_opt orelse return;
+    if (cfg.has_programs) return vm.threads.stop(RUN_STOPPED, 0);
     @atomicStore(i32, &vm.stop_requested, 1, .release);
     wakeToExit(vm);
 }
@@ -3651,7 +3726,7 @@ export fn kw_w2c_set_cpus(vm_opt: ?*KwW2cVm, cpus: u32) callconv(.c) void {
 export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
     ensureWasmRtInit();
     const config: KwW2cConfig = if (cfg_opt) |given| given.* else .{};
-    if (!cfg.is_smp) return createVm(&config) catch null;
+    if (!cfg.is_smp or cfg.has_programs) return createVm(&config) catch null;
     // The host processes of a VM's CPUs have its memory at one address: one VM at a time.
     if (uk_meta_open_cow() != 0) {
         perror("rekernel-host: no file for the guest's private memory");
@@ -3697,6 +3772,8 @@ fn createVm(config: *const KwW2cConfig) error{Failed}!*KwW2cVm {
         _ = cmdlineTooLong();
         return error.Failed;
     };
+    // They are threads, which start soon enough, and programs ask how many CPUs there are.
+    if (cfg.has_programs) vm.cmdline.startAllCpus();
 
     if (config.initrd) |initrd| {
         vm.initrd = initrd;
@@ -3746,6 +3823,18 @@ fn createVm(config: *const KwW2cConfig) error{Failed}!*KwW2cVm {
         return error.Failed;
     }
 
+    if (cfg.has_programs) {
+        // The kernel gives pages of its own size to programs, which the host has to map.
+        if (vm.page_size != windows.page_size) {
+            writeStderr("rekernel-host: this image needs a host with pages of 4 KiB\n");
+            return error.Failed;
+        }
+        vm.program_host = program_host.ProgramHost.create(vm, g_ram_fd) catch {
+            perror("rekernel-host: no memory for the guest's programs");
+            return error.Failed;
+        };
+    }
+
     vm.cpu.instantiate() catch return error.Failed;
     vm.irq_word_addr = uk_meta_irq_word_addr(vm.cpu.inst.?);
     return vm;
@@ -3761,7 +3850,7 @@ fn allocateMemory(vm: *KwW2cVm) error{Failed}!void {
             _ = c.close(fd);
             return error.Failed;
         };
-        g_exec_mem_fd = fd;
+        g_ram_fd = fd;
     } else {
         vm.mem = uk_meta_alloc_mem(pages, max_pages) orelse return error.Failed;
     }
@@ -3820,15 +3909,6 @@ fn mapDax(vm: *KwW2cVm, specs: []const KwW2cDaxSpec) error{Failed}!void {
     memoryGrew(vm);
 }
 
-fn primaryStartTrampoline(arg: ?*anyopaque) callconv(.c) void {
-    const vm: *KwW2cVm = @ptrCast(@alignCast(arg.?));
-    if (cfg.is_snapshot) {
-        uk_meta_resume(vm.cpu.inst.?);
-    } else {
-        uk_meta_start(vm.cpu.inst.?);
-    }
-}
-
 fn kw_w2c_configure_det(
     vm: *KwW2cVm,
     seed: u64,
@@ -3863,9 +3943,32 @@ fn kw_w2c_configure_det(
     det.cpu_armed_fuel[0] = det.cpu_last_quantum[0];
 }
 
+/// What kw_w2c_run() returns if the guest ended by `how` (RUN_*, or what uk_meta_run_guarded() adds
+/// to those) with `code`.
+fn runResult(vm: *KwW2cVm, how: c_int, code: c_int) c_int {
+    switch (how) {
+        0 => return 0,
+        RUN_EXITED => return code,
+        RUN_STOPPED => return KW_W2C_ERR_STOPPED,
+        else => {
+            vm.trap_code = code;
+            vm.trap_reported = how == RUN_TRAPPED;
+            return KW_W2C_ERR_TRAP;
+        },
+    }
+}
+
+/// The CPUs go on, for as long as the process does: nothing of the machine can be freed.
+fn runWithPrograms(vm: *KwW2cVm) c_int {
+    vm.program_host.start() catch return KW_W2C_ERR_INVALID;
+    const end = vm.threads.run(vm) catch return KW_W2C_ERR_INVALID;
+    return runResult(vm, end.how, end.code);
+}
+
 export fn kw_w2c_run(vm_opt: ?*KwW2cVm) callconv(.c) c_int {
     const vm = vm_opt orelse return KW_W2C_ERR_INVALID;
     if (vm.cpu.inst == null) return KW_W2C_ERR_INVALID;
+    if (cfg.has_programs) return runWithPrograms(vm);
 
     const outer_cpu = tls_cpu;
     tls_cpu = &vm.cpu;
@@ -3883,24 +3986,12 @@ export fn kw_w2c_run(vm_opt: ?*KwW2cVm) callconv(.c) c_int {
 
     var trap_code: c_int = 0;
     var exit_code: c_int = 0;
-    const status = uk_meta_run_guarded(primaryStartTrampoline, vm, &trap_code, &exit_code);
+    var start: CpuStart = .{ .cpu = &vm.cpu };
+    const status = uk_meta_run_guarded(CpuStart.runGuarded, &start, &trap_code, &exit_code);
     // The process of a guest's fork() is a copy of this one, and what ends it comes here too. The
     // rest is the first process's to do, and nobody called this one.
     if (cfg.is_smp and !vm.cpu.isFirst()) endCpuProcess(vm, status, trap_code, exit_code);
-    const ret: c_int = switch (status) {
-        0 => 0,
-        RUN_EXITED => exit_code,
-        RUN_STOPPED => KW_W2C_ERR_STOPPED,
-        RUN_TRAPPED => blk: {
-            vm.trap_code = exit_code;
-            vm.trap_reported = true;
-            break :blk KW_W2C_ERR_TRAP;
-        },
-        else => blk: {
-            vm.trap_code = trap_code;
-            break :blk KW_W2C_ERR_TRAP;
-        },
-    };
+    const ret = runResult(vm, status, if (status == -1) trap_code else exit_code);
 
     if (detEnabled(vm)) |det| {
         _ = detChargePartialFuel(0, det);
@@ -3923,7 +4014,7 @@ export fn kw_w2c_run(vm_opt: ?*KwW2cVm) callconv(.c) c_int {
 
 export fn kw_w2c_destroy(vm_opt: ?*KwW2cVm) callconv(.c) void {
     destroyVm(vm_opt orelse return);
-    if (cfg.is_smp) uk_meta_close_cow();
+    if (cfg.is_smp and !cfg.has_programs) uk_meta_close_cow();
 }
 
 fn destroyVm(vm: *KwW2cVm) void {
@@ -3961,7 +4052,8 @@ fn destroyVm(vm: *KwW2cVm) void {
 // ---- Host OS default-deny sandbox (sandbox.zig) ----
 
 export fn kw_w2c_apply_sandbox() callconv(.c) c_int {
-    sandbox.enter(.{ .processes = cfg.is_smp }) catch |err| {
+    // The CPUs are processes, but threads if programs have address spaces in this one.
+    sandbox.enter(.{ .processes = cfg.is_smp and !cfg.has_programs }) catch |err| {
         if (err == error.Unsupported) c._errno().* = @intFromEnum(c.E.NOSYS);
         return -1;
     };
@@ -4294,6 +4386,9 @@ const PortForwardMux = struct {
 // accepted client FDs are inherited directly by forked guest worker processes,
 // giving 1-hop native TCP latency with zero socket()/bind()/connect() authority
 // and strict Wasm linear-memory SFI bounds checks on every buffer.
+//
+// The tables below are a process's, for the one CPU that it runs. The guest gets no socket where
+// CPUs are threads (cfg.has_programs).
 
 const HNET_MAX_FDS: usize = 1024;
 var g_hnet_fds: [HNET_MAX_FDS]c_int = @splat(-1);
@@ -4377,6 +4472,7 @@ inline fn hnetGetFd(hfd: i32) ?c_int {
 }
 
 export fn w2c_unkernel_wasm_hnet_claim_port(cpu: *Cpu, guest_port: u32) callconv(.c) i32 {
+    if (cfg.has_programs) return -KW_ENOENT;
     if (clusterEnabled(cpu.vm)) |cl| {
         if (guest_port == 0 or guest_port > 65535) return -KW_EINVAL;
         const port: u16 = @intCast(guest_port);
@@ -4535,6 +4631,7 @@ export fn w2c_unkernel_wasm_hnet_poll(
     nfds: u32,
     timeout_ms: i32,
 ) callconv(.c) i32 {
+    if (cfg.has_programs) return -KW_ENOSYS;
     const vm = cpu.vm;
     checkExitRequested(vm);
     const ready = hnetPoll(cpu, hfds_ptr, events_ptr, revents_ptr, nfds, timeout_ms);
@@ -5244,7 +5341,7 @@ fn spawnEgressBroker(allow_specs: []const [*:0]const u8, dns_info: HostDnsInfo) 
             _ = prctl(PR_SET_PDEATHSIG, @as(c_long, @intFromEnum(c.SIG.KILL)), @as(c_long, 0), @as(c_long, 0), @as(c_long, 0));
         }
         _ = c.close(pair[1]);
-        if (g_exec_mem_fd >= 0) _ = c.close(g_exec_mem_fd);
+        if (g_ram_fd >= 0) _ = c.close(g_ram_fd);
         if (g_display_shm) |shm| {
             _ = c.munmap(@ptrCast(@alignCast(shm)), disp.DISPLAY_SHM_TOTAL_BYTES);
             g_display_shm = null;
@@ -5272,8 +5369,9 @@ fn stopEgressBroker() void {
 // ---- Opt-in Pre-sandbox Dynamic Wasm Compilation & Execution Broker (--enable-wasm-exec) ----
 // Strictly disabled by default; never enabled during --snapshot-out.
 
-var g_want_shared_mem_fd: bool = false;
-var g_exec_mem_fd: c_int = -1;
+var g_want_shared_mem_fd: bool = cfg.has_programs;
+/// The guest's RAM, if it is in a file: for the broker, or for windows (program_host.zig).
+var g_ram_fd: c_int = -1;
 var g_exec_fd: c_int = -1;
 var g_exec_caps: u32 = 0;
 var g_exec_broker_pid: c.pid_t = 0;
@@ -5322,8 +5420,8 @@ fn spawnExecBroker(
     // On Linux and macOS UP, the container process no longer needs mem_fd after mmap.
     // On macOS SMP, uk_meta_configure_cow() closes uk_meta_shared_mem_fd during early boot.
     if (!(is_macos and cfg.is_smp)) {
-        _ = c.close(g_exec_mem_fd);
-        g_exec_mem_fd = -1;
+        _ = c.close(g_ram_fd);
+        g_ram_fd = -1;
     }
     return true;
 }
@@ -5343,41 +5441,6 @@ fn stopExecBroker() void {
 export fn w2c_unkernel_wasm_exec_caps(_: *Cpu) callconv(.c) u32 {
     return if (g_exec_fd >= 0) g_exec_caps else 0;
 }
-
-// Programs that the kernel loads from files need a host that compiles Wasm at run time
-// (unkernel/js/core/programs.ts); here user code is only what was sealed into the image.
-export fn w2c_unkernel_wasm_program_open(_: *Cpu, _: u64, _: u64, _: u64, _: u64) callconv(.c) i32 {
-    return -KW_ENOSYS;
-}
-export fn w2c_unkernel_wasm_program_write(_: *Cpu, _: u32, _: u64, _: u64, _: u64) callconv(.c) i32 {
-    return -KW_ENOSYS;
-}
-export fn w2c_unkernel_wasm_program_compile(_: *Cpu, _: u32, _: u64) callconv(.c) i32 {
-    return -KW_ENOSYS;
-}
-export fn w2c_unkernel_wasm_program_start(_: *Cpu, _: u32, _: u64) callconv(.c) i64 {
-    return -KW_ENOSYS;
-}
-export fn w2c_unkernel_wasm_program_close(_: *Cpu, _: u32) callconv(.c) void {}
-export fn w2c_unkernel_wasm_program_clone(_: *Cpu, _: u32) callconv(.c) i32 {
-    return -KW_ENOSYS;
-}
-export fn w2c_unkernel_wasm_program_publish(_: *Cpu, _: u32, _: u64) callconv(.c) i32 {
-    return -KW_ENOSYS;
-}
-export fn w2c_unkernel_wasm_program_import(_: *Cpu, _: u64) callconv(.c) i32 {
-    return -KW_ENOSYS;
-}
-export fn w2c_unkernel_wasm_program_unpublish(_: *Cpu, _: u64) callconv(.c) void {}
-export fn w2c_unkernel_wasm_program_start_mmu(_: *Cpu, _: u32, _: u32, _: u64, _: u64) callconv(.c) i32 {
-    return -KW_ENOSYS;
-}
-export fn w2c_unkernel_wasm_mmu_create(_: *Cpu) callconv(.c) i32 {
-    return -KW_ENOSYS;
-}
-export fn w2c_unkernel_wasm_mmu_destroy(_: *Cpu, _: u32) callconv(.c) void {}
-export fn w2c_unkernel_wasm_mmu_set_pte(_: *Cpu, _: u32, _: u32, _: u32, _: u32) callconv(.c) void {}
-export fn w2c_unkernel_wasm_mmu_clear_range(_: *Cpu, _: u32, _: u32, _: u32, _: u32) callconv(.c) void {}
 
 export fn w2c_unkernel_wasm_exec_spawn(
     cpu: *Cpu,
@@ -5468,6 +5531,7 @@ export fn w2c_unkernel_wasm_hnet_connect(
     port_be: u32,
     nonblock: u32,
 ) callconv(.c) i32 {
+    if (cfg.has_programs) return -KW_EACCES;
     const vm = cpu.vm;
     if (clusterEnabled(vm)) |cl| {
         const det = detEnabled(vm) orelse return -KW_EINVAL;
@@ -6038,6 +6102,15 @@ fn addFdDisk(
     return true;
 }
 
+/// The threads and processes that hostMain() has started, but for those of the guest's CPUs.
+fn stopHelpers() void {
+    stopDisplay();
+    stopKwnetBroker();
+    stopJitRecorder();
+    stopExecBroker();
+    stopEgressBroker();
+}
+
 fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     // Ignore SIGPIPE so abrupt client disconnects on forwarded TCP ports never kill the host.
     var pipe_sa: c.Sigaction = std.mem.zeroes(c.Sigaction);
@@ -6481,6 +6554,10 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         if (cenv.len > 0) cmdline.append(cenv) catch return cmdlineTooLong();
     }
 
+    if (cfg.has_programs and (det_enabled or snapshot_out_fd >= 0 or enable_wasm_exec or enable_arm64_exec)) {
+        writeStderr("rekernel-host: this image cannot run with --deterministic, --cluster-*, --snapshot-out or --enable-*-exec: its programs have address spaces of their own\n");
+        return 1;
+    }
     if (det_enabled) {
         // Isolate deterministic execution from host network, DNS, ports, display, and TTY stdin.
         no_net = true;
@@ -6659,7 +6736,7 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         enable_wasm_exec = false;
         enable_arm64_exec = false;
     }
-    g_want_shared_mem_fd = enable_wasm_exec or enable_arm64_exec;
+    if (enable_wasm_exec or enable_arm64_exec) g_want_shared_mem_fd = true;
 
     const vm = kw_w2c_create(&vm_cfg) orelse {
         stopDisplay();
@@ -6667,11 +6744,7 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         return 255;
     };
     defer {
-        stopDisplay();
-        stopKwnetBroker();
-        stopJitRecorder();
-        stopExecBroker();
-        stopEgressBroker();
+        stopHelpers();
         kw_w2c_destroy(vm);
     }
     g_signal_vm = vm;
@@ -6775,8 +6848,8 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     }
 
     // Opt-in pre-sandbox dynamic exec broker (strictly disabled by default; requires --enable-wasm-exec or --enable-arm64-exec).
-    if ((enable_wasm_exec or enable_arm64_exec) and snapshot_out_fd < 0 and g_exec_mem_fd >= 0) {
-        if (!spawnExecBroker(g_exec_mem_fd, vm.ram_bytes, @intCast(vm.page_size), wasm_exec_cache, wasm_exec_builder, enable_wasm_exec, enable_arm64_exec)) {
+    if ((enable_wasm_exec or enable_arm64_exec) and snapshot_out_fd < 0 and g_ram_fd >= 0) {
+        if (!spawnExecBroker(g_ram_fd, vm.ram_bytes, @intCast(vm.page_size), wasm_exec_cache, wasm_exec_builder, enable_wasm_exec, enable_arm64_exec)) {
             perror("rekernel-host: spawn dynamic exec broker");
             return 255;
         }
@@ -6784,7 +6857,8 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
 
     // Opt-in pre-sandbox JIT cache recorder (must fork before spawning pthreads
     // so the helper inherits a clean single-threaded state outside Seatbelt/seccomp).
-    g_jit_disabled = no_jit;
+    // Its functions would be only on the CPU that installed them.
+    g_jit_disabled = no_jit or cfg.has_programs;
     if (!no_jit and snapshot_out_fd < 0) {
         if (jit_record_dir) |jdir| {
             if (!spawnJitRecorder(jdir)) {
@@ -6861,6 +6935,12 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         }
     }
 
+    if (cfg.has_programs) {
+        // The CPUs still use all the rest.
+        stopHelpers();
+        c._exit(exit_code);
+    }
+
     if (vsock_bridge.rx_started) {
         _ = shutdown(vsock_fd, c.SHUT.RDWR);
         _ = pthread_join(vsock_bridge.rx_thread, null);
@@ -6885,6 +6965,8 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
 }
 
 comptime {
+    if (cfg.has_programs and (!cfg.is_smp or cfg.is_lib or cfg.is_snapshot)) @compileError("programs in windows are for SMP executables");
+    _ = program_host; // its host functions
     if (!cfg.is_lib) {
         @export(&hostMain, .{ .name = "main", .linkage = .strong });
     }

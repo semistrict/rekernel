@@ -9,7 +9,9 @@
 const std = @import("std");
 const c = std.c;
 const cpio = @import("cpio.zig");
+const image_programs = @import("image_programs.zig");
 const native = @import("native.zig");
+const program = @import("program.zig");
 const spec_mod = @import("spec.zig");
 const unikernel = @import("unikernel.zig");
 const wasm_mod = @import("wasm.zig");
@@ -59,6 +61,8 @@ pub const SealResult = struct {
     snapshot_bytes: usize = 0,
     rootfs_entries: usize,
     apps_linked: usize,
+    /// Files that are programs with address spaces of their own.
+    programs: usize = 0,
     is_smp: bool,
     wasm_opt_applied: bool = false,
     jit_baked: usize = 0,
@@ -251,6 +255,32 @@ fn buildFinalOrAutoPgo(
     return native.buildNative(gpa, io, use_opts);
 }
 
+/// The file at `path`, if it is a Wasm module.
+fn readIfWasm(a: std.mem.Allocator, io: std.Io, path: []const u8) !?[]const u8 {
+    var file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    var magic: [4]u8 = undefined;
+    var r = file.reader(io, &.{});
+    if (try r.interface.readSliceShort(&magic) < magic.len or !std.mem.eql(u8, &magic, "\x00asm")) return null;
+    return try std.Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited);
+}
+
+/// A native image with programs is a process whose threads are the guest's CPUs, which leaves out some of what
+/// others can do.
+fn checkRunsPrograms(opts: SealOptions) !void {
+    const refused: []const struct { asked: bool, what: []const u8 } = &.{
+        .{ .asked = opts.lib, .what = "--lib" },
+        .{ .asked = opts.snapshot or opts.spec.snapshot, .what = "--snapshot" },
+        .{ .asked = opts.deterministic_fuel or opts.spec.deterministic_fuel, .what = "--deterministic-fuel" },
+        .{ .asked = opts.arm64_app_path != null, .what = "--arm64-app" },
+        .{ .asked = opts.jit_cache != null or opts.jit_cmd != null, .what = "--jit-cache" },
+    };
+    for (refused) |r| if (r.asked) {
+        std.debug.print("rekernel seal: {s} is not for an image with programs of their own address spaces\n", .{r.what});
+        return error.NotWithPrograms;
+    };
+}
+
 pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !SealResult {
     const t0 = monotonicMs(io);
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -264,6 +294,16 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
 
     var effective_cmdline: []const u8 = spec.cmdline;
     var embedded_initrd: ?[]const u8 = null;
+
+    // An app is either part of the kernel's image, or a program that the kernel runs from a file.
+    var fused: std.ArrayList(spec_mod.AppSpec) = .empty;
+    var linked_programs: std.ArrayList(struct { path: []const u8, file: []const u8 }) = .empty;
+    for (spec.apps.items) |app| {
+        const file = try readIfWasm(a, io, app.path);
+        if (file != null and try program.inspect(file.?) != null) {
+            try linked_programs.append(a, .{ .path = app.guest_path, .file = file.? });
+        } else try fused.append(a, app);
+    }
 
     if (spec.apps.items.len == 0) {
         if (spec.kernel_wasm) |kw| {
@@ -294,11 +334,14 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
         const src_abs = try std.fs.path.resolve(a, &.{asset.src});
         try asset_overlay.copyHostPath(io, src_abs, asset.dest);
     }
-    for (spec.apps.items) |app| {
-        if (!asset_overlay.map.contains(app.guest_path)) {
+    for (fused.items) |app| {
+        if (!asset_overlay.has(app.guest_path)) {
             try asset_overlay.addFile(app.guest_path, "#!rekernel-wasm64\n", 0o100755);
         }
     }
+    for (linked_programs.items) |p| try asset_overlay.addFile(p.path, p.file, 0o755);
+    const programs = try image_programs.finishAll(a, &asset_overlay, opts.target);
+    if (programs.to_compile.len > 0) try checkRunsPrograms(opts);
     const initrd_bytes: []const u8 = blk: {
         if (asset_overlay.count() > 0) {
             if (embedded_initrd) |ei| {
@@ -321,12 +364,15 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
     var wasm_to_seal: []const u8 = "";
     var cleanup_tmp_wasm = false;
 
-    if (spec.apps.items.len > 0) {
+    if (fused.items.len > 0 or (programs.files > 0 and spec.kernel_wasm == null)) {
         const kit_dir = spec.kit_dir orelse return error.MissingUnikernelKit;
 
         var default_cmd: std.ArrayList([]const u8) = .empty;
         for (spec.entrypoint) |arg| try default_cmd.append(a, arg);
         for (spec.cmd) |arg| try default_cmd.append(a, arg);
+        if (default_cmd.items.len == 0 and fused.items.len == 0 and linked_programs.items.len > 0) {
+            try default_cmd.append(a, linked_programs.items[0].path);
+        }
 
         var rand_buf: [6]u8 = undefined;
         io.random(&rand_buf);
@@ -343,7 +389,7 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
         const linked = try unikernel.linkWasmUnikernel(gpa, io, .{
             .kit_dir = kit_dir,
             .repo_root = opts.repo_root,
-            .apps = spec.apps.items,
+            .apps = fused.items,
             .binary_name = binary_name,
             .default_cmd = default_cmd.items,
             .env = spec.env.items,
@@ -353,9 +399,9 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
             .lto = opts.lto,
             .pgo_use = opts.pgo_use,
             .wasm_ld_override = opts.wasm_ld,
-            .disable_cow_fork = (opts.target == .web),
             .clang_override = opts.wasm_clang,
-            .web = (opts.target == .web),
+            .runs_programs = opts.target == .web or programs.to_compile.len > 0,
+            .has_init = programs.files > 0,
         });
         defer gpa.free(linked.wasm_path);
         is_smp = linked.is_smp;
@@ -411,7 +457,8 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
             .binary_bytes = st.size,
             .initrd_bytes = initrd_bytes.len,
             .rootfs_entries = asset_overlay.count(),
-            .apps_linked = spec.apps.items.len,
+            .apps_linked = fused.items.len,
+            .programs = programs.files,
             .is_smp = is_smp,
             .wasm_opt_applied = wasm_opt_applied,
             .elapsed_ms = monotonicMs(io) - t0,
@@ -442,7 +489,8 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
             .binary_bytes = web_res.wasm_bytes,
             .initrd_bytes = initrd_bytes.len,
             .rootfs_entries = asset_overlay.count(),
-            .apps_linked = spec.apps.items.len,
+            .apps_linked = fused.items.len,
+            .programs = programs.files,
             .is_smp = is_smp,
             .wasm_opt_applied = wasm_opt_applied,
             .elapsed_ms = monotonicMs(io) - t0,
@@ -587,7 +635,8 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
             .initrd_bytes = initrd_bytes.len,
             .snapshot_bytes = enc.compressed_bytes,
             .rootfs_entries = asset_overlay.count(),
-            .apps_linked = spec.apps.items.len,
+            .apps_linked = fused.items.len,
+            .programs = programs.files,
             .is_smp = is_smp,
             .jit_baked = built.jit_baked,
             .jit_obj_hits = built.jit_obj_hits,
@@ -598,6 +647,7 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
 
     const built = try buildFinalOrAutoPgo(gpa, a, io, .{
         .wasm_path = wasm_to_seal,
+        .programs = programs.to_compile,
         .output_path = output_abs,
         .repo_root = opts.repo_root,
         .host_src = host_src,
@@ -629,7 +679,8 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
         .initrd_bytes = initrd_bytes.len,
         .snapshot_bytes = 0,
         .rootfs_entries = asset_overlay.count(),
-        .apps_linked = spec.apps.items.len,
+        .apps_linked = fused.items.len,
+        .programs = programs.files,
         .is_smp = is_smp,
         .jit_baked = built.jit_baked,
         .jit_obj_hits = built.jit_obj_hits,

@@ -10,10 +10,22 @@ const c = std.c;
 const a64_aot = @import("a64_aot");
 const jit_cache = @import("jit_cache.zig");
 const obj_cache = @import("obj_cache.zig");
+const program = @import("program.zig");
+const program_glue = @import("program_glue.zig");
 const wasm = @import("wasm.zig");
+
+/// A program of the guest that is compiled with the image, and which runs in a window of the host's MMU.
+pub const Program = struct {
+    /// As the guest's file for it says (`writeProgramFile` in `host_wire.zig`).
+    name: []const u8,
+    /// Finished for a window (`program.zig`).
+    wasm: []const u8,
+};
 
 pub const NativeBuildOptions = struct {
     wasm_path: []const u8,
+    /// The kernel has to be linked for them (`LinkUnikernelOptions.runs_programs`).
+    programs: []const Program = &.{},
     output_path: []const u8,
     repo_root: []const u8,
     host_src: []const u8,
@@ -388,6 +400,27 @@ const PhaseTimer = struct {
     }
 };
 
+/// Run `jobs`, as many at once as `maxJobs` says. Returns how long each took, in ns.
+fn runJobs(gpa: std.mem.Allocator, a: std.mem.Allocator, io: std.Io, jobs: []const CompileJob, cache: ?*obj_cache.ObjCache, tmp_dir: []const u8) ![]const i96 {
+    const durations_ns = try a.alloc(i96, jobs.len);
+    @memset(durations_ns, 0);
+    var ctx: PoolCtx = .{
+        .gpa = gpa,
+        .io = io,
+        .jobs = jobs,
+        .durations_ns = durations_ns,
+        .cache = cache,
+        .tmp_dir = tmp_dir,
+        .next_idx = .init(0),
+        .failed = .init(false),
+    };
+    const threads = try a.alloc(std.Thread, @min(maxJobs(), jobs.len));
+    for (threads) |*t| t.* = try std.Thread.spawn(.{}, workerFn, .{&ctx});
+    for (threads) |t| t.join();
+    if (ctx.failed.load(.acquire)) return error.CompileFailed;
+    return durations_ns;
+}
+
 const PoolCtx = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -439,7 +472,7 @@ fn defaultShards(wasm_size: u64) u32 {
     const mib = 1024 * 1024;
     // wasm2c has all of its files open at once, and macOS lets a process have 256.
     const by_size: u32 = @intCast(@min(wasm_size / (3 * mib), 240));
-    const at_least: u32 = if (wasm_size >= 12 * mib) 32 else if (wasm_size >= 4 * mib) 16 else 8;
+    const at_least: u32 = if (wasm_size >= 12 * mib) 32 else if (wasm_size >= 4 * mib) 16 else @intCast(1 + wasm_size * 2 / mib);
     return @max(at_least, by_size);
 }
 
@@ -456,6 +489,64 @@ fn maxJobs() usize {
 fn absolutePath(a: std.mem.Allocator, io: std.Io, path: []const u8) ![]const u8 {
     if (std.fs.path.isAbsolute(path)) return path;
     return std.fs.path.join(a, &.{ try std.process.currentPathAlloc(io, a), path });
+}
+
+/// Add the C files that `wasm2c` wrote to `dir` for `modules`, sorted: `MODULE.c` and `MODULE_N.c`.
+fn appendShards(a: std.mem.Allocator, io: std.Io, dir_path: []const u8, modules: []const []const u8, to: *std.ArrayList([]const u8)) !void {
+    const first = to.items.len;
+    var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |ent| {
+        if (!std.mem.endsWith(u8, ent.name, ".c")) continue;
+        const module = ent.name[0 .. std.mem.indexOfScalar(u8, ent.name, '_') orelse ent.name.len - ".c".len];
+        for (modules) |m| {
+            if (std.mem.eql(u8, m, module)) try to.append(a, try std.fs.path.join(a, &.{ dir_path, ent.name }));
+        }
+    }
+    std.mem.sort([]const u8, to.items[first..], {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.order(u8, x, y) == .lt;
+        }
+    }.lt);
+}
+
+/// What to call the module of a program in C: its name in one word, as `wasm2c` would double each `_`, which also
+/// ends the name in those of its files. Not one of `taken`.
+fn programModule(a: std.mem.Allocator, name: []const u8, taken: []const []const u8) ![]const u8 {
+    var word: std.ArrayList(u8) = .empty;
+    try word.appendSlice(a, "prog");
+    var start = true;
+    for (name) |ch| {
+        if (std.ascii.isAlphanumeric(ch)) try word.append(a, if (start) std.ascii.toUpper(ch) else ch);
+        start = !std.ascii.isAlphanumeric(ch);
+    }
+    const len = word.items.len;
+    var n: usize = 1;
+    next: while (true) : (n += 1) {
+        for (taken) |t| if (std.mem.eql(u8, t, word.items)) {
+            word.shrinkRetainingCapacity(len);
+            try word.print(a, "N{d}", .{n});
+            continue :next;
+        };
+        return word.items;
+    }
+}
+
+/// The C code that connects the programs to the kernel.
+fn programGlue(a: std.mem.Allocator, io: std.Io, dir: []const u8, kernel_header: []const u8, programs: []const Program, modules: []const []const u8) ![]const u8 {
+    const connected = try a.alloc(program_glue.Program, programs.len);
+    for (programs, modules, connected) |p, module, *to| to.* = .{
+        .name = p.name,
+        .module = module,
+        .header = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/{s}.h", .{ dir, module }), a, .unlimited),
+        .data = (try program.inspect(p.wasm) orelse return error.NotAProgram).data,
+    };
+    var problem: []const u8 = "";
+    return program_glue.generate(a, kernel_header, connected, &problem) catch |err| {
+        if (err == error.Misfit) std.debug.print("rekernel: {s}\n", .{problem});
+        return err;
+    };
 }
 
 pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions) !NativeBuildResult {
@@ -505,10 +596,30 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
         try wasm2c_argv.append(a, "--a64-host-entry");
     }
     try wasm2c_argv.appendSlice(a, &.{ "-o", uk_c });
-    try runChecked(a, io, wasm2c_argv.items);
+    var translations: std.ArrayList(CompileJob) = .empty;
+    try translations.append(a, .{ .argv = wasm2c_argv.items });
+    const program_modules = try a.alloc([]const u8, opts.programs.len);
+    for (opts.programs, program_modules, 0..) |p, *module, i| {
+        module.* = try programModule(a, p.name, program_modules[0..i]);
+        const wasm_path = try std.fmt.allocPrint(a, "{s}/{s}.wasm", .{ tmp, module.* });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = wasm_path, .data = p.wasm });
+        try translations.append(a, .{ .argv = try a.dupe([]const u8, &.{
+            wasm2c_bin,
+            wasm_path,
+            "--enable-threads",
+            "--no-debug-names",
+            try std.fmt.allocPrint(a, "--module-name={s}", .{module.*}),
+            try std.fmt.allocPrint(a, "--num-outputs={d}", .{defaultShards(p.wasm.len)}),
+            "-o",
+            try std.fmt.allocPrint(a, "{s}/{s}.c", .{ tmp, module.* }),
+        }) });
+    }
+    _ = try runJobs(gpa, a, io, translations.items, null, tmp);
     timer.lap(a, "wasm2c");
     const uk_h_bytes = try std.Io.Dir.cwd().readFileAlloc(io, uk_h, a, .unlimited);
     const is_smp = std.mem.indexOf(u8, uk_h_bytes, "wasm_rt_shared_memory_t") != null;
+    const has_programs = opts.programs.len > 0;
+    if (has_programs and !is_smp) return error.ProgramsNeedSmpKernel;
 
     // 1b. Optional whole-function static ARM64 -> Wasm64 AOT app lifting.
     // Place the 64 MiB MAP_PRIVATE COW arena at 14 GiB (>= 4 GiB, inside the 16 GiB
@@ -588,8 +699,15 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
 
     // 2. Generate embedded asset C + assembly (.incbin).
     var extra_sources: std.ArrayList([]const u8) = .empty;
-    const meta_c = try std.fmt.allocPrint(a, "{s}/uk_embedded_meta.c", .{tmp});
+    const meta_c = try std.fmt.allocPrint(a, "{s}/embedded_meta.c", .{tmp});
     try extra_sources.append(a, meta_c);
+
+    if (has_programs) {
+        const glue_c = try std.fmt.allocPrint(a, "{s}/program_glue.c", .{tmp});
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = glue_c, .data = try programGlue(a, io, tmp, uk_h_bytes, opts.programs, program_modules) });
+        try extra_sources.append(a, glue_c);
+        try extra_sources.append(a, try std.fmt.allocPrint(a, "{s}/runtime/uk_programs.c", .{opts.repo_root}));
+    }
 
     if (opts.snapshot_blob) |snap_blob| {
         const snap_bin = try std.fmt.allocPrint(a, "{s}/snapshot.bin", .{tmp});
@@ -792,29 +910,15 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
 
     // 3. Collect all shard .c files generated by wasm2c.
     var shard_files: std.ArrayList([]const u8) = .empty;
-    {
-        var dir = try std.Io.Dir.cwd().openDir(io, tmp, .{ .iterate = true });
-        defer dir.close(io);
-        var it = dir.iterate();
-        while (try it.next(io)) |ent| {
-            if (std.mem.endsWith(u8, ent.name, ".c")) {
-                const is_uk_shard = (std.mem.eql(u8, ent.name, "uk.c") or std.mem.startsWith(u8, ent.name, "uk_")) and
-                    !std.mem.eql(u8, ent.name, "uk_embedded_meta.c");
-                const is_a64_shard = has_a64_app and (std.mem.eql(u8, ent.name, "a64app.c") or std.mem.startsWith(u8, ent.name, "a64app_"));
-                if (is_uk_shard or is_a64_shard) {
-                    try shard_files.append(a, try std.fmt.allocPrint(a, "{s}/{s}", .{ tmp, ent.name }));
-                }
-            }
-        }
-    }
-    std.mem.sort([]const u8, shard_files.items, {}, struct {
-        fn lt(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.order(u8, x, y) == .lt;
-        }
-    }.lt);
+    try appendShards(a, io, tmp, &.{"uk"}, &shard_files);
+    if (has_a64_app) try appendShards(a, io, tmp, &.{"a64app"}, &shard_files);
+    var program_shards: std.ArrayList([]const u8) = .empty;
+    try appendShards(a, io, tmp, program_modules, &program_shards);
 
     // 4. Build compile job list (runtime, host, embedded assets, shards).
     var base_flags: std.ArrayList([]const u8) = .empty;
+    // For all but the programs, whose memory is not the only one of its kind.
+    var kernel_flags: std.ArrayList([]const u8) = .empty;
     try base_flags.append(a, try std.fmt.allocPrint(a, "-{s}", .{opts.opt}));
     if (!std.mem.eql(u8, opts.opt, "O0")) {
         // Unlock ARMv8.1+ LSE atomics (casal/ldaddal) and host microarch tuning.
@@ -834,7 +938,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
     try host_harden_flags.append(a, "-fstack-protector-strong");
     try host_harden_flags.append(a, "-ftrivial-auto-var-init=zero");
     if (is_zig_host) {
-        try base_flags.append(a, "-DWASM_RT_TRAP_HANDLER=uk_meta_trap_handler");
+        try base_flags.append(a, if (has_programs) "-DWASM_RT_TRAP_HANDLER=rekernel_program_trap" else "-DWASM_RT_TRAP_HANDLER=uk_meta_trap_handler");
     }
     if (has_start) try base_flags.append(a, "-DREKERNEL_HAS_START=1");
     if (has_resume) try base_flags.append(a, "-DREKERNEL_HAS_RESUME=1");
@@ -845,8 +949,9 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
     if (has_host_irqs) try base_flags.append(a, "-DREKERNEL_HAS_HOST_IRQS=1");
     if (has_env_mem) try base_flags.append(a, "-DREKERNEL_HAS_ENV_MEM=1");
     if (has_jit_table) try base_flags.append(a, "-DREKERNEL_HAS_JIT_TABLE=1");
-    if (opts.lib) {
-        try base_flags.append(a, "-DKW_W2C_LIB=1");
+    if (opts.lib) try base_flags.append(a, "-DKW_W2C_LIB=1");
+    if (opts.lib or has_programs) {
+        // The host has handlers of its own, or the program that it is part of.
         try base_flags.append(a, "-DWASM_RT_SKIP_SIGNAL_RECOVERY=1");
         // wasm2c would count the depth of calls instead, for each host thread, which runs many
         // of the guest's tasks. The page below each task's stack ends one that overflows.
@@ -857,8 +962,9 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
         try base_flags.append(a, "-DWASM_RT_FAST_SHARED_MEM=1");
         try base_flags.append(a, "-DWASM_RT_MEM64_GUARD_PAGES=1");
         try base_flags.append(a, "-DWASM_RT_MEM64_VIRTUAL_GUARD=1");
-        try base_flags.append(a, "-DWASM_RT_SINGLE_GLOBAL_MEM_BASE=1");
-        try base_flags.append(a, "-DWASM_RT_SINGLE_THREAD_UNWIND=1");
+        try kernel_flags.append(a, "-DWASM_RT_SINGLE_GLOBAL_MEM_BASE=1");
+        // Otherwise the CPUs are threads of one process.
+        if (!has_programs) try base_flags.append(a, "-DWASM_RT_SINGLE_THREAD_UNWIND=1");
         try base_flags.append(a, "-DWASM_RT_FIXED_MEMORY_SIZE=1");
         if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
             try base_flags.append(a, "-DWASM_RT_ALLOW_SEGUE=1");
@@ -873,6 +979,10 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
     if (fileExists(io, simde_dir)) {
         try base_flags.append(a, try std.fmt.allocPrint(a, "-I{s}", .{simde_dir}));
     }
+
+    // A frame could be larger than what guards the end of a task's stack.
+    if (has_programs and builtin.os.tag == .linux) try base_flags.append(a, "-fstack-clash-protection");
+    try kernel_flags.appendSlice(a, base_flags.items);
 
     var c_only_flags: std.ArrayList([]const u8) = .empty;
     var link_flags: std.ArrayList([]const u8) = .empty;
@@ -961,16 +1071,18 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
         try extra.appendSlice(a, host_harden_flags.items);
         try extra.appendSlice(a, &wasm_rt_defines);
         try extra.appendSlice(a, darwin_warn);
-        try addJob(a, &jobs, &objs, cc, base_flags.items, extra.items, null, src, try std.fmt.allocPrint(a, "{s}/rt_{d}.o", .{ tmp, i }), true);
+        try addJob(a, &jobs, &objs, cc, kernel_flags.items, extra.items, null, src, try std.fmt.allocPrint(a, "{s}/rt_{d}.o", .{ tmp, i }), true);
     }
     if (is_zig_host) {
         const zig_bin = try findZig(a, io);
         const uk_cfg_path = try std.fmt.allocPrint(a, "{s}/uk_cfg.zig", .{tmp});
-        const cfg_src = try std.fmt.allocPrint(a, "pub const is_smp: bool = {s};\npub const is_lib: bool = {s};\npub const is_snapshot: bool = {s};\n", .{
-            if (is_smp) "true" else "false",
-            if (opts.lib) "true" else "false",
-            if (opts.snapshot_blob != null) "true" else "false",
-        });
+        const cfg_src = try std.fmt.allocPrint(a,
+            \\pub const is_smp: bool = {};
+            \\pub const is_lib: bool = {};
+            \\pub const is_snapshot: bool = {};
+            \\pub const has_programs: bool = {};
+            \\
+        , .{ is_smp, opts.lib, opts.snapshot_blob != null, has_programs });
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = uk_cfg_path, .data = cfg_src });
         const host_obj = try std.fmt.allocPrint(a, "{s}/host.o", .{tmp});
         const mroot = try std.fmt.allocPrint(a, "-Mroot={s}", .{opts.host_src});
@@ -1016,7 +1128,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
         try extra.appendSlice(a, c_only_flags.items);
         try extra.appendSlice(a, host_harden_flags.items);
         try extra.appendSlice(a, darwin_warn);
-        try addJob(a, &jobs, &objs, cc, base_flags.items, extra.items, null, opts.host_src, try std.fmt.allocPrint(a, "{s}/host.o", .{tmp}), false);
+        try addJob(a, &jobs, &objs, cc, kernel_flags.items, extra.items, null, opts.host_src, try std.fmt.allocPrint(a, "{s}/host.o", .{tmp}), false);
     }
     for (extra_sources.items, 0..) |src, i| {
         var extra: std.ArrayList([]const u8) = .empty;
@@ -1024,22 +1136,25 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
             try extra.appendSlice(a, c_only_flags.items);
             try extra.appendSlice(a, host_harden_flags.items);
         }
-        try addJob(a, &jobs, &objs, cc, base_flags.items, extra.items, tmp, src, try std.fmt.allocPrint(a, "{s}/emb_{d}.o", .{ tmp, i }), false);
+        try addJob(a, &jobs, &objs, cc, kernel_flags.items, extra.items, std.fs.path.dirname(src), src, try std.fmt.allocPrint(a, "{s}/emb_{d}.o", .{ tmp, i }), false);
     }
-    for (shard_files.items, 0..) |src, i| {
-        var extra: std.ArrayList([]const u8) = .empty;
-        try extra.appendSlice(a, c_only_flags.items);
-        if (!std.mem.eql(u8, opts.opt, "O0")) {
-            try extra.append(a, "-fomit-frame-pointer");
-            try extra.append(a, "-fno-math-errno");
-            // With PGO profiles on x86_64 Linux, split cold TRAP(OOB)/error blocks
-            // into `.text.split` so hot functions stay compact in L1i & iTLB.
-            if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64 and is_clang and opts.pgo_use != null) {
-                try extra.append(a, "-fsplit-machine-functions");
-            }
+    var shard_flags: std.ArrayList([]const u8) = .empty;
+    try shard_flags.appendSlice(a, c_only_flags.items);
+    if (!std.mem.eql(u8, opts.opt, "O0")) {
+        try shard_flags.append(a, "-fomit-frame-pointer");
+        try shard_flags.append(a, "-fno-math-errno");
+        // With PGO profiles on x86_64 Linux, split cold TRAP(OOB)/error blocks
+        // into `.text.split` so hot functions stay compact in L1i & iTLB.
+        if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64 and is_clang and opts.pgo_use != null) {
+            try shard_flags.append(a, "-fsplit-machine-functions");
         }
-        try extra.append(a, "-w");
-        try addJob(a, &jobs, &objs, cc, base_flags.items, extra.items, tmp, src, try std.fmt.allocPrint(a, "{s}/shard_{d}.o", .{ tmp, i }), true);
+    }
+    try shard_flags.append(a, "-w");
+    for (shard_files.items, 0..) |src, i| {
+        try addJob(a, &jobs, &objs, cc, kernel_flags.items, shard_flags.items, tmp, src, try std.fmt.allocPrint(a, "{s}/shard_{d}.o", .{ tmp, i }), true);
+    }
+    for (program_shards.items) |src| {
+        try addJob(a, &jobs, &objs, cc, base_flags.items, shard_flags.items, tmp, src, try std.fmt.allocPrint(a, "{s}.o", .{src}), true);
     }
 
     // Schedule compilation of any uncached kw_host_jit AOT modules into the
@@ -1052,7 +1167,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
                 const tmp_obj = mod.tmp_obj_path.?;
                 var argv: std.ArrayList([]const u8) = .empty;
                 try argv.append(a, cc);
-                try argv.appendSlice(a, base_flags.items);
+                try argv.appendSlice(a, kernel_flags.items);
                 if (!jit_use_obj_cache) {
                     try argv.appendSlice(a, c_only_flags.items);
                 } else if (opts.lto) {
@@ -1078,9 +1193,6 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
 
     // 5. Compile all C/S files in parallel across CPU cores.
     timer.lap(a, "prep");
-    const worker_count = @min(max_jobs, jobs.items.len);
-    const durations_ns = try a.alloc(i96, jobs.items.len);
-    @memset(durations_ns, 0);
     var cache_state: ?obj_cache.ObjCache = null;
     if (opts.obj_cache_dir) |dir| {
         var target_flags: std.ArrayList([]const u8) = .empty;
@@ -1098,22 +1210,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
         };
         timer.lap(a, "obj-cache-init");
     }
-    var pool_ctx: PoolCtx = .{
-        .gpa = gpa,
-        .io = io,
-        .jobs = jobs.items,
-        .durations_ns = durations_ns,
-        .cache = if (cache_state) |*cs| cs else null,
-        .tmp_dir = tmp,
-        .next_idx = std.atomic.Value(usize).init(0),
-        .failed = std.atomic.Value(bool).init(false),
-    };
-    const threads = try a.alloc(std.Thread, worker_count);
-    for (0..worker_count) |ti| {
-        threads[ti] = try std.Thread.spawn(.{}, workerFn, .{&pool_ctx});
-    }
-    for (threads) |t| t.join();
-    if (pool_ctx.failed.load(.acquire)) return error.CompileFailed;
+    const durations_ns = try runJobs(gpa, a, io, jobs.items, if (cache_state) |*cs| cs else null, tmp);
     timer.lap(a, "compile");
     if (opts.timings and jobs.items.len > 0) {
         var sum_ns: i96 = 0;
@@ -1123,7 +1220,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
             if (d > durations_ns[slowest]) slowest = i;
         }
         timer.note(a, "(jobs={d} workers={d} cpu={d}ms slowest={s}:{d}ms)", .{
-            jobs.items.len, worker_count, nsToMs(sum_ns), jobs.items[slowest].label(), nsToMs(durations_ns[slowest]),
+            jobs.items.len, @min(max_jobs, jobs.items.len), nsToMs(sum_ns), jobs.items[slowest].label(), nsToMs(durations_ns[slowest]),
         });
     }
     if (cache_state) |*cs| {
@@ -1273,10 +1370,24 @@ test "a compiler is a Clang by what it defines, not by its path" {
 
 test "a large module is split into more C files" {
     const mib = 1024 * 1024;
-    try std.testing.expectEqual(8, defaultShards(1 * mib));
+    try std.testing.expectEqual(1, defaultShards(100_000));
+    try std.testing.expectEqual(3, defaultShards(1 * mib));
     try std.testing.expectEqual(16, defaultShards(4 * mib));
     try std.testing.expectEqual(32, defaultShards(12 * mib));
     try std.testing.expectEqual(32, defaultShards(96 * mib));
     try std.testing.expectEqual(132, defaultShards(396 * mib));
     try std.testing.expectEqual(240, defaultShards(4096 * mib));
+}
+
+test "the C name of a program's module is one word" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var taken: [4][]const u8 = undefined;
+    for ([_][]const u8{ "/usr/bin/x86_64-cc", "/usr/bin/x86/64/cc", "/usr/bin/x86.64.cc", "/usr/bin/x86" }, 0..) |name, i| {
+        taken[i] = try programModule(a, name, taken[0..i]);
+    }
+    for ([_][]const u8{ "progUsrBinX8664Cc", "progUsrBinX8664CcN1", "progUsrBinX8664CcN2", "progUsrBinX86" }, taken) |want, got| {
+        try std.testing.expectEqualStrings(want, got);
+    }
 }

@@ -123,11 +123,16 @@ pub fn Fibers(comptime State: type) type {
             return (self.current orelse return null).stack();
         }
 
-        /// The end of the room for a task that overflowed its stack at `address`.
-        pub fn overflow(self: *const Self, address: usize) ?usize {
+        /// Whether the current task overflowed its stack at `address`.
+        pub fn overflows(self: *const Self, address: usize) bool {
+            const guard = self.reserve() orelse return false;
+            return address >= guard and address < guard + guard_size;
+        }
+
+        /// The end of the room for a task that overflowed its stack. The thread's own stack has none.
+        pub fn reserve(self: *const Self) ?usize {
             const memory = (self.current orelse return null).memory orelse return null;
-            const guard = @intFromPtr(memory.ptr) + reserve_size;
-            return if (address >= guard and address < guard + guard_size) guard else null;
+            return @intFromPtr(memory.ptr) + reserve_size;
         }
 
         fn create(self: *Self, task: u64, kind: enum { thread, new }) Error!*Fiber {
@@ -393,8 +398,9 @@ test "an address below the stack is an overflow" {
     try testing.expectEqual(stack_size, stack.len);
     stack[0] = 1;
     const bottom = @intFromPtr(stack.ptr);
-    try testing.expectEqual(null, tasks.overflow(bottom));
-    try testing.expectEqual(bottom - guard_size, tasks.overflow(bottom - 1).?);
-    try testing.expectEqual(bottom - guard_size, tasks.overflow(bottom - guard_size).?);
-    try testing.expectEqual(null, tasks.overflow(bottom - guard_size - 1));
+    try testing.expectEqual(bottom - guard_size, tasks.reserve());
+    try testing.expect(!tasks.overflows(bottom));
+    try testing.expect(tasks.overflows(bottom - 1));
+    try testing.expect(tasks.overflows(bottom - guard_size));
+    try testing.expect(!tasks.overflows(bottom - guard_size - 1));
 }

@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 rekernel contributors
+//
+// What program_host.zig needs C for: the kernel that wasm2c translated, wasm2c's runtime, and what a
+// signal says about the thread that it stopped.
+
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <errno.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef __APPLE__
+#include <sys/ucontext.h> /* <ucontext.h> is for the deprecated functions only */
+#else
+#include <ucontext.h>
+#endif
+#include "uk_programs.h"
+#include "wasm-rt-exceptions.h"
+#include "wasm-rt-impl.h"
+
+/* A window at @base, as wasm2c's runtime has memories. */
+void *uk_program_memory(uintptr_t base) {
+  wasm_rt_shared_memory_t *memory = calloc(1, sizeof(*memory));
+  if (!memory) return NULL;
+  memory->data = (void *)base;
+  memory->page_size = 65536;
+  memory->pages = memory->max_pages = 65536;
+  memory->size = memory->ram_size = memory->pages * memory->page_size;
+  memory->is64 = true;
+  return memory;
+}
+
+/* Add entries to the kernel's function table, five for each of @count programs, that call @functions
+ * with the program's part of @entries. Returns the number of the first one, or 0 without memory. */
+uint32_t uk_program_add_entries(w2c_uk *kernel, const wasm_rt_function_ptr_t functions[5], char *entries,
+                                size_t entry_size, uint32_t count) {
+  const wasm_rt_func_type_t types[5] = {
+    wasm2c_uk_get_func_type(1, 1, WASM_RT_I64, WASM_RT_I64),
+    wasm2c_uk_get_func_type(0, 0),
+    wasm2c_uk_get_func_type(2, 1, WASM_RT_I64, WASM_RT_I64, WASM_RT_I32),
+    wasm2c_uk_get_func_type(2, 0, WASM_RT_I64, WASM_RT_I32),
+    wasm2c_uk_get_func_type(4, 0, WASM_RT_I64, WASM_RT_I32, WASM_RT_I64, WASM_RT_I64),
+  };
+  wasm_rt_funcref_table_t *table = w2c_uk_0x5F_indirect_function_table(kernel);
+  uint32_t first = table->size;
+  wasm_rt_funcref_t *data = realloc(table->data, (first + (size_t)count * 5) * sizeof(*data));
+  if (!data) return 0;
+  table->data = data;
+  table->size = table->max_size = first + count * 5;
+  for (uint32_t i = 0; i < count * 5; i++) {
+    data[first + i] = (wasm_rt_funcref_t){
+      .func_type = types[i % 5],
+      .func = functions[i % 5],
+      .module_instance = entries + i / 5 * entry_size,
+    };
+  }
+  return first;
+}
+
+/* ---- The kernel in the middle of a program ---- */
+
+/* The kernel's, which has the only memory of its kind (WASM_RT_SINGLE_GLOBAL_MEM_BASE). */
+extern uint8_t *wasm_rt_global_memory_base;
+void uk_program_returns(void) { uk_set_segment((uintptr_t)wasm_rt_global_memory_base); }
+
+/* What the thread has of the program that a signal stopped, while the kernel runs: that may run other
+ * programs in the meantime. */
+struct uk_stopped {
+  uintptr_t segment;
+  wasm_rt_tag_t exception_tag; /* one that is on its way to where it is caught */
+  uint32_t exception_size;
+  int error;
+  uint8_t exception[256]; /* as much as wasm-rt-exceptions-impl.c takes */
+};
+static void uk_stop(struct uk_stopped *s) {
+  s->segment = uk_segment();
+  s->error = errno;
+  s->exception_tag = wasm_rt_exception_tag();
+  s->exception_size = wasm_rt_exception_size();
+  memcpy(s->exception, wasm_rt_exception(), s->exception_size);
+}
+static void uk_continue(const struct uk_stopped *s) {
+  wasm_rt_load_exception(s->exception_tag, s->exception_size, s->exception);
+  errno = s->error;
+  uk_set_segment(s->segment);
+}
+
+/* The program touched @address, which the kernel has to allow first, or ends it for. */
+void uk_program_fault(w2c_uk *kernel, u64 address, int write) {
+  struct uk_stopped s;
+  uk_stop(&s);
+  (void)w2c_uk_kw_uk_mmu_fault_pfn(kernel, address, (u32)write);
+  uk_continue(&s);
+}
+/* The kernel looks for interrupts, and at the time. */
+void uk_program_preempt(w2c_uk *kernel) {
+  struct uk_stopped s;
+  uk_stop(&s);
+  (void)w2c_uk_kw_uk_preempt(kernel);
+  uk_continue(&s);
+}
+/* The program did what ends it, with a signal of the guest. Returns if the kernel did it. */
+void uk_program_trap(w2c_uk *kernel, uint32_t signal) { w2c_uk_kw_uk_trap(kernel, signal); }
+
+/* ---- What a signal stopped ---- */
+
+struct uk_signal { /* `Signal` in program_host.zig */
+  uintptr_t address; /* that the thread touched */
+  uintptr_t pc, sp;
+  uint32_t write; /* to `address` */
+};
+
+#if defined(__linux__) && defined(__x86_64__)
+#define UK_PC(uc) (uc)->uc_mcontext.gregs[REG_RIP]
+#define UK_SP(uc) (uc)->uc_mcontext.gregs[REG_RSP]
+static uint32_t uk_wrote(const ucontext_t *uc) { return (uint32_t)uc->uc_mcontext.gregs[REG_ERR] >> 1 & 1; }
+#elif defined(__linux__) && defined(__aarch64__)
+#include <asm/sigcontext.h>
+#define UK_PC(uc) (uc)->uc_mcontext.pc
+#define UK_SP(uc) (uc)->uc_mcontext.sp
+static uint32_t uk_wrote(const ucontext_t *uc) {
+  const char *at = (const char *)uc->uc_mcontext.__reserved, *end = at + sizeof(uc->uc_mcontext.__reserved);
+  while ((size_t)(end - at) >= sizeof(struct _aarch64_ctx)) {
+    const struct _aarch64_ctx *record = (const void *)at;
+    if (record->magic == ESR_MAGIC) return ((const struct esr_context *)record)->esr >> 6 & 1;
+    if (record->magic == 0 || record->size == 0) break;
+    at += record->size;
+  }
+  return 0;
+}
+#elif defined(__APPLE__) && defined(__aarch64__)
+#define UK_PC(uc) (uc)->uc_mcontext->__ss.__pc
+#define UK_SP(uc) (uc)->uc_mcontext->__ss.__sp
+static uint32_t uk_wrote(const ucontext_t *uc) { return (uint32_t)uc->uc_mcontext->__es.__esr >> 6 & 1; }
+#elif defined(__APPLE__) && defined(__x86_64__)
+#define UK_PC(uc) (uc)->uc_mcontext->__ss.__rip
+#define UK_SP(uc) (uc)->uc_mcontext->__ss.__rsp
+static uint32_t uk_wrote(const ucontext_t *uc) { return (uint32_t)uc->uc_mcontext->__es.__err >> 1 & 1; }
+#else
+#error "no signal context for this host"
+#endif
+
+void uk_signal_read(const siginfo_t *info, const void *context, struct uk_signal *signal) {
+  const ucontext_t *uc = context;
+  *signal = (struct uk_signal){
+    .address = (uintptr_t)info->si_addr,
+    .pc = (uintptr_t)UK_PC(uc),
+    .sp = (uintptr_t)UK_SP(uc),
+    .write = uk_wrote(uc),
+  };
+}
+/* The thread goes on with @function, which does not return, below @sp. */
+void uk_signal_continue(void *context, void (*function)(void), uintptr_t sp) {
+  ucontext_t *uc = context;
+  sp &= ~(uintptr_t)15;
+#if defined(__x86_64__)
+  sp -= 8; /* as after a call */
+#endif
+  UK_PC(uc) = (__typeof__(UK_PC(uc)))(uintptr_t)function;
+  UK_SP(uc) = (__typeof__(UK_SP(uc)))sp;
+}

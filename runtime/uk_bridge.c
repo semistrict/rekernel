@@ -141,7 +141,7 @@ size_t uk_meta_format_backtrace(char *buf, size_t cap, uintptr_t stack_lo, uintp
 }
 static _Thread_local wasm_rt_jmp_buf uk_meta_trap_jmp;
 /* Not inlined: the trap handler runs on the signal stack, which has little room for this buffer. */
-__attribute__((noinline)) static void uk_meta_write_trap_backtrace(void) {
+__attribute__((noinline)) void uk_meta_write_trap_backtrace(void) {
   char msg[4096];
   size_t n = uk_meta_format_backtrace(msg, sizeof(msg), 0, 0);
   if (n > 0) (void)write(STDERR_FILENO, msg, n);

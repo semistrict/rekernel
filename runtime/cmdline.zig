@@ -10,13 +10,13 @@ const std = @import("std");
 pub const Cmdline = struct {
     /// COMMAND_LINE_SIZE of the guest kernel (arch/wasm), the NUL at its end included.
     pub const SIZE = 16384;
-    /// Of which capMemory() may need so many.
-    const MEM_WORD = 32;
+    /// Of which capMemory() and startAllCpus() may need so many.
+    const HOST_WORDS = 48;
 
     pub const Error = error{TooLong};
     pub const TOO_LONG = std.fmt.comptimePrint(
         "arguments and environment of more than {d} bytes",
-        .{SIZE - MEM_WORD - 1},
+        .{SIZE - HOST_WORDS - 1},
     );
 
     buf: [SIZE]u8 = @splat(0),
@@ -27,7 +27,7 @@ pub const Cmdline = struct {
     }
 
     fn push(self: *Cmdline, ch: u8) Error!void {
-        if (self.len + 1 >= SIZE - MEM_WORD) return error.TooLong;
+        if (self.len + 1 >= SIZE - HOST_WORDS) return error.TooLong;
         self.buf[self.len] = ch;
         self.len += 1;
     }
@@ -78,8 +78,17 @@ pub const Cmdline = struct {
     /// Give Linux the first `mib` MiB of linear memory, unless a `mem=` says otherwise.
     pub fn capMemory(self: *Cmdline, mib: usize) void {
         if (self.hasOption("mem=")) return;
-        var word_buf: [MEM_WORD]u8 = undefined;
-        const word = std.fmt.bufPrint(&word_buf, "mem={d}M ", .{mib}) catch unreachable;
+        var word: [32]u8 = undefined;
+        self.prepend(std.fmt.bufPrint(&word, "mem={d}M ", .{mib}) catch unreachable);
+    }
+
+    /// Have the other CPUs there before the first program, unless a `kw.smp=` says otherwise. They come up when the
+    /// first has nothing to do, for hosts where that takes long.
+    pub fn startAllCpus(self: *Cmdline) void {
+        if (!self.hasOption("kw.smp=")) self.prepend("kw.smp=boot ");
+    }
+
+    fn prepend(self: *Cmdline, word: []const u8) void {
         @memmove(self.buf[word.len..][0..self.len], self.buf[0..self.len]);
         @memcpy(self.buf[0..word.len], word);
         self.len += word.len;
@@ -153,16 +162,20 @@ test "a word is not what another one has in it" {
     try std.testing.expect(!line.hasOption("mem="));
     line.capMemory(64);
     try std.testing.expect(line.hasOption("mem=64M"));
+    line.startAllCpus();
+    line.startAllCpus();
+    try std.testing.expect(std.mem.startsWith(u8, line.slice(), "kw.smp=boot mem=64M console="));
 }
 
-test "a command line refuses what does not fit, and always has room for mem=" {
+test "a command line refuses what does not fit, and always has room for what the host adds" {
     var line: Cmdline = .{};
     const half: [Cmdline.SIZE / 2]u8 = @splat('x');
     try line.append(&half);
     try std.testing.expectError(error.TooLong, line.append(&half));
-    try std.testing.expectEqual(Cmdline.SIZE - Cmdline.MEM_WORD - 1, line.len);
+    try std.testing.expectEqual(Cmdline.SIZE - Cmdline.HOST_WORDS - 1, line.len);
     line.capMemory(std.math.maxInt(usize));
-    try std.testing.expect(std.mem.startsWith(u8, line.slice(), "mem=18446744073709551615M xxx"));
+    line.startAllCpus();
+    try std.testing.expect(std.mem.startsWith(u8, line.slice(), "kw.smp=boot mem=18446744073709551615M xxx"));
     try std.testing.expect(line.len < Cmdline.SIZE);
     try std.testing.expectEqual(0, line.buf[line.len]);
     const len = line.len;

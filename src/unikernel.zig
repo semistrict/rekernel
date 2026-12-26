@@ -27,16 +27,18 @@ pub const LinkUnikernelOptions = struct {
     lto: bool = false,
     pgo_use: ?[]const u8 = null,
     wasm_ld_override: ?[]const u8 = null,
-    /// Threaded shared-memory hosts (--target web) must leave __uk_cow_start
-    /// undefined so SMP bringup and cross-CPU thread/MMU scheduling stay active.
-    disable_cow_fork: bool = false,
     clang_override: ?[]const u8 = null,
-    /// `--target web`, for a JavaScript host:
-    ///   - bypass the native host-socket `uk_hnet` fast-path on `connect`/`sendto`/`sendmsg` so
-    ///     outbound traffic flows cleanly through the Linux TCP/IP stack (`kwnet` -> Wisp)
-    ///     instead of returning `-ENOSYS`;
-    ///   - export what programs that the kernel loads from files import (`appendProgramAbi`).
-    web: bool = false,
+    /// The kernel runs programs from files, each in an address space of its own, on CPUs that are
+    /// threads of the host: in the browser, and on a native host whose image has programs. So it
+    ///   - has no memory of its own for each process, which would be a process of the host
+    ///     (`__uk_cow_start` stays undefined);
+    ///   - exports what the programs import (`appendProgramAbi`);
+    ///   - connects through its own TCP/IP (`kwnet`), not through sockets of the host (`uk_hnet`),
+    ///     which those processes would have.
+    runs_programs: bool = false,
+    /// PID 1 when the command is a program from a file: the function that `guest/init.c` defines.
+    /// Without apps, it always is.
+    has_init: bool = false,
 };
 
 /// Kernel symbols that a position-independent program imports besides `kw_sys_*`
@@ -58,7 +60,6 @@ const PROGRAM_ABI = [_][]const u8{
 const PROGRAM_ABI_OPTIONAL = [_][]const u8{
     "kw_uk_usp",
     "kw_uk_mmu_fault_pfn",
-    "kw_uk_in_user",
 };
 
 /// Have the linked kernel offer programs its system calls, and a function table that the host
@@ -89,8 +90,8 @@ const LinkKitJson = struct {
     cow_fork: ?bool = null,
 };
 
-fn resolveCowFork(kit_cow_fork: ?bool, is_smp: bool, disable_cow_fork: bool) bool {
-    if (disable_cow_fork) return false;
+fn resolveCowFork(kit_cow_fork: ?bool, is_smp: bool, runs_programs: bool) bool {
+    if (runs_programs) return false;
     return kit_cow_fork orelse is_smp;
 }
 
@@ -219,7 +220,7 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
     defer arena_state.deinit();
     const a = arena_state.allocator();
 
-    if (opts.apps.len == 0) return error.NoAppsSpecified;
+    if (opts.apps.len == 0 and !opts.has_init) return error.NoAppsSpecified;
 
     const kit_dir = try std.fs.path.resolve(a, &.{opts.kit_dir});
     const kernel_dir = try std.fmt.allocPrint(a, "{s}/kernel", .{kit_dir});
@@ -243,7 +244,7 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
         }
     }
 
-    const cow_fork = resolveCowFork(kit.cow_fork, is_smp, opts.disable_cow_fork);
+    const cow_fork = resolveCowFork(kit.cow_fork, is_smp, opts.runs_programs);
 
     const clang = try findWasmClang(a, io, opts.repo_root, kit_dir, opts.clang_override);
     const wasm_ld = try findWasmLd(a, io, opts.repo_root, kit_dir, opts.wasm_ld_override);
@@ -341,6 +342,13 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
         });
     }
 
+    if (opts.has_init) {
+        const init_o = try std.fmt.allocPrint(a, "{s}/init.o", .{tmp});
+        const init_c = try std.fmt.allocPrint(a, "{s}/guest/init.c", .{opts.repo_root});
+        try compileWasmC(a, io, clang, sysroot_inc, init_c, init_o, opts.opt, is_smp, opts.lto, opts.pgo_use);
+        try app_local_objs.append(a, init_o);
+    }
+
     // Generate & compile multicall dispatcher (includes native wasm64 netd thread).
     // Split execve()/rk_execve_dynamic_wasm() into a lazy --start-lib object so
     // unikernels that never call execve() don't pull kw_uk_syscall/sys_call_table.
@@ -350,6 +358,7 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
     const exec_o = try std.fmt.allocPrint(a, "{s}/multicall_exec.o", .{tmp});
     const disp_src = try multicall.generateMulticallDispatchC(a, .{
         .programs = prog_specs.items,
+        .has_init = opts.has_init,
         .binary_name = opts.binary_name,
         .default_cmd = opts.default_cmd,
         .env = opts.env,
@@ -471,10 +480,10 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
         break :blk patched_lds;
     };
 
-    var web_wrap_o: ?[]const u8 = null;
-    if (opts.web) {
-        const wrap_c = try std.fmt.allocPrint(a, "{s}/web_kwnet_wrap.c", .{tmp});
-        const wrap_o = try std.fmt.allocPrint(a, "{s}/web_kwnet_wrap.o", .{tmp});
+    var kwnet_wrap_o: ?[]const u8 = null;
+    if (opts.runs_programs) {
+        const wrap_c = try std.fmt.allocPrint(a, "{s}/kwnet_wrap.c", .{tmp});
+        const wrap_o = try std.fmt.allocPrint(a, "{s}/kwnet_wrap.o", .{tmp});
         const wrap_src =
             \\extern long __se_sys_connect(long a0, long a1, long a2);
             \\extern long __se_sys_sendto(long a0, long a1, long a2, long a3, long a4, long a5);
@@ -506,7 +515,7 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
         ;
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = wrap_c, .data = wrap_src });
         try compileWasmC(a, io, clang, sysroot_inc, wrap_c, wrap_o, opts.opt, is_smp, opts.lto, opts.pgo_use);
-        web_wrap_o = wrap_o;
+        kwnet_wrap_o = wrap_o;
     }
 
     var f_argv: std.ArrayList([]const u8) = .empty;
@@ -518,7 +527,7 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
     });
     if (opts.lto) try f_argv.appendSlice(a, &.{ "--lto-O3", "--lto-CGO3" });
     if (is_smp) try f_argv.append(a, "--no-check-features");
-    if (web_wrap_o != null) {
+    if (kwnet_wrap_o != null) {
         try f_argv.appendSlice(a, &.{
             "--wrap=__uk_kstack_connect",
             "--wrap=__uk_kstack_sendto",
@@ -544,9 +553,9 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
             try f_argv.append(a, resolved);
         }
     }
-    if (opts.web) try appendProgramAbi(a, io, &f_argv, try std.fmt.allocPrint(a, "{s}/vmlinux.o", .{kernel_dir}));
+    if (opts.runs_programs) try appendProgramAbi(a, io, &f_argv, try std.fmt.allocPrint(a, "{s}/vmlinux.o", .{kernel_dir}));
     try f_argv.appendSlice(a, &.{ bundle_local, uctors_o });
-    if (web_wrap_o) |wo| try f_argv.append(a, wo);
+    if (kwnet_wrap_o) |wo| try f_argv.append(a, wo);
     try f_argv.appendSlice(a, kit_archives.items);
     try f_argv.appendSlice(a, &.{ "-o", opts.output_wasm });
     try native.runChecked(a, io, f_argv.items);
@@ -564,8 +573,8 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
 /// - Place the programs' thread-local data, which a kernel has none of, in one section.
 /// - When `cow_fork` is true (native process-split COW host), inject `__uk_cow_start`
 ///   and `.uk.user.*` COW segments and strip any pre-`__uk_cow_start` `.bss..uk_user`.
-/// - When `cow_fork` is false (threaded shared-memory hosts such as `--target web`),
-///   leave `__uk_cow_start` undefined so SMP bringup and cross-CPU scheduling stay active.
+/// - When `cow_fork` is false (`runs_programs`), leave `__uk_cow_start` undefined so SMP
+///   bringup and cross-CPU scheduling stay active.
 pub fn patchSmpLinkerScript(a: std.mem.Allocator, lds_text: []const u8, cow_fork: bool) !?[]const u8 {
     var cur: []const u8 = lds_text;
     var modified = false;
@@ -725,7 +734,7 @@ test "patchSmpLinkerScript omits __uk_cow_start when cow_fork is disabled (--tar
     try std.testing.expect(std.mem.indexOf(u8, pre_tdata_patched, "__uk_cow_start = .;") != null);
 }
 
-test "resolveCowFork enables COW fork by default for native SMP kits and disables on web" {
+test "resolveCowFork enables COW fork by default for native SMP kits and disables it for programs from files" {
     try std.testing.expect(resolveCowFork(null, true, false));
     try std.testing.expect(!resolveCowFork(null, false, false));
     try std.testing.expect(!resolveCowFork(null, true, true));

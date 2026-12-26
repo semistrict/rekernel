@@ -131,9 +131,8 @@ pub const Windows = struct {
         self.clear(window, range.start, range.len);
     }
 
-    /// The program writes to a page that the kernel has not let it write to. Without the page it faults again,
-    /// for the kernel to see.
-    pub fn refuse(self: *Windows, window: *Window, offset: u64) void {
+    /// Take away the page at `offset`.
+    pub fn takeAway(self: *Windows, window: *Window, offset: u64) void {
         const host_page = std.heap.pageSize();
         self.clear(window, std.mem.alignBackward(u64, offset, host_page), host_page);
     }
@@ -286,7 +285,7 @@ test "an address belongs to one window" {
     try testing.expectEqual(@as(*anyopaque, @ptrFromInt(a.base.raw)), a.memory);
 }
 
-test "a page that a program may not write to goes away" {
+test "one page is taken away" {
     var machine: TestMachine = undefined;
     try machine.init();
     defer machine.deinit();
@@ -294,7 +293,7 @@ test "a page that a program may not write to goes away" {
     const host_page: u64 = std.heap.pageSize();
     const id = try windows.create();
     try windows.mapPages(id, 0, 2 * unit(), 0, false);
-    windows.refuse(try windows.get(id), host_page + 7);
+    windows.takeAway(try windows.get(id), host_page + 7);
     try testing.expect(machine.has(id, 0));
     try testing.expect(!machine.has(id, host_page));
 }

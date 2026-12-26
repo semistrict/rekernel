@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
 //
-// Regression tests for process-split COW fork() + execve(): every process has
-// a CPU and a host process of its own, which come and go with it.
+// Regression tests for fork() and execve() with a copy of the memory, under
+// load, in a native image. Its processes are either host processes with a CPU
+// of their own, which come and go with them, or, with -DOWN_ADDRESSES, those
+// of a program that is linked for an address space of its own.
 //
 //   churn     workers fork children that answer over pipes, all at once: a
 //             child that starts on its parent's kernel stack corrupts it
@@ -14,9 +16,10 @@
 //   execth    execve() in the child of a thread, whose stack is in the heap
 //   execlive  execve() ends the other threads, whichever one calls it
 //   state     what of a process's descriptors, signals and streams stays over execve()
-//   spawn     posix_spawn() and vfork_call() leave their caller's memory alone, and
-//             other children of clone() share it
+//   spawn     children of posix_spawn(), vfork_call() and clone() get what of their
+//             parent's they should, and leave the rest alone
 //   twice     a signal handler and the function of a clone() return in two processes
+//             (a handler cannot in a program with an address space of its own)
 //   toobig    execve() refuses more arguments than fit, and returns
 //   orphan    a process outlives its parent
 //   rescue    a thread of the kernel that helped on a process's CPU outlives it
@@ -90,6 +93,12 @@
 			_exit(1); \
 		} \
 	} while (0)
+
+#ifdef OWN_ADDRESSES
+enum { own_addresses = 1 };
+#else
+enum { own_addresses = 0 };
+#endif
 
 static const char *self;
 static int cpus;
@@ -359,10 +368,11 @@ static void run_exec_child(int n)
 	CHECK(!"execve returned");
 }
 
+/* With the pages that each CPU keeps at hand, more and more of them the more it uses. */
 static long mem_available_kb(void)
 {
 	char line[128];
-	long kb = -1;
+	long kb = -1, count;
 	FILE *f = fopen("/proc/meminfo", "r");
 
 	CHECK(f);
@@ -370,6 +380,12 @@ static long mem_available_kb(void)
 	}
 	fclose(f);
 	CHECK(kb > 0);
+	f = fopen("/proc/zoneinfo", "r");
+	CHECK(f);
+	while (fgets(line, sizeof(line), f))
+		if (sscanf(line, " count: %ld", &count) == 1)
+			kb += count * (sysconf(_SC_PAGESIZE) / 1024);
+	fclose(f);
 	return kb;
 }
 
@@ -602,8 +618,9 @@ static int sharing_child(void *argv)
 	CHECK(read(go_on[0], &c, 1) == 1);
 	data_word = 98;
 	CHECK(close(9) == 0);
-	CHECK(execv(self, argv) == -1 && errno == ENOSYS);
-	return 8;
+	/* Only a program with addresses of its own can leave them to the parent. */
+	CHECK(execv(self, argv) == -1 && errno == ENOSYS && !own_addresses);
+	return 42;
 }
 
 static void test_spawn(void)
@@ -617,6 +634,8 @@ static void test_spawn(void)
 	posix_spawn_file_actions_t actions, bad;
 	posix_spawnattr_t attr;
 	sigset_t set;
+	/* Host processes have copies of the memory, even for vfork_call(). */
+	const int after_vfork = own_addresses ? 99 : 5;
 	pid_t pid;
 
 	CHECK(signal(SIGUSR2, SIG_IGN) != SIG_ERR);
@@ -653,14 +672,15 @@ static void test_spawn(void)
 		CHECK((pid = vfork_call(vfork_child, NULL)) > 0);
 		CHECK(unlink("/vforked") == 0);
 		CHECK(reap(pid) == 7);
-		CHECK(data_word == 5);
+		CHECK(data_word == after_vfork);
 
 		CHECK(dup2(1, 9) == 9);
 		CHECK((pid = clone(sharing_child, stack + sizeof(stack),
 				   CLONE_VM | CLONE_FILES | SIGCHLD, plain)) > 0);
-		CHECK(execv(self, plain) == -1 && errno == ENOSYS);
+		if (!own_addresses)
+			CHECK(execv(self, plain) == -1 && errno == ENOSYS);
 		CHECK(write(go_on[1], "", 1) == 1);
-		CHECK(reap(pid) == 8);
+		CHECK(reap(pid) == 42);
 		CHECK(data_word == 98);
 		CHECK(fcntl(9, F_GETFD) == -1 && errno == EBADF);
 		data_word = 5;
@@ -905,7 +925,8 @@ static void next_handler(int sig)
 static void forking_handler(int sig)
 {
 	(void)sig;
-	twice_pid = xfork();
+	/* What it interrupted is below the kernel, and cannot be copied. */
+	twice_pid = own_addresses ? fork() : xfork();
 	if (twice_pid == 0) {
 		usleep(1000);
 		raise(SIGUSR2);
@@ -937,6 +958,10 @@ static void test_twice(void)
 	CHECK(sigaction(SIGUSR2, &action, &old[1]) == 0);
 	for (int i = 0; i < 50; i++) {
 		CHECK(raise(SIGUSR1) == 0);
+		if (own_addresses) {
+			CHECK(twice_pid == -1);
+			continue;
+		}
 		if (twice_pid == 0)
 			_exit(twice_next == 1 ? 7 : 1);
 		CHECK(reap(twice_pid) == 7);

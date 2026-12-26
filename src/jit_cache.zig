@@ -5,7 +5,7 @@
 // module's SHA-256 and strict import/export sandbox contract, transpiles +
 // compiles uncached modules via `wasm2c` into persistent `.o` files under
 // `<cache_dir>/obj/<abi_key>/<sha256>.o`, and emits a sorted static lookup
-// table for `uk_embedded_meta.c`.
+// table for `embedded_meta.c`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -450,7 +450,7 @@ pub fn commitCompiledObjects(io: std.Io, modules: []const CachedModule) !void {
 }
 
 /// Generates the C table and runtime installation/free helpers appended to
-/// `uk_embedded_meta.c`.
+/// `embedded_meta.c`.
 pub fn generateMetaGlue(a: std.mem.Allocator, modules: []const CachedModule) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(a,

@@ -18,6 +18,7 @@ pub const wasm_fork = @import("wasm_fork.zig");
 pub const wasm_mmu = @import("wasm_mmu.zig");
 pub const wasm_window = @import("wasm_window.zig");
 pub const program = @import("program.zig");
+pub const program_glue = @import("program_glue.zig");
 pub const multicall = @import("multicall.zig");
 pub const unikernel = @import("unikernel.zig");
 pub const toolchain = @import("toolchain.zig");
@@ -25,6 +26,7 @@ pub const native = @import("native.zig");
 pub const vsock = @import("vsock.zig");
 pub const container = @import("container.zig");
 pub const seal = @import("seal.zig");
+pub const image_programs = @import("image_programs.zig");
 pub const wasm_builder = @import("wasm_builder.zig");
 pub const cluster = @import("cluster.zig");
 
@@ -937,11 +939,12 @@ pub fn main(init: std.process.Init) !void {
         "";
     const summary = try std.fmt.allocPrint(
         arena,
-        "rekernel: sealed {s} ({d:.2} MiB, {d} app(s){s}{s}{s}, initrd {d:.2} MiB / {d} entries, {d} ms)\n",
+        "rekernel: sealed {s} ({d:.2} MiB, {d} app(s){s}{s}{s}{s}, initrd {d:.2} MiB / {d} entries, {d} ms)\n",
         .{
             res.output_path,
             bin_mib,
             res.apps_linked,
+            if (res.programs > 0) try std.fmt.allocPrint(arena, " + {d} program(s)", .{res.programs}) else "",
             if (res.is_smp) " SMP" else "",
             snap_str,
             jit_str,
