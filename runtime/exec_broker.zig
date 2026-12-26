@@ -17,6 +17,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const c = std.c;
 const wire = @import("host_wire.zig");
+const futex = @import("futex.zig");
 
 const is_macos = builtin.os.tag == .macos;
 const is_linux = builtin.os.tag == .linux;
@@ -43,7 +44,6 @@ extern "c" fn chmod(path: [*:0]const u8, mode: c.mode_t) c_int;
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn rmdir(path: [*:0]const u8) c_int;
 extern "c" fn uk_meta_apply_cc_sandbox(job_dir: [*:0]const u8) c_int;
-extern "c" fn uk_meta_futex_wake32(addr: *anyopaque, count: u32) u32;
 
 pub const ExecBrokerConfig = struct {
     mem_fd: c_int = -1,
@@ -776,7 +776,7 @@ fn reapDeadChildren(cfg: *const ExecBrokerConfig, children: *[MAX_ACTIVE_CHILDRE
                                 hdr.exit_code = 137;
                                 hdr.trap_code = -1;
                                 @atomicStore(u32, &hdr.state, wire.DYN_STATE_CHILD_TRAPPED, .release);
-                                _ = uk_meta_futex_wake32(@ptrCast(&hdr.state), 1);
+                                _ = futex.wake(&hdr.state, 1, .shared);
                             }
                             _ = c.munmap(@alignCast(mapped), dead_len);
                         }

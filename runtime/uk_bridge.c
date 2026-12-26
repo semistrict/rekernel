@@ -26,12 +26,9 @@
 #include <stdatomic.h>
 #include <time.h>
 #if defined(__APPLE__)
-#include <os/os_sync_wait_on_address.h>
-#include <mach/mach_time.h>
 extern int sandbox_init(const char *profile, uint64_t flags, char **errorbuf);
 extern void sandbox_free_error(char *errorbuf);
 #elif defined(__linux__)
-#include <linux/futex.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <sys/prctl.h>
@@ -308,54 +305,6 @@ void uk_meta_set_det_atomic_hooks(
       (wasm_rt_det_atomic_notify_fn)notify);
 #else
   (void)w32; (void)w64; (void)notify;
-#endif
-}
-uint32_t uk_meta_futex_wait32(void *addr, uint32_t expected, int64_t timeout_ns) {
-  _Atomic uint32_t *p = (_Atomic uint32_t *)addr;
-  if (atomic_load_explicit(p, memory_order_acquire) != expected) return 1;
-  if (timeout_ns == 0) return 2;
-#if defined(__APPLE__)
-  int rc;
-  if (timeout_ns < 0) {
-    rc = os_sync_wait_on_address(addr, expected, sizeof(uint32_t), OS_SYNC_WAIT_ON_ADDRESS_SHARED);
-  } else {
-    mach_timebase_info_data_t tb;
-    (void)mach_timebase_info(&tb);
-    uint64_t ns = (uint64_t)timeout_ns;
-    uint64_t ticks = ns / tb.numer * tb.denom + (ns % tb.numer) * tb.denom / tb.numer;
-    rc = os_sync_wait_on_address_with_timeout(addr, expected, sizeof(uint32_t),
-      OS_SYNC_WAIT_ON_ADDRESS_SHARED, OS_CLOCK_MACH_ABSOLUTE_TIME, ticks ? ticks : 1);
-  }
-  if (rc >= 0) return 0;
-  if (errno == ETIMEDOUT) return 2;
-  return (atomic_load_explicit(p, memory_order_acquire) != expected) ? 1 : 0;
-#elif defined(__linux__)
-  struct timespec ts;
-  struct timespec *tsp = NULL;
-  if (timeout_ns > 0) {
-    ts.tv_sec = (time_t)(timeout_ns / 1000000000LL);
-    ts.tv_nsec = (long)(timeout_ns % 1000000000LL);
-    tsp = &ts;
-  }
-  long rc = syscall(SYS_futex, (uint32_t *)addr, FUTEX_WAIT, expected, tsp, NULL, 0);
-  if (rc == 0) return 0;
-  if (errno == EAGAIN) return 1;
-  if (errno == ETIMEDOUT) return 2;
-  return 0;
-#else
-  (void)timeout_ns; return 2;
-#endif
-}
-uint32_t uk_meta_futex_wake32(void *addr, uint32_t count) {
-  if (count == 0) return 0;
-#if defined(__APPLE__)
-  int rc = os_sync_wake_by_address_all(addr, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_SHARED);
-  return (rc == 0) ? count : 0;
-#elif defined(__linux__)
-  long rc = syscall(SYS_futex, (uint32_t *)addr, FUTEX_WAKE, (int)count, NULL, NULL, 0);
-  return (rc > 0) ? (uint32_t)rc : 0;
-#else
-  (void)addr; (void)count; return 0;
 #endif
 }
 /* The private memory of the VM's processes, and the file with what is in it at the start of a

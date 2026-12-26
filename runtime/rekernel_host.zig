@@ -23,6 +23,7 @@ const kwnet = @import("kwnet_broker.zig");
 const jit_canon = @import("jit_canon.zig");
 const fibers = @import("fibers.zig");
 const Fibers = fibers.Fibers;
+const futex = @import("futex.zig");
 
 const is_macos = builtin.os.tag == .macos;
 const is_linux = builtin.os.tag == .linux;
@@ -181,8 +182,6 @@ extern "c" fn uk_meta_set_det_atomic_hooks(
     w64: ?*const fn (?*anyopaque, u64, u64, i64) callconv(.c) u32,
     notify: ?*const fn (?*anyopaque, u64, u32) callconv(.c) u32,
 ) void;
-extern "c" fn uk_meta_futex_wait32(addr: *anyopaque, expected: u32, timeout_ns: i64) u32;
-extern "c" fn uk_meta_futex_wake32(addr: *anyopaque, count: u32) u32;
 extern "c" fn uk_meta_hugepage_text() void;
 extern "c" fn uk_meta_open_cow() c_int;
 extern "c" fn uk_meta_close_cow() void;
@@ -1355,7 +1354,7 @@ fn detWaitForTurn(vm: *KwW2cVm, det: *DetState) void {
         checkExitRequested(vm);
         const cur = @atomicLoad(u32, &det.turn_cpu, .acquire);
         if (cur == vm.cpu.id) return;
-        _ = uk_meta_futex_wait32(@ptrCast(&det.turn_cpu), cur, 50_000_000);
+        _ = futex.wait(&det.turn_cpu, cur, 50 * std.time.ns_per_ms, .shared);
     }
 }
 
@@ -1495,7 +1494,7 @@ fn detScheduleNext(vm: *KwW2cVm, det: *DetState, handoff_on_death: bool) void {
     if (n_runnable == 0) {
         if (handoff_on_death) {
             @atomicStore(u32, &det.turn_cpu, 0, .release);
-            _ = uk_meta_futex_wake32(@ptrCast(&det.turn_cpu), KW_MAX_CPUS);
+            _ = futex.wake(&det.turn_cpu, KW_MAX_CPUS, .shared);
             return;
         }
         writeStderr("rekernel-det: deadlock detected (all active CPUs blocked with no timers)\n");
@@ -1504,7 +1503,7 @@ fn detScheduleNext(vm: *KwW2cVm, det: *DetState, handoff_on_death: bool) void {
             @atomicStore(i32, &sc.exit_requested, 1, .release);
         }
         @atomicStore(u32, &det.turn_cpu, 0, .release);
-        _ = uk_meta_futex_wake32(@ptrCast(&det.turn_cpu), KW_MAX_CPUS);
+        _ = futex.wake(&det.turn_cpu, KW_MAX_CPUS, .shared);
         if (!vm.cpu.isFirst()) c._exit(253);
         vm.exit_code = 253;
         uk_meta_exit_longjmp(RUN_EXITED, 253);
@@ -1516,7 +1515,7 @@ fn detScheduleNext(vm: *KwW2cVm, det: *DetState, handoff_on_death: bool) void {
     }
 
     @atomicStore(u32, &det.turn_cpu, next_cpu, .release);
-    _ = uk_meta_futex_wake32(@ptrCast(&det.turn_cpu), KW_MAX_CPUS);
+    _ = futex.wake(&det.turn_cpu, KW_MAX_CPUS, .shared);
 
     if (!handoff_on_death) {
         detWaitForTurn(vm, det);
@@ -2625,7 +2624,7 @@ fn exitMachineFromCpuProcess(vm: *KwW2cVm, code: c_int) noreturn {
     }
     if (detEnabled(vm)) |det| {
         @atomicStore(u32, &det.turn_cpu, 0, .release);
-        _ = uk_meta_futex_wake32(@ptrCast(&det.turn_cpu), KW_MAX_CPUS);
+        _ = futex.wake(&det.turn_cpu, KW_MAX_CPUS, .shared);
     }
     wakeToExit(vm);
     c._exit(code);
@@ -5527,7 +5526,8 @@ export fn w2c_unkernel_wasm_exec_wait_state(
     const base = vm.mem_data orelse return 2;
     const state_off: u64 = @offsetOf(wire.RkDynShmHdr, "state");
     if ((shm_ptr & 3) != 0 or shm_ptr > vm.ram_bytes or @sizeOf(wire.RkDynShmHdr) > vm.ram_bytes - shm_ptr) return 1;
-    return uk_meta_futex_wait32(@ptrCast(base + shm_ptr + state_off), expected, timeout_ns);
+    const state: *const u32 = @ptrCast(@alignCast(base + shm_ptr + state_off));
+    return @backingInt(futex.wait(state, expected, std.math.cast(u64, timeout_ns), .shared));
 }
 
 export fn w2c_unkernel_wasm_exec_wake_state(
@@ -5538,7 +5538,8 @@ export fn w2c_unkernel_wasm_exec_wake_state(
     const base = vm.mem_data orelse return 0;
     const state_off: u64 = @offsetOf(wire.RkDynShmHdr, "state");
     if ((shm_ptr & 3) != 0 or shm_ptr > vm.ram_bytes or @sizeOf(wire.RkDynShmHdr) > vm.ram_bytes - shm_ptr) return 0;
-    return uk_meta_futex_wake32(@ptrCast(base + shm_ptr + state_off), 1);
+    const state: *const u32 = @ptrCast(@alignCast(base + shm_ptr + state_off));
+    return futex.wake(state, 1, .shared);
 }
 
 export fn w2c_unkernel_wasm_hnet_connect(

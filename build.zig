@@ -86,25 +86,6 @@ pub fn build(b: *std.Build) void {
     });
     const run_jit_canon_tests = b.addRunArtifact(jit_canon_tests);
 
-    const cmdline_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("runtime/cmdline.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    const run_cmdline_tests = b.addRunArtifact(cmdline_tests);
-
-    const fibers_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("runtime/fibers.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    const run_fibers_tests = b.addRunArtifact(fibers_tests);
-
     const fuzz_mod = b.createModule(.{
         .root_source_file = b.path("src/fuzz_tests.zig"),
         .target = target,
@@ -128,9 +109,20 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run rekernel unit tests and fuzz corpus replay");
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_jit_canon_tests.step);
-    test_step.dependOn(&run_cmdline_tests.step);
-    test_step.dependOn(&run_fibers_tests.step);
     test_step.dependOn(&run_fuzz_tests.step);
+    // What the host is made of.
+    for ([_][]const u8{ "cmdline", "fibers", "futex" }) |name| {
+        const tests = b.addTest(.{
+            .name = name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(b.fmt("runtime/{s}.zig", .{name})),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        test_step.dependOn(&b.addRunArtifact(tests).step);
+    }
 
     // Individual coverage-guided fuzz targets so `zig build fuzz --fuzz=50K`
     // fuzzes EVERY parser/codec in parallel (Zig runs one std.testing.fuzz per
