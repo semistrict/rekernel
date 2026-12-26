@@ -68,7 +68,7 @@ in
     run cpus-8 "$image" --cpus 8
     run cpus-32 "$image" --cpus 32
     # As a library, with the CPUs that it has when nobody says how many, and without a sandbox.
-    run library ${embedded} killed threads deep exec execlive state spawn orphan busy
+    run library ${embedded} killed threads deep exec execlive state spawn orphan twice busy
 
     truncate -s 64M disk.img
     mke2fs -q -t ext4 disk.img

@@ -16,6 +16,7 @@
 //   state     what of a process's descriptors, signals and streams stays over execve()
 //   spawn     posix_spawn() and vfork_call() leave their caller's memory alone, and
 //             other children of clone() share it
+//   twice     a signal handler and the function of a clone() return in two processes
 //   toobig    execve() refuses more arguments than fit, and returns
 //   orphan    a process outlives its parent
 //   busy      processes come and go while others compute, and make no system call
@@ -833,6 +834,72 @@ static int refused(int max)
 	return 0;
 }
 
+/* ---- twice */
+
+/*
+ * What the kernel calls may fork(), and so returns to it in a child too, which
+ * goes on there on a stack of its own while its parent waits on the other one.
+ */
+static volatile pid_t twice_pid;
+static volatile sig_atomic_t twice_next;
+
+static void next_handler(int sig)
+{
+	(void)sig;
+	twice_next++;
+}
+
+/* The child gets another signal, which waits until this returns, when its parent waits already. */
+static void forking_handler(int sig)
+{
+	(void)sig;
+	twice_pid = xfork();
+	if (twice_pid == 0) {
+		usleep(1000);
+		raise(SIGUSR2);
+	}
+}
+
+static int forking_child(void *arg)
+{
+	pid_t pid = xfork();
+
+	(void)arg;
+	if (pid == 0) {
+		usleep(1000);
+		return 7;
+	}
+	return reap(pid) == 7 ? 8 : 1;
+}
+
+static void test_twice(void)
+{
+	enum { STACK = 256 * 1024 };
+	char *stack = mmap(NULL, STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	struct sigaction action = { .sa_handler = forking_handler }, old[2];
+
+	CHECK(stack != MAP_FAILED);
+	sigaddset(&action.sa_mask, SIGUSR2);
+	CHECK(sigaction(SIGUSR1, &action, &old[0]) == 0);
+	action.sa_handler = next_handler;
+	CHECK(sigaction(SIGUSR2, &action, &old[1]) == 0);
+	for (int i = 0; i < 50; i++) {
+		CHECK(raise(SIGUSR1) == 0);
+		if (twice_pid == 0)
+			_exit(twice_next == 1 ? 7 : 1);
+		CHECK(reap(twice_pid) == 7);
+	}
+	CHECK(sigaction(SIGUSR1, &old[0], NULL) == 0);
+	CHECK(sigaction(SIGUSR2, &old[1], NULL) == 0);
+	for (int i = 0; i < 50; i++) {
+		pid_t pid = clone(forking_child, stack + STACK, CLONE_VM | SIGCHLD, NULL);
+
+		CHECK(pid > 0);
+		CHECK(reap(pid) == 8);
+	}
+	munmap(stack, STACK);
+}
+
 /* ---- busy */
 
 /*
@@ -958,7 +1025,7 @@ static const struct {
 	{ "killed", test_killed }, { "threads", test_threads }, { "deep", test_deep },
 	{ "exec", test_exec }, { "execth", test_execth }, { "execlive", test_execlive },
 	{ "state", test_state }, { "spawn", test_spawn }, { "toobig", test_toobig },
-	{ "orphan", test_orphan }, { "busy", test_busy }, { "churn", test_churn },
+	{ "orphan", test_orphan }, { "twice", test_twice }, { "busy", test_busy }, { "churn", test_churn },
 };
 
 static int is_test(const char *name)
