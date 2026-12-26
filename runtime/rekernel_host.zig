@@ -21,6 +21,8 @@ const exec_broker = @import("exec_broker.zig");
 const disp = @import("display_wire.zig");
 const kwnet = @import("kwnet_broker.zig");
 const jit_canon = @import("jit_canon.zig");
+const fibers = @import("fibers.zig");
+const Fibers = fibers.Fibers;
 
 const is_macos = builtin.os.tag == .macos;
 const is_linux = builtin.os.tag == .linux;
@@ -100,8 +102,6 @@ const WASM_RT_TRAP_UNREACHABLE: c_int = 5;
 const WASM_RT_TRAP_EXHAUSTION: c_int = 10;
 
 const MAX_OPEN_FILES: usize = 16;
-const MAX_FIBERS: usize = 1024;
-const FIBER_STACK_SIZE: usize = 4 * 1024 * 1024;
 const VSOCK_RX_MAX_PACKETS: usize = 4096;
 const VSOCK_RX_MAX_BYTES: usize = 32 * 1024 * 1024;
 const KW_MAX_CPUS: usize = 64;
@@ -190,7 +190,7 @@ extern "c" fn uk_meta_configure_cow(mem: *anyopaque, cow_offset: u64, cow_size: 
 extern "c" fn uk_meta_reset_cow(reset_offset: u64, reset_size: u64) c_int;
 extern "c" fn uk_meta_map_dax(mem: *anyopaque, phys_base: u64, map_len: u64, window_len: u64, fd: c_int, ro: c_int) c_int;
 extern "c" fn uk_meta_format_backtrace(buf: [*]u8, cap: usize, stack_lo: usize, stack_hi: usize) usize;
-extern "c" fn uk_meta_instantiate(inst: *anyopaque, env: *anyopaque, uk: *anyopaque, wasi: *anyopaque) void;
+extern "c" fn uk_meta_instantiate(inst: *anyopaque, imports: *anyopaque) void;
 extern "c" fn uk_meta_free_inst(inst: *anyopaque) void;
 extern "c" fn uk_meta_start(inst: *anyopaque) void;
 extern "c" fn uk_meta_resume(inst: *anyopaque) void;
@@ -291,113 +291,7 @@ pub const KwW2cConfig = extern struct {
     num_dax: usize = 0,
 };
 
-// ---- Native fibers for arch/wasm task switching ----
-
-const FiberCtx = if (is_arm64) extern struct {
-    x19: u64 = 0,
-    x20: u64 = 0,
-    x21: u64 = 0,
-    x22: u64 = 0,
-    x23: u64 = 0,
-    x24: u64 = 0,
-    x25: u64 = 0,
-    x26: u64 = 0,
-    x27: u64 = 0,
-    x28: u64 = 0,
-    fp: u64 = 0,
-    lr: u64 = 0,
-    sp: u64 = 0,
-    d8: u64 = 0,
-    d9: u64 = 0,
-    d10: u64 = 0,
-    d11: u64 = 0,
-    d12: u64 = 0,
-    d13: u64 = 0,
-    d14: u64 = 0,
-    d15: u64 = 0,
-} else extern struct {
-    rbx: u64 = 0,
-    rbp: u64 = 0,
-    r12: u64 = 0,
-    r13: u64 = 0,
-    r14: u64 = 0,
-    r15: u64 = 0,
-    rsp: u64 = 0,
-    rip: u64 = 0,
-};
-
-fn fiberSwapNaked() callconv(.naked) void {
-    if (is_arm64) {
-        asm volatile (
-            \\stp x19, x20, [x0, #0]
-            \\stp x21, x22, [x0, #16]
-            \\stp x23, x24, [x0, #32]
-            \\stp x25, x26, [x0, #48]
-            \\stp x27, x28, [x0, #64]
-            \\stp x29, x30, [x0, #80]
-            \\mov x9, sp
-            \\str x9, [x0, #96]
-            \\stp d8,  d9,  [x0, #104]
-            \\stp d10, d11, [x0, #120]
-            \\stp d12, d13, [x0, #136]
-            \\stp d14, d15, [x0, #152]
-            \\ldp x19, x20, [x1, #0]
-            \\ldp x21, x22, [x1, #16]
-            \\ldp x23, x24, [x1, #32]
-            \\ldp x25, x26, [x1, #48]
-            \\ldp x27, x28, [x1, #64]
-            \\ldp x29, x30, [x1, #80]
-            \\ldr x9, [x1, #96]
-            \\mov sp, x9
-            \\ldp d8,  d9,  [x1, #104]
-            \\ldp d10, d11, [x1, #120]
-            \\ldp d12, d13, [x1, #136]
-            \\ldp d14, d15, [x1, #152]
-            \\ret
-        );
-    } else if (is_x64) {
-        asm volatile (
-            \\movq %rbx,  0(%rdi)
-            \\movq %rbp,  8(%rdi)
-            \\movq %r12, 16(%rdi)
-            \\movq %r13, 24(%rdi)
-            \\movq %r14, 32(%rdi)
-            \\movq %r15, 40(%rdi)
-            \\leaq 8(%rsp), %rax
-            \\movq %rax, 48(%rdi)
-            \\movq (%rsp), %rax
-            \\movq %rax, 56(%rdi)
-            \\movq  0(%rsi), %rbx
-            \\movq  8(%rsi), %rbp
-            \\movq 16(%rsi), %r12
-            \\movq 24(%rsi), %r13
-            \\movq 32(%rsi), %r14
-            \\movq 40(%rsi), %r15
-            \\movq 48(%rsi), %rsp
-            \\jmpq *56(%rsi)
-        );
-    }
-}
-
-comptime {
-    @export(&fiberSwapNaked, .{ .name = "rekernel_fiber_swap", .linkage = .strong });
-}
-
-extern fn rekernel_fiber_swap(prev: *FiberCtx, next: *FiberCtx) callconv(.c) void;
-
-inline fn fiberSwap(prev: *FiberCtx, next: *FiberCtx) void {
-    rekernel_fiber_swap(prev, next);
-}
-
-const Fiber = struct {
-    task: u64 = 0,
-    ctx: FiberCtx = .{},
-    stack: ?*anyopaque = null,
-    stack_len: usize = 0,
-    unwind: ?*anyopaque = null,
-    used: bool = false,
-    dead: bool = false,
-};
+// ---- The machine and its CPUs ----
 
 const OpenFile = struct {
     used: bool = false,
@@ -421,7 +315,7 @@ const DET_CPU_SOCK_WAIT: u32 = 4;
 
 /// Deterministic execution control state. Shared across parent + forked SMP
 /// host processes inside `SmpCtrl` (or stored locally on `KwW2cVm` in UP mode).
-/// Invariant: at any instant, ONLY the process with `vm.cpu_id == det.turn_cpu`
+/// Invariant: at any instant, ONLY the process with `vm.cpu.id == det.turn_cpu`
 /// executes Wasm or mutates `DetState`, so baton handoffs are race-free.
 const DetState = extern struct {
     enabled: u32 = 0,
@@ -515,14 +409,14 @@ var g_cluster_fd: c_int = -1;
 /// Inherited across fork() so close() in a child only frees the shared socket when refcount hits 0.
 var g_cluster_local_socks: u64 = 0;
 
-/// Host-private SMP control plane allocated via MAP_SHARED completely OUTSIDE
-/// Wasm linear memory (see SECURITY.md). Wasm code cannot read or forge PIDs.
 // What uk_meta_run_guarded() returns, but for 0 (the guest came back) and -1 (this process trapped):
 // how uk_meta_exit_longjmp() ended it.
 const RUN_EXITED: c_int = 1; // with an exit code
 const RUN_STOPPED: c_int = 2; // kw_w2c_request_stop()
 const RUN_TRAPPED: c_int = 3; // another CPU's process did, with a trap code
 
+/// Host-private SMP control plane allocated via MAP_SHARED completely OUTSIDE
+/// Wasm linear memory (see SECURITY.md). Wasm code cannot read or forge PIDs.
 const SmpCtrl = extern struct {
     cpu_pids: [KW_MAX_CPUS]c.pid_t = @splat(0),
     cpu_dead: [KW_MAX_CPUS]i32 = @splat(0),
@@ -543,20 +437,6 @@ const SmpCtrl = extern struct {
     det: DetState = .{},
 };
 
-const W2cEnv = extern struct {
-    mem: ?*anyopaque = null,
-    vm: ?*KwW2cVm = null,
-    table: ?*anyopaque = null,
-};
-
-const W2cUnkernel = extern struct {
-    vm: ?*KwW2cVm = null,
-};
-
-const W2cWasi = extern struct {
-    vm: ?*KwW2cVm = null,
-};
-
 const DaxDev = struct {
     fd: c_int = -1,
     phys_base: u64 = 0,
@@ -568,15 +448,57 @@ const DaxDev = struct {
     flush_failed: bool = false,
 };
 
-pub const KwW2cVm = struct {
-    env: W2cEnv = .{},
-    uk_env: W2cUnkernel = .{},
-    wasi_env: W2cWasi = .{},
-    inst: ?*anyopaque = null,
+/// What a task of the guest has on this host besides its stack.
+const TaskState = struct {
+    /// The innermost `try` of the code that it runs.
+    unwind: ?*anyopaque = null,
 
+    pub fn leave(self: *TaskState) void {
+        self.unwind = uk_meta_get_unwind_target();
+    }
+    pub fn enter(self: *TaskState) void {
+        uk_meta_set_unwind_target(self.unwind);
+    }
+    pub fn deinit(_: *TaskState) void {}
+};
+
+/// One of the guest's CPUs: the kernel's instance that runs there, and the tasks. It is also what
+/// that instance gets as its `env`, `unkernel` and `wasi_snapshot_preview1`.
+const Cpu = struct {
+    vm: *KwW2cVm = undefined,
+    id: u32 = 0,
+    inst: ?*anyopaque = null,
+    tasks: Fibers(TaskState) = .{},
+
+    /// The first CPU starts the others, and returns from kw_w2c_run().
+    fn isFirst(self: *const Cpu) bool {
+        return self.id == 0;
+    }
+
+    /// Give the CPU an instance of the kernel, on the guest's memory.
+    fn instantiate(self: *Cpu) error{OutOfMemory}!void {
+        const inst = calloc(1, uk_meta_sizeof_inst()) orelse return error.OutOfMemory;
+        uk_meta_instantiate(inst, self);
+        self.inst = inst;
+    }
+
+    fn deinit(self: *Cpu) void {
+        self.tasks.deinit();
+        if (self.inst) |inst| {
+            uk_meta_free_inst(inst);
+            free(inst);
+        }
+        self.inst = null;
+    }
+};
+
+/// A machine. In the process of a CPU, the machine as that CPU sees it.
+pub const KwW2cVm = struct {
+    /// Guest memory, of the type that wasm2c's runtime has for it.
+    mem: ?*anyopaque = null,
     num_cpus: u32 = 1,
-    cpu_id: u32 = 0,
-    is_secondary: bool = false,
+    /// The CPU that this process runs.
+    cpu: Cpu = .{},
     smp_ctrl: ?*SmpCtrl = null,
     det: ?*DetState = null,
     det_local: DetState = .{},
@@ -625,22 +547,14 @@ pub const KwW2cVm = struct {
 
     wake_pipe: [2]c_int = .{ -1, -1 },
 
-    fibers: [MAX_FIBERS]Fiber = @splat(.{}),
-    fiber_hi: usize = 0,
-    has_dead_fibers: bool = false,
-    cur_fiber: i32 = -1,
-    switch_prev_result: u64 = 0,
-    boot_prev: u64 = 0,
-    boot_next: u64 = 0,
-
     exit_code: c_int = 0,
     trap_code: c_int = 0,
     trap_reported: bool = false, // by the process that trapped
     stop_requested: i32 = 0,
-    instantiated: bool = false,
 };
 
-threadlocal var tls_vm: ?*KwW2cVm = null;
+/// The CPU that this thread runs.
+threadlocal var tls_cpu: ?*Cpu = null;
 var g_wasm_rt_inited: u32 = 0;
 
 fn ensureWasmRtInit() void {
@@ -710,12 +624,12 @@ inline fn memReadU64(vm: *KwW2cVm, addr: u64) u64 {
     return std.mem.readInt(u64, &tmp, .little);
 }
 
-export fn w2c_env_memory(env: *W2cEnv) callconv(.c) ?*anyopaque {
-    return env.mem;
+export fn w2c_env_memory(cpu: *Cpu) callconv(.c) ?*anyopaque {
+    return cpu.vm.mem;
 }
 
-export fn w2c_env_table(env: *W2cEnv) callconv(.c) ?*anyopaque {
-    return env.table;
+export fn w2c_env_table(cpu: *Cpu) callconv(.c) ?*anyopaque {
+    return uk_meta_jit_table_ptr(cpu.inst.?);
 }
 
 // ---- Whole-function static ARM64 -> Wasm64 AOT app bridge (--arm64-app) ----
@@ -734,7 +648,7 @@ fn a64SignalTrampoline(_: ?*anyopaque, sig: u32) callconv(.c) void {
 }
 
 export fn w2c_env_kw_uk_syscall(
-    env: *W2cEnv,
+    cpu: *Cpu,
     nr: u64,
     a0: u64,
     a1: u64,
@@ -743,8 +657,8 @@ export fn w2c_env_kw_uk_syscall(
     a4: u64,
     a5: u64,
 ) callconv(.c) u64 {
-    const vm = env.vm orelse tls_vm orelse return @bitCast(@as(i64, -38));
-    const uk_inst = vm.inst orelse return @bitCast(@as(i64, -38));
+    const vm = cpu.vm;
+    const uk_inst = cpu.inst orelse return @bitCast(@as(i64, -38));
 
     // Translate ARM64 signal handler PC <-> Wasm table 0 trampoline slot on rt_sigaction (134).
     if (nr == 134) {
@@ -785,9 +699,9 @@ export fn w2c_env_kw_uk_syscall(
 }
 
 export fn rekernel_a64_enter_main(uk_inst: ?*anyopaque, orig_argc: u32, orig_argv: u64) callconv(.c) u32 {
-    const vm = tls_vm orelse return 1;
-    const inst = uk_inst orelse vm.inst orelse return 1;
-    const mem = vm.env.mem orelse return 1;
+    const vm = (tls_cpu orelse return 1).vm;
+    const inst = uk_inst orelse vm.cpu.inst orelse return 1;
+    const mem = vm.mem orelse return 1;
 
     if (!g_a64_arena_mapped) {
         if (uk_meta_a64_configure_cow(mem) != 0) {
@@ -908,150 +822,31 @@ export fn rekernel_a64_enter_main(uk_inst: ?*anyopaque, orig_argc: u32, orig_arg
         final_argv = argv_table;
     }
 
-    return uk_meta_a64_enter(&vm.env, final_argc, final_argv, envp_table);
+    return uk_meta_a64_enter(&vm.cpu, final_argc, final_argv, envp_table);
 }
 
-// ---- Fiber scheduler ----
+// ---- Tasks ----
 
-fn findFiber(vm: *KwW2cVm, task: u64) i32 {
-    for (0..vm.fiber_hi) |i| {
-        if (vm.fibers[i].used and !vm.fibers[i].dead and vm.fibers[i].task == task) {
-            return @intCast(i);
-        }
-    }
-    return -1;
-}
-
-fn reapDeadFibers(vm: *KwW2cVm) void {
-    if (!vm.has_dead_fibers) return;
-    var still_dead = false;
-    var new_hi: usize = 0;
-    for (0..vm.fiber_hi) |i| {
-        if (vm.fibers[i].used) {
-            if (@as(i32, @intCast(i)) == vm.cur_fiber) {
-                if (vm.fibers[i].dead) still_dead = true;
-                new_hi = i + 1;
-            } else if (vm.fibers[i].dead) {
-                if (vm.fibers[i].stack) |stk| {
-                    _ = c.munmap(@alignCast(stk), vm.fibers[i].stack_len);
-                }
-                vm.fibers[i] = .{};
-            } else {
-                new_hi = i + 1;
-            }
-        }
-    }
-    vm.fiber_hi = new_hi;
-    vm.has_dead_fibers = still_dead;
-}
-
-fn freeAllFibers(vm: *KwW2cVm) void {
-    for (0..vm.fiber_hi) |i| {
-        if (vm.fibers[i].used) {
-            if (vm.fibers[i].stack) |stk| {
-                _ = c.munmap(@alignCast(stk), vm.fibers[i].stack_len);
-            }
-            vm.fibers[i] = .{};
-        }
-    }
-    vm.fiber_hi = 0;
-    vm.has_dead_fibers = false;
-    vm.cur_fiber = -1;
-}
-
-fn allocFiber(vm: *KwW2cVm, task: u64, need_stack: bool) i32 {
-    reapDeadFibers(vm);
-    for (0..MAX_FIBERS) |i| {
-        if (!vm.fibers[i].used) {
-            vm.fibers[i] = .{ .used = true, .task = task };
-            if (i + 1 > vm.fiber_hi) vm.fiber_hi = i + 1;
-            if (need_stack) {
-                const total = FIBER_STACK_SIZE + vm.page_size;
-                const mem = c.mmap(null, total, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
-                if (mem == c.MAP_FAILED) wasm_rt_trap(WASM_RT_TRAP_EXHAUSTION);
-                _ = c.mprotect(@alignCast(mem), vm.page_size, .{});
-                vm.fibers[i].stack = mem;
-                vm.fibers[i].stack_len = total;
-            }
-            return @intCast(i);
-        }
-    }
-    wasm_rt_trap(WASM_RT_TRAP_EXHAUSTION);
-}
-
-fn fiberTrampoline() callconv(.c) void {
-    const vm = tls_vm orelse wasm_rt_trap(WASM_RT_TRAP_UNREACHABLE);
-    const prev = vm.boot_prev;
-    const next = vm.boot_next;
-    uk_meta_set_unwind_target(null);
-    reapDeadFibers(vm);
-    uk_meta_ret_from_fork(vm.inst.?, prev, next);
+fn startTask() callconv(.c) void {
+    const cpu = tls_cpu.?;
+    cpu.tasks.arrived();
+    uk_meta_ret_from_fork(cpu.inst.?, cpu.tasks.from, cpu.tasks.to);
     wasm_rt_trap(WASM_RT_TRAP_UNREACHABLE);
 }
 
-export fn w2c_unkernel_wasm_switch_to(
-    uk: *W2cUnkernel,
-    prev: u64,
-    next: u64,
-    is_new: u32,
-    prev_dead: u32,
-) callconv(.c) u64 {
-    const vm = uk.vm.?;
-    if (vm.cur_fiber < 0) {
-        vm.cur_fiber = allocFiber(vm, prev, false);
-    } else {
-        vm.fibers[@intCast(vm.cur_fiber)].task = prev;
-    }
+fn switchTask(cpu: *Cpu, prev: u64, next: u64, start: ?fibers.Start, prev_ends: bool) u64 {
+    return cpu.tasks.switchTo(prev, next, start, prev_ends) catch |err| wasm_rt_trap(switch (err) {
+        error.OutOfMemory => WASM_RT_TRAP_EXHAUSTION,
+        error.UnknownTask => WASM_RT_TRAP_UNREACHABLE,
+    });
+}
 
-    const prev_idx: usize = @intCast(vm.cur_fiber);
-    vm.fibers[prev_idx].unwind = uk_meta_get_unwind_target();
-    if (prev_dead != 0) {
-        vm.fibers[prev_idx].dead = true;
-        vm.has_dead_fibers = true;
-    }
+export fn w2c_unkernel_wasm_switch_to(cpu: *Cpu, prev: u64, next: u64, is_new: u32, prev_dead: u32) callconv(.c) u64 {
+    return switchTask(cpu, prev, next, if (is_new != 0) &startTask else null, prev_dead != 0);
+}
 
-    var next_idx: usize = 0;
-    if (is_new != 0) {
-        const existing = findFiber(vm, next);
-        if (existing >= 0) {
-            vm.fibers[@intCast(existing)].dead = true;
-            vm.has_dead_fibers = true;
-        }
-        const ni = allocFiber(vm, next, true);
-        next_idx = @intCast(ni);
-        vm.boot_prev = prev;
-        vm.boot_next = next;
-
-        var top: usize = (@intFromPtr(vm.fibers[next_idx].stack.?) + vm.fibers[next_idx].stack_len) & ~@as(usize, 15);
-        vm.fibers[next_idx].ctx = .{};
-        if (is_arm64) {
-            vm.fibers[next_idx].ctx.sp = @intCast(top);
-            vm.fibers[next_idx].ctx.lr = @intFromPtr(&fiberTrampoline);
-        } else if (is_x64) {
-            top -= 8;
-            @as(*u64, @ptrFromInt(top)).* = 0;
-            vm.fibers[next_idx].ctx.rsp = @intCast(top);
-            vm.fibers[next_idx].ctx.rip = @intFromPtr(&fiberTrampoline);
-        }
-    } else {
-        const found = findFiber(vm, next);
-        if (found < 0) wasm_rt_trap(WASM_RT_TRAP_UNREACHABLE);
-        next_idx = @intCast(found);
-    }
-
-    vm.switch_prev_result = prev;
-    vm.cur_fiber = @intCast(next_idx);
-
-    if (prev_dead != 0) {
-        var dead_ctx: FiberCtx = .{};
-        fiberSwap(&dead_ctx, &vm.fibers[next_idx].ctx);
-        wasm_rt_trap(WASM_RT_TRAP_UNREACHABLE);
-    }
-    fiberSwap(&vm.fibers[prev_idx].ctx, &vm.fibers[next_idx].ctx);
-
-    uk_meta_set_unwind_target(vm.fibers[@intCast(vm.cur_fiber)].unwind);
-    reapDeadFibers(vm);
-    return vm.switch_prev_result;
+export fn w2c_unkernel_wasm_stack_drop(cpu: *Cpu, task: u64) callconv(.c) void {
+    cpu.tasks.drop(task);
 }
 
 // ---- Deterministic execution engine (--deterministic / --deterministic-fuel) ----
@@ -1357,7 +1152,7 @@ fn clusterSync(
     }
     cl.horizon_ns = resp.horizon_ns;
     clusterMaterializeDue(vm, det, cl);
-    detArmFuel(vm, det, vm.cpu_id);
+    detArmFuel(vm, det, vm.cpu.id);
 }
 
 fn clusterSockPollRevents(s: *const ClusterSock, gev: u32) u32 {
@@ -1397,7 +1192,7 @@ fn clusterWaitForSockReady(
     want_events: u32,
     deadline_ns: u64,
 ) u32 {
-    const cpu = vm.cpu_id;
+    const cpu = vm.cpu.id;
     while (true) {
         checkExitRequested(vm);
         _ = detChargePartialFuel(cpu, det);
@@ -1467,16 +1262,16 @@ fn detChargePartialFuel(cpu_id: u32, det: *DetState) u64 {
 
 /// Safe read of `struct kw_cpu::icount` (offset 32 on both wasm32 and wasm64).
 fn detReadKwCpuIcount(vm: *KwW2cVm, cpu_addr: u64) u64 {
-    const mem = vm.env.mem orelse return 0;
+    const mem = vm.mem orelse return 0;
     const msz = uk_meta_mem_size(mem);
     if (cpu_addr > msz or msz - cpu_addr < 40) return 0;
     return memReadU64(vm, cpu_addr + 32);
 }
 
 fn detIcountEnter(cpu_addr: u64) callconv(.c) void {
-    const vm = tls_vm orelse return;
+    const vm = (tls_cpu orelse return).vm;
     const det = detEnabled(vm) orelse return;
-    const cpu = vm.cpu_id;
+    const cpu = vm.cpu.id;
     if (cpu >= KW_MAX_CPUS) return;
     const depth = det.cpu_icount_depth[cpu];
     if (depth == 0) {
@@ -1490,9 +1285,9 @@ fn detIcountEnter(cpu_addr: u64) callconv(.c) void {
 }
 
 fn detIcountExit(cpu_addr: u64) callconv(.c) void {
-    const vm = tls_vm orelse return;
+    const vm = (tls_cpu orelse return).vm;
     const det = detEnabled(vm) orelse return;
-    const cpu = vm.cpu_id;
+    const cpu = vm.cpu.id;
     if (cpu >= KW_MAX_CPUS) return;
     if (det.cpu_icount_depth[cpu] == 0) return;
     det.cpu_icount_depth[cpu] -= 1;
@@ -1525,22 +1320,41 @@ fn detIcountExit(cpu_addr: u64) callconv(.c) void {
 
 fn detWakeCpu0IfIrqPending(vm: *const KwW2cVm, det: *DetState) void {
     if (det.cpu_state[0] != DET_CPU_SLEEPING) return;
-    if (vm.irq_word_addr == 0) return;
-    const mem = vm.env.mem orelse return;
-    const msz = uk_meta_mem_size(mem);
-    if (vm.irq_word_addr + 4 > msz) return;
-    const irq_p: *const u32 = @ptrCast(@alignCast(uk_meta_mem_data(mem) + @as(usize, @intCast(vm.irq_word_addr))));
-    if (@atomicLoad(u32, irq_p, .acquire) != 0) {
+    const irqs = hostIrqs(vm) orelse return;
+    if (@atomicLoad(u32, irqs, .acquire) != 0) {
         det.cpu_state[0] = DET_CPU_RUNNABLE;
         det.cpu_wake_ns[0] = std.math.maxInt(u64);
     }
+}
+
+/// CPU `id` is about to run.
+fn detAddCpu(det: *DetState, id: u32) void {
+    det.cpu_state[id] = DET_CPU_RUNNABLE;
+    det.cpu_wake_ns[id] = std.math.maxInt(u64);
+    det.cpu_wait_addr[id] = 0;
+    det.cpu_wait_result[id] = 0;
+    det.cpu_last_quantum[id] = detNextQuantum(det);
+    det.active_mask |= @as(u64, 1) << @intCast(id);
+}
+
+fn detRemoveCpu(det: *DetState, id: u32) void {
+    det.cpu_state[id] = DET_CPU_DEAD;
+    det.cpu_wake_ns[id] = std.math.maxInt(u64);
+    det.active_mask &= ~(@as(u64, 1) << @intCast(id));
+}
+
+/// Have the translated code of this process tell what it does.
+fn detInstallHooks() void {
+    uk_meta_set_fuel_handler(&detFuelExhausted);
+    uk_meta_set_icount_handlers(&detIcountEnter, &detIcountExit);
+    uk_meta_set_det_atomic_hooks(&detAtomicWait32, &detAtomicWait64, &detAtomicNotify);
 }
 
 fn detWaitForTurn(vm: *KwW2cVm, det: *DetState) void {
     while (true) {
         checkExitRequested(vm);
         const cur = @atomicLoad(u32, &det.turn_cpu, .acquire);
-        if (cur == vm.cpu_id) return;
+        if (cur == vm.cpu.id) return;
         _ = uk_meta_futex_wait32(@ptrCast(&det.turn_cpu), cur, 50_000_000);
     }
 }
@@ -1559,7 +1373,7 @@ fn detPickNextCpu(det: *DetState, from_cpu: u32, runnable: []const u32) u32 {
 }
 
 fn detScheduleNext(vm: *KwW2cVm, det: *DetState, handoff_on_death: bool) void {
-    const self_cpu = vm.cpu_id;
+    const self_cpu = vm.cpu.id;
 
     // 1. Wake CPU 0 if an IPI / host IRQ is already pending in wasm_host_irqs.
     detWakeCpu0IfIrqPending(vm, det);
@@ -1691,7 +1505,7 @@ fn detScheduleNext(vm: *KwW2cVm, det: *DetState, handoff_on_death: bool) void {
         }
         @atomicStore(u32, &det.turn_cpu, 0, .release);
         _ = uk_meta_futex_wake32(@ptrCast(&det.turn_cpu), KW_MAX_CPUS);
-        if (vm.is_secondary) c._exit(253);
+        if (!vm.cpu.isFirst()) c._exit(253);
         vm.exit_code = 253;
         uk_meta_exit_longjmp(RUN_EXITED, 253);
     }
@@ -1779,16 +1593,16 @@ fn detPrintHash(tag: []const u8, digest: [32]u8, det: *const DetState, exit_code
 }
 
 fn detFuelExhausted() callconv(.c) void {
-    const vm = tls_vm orelse {
+    const vm = (tls_cpu orelse {
         uk_meta_set_fuel(std.math.maxInt(i64));
         return;
-    };
+    }).vm;
     const det = detEnabled(vm) orelse {
         uk_meta_set_fuel(std.math.maxInt(i64));
         return;
     };
     checkExitRequested(vm);
-    const cpu = vm.cpu_id;
+    const cpu = vm.cpu.id;
     const used = det.cpu_armed_fuel[cpu];
     det.vtime_ns +|= used *| det.fuel_ns_per_unit;
     det.cpu_armed_fuel[cpu] = 0;
@@ -1820,14 +1634,14 @@ fn detFuelExhausted() callconv(.c) void {
 }
 
 fn detAtomicWait32(_: ?*anyopaque, addr: u64, expected: u32, timeout_ns: i64) callconv(.c) u32 {
-    const vm = tls_vm orelse return 2;
+    const vm = (tls_cpu orelse return 2).vm;
     const det = detEnabled(vm) orelse return 2;
     const base = vm.mem_data orelse return 2;
     const ptr: *const u32 = @ptrCast(@alignCast(base + @as(usize, @intCast(addr))));
     if (@atomicLoad(u32, ptr, .acquire) != expected) return 1;
     if (timeout_ns == 0) return 2;
 
-    const cpu = vm.cpu_id;
+    const cpu = vm.cpu.id;
     _ = detChargePartialFuel(cpu, det);
     det.cpu_state[cpu] = DET_CPU_ATOMIC_WAIT;
     det.cpu_wait_addr[cpu] = addr;
@@ -1841,14 +1655,14 @@ fn detAtomicWait32(_: ?*anyopaque, addr: u64, expected: u32, timeout_ns: i64) ca
 }
 
 fn detAtomicWait64(_: ?*anyopaque, addr: u64, expected: u64, timeout_ns: i64) callconv(.c) u32 {
-    const vm = tls_vm orelse return 2;
+    const vm = (tls_cpu orelse return 2).vm;
     const det = detEnabled(vm) orelse return 2;
     const base = vm.mem_data orelse return 2;
     const ptr: *const u64 = @ptrCast(@alignCast(base + @as(usize, @intCast(addr))));
     if (@atomicLoad(u64, ptr, .acquire) != expected) return 1;
     if (timeout_ns == 0) return 2;
 
-    const cpu = vm.cpu_id;
+    const cpu = vm.cpu.id;
     _ = detChargePartialFuel(cpu, det);
     det.cpu_state[cpu] = DET_CPU_ATOMIC_WAIT;
     det.cpu_wait_addr[cpu] = addr;
@@ -1862,7 +1676,7 @@ fn detAtomicWait64(_: ?*anyopaque, addr: u64, expected: u64, timeout_ns: i64) ca
 }
 
 fn detAtomicNotify(_: ?*anyopaque, addr: u64, count: u32) callconv(.c) u32 {
-    const vm = tls_vm orelse return 0;
+    const vm = (tls_cpu orelse return 0).vm;
     const det = detEnabled(vm) orelse return 0;
     if (count == 0) return 0;
     var woken: u32 = 0;
@@ -1896,7 +1710,7 @@ fn hostClockNs(clk: c.clockid_t) u64 {
 
 fn guestMonoNs(vm: *const KwW2cVm) u64 {
     if (detEnabled(vm)) |det| {
-        const used = detChargePartialFuel(vm.cpu_id, det);
+        const used = detChargePartialFuel(vm.cpu.id, det);
         if (used == 0) det.vtime_ns +|= 10;
         return det.vtime_ns;
     }
@@ -1927,17 +1741,25 @@ fn wakeVm(vm: *KwW2cVm) void {
     }
 }
 
-/// Have the first process look at checkExitRequested(), wherever it waits.
+/// The kernel's `wasm_host_irqs`: the interrupts from the host, for which the first CPU waits.
+fn hostIrqs(vm: *const KwW2cVm) ?*u32 {
+    const mem = vm.mem orelse return null;
+    if (vm.irq_word_addr == 0 or vm.irq_word_addr + 4 > uk_meta_mem_size(mem)) return null;
+    return @ptrCast(@alignCast(uk_meta_mem_data(mem) + @as(usize, @intCast(vm.irq_word_addr))));
+}
+
+/// Raise an interrupt from the host. False if the kernel has no word for them.
+fn raiseHostIrq(vm: *KwW2cVm, bit: u5) bool {
+    const irqs = hostIrqs(vm) orelse return false;
+    const before = @atomicRmw(u32, irqs, .Or, @as(u32, 1) << bit, .release);
+    // With others pending, the first CPU does not wait.
+    if (before == 0) _ = uk_meta_atomic_notify(vm.mem.?, vm.irq_word_addr, 1);
+    return true;
+}
+
+/// Have the first CPU look at checkExitRequested(), wherever it waits.
 fn wakeToExit(vm: *KwW2cVm) void {
-    if (cfg.is_smp) {
-        if (vm.env.mem) |mem| {
-            if (vm.irq_word_addr != 0 and vm.irq_word_addr + 4 <= uk_meta_mem_size(mem)) {
-                const irq_p: *u32 = @ptrCast(@alignCast(uk_meta_mem_data(mem) + @as(usize, @intCast(vm.irq_word_addr))));
-                _ = @atomicRmw(u32, irq_p, .Or, 1 << 7, .release);
-                _ = uk_meta_atomic_notify(mem, vm.irq_word_addr, 1);
-            }
-        }
-    }
+    if (cfg.is_smp) _ = raiseHostIrq(vm, 7);
     wakeVm(vm);
 }
 
@@ -1947,8 +1769,8 @@ fn drainWakePipe(vm: *KwW2cVm) void {
     while (c.read(vm.wake_pipe[0], &tmp, tmp.len) > 0) {}
 }
 
-export fn w2c_wasi__snapshot__preview1_args_sizes_get(w: *W2cWasi, argc_out: u32, buf_size_out: u32) callconv(.c) u32 {
-    const vm = w.vm.?;
+export fn w2c_wasi__snapshot__preview1_args_sizes_get(cpu: *Cpu, argc_out: u32, buf_size_out: u32) callconv(.c) u32 {
+    const vm = cpu.vm;
     const cmd = vm.cmdline.slice();
     const sz: u32 = @intCast("vmlinux".len + 1 + cmd.len + 1);
     memWriteU32(vm, argc_out, 2);
@@ -1956,8 +1778,8 @@ export fn w2c_wasi__snapshot__preview1_args_sizes_get(w: *W2cWasi, argc_out: u32
     return WASI_ESUCCESS;
 }
 
-export fn w2c_wasi__snapshot__preview1_args_get(w: *W2cWasi, argv_ptr: u32, buf_ptr: u32) callconv(.c) u32 {
-    const vm = w.vm.?;
+export fn w2c_wasi__snapshot__preview1_args_get(cpu: *Cpu, argv_ptr: u32, buf_ptr: u32) callconv(.c) u32 {
+    const vm = cpu.vm;
     const a0 = "vmlinux\x00";
     const cmd = vm.cmdline.slice();
     memWriteU32(vm, argv_ptr, buf_ptr);
@@ -1970,11 +1792,11 @@ export fn w2c_wasi__snapshot__preview1_args_get(w: *W2cWasi, argv_ptr: u32, buf_
     return WASI_ESUCCESS;
 }
 
-export fn w2c_wasi__snapshot__preview1_clock_time_get(w: *W2cWasi, id: u32, _: u64, out_ptr: u32) callconv(.c) u32 {
-    const vm = w.vm.?;
+export fn w2c_wasi__snapshot__preview1_clock_time_get(cpu: *Cpu, id: u32, _: u64, out_ptr: u32) callconv(.c) u32 {
+    const vm = cpu.vm;
     checkExitRequested(vm);
     const ns: u64 = if (detEnabled(vm)) |det| blk: {
-        const used = detChargePartialFuel(vm.cpu_id, det);
+        const used = detChargePartialFuel(vm.cpu.id, det);
         if (used == 0) det.vtime_ns +|= 10;
         if (id == WASI_CLOCK_REALTIME) {
             break :blk det.epoch_ns +| det.vtime_ns;
@@ -1993,8 +1815,8 @@ export fn w2c_wasi__snapshot__preview1_clock_time_get(w: *W2cWasi, id: u32, _: u
     return WASI_ESUCCESS;
 }
 
-export fn w2c_wasi__snapshot__preview1_random_get(w: *W2cWasi, buf_ptr: u32, buf_len: u32) callconv(.c) u32 {
-    const vm = w.vm.?;
+export fn w2c_wasi__snapshot__preview1_random_get(cpu: *Cpu, buf_ptr: u32, buf_len: u32) callconv(.c) u32 {
+    const vm = cpu.vm;
     const dst = memPtr(vm, buf_ptr, buf_len);
     if (detEnabled(vm)) |det| {
         var off: usize = 0;
@@ -2027,13 +1849,13 @@ export fn w2c_wasi__snapshot__preview1_random_get(w: *W2cWasi, buf_ptr: u32, buf
 }
 
 export fn w2c_wasi__snapshot__preview1_fd_write(
-    w: *W2cWasi,
+    cpu: *Cpu,
     fd: u32,
     iovs_ptr: u32,
     iovs_len: u32,
     nwritten_ptr: u32,
 ) callconv(.c) u32 {
-    const vm = w.vm.?;
+    const vm = cpu.vm;
     if (fd != 1 and fd != 2) return WASI_EBADF;
     const host_fd: c_int = if (fd == 1) 1 else 2;
     var total: u32 = 0;
@@ -2062,22 +1884,26 @@ export fn w2c_wasi__snapshot__preview1_fd_write(
     return WASI_ESUCCESS;
 }
 
+fn stdinReadable(vm: *const KwW2cVm) bool {
+    var pfd = [_]c.pollfd{.{ .fd = vm.stdin_fd, .events = c.POLL.IN, .revents = 0 }};
+    return c.poll(&pfd, 1, 0) > 0 and (pfd[0].revents & c.POLL.IN) != 0;
+}
+
 export fn w2c_wasi__snapshot__preview1_fd_read(
-    w: *W2cWasi,
+    cpu: *Cpu,
     fd: u32,
     iovs_ptr: u32,
     iovs_len: u32,
     nread_ptr: u32,
 ) callconv(.c) u32 {
-    const vm = w.vm.?;
+    const vm = cpu.vm;
     var total: u32 = 0;
     if (fd == 0) {
         if (vm.stdin_fd < 0) {
             memWriteU32(vm, nread_ptr, 0);
             return WASI_EAGAIN;
         }
-        var pfd = [_]c.pollfd{.{ .fd = vm.stdin_fd, .events = c.POLL.IN, .revents = 0 }};
-        if (c.poll(&pfd, 1, 0) <= 0 or (pfd[0].revents & c.POLL.IN) == 0) {
+        if (!stdinReadable(vm)) {
             memWriteU32(vm, nread_ptr, 0);
             return WASI_EAGAIN;
         }
@@ -2113,15 +1939,15 @@ export fn w2c_wasi__snapshot__preview1_fd_read(
     return WASI_ESUCCESS;
 }
 
-export fn w2c_wasi__snapshot__preview1_fd_close(w: *W2cWasi, fd: u32) callconv(.c) u32 {
-    const vm = w.vm.?;
+export fn w2c_wasi__snapshot__preview1_fd_close(cpu: *Cpu, fd: u32) callconv(.c) u32 {
+    const vm = cpu.vm;
     if (fd < 4 or fd >= 4 + MAX_OPEN_FILES or !vm.files[fd - 4].used) return WASI_EBADF;
     vm.files[fd - 4].used = false;
     return WASI_ESUCCESS;
 }
 
-export fn w2c_wasi__snapshot__preview1_fd_filestat_get(w: *W2cWasi, fd: u32, buf_ptr: u32) callconv(.c) u32 {
-    const vm = w.vm.?;
+export fn w2c_wasi__snapshot__preview1_fd_filestat_get(cpu: *Cpu, fd: u32, buf_ptr: u32) callconv(.c) u32 {
+    const vm = cpu.vm;
     const buf = memPtr(vm, buf_ptr, 64);
     @memset(buf[0..64], 0);
     if (fd <= 2) {
@@ -2143,8 +1969,8 @@ export fn w2c_wasi__snapshot__preview1_fd_filestat_get(w: *W2cWasi, fd: u32, buf
     return WASI_EBADF;
 }
 
-export fn w2c_wasi__snapshot__preview1_fd_prestat_get(w: *W2cWasi, fd: u32, buf_ptr: u32) callconv(.c) u32 {
-    const vm = w.vm.?;
+export fn w2c_wasi__snapshot__preview1_fd_prestat_get(cpu: *Cpu, fd: u32, buf_ptr: u32) callconv(.c) u32 {
+    const vm = cpu.vm;
     if (fd != 3) return WASI_EBADF;
     memWriteU32(vm, buf_ptr, 0);
     memWriteU32(vm, buf_ptr + 4, 1);
@@ -2152,19 +1978,19 @@ export fn w2c_wasi__snapshot__preview1_fd_prestat_get(w: *W2cWasi, fd: u32, buf_
 }
 
 export fn w2c_wasi__snapshot__preview1_fd_prestat_dir_name(
-    w: *W2cWasi,
+    cpu: *Cpu,
     fd: u32,
     path_ptr: u32,
     path_len: u32,
 ) callconv(.c) u32 {
-    const vm = w.vm.?;
+    const vm = cpu.vm;
     if (fd != 3) return WASI_EBADF;
     if (path_len >= 1) memPtr(vm, path_ptr, 1)[0] = '/';
     return WASI_ESUCCESS;
 }
 
 export fn w2c_wasi__snapshot__preview1_path_open(
-    w: *W2cWasi,
+    cpu: *Cpu,
     dirfd: u32,
     _: u32,
     path_ptr: u32,
@@ -2175,7 +2001,7 @@ export fn w2c_wasi__snapshot__preview1_path_open(
     _: u32,
     opened_fd_ptr: u32,
 ) callconv(.c) u32 {
-    const vm = w.vm.?;
+    const vm = cpu.vm;
     if (dirfd != 3) return WASI_EBADF;
     if ((oflags & (WASI_OFLAGS_CREAT | WASI_OFLAGS_TRUNC)) != 0) return WASI_EROFS;
     if ((oflags & WASI_OFLAGS_DIRECTORY) != 0) return WASI_ENOTDIR;
@@ -2202,13 +2028,13 @@ export fn w2c_wasi__snapshot__preview1_path_open(
 }
 
 export fn w2c_wasi__snapshot__preview1_poll_oneoff(
-    w: *W2cWasi,
+    cpu: *Cpu,
     in_ptr: u32,
     out_ptr: u32,
     nsubs: u32,
     nevents_ptr: u32,
 ) callconv(.c) u32 {
-    const vm = w.vm.?;
+    const vm = cpu.vm;
     checkExitRequested(vm);
 
     var has_clock = false;
@@ -2250,54 +2076,26 @@ export fn w2c_wasi__snapshot__preview1_poll_oneoff(
     }
 
     var pending_irq = false;
-    if (vm.env.mem) |mem| {
-        const msz = uk_meta_mem_size(mem);
-        if (vm.irq_word_addr != 0 and vm.irq_word_addr + 4 <= msz) {
-            const irq_p: *u32 = @ptrCast(@alignCast(uk_meta_mem_data(mem) + @as(usize, @intCast(vm.irq_word_addr))));
-            if (@atomicLoad(u32, irq_p, .acquire) != 0) pending_irq = true;
-        }
-    }
+    if (hostIrqs(vm)) |irqs| pending_irq = @atomicLoad(u32, irqs, .acquire) != 0;
 
     var stdin_ready = false;
     if (detEnabled(vm)) |det| {
         if (!pending_irq) {
-            const cpu = vm.cpu_id;
-            _ = detChargePartialFuel(cpu, det);
-            if (has_clock and wait_ns > 0) {
-                det.cpu_state[cpu] = DET_CPU_SLEEPING;
-                det.cpu_wake_ns[cpu] = det.vtime_ns +| wait_ns;
-                detScheduleNext(vm, det, false);
-            } else if (!has_clock) {
-                det.cpu_state[cpu] = DET_CPU_SLEEPING;
-                det.cpu_wake_ns[cpu] = std.math.maxInt(u64);
+            _ = detChargePartialFuel(cpu.id, det);
+            if (!has_clock or wait_ns > 0) {
+                det.cpu_state[cpu.id] = DET_CPU_SLEEPING;
+                det.cpu_wake_ns[cpu.id] = if (has_clock) det.vtime_ns +| wait_ns else std.math.maxInt(u64);
                 detScheduleNext(vm, det, false);
             }
         }
     } else if (!pending_irq and (has_stdin or (has_clock and wait_ns > 0) or !has_clock)) {
         if (cfg.is_smp) {
-            if (has_stdin) {
-                var spfd = [_]c.pollfd{.{ .fd = vm.stdin_fd, .events = c.POLL.IN, .revents = 0 }};
-                if (c.poll(&spfd, 1, 0) > 0 and (spfd[0].revents & c.POLL.IN) != 0) stdin_ready = true;
-            }
-            if (!stdin_ready) {
-                if (vm.env.mem) |mem| {
-                    const msz = uk_meta_mem_size(mem);
-                    if (vm.irq_word_addr != 0 and vm.irq_word_addr + 4 <= msz) {
-                        var tmo: i64 = -1;
-                        if (has_clock) {
-                            var capped = @min(wait_ns, 60_000_000_000);
-                            if (has_stdin and capped > 5_000_000) capped = 5_000_000;
-                            tmo = @intCast(capped);
-                        } else if (has_stdin) {
-                            tmo = 5_000_000;
-                        }
-                        _ = uk_meta_atomic_wait32(mem, vm.irq_word_addr, 0, tmo);
-                        if (has_stdin) {
-                            var spfd = [_]c.pollfd{.{ .fd = vm.stdin_fd, .events = c.POLL.IN, .revents = 0 }};
-                            if (c.poll(&spfd, 1, 0) > 0 and (spfd[0].revents & c.POLL.IN) != 0) stdin_ready = true;
-                        }
-                    }
-                }
+            stdin_ready = has_stdin and stdinReadable(vm);
+            if (!stdin_ready and hostIrqs(vm) != null) {
+                const longest: u64 = if (has_stdin) 5_000_000 else 60_000_000_000; // nothing wakes it for input
+                const timeout: i64 = if (has_clock or has_stdin) @intCast(@min(wait_ns, longest)) else -1;
+                _ = uk_meta_atomic_wait32(vm.mem.?, vm.irq_word_addr, 0, timeout);
+                stdin_ready = has_stdin and stdinReadable(vm);
             }
         } else {
             var pfds: [2]c.pollfd = undefined;
@@ -2346,19 +2144,19 @@ export fn w2c_wasi__snapshot__preview1_poll_oneoff(
     return WASI_ESUCCESS;
 }
 
-export fn w2c_wasi__snapshot__preview1_sched_yield(w: *W2cWasi) callconv(.c) u32 {
-    const vm = w.vm.?;
+export fn w2c_wasi__snapshot__preview1_sched_yield(cpu: *Cpu) callconv(.c) u32 {
+    const vm = cpu.vm;
     checkExitRequested(vm);
     if (detEnabled(vm)) |det| {
-        _ = detChargePartialFuel(vm.cpu_id, det);
+        _ = detChargePartialFuel(vm.cpu.id, det);
         detScheduleNext(vm, det, false);
     }
     return WASI_ESUCCESS;
 }
 
-export fn w2c_wasi__snapshot__preview1_proc_exit(w: *W2cWasi, code: u32) callconv(.c) void {
-    const vm = w.vm.?;
-    if (cfg.is_smp and vm.is_secondary) exitMachineFromCpuProcess(vm, @intCast(code));
+export fn w2c_wasi__snapshot__preview1_proc_exit(cpu: *Cpu, code: u32) callconv(.c) void {
+    const vm = cpu.vm;
+    if (cfg.is_smp and !vm.cpu.isFirst()) exitMachineFromCpuProcess(vm, @intCast(code));
     vm.exit_code = @intCast(code);
     uk_meta_exit_longjmp(RUN_EXITED, @intCast(code));
 }
@@ -2372,10 +2170,8 @@ const Winsize = extern struct {
     ws_ypixel: u16,
 };
 
-export fn w2c_unkernel_wasm_driver_console_size(uk: *W2cUnkernel) callconv(.c) u32 {
-    if (uk.vm) |vm| {
-        if (detEnabled(vm) != null) return (24 << 16) | 80;
-    }
+export fn w2c_unkernel_wasm_driver_console_size(cpu: *Cpu) callconv(.c) u32 {
+    if (detEnabled(cpu.vm) != null) return (24 << 16) | 80;
     var ws: Winsize = undefined;
     if (ioctl(1, TIOCGWINSZ, &ws) == 0 and ws.ws_row > 0 and ws.ws_col > 0) {
         return (@as(u32, ws.ws_row) << 16) | @as(u32, ws.ws_col);
@@ -2383,21 +2179,14 @@ export fn w2c_unkernel_wasm_driver_console_size(uk: *W2cUnkernel) callconv(.c) u
     return (24 << 16) | 80;
 }
 
-export fn w2c_unkernel_wasm_dump_stacktrace(uk: *W2cUnkernel, buf_ptr: u64, max_size: u64) callconv(.c) void {
-    const vm = uk.vm orelse return;
+export fn w2c_unkernel_wasm_dump_stacktrace(cpu: *Cpu, buf_ptr: u64, max_size: u64) callconv(.c) void {
+    const vm = cpu.vm;
     if (buf_ptr == 0 or max_size == 0) return;
     const cap: usize = @intCast(@min(max_size, 65536));
     const dst = memPtr(vm, buf_ptr, cap);
-    var stack_lo: usize = 0;
-    var stack_hi: usize = 0;
-    if (vm.cur_fiber >= 0 and vm.cur_fiber < MAX_FIBERS) {
-        const f = &vm.fibers[@intCast(vm.cur_fiber)];
-        if (f.used and f.stack != null and f.stack_len > vm.page_size) {
-            stack_lo = @intFromPtr(f.stack.?) + vm.page_size;
-            stack_hi = @intFromPtr(f.stack.?) + f.stack_len;
-        }
-    }
-    _ = uk_meta_format_backtrace(dst, cap, stack_lo, stack_hi);
+    const stack: []const u8 = cpu.tasks.stack() orelse &.{};
+    const stack_lo = @intFromPtr(stack.ptr);
+    _ = uk_meta_format_backtrace(dst, cap, stack_lo, stack_lo + stack.len);
 }
 
 fn snapWriteAll(fd: c_int, data: []const u8) bool {
@@ -2428,13 +2217,13 @@ fn restoreRksnap01(vm: *KwW2cVm, blob: []const u8) bool {
 }
 
 export fn w2c_unkernel_wasm_snapshot_point(
-    uk: *W2cUnkernel,
+    cpu: *Cpu,
     err_code: u32,
     blocker_ptr: u64,
     free_map_ptr: u64,
     free_bits: u64,
 ) callconv(.c) u32 {
-    const vm = uk.vm.?;
+    const vm = cpu.vm;
     if (vm.snapshot_out_fd < 0) return 0;
 
     if (err_code != 0) {
@@ -2525,8 +2314,8 @@ export fn w2c_unkernel_wasm_snapshot_point(
 
 // ---- kwblk: host-backed block devices (/dev/wda .. /dev/wdp) ----
 
-export fn w2c_unkernel_wasm_driver_block_info(uk: *W2cUnkernel, dev: u32, info_ptr: u64) callconv(.c) u32 {
-    const vm = uk.vm.?;
+export fn w2c_unkernel_wasm_driver_block_info(cpu: *Cpu, dev: u32, info_ptr: u64) callconv(.c) u32 {
+    const vm = cpu.vm;
     if (dev >= vm.num_disks) return @bitCast(-KW_ENODEV);
     const info = &vm.disks[dev].info;
     const dst = memPtr(vm, info_ptr, 16);
@@ -2536,8 +2325,8 @@ export fn w2c_unkernel_wasm_driver_block_info(uk: *W2cUnkernel, dev: u32, info_p
     return 0;
 }
 
-export fn w2c_unkernel_wasm_driver_block_submit(uk: *W2cUnkernel, req_ptr: u64) callconv(.c) u32 {
-    const vm = uk.vm.?;
+export fn w2c_unkernel_wasm_driver_block_submit(cpu: *Cpu, req_ptr: u64) callconv(.c) u32 {
+    const vm = cpu.vm;
     _ = memPtr(vm, req_ptr, 32);
     const dev = memReadU32(vm, req_ptr + 0);
     const op = memReadU32(vm, req_ptr + 4);
@@ -2633,14 +2422,14 @@ export fn w2c_unkernel_wasm_driver_block_submit(uk: *W2cUnkernel, req_ptr: u64) 
     return 0;
 }
 
-export fn w2c_unkernel_wasm_driver_block_reap(_: *W2cUnkernel) callconv(.c) u64 {
+export fn w2c_unkernel_wasm_driver_block_reap(_: *Cpu) callconv(.c) u64 {
     return 0;
 }
 
 // ---- kwvsock: AF_VSOCK transport ----
 
-export fn w2c_unkernel_wasm_driver_vsock_init(uk: *W2cUnkernel, guest_cid: u32, rx_max: u32) callconv(.c) u32 {
-    const vm = uk.vm.?;
+export fn w2c_unkernel_wasm_driver_vsock_init(cpu: *Cpu, guest_cid: u32, rx_max: u32) callconv(.c) u32 {
+    const vm = cpu.vm;
     if (!vm.vsock_enabled) return @bitCast(-KW_ENODEV);
     vm.vsock_guest_cid = guest_cid;
     vm.vsock_rx_max = rx_max;
@@ -2648,8 +2437,8 @@ export fn w2c_unkernel_wasm_driver_vsock_init(uk: *W2cUnkernel, guest_cid: u32, 
     return 0;
 }
 
-export fn w2c_unkernel_wasm_driver_vsock_send(uk: *W2cUnkernel, hdr_ptr: u64, data_ptr: u64, len: u32) callconv(.c) u32 {
-    const vm = uk.vm.?;
+export fn w2c_unkernel_wasm_driver_vsock_send(cpu: *Cpu, hdr_ptr: u64, data_ptr: u64, len: u32) callconv(.c) u32 {
+    const vm = cpu.vm;
     if (!vm.vsock_enabled) return @bitCast(-KW_ENODEV);
     const on_send = vm.vsock_ops.on_send orelse return @bitCast(-KW_ENODEV);
     const hdr = memPtr(vm, hdr_ptr, 44);
@@ -2658,12 +2447,12 @@ export fn w2c_unkernel_wasm_driver_vsock_send(uk: *W2cUnkernel, hdr_ptr: u64, da
     return @bitCast(rc);
 }
 
-export fn w2c_unkernel_wasm_driver_vsock_keep(_: *W2cUnkernel, _: u32, _: u32) callconv(.c) u32 {
+export fn w2c_unkernel_wasm_driver_vsock_keep(_: *Cpu, _: u32, _: u32) callconv(.c) u32 {
     return 0;
 }
 
-export fn w2c_unkernel_wasm_driver_vsock_rx_len(uk: *W2cUnkernel) callconv(.c) u32 {
-    const vm = uk.vm.?;
+export fn w2c_unkernel_wasm_driver_vsock_rx_len(cpu: *Cpu) callconv(.c) u32 {
+    const vm = cpu.vm;
     if (!vm.vsock_enabled) return 0;
     _ = pthread_mutex_lock(&vm.vsock_mu);
     const len: u32 = if (vm.vsock_rx_head) |h| h.len else 0;
@@ -2671,8 +2460,8 @@ export fn w2c_unkernel_wasm_driver_vsock_rx_len(uk: *W2cUnkernel) callconv(.c) u
     return len;
 }
 
-export fn w2c_unkernel_wasm_driver_vsock_recv(uk: *W2cUnkernel, buf_ptr: u64, max: u32) callconv(.c) u32 {
-    const vm = uk.vm.?;
+export fn w2c_unkernel_wasm_driver_vsock_recv(cpu: *Cpu, buf_ptr: u64, max: u32) callconv(.c) u32 {
+    const vm = cpu.vm;
     if (!vm.vsock_enabled) return 0;
     _ = pthread_mutex_lock(&vm.vsock_mu);
     const maybe_pkt = vm.vsock_rx_head;
@@ -2694,10 +2483,20 @@ export fn w2c_unkernel_wasm_driver_vsock_recv(uk: *W2cUnkernel, buf_ptr: u64, ma
     return n;
 }
 
-// ---- Process-Split Wasm SFI SMP ----
+// ---- The guest's CPUs ----
+//
+// Each is a host process, on guest memory that all of them share. The first one boots the kernel and
+// forks the others, whether the guest asks for a CPU (wasm_cpu_start) or for a process of a program
+// that is linked into the kernel (wasm_uk_fork), which gets a CPU to itself.
+
+fn traceFork(comptime format: []const u8, args: anytype) void {
+    if (c.getenv("REKERNEL_FORK_TRACE") == null) return;
+    var buf: [128]u8 = undefined;
+    writeStderr(std.fmt.bufPrint(&buf, "[fork-trace] " ++ format ++ "\n", args) catch return);
+}
 
 fn reapSmpChildren(vm: *KwW2cVm) void {
-    if (!cfg.is_smp or vm.is_secondary) return;
+    if (!cfg.is_smp or !vm.cpu.isFirst()) return;
     const sc = vm.smp_ctrl orelse return;
     @atomicStore(i32, &sc.shutdown, 1, .release);
     for (1..KW_MAX_CPUS) |i| {
@@ -2710,8 +2509,24 @@ fn reapSmpChildren(vm: *KwW2cVm) void {
     }
 }
 
-/// In a child of fork(): this host process runs `cpu` from now on, and nothing of its parent's.
-fn becomeCpuProcess(vm: *KwW2cVm, cpu: u32) void {
+const Forked = enum { parent, child };
+
+/// fork(), for the child to be the process of CPU `id`.
+fn forkCpu(vm: *KwW2cVm, sc: *SmpCtrl, id: u32) error{NoProcess}!Forked {
+    if (detEnabled(vm)) |det| {
+        _ = detChargePartialFuel(vm.cpu.id, det);
+        detAddCpu(det, id);
+    }
+    const pid = c.fork();
+    if (pid < 0) {
+        if (detEnabled(vm)) |det| detRemoveCpu(det, id);
+        return error.NoProcess;
+    }
+    if (pid > 0) {
+        sc.cpu_pids[id] = pid;
+        return .parent;
+    }
+
     closeHostOnlyFdsInChild();
     hnetResetKqueueAfterFork();
     // The first process waits for the CPUs that go down (wasm_uk_cpu_is_dead), but only for its
@@ -2720,99 +2535,67 @@ fn becomeCpuProcess(vm: *KwW2cVm, cpu: u32) void {
     ignore.handler = .{ .handler = c.SIG.IGN };
     _ = c.sigemptyset(&ignore.mask);
     _ = c.sigaction(c.SIG.CHLD, &ignore, null);
-    vm.is_secondary = true;
-    vm.cpu_id = cpu;
-    tls_vm = vm;
-
-    // The parent's stacks stay mapped.
-    vm.fibers = @splat(.{});
-    vm.fiber_hi = 0;
-    vm.has_dead_fibers = false;
-    vm.cur_fiber = -1;
-
+    // The stacks of the parent's tasks stay mapped: this may be one of them.
+    vm.cpu.id = id;
+    vm.cpu.tasks = .{};
     // fork() leaves no alternate stack for signals.
     wasm_rt_init_thread();
-}
-
-const SecondaryRunArg = struct {
-    vm: *KwW2cVm,
-    idle: u64,
-};
-
-fn secondaryEntryTrampoline(arg: ?*anyopaque) callconv(.c) void {
-    const a: *SecondaryRunArg = @ptrCast(@alignCast(arg.?));
-    if (cfg.is_snapshot and a.vm.in_snapshot_resume) {
-        uk_meta_secondary_resume(a.vm.inst.?, a.idle);
-    } else {
-        uk_meta_secondary_entry(a.vm.inst.?, a.idle);
-    }
-}
-
-export fn w2c_unkernel_wasm_init_flag(uk: *W2cUnkernel) callconv(.c) u64 {
-    if (!cfg.is_smp) return 0;
-    return uk_meta_init_flag_addr(uk.vm.?.inst.?);
-}
-
-export fn w2c_unkernel_wasm_cpu_count(uk: *W2cUnkernel) callconv(.c) u32 {
-    if (!cfg.is_smp) return 1;
-    const n = uk.vm.?.num_cpus;
-    return if (n > 0) n else 1;
-}
-
-export fn w2c_unkernel_wasm_cpu_start(uk: *W2cUnkernel, cpu: u32, idle: u64) callconv(.c) u32 {
-    if (!cfg.is_smp) return @bitCast(-KW_ENODEV);
-    const vm = uk.vm.?;
-    const sc = vm.smp_ctrl orelse return @bitCast(-KW_EINVAL);
-    if (vm.is_secondary) return @bitCast(-KW_EINVAL);
-    if (cpu == 0 or cpu >= vm.num_cpus or cpu >= KW_MAX_CPUS) return @bitCast(-KW_EINVAL);
-    if (sc.cpu_pids[cpu] != 0) return @bitCast(-KW_EINVAL);
 
     if (detEnabled(vm)) |det| {
-        _ = detChargePartialFuel(vm.cpu_id, det);
-        det.cpu_state[cpu] = DET_CPU_RUNNABLE;
-        det.cpu_wake_ns[cpu] = std.math.maxInt(u64);
-        det.cpu_wait_addr[cpu] = 0;
-        det.cpu_wait_result[cpu] = 0;
-        det.cpu_last_quantum[cpu] = detNextQuantum(det);
-        det.active_mask |= (@as(u64, 1) << @as(u6, @intCast(cpu)));
+        detInstallHooks();
+        detArmFuel(vm, det, id);
+        detWaitForTurn(vm, det);
     }
+    return .child;
+}
 
-    const pid = c.fork();
-    if (pid < 0) {
-        if (detEnabled(vm)) |det| {
-            det.cpu_state[cpu] = DET_CPU_DEAD;
-            det.active_mask &= ~(@as(u64, 1) << @as(u6, @intCast(cpu)));
+const CpuStart = struct {
+    cpu: *Cpu,
+    idle: u64,
+
+    fn run(arg: ?*anyopaque) callconv(.c) void {
+        const self: *CpuStart = @ptrCast(@alignCast(arg.?));
+        const inst = self.cpu.inst.?;
+        if (cfg.is_snapshot and self.cpu.vm.in_snapshot_resume) {
+            uk_meta_secondary_resume(inst, self.idle);
+        } else {
+            uk_meta_secondary_entry(inst, self.idle);
         }
-        return @bitCast(-KW_EAGAIN);
     }
-    if (pid > 0) {
-        sc.cpu_pids[cpu] = pid;
-        return 0;
-    }
+};
 
-    // Secondary vCPU host process (inherits MAP_SHARED Wasm memory + OS sandbox)
+export fn w2c_unkernel_wasm_init_flag(cpu: *Cpu) callconv(.c) u64 {
+    if (!cfg.is_smp) return 0;
+    return uk_meta_init_flag_addr(cpu.inst.?);
+}
+
+export fn w2c_unkernel_wasm_cpu_count(cpu: *Cpu) callconv(.c) u32 {
+    if (!cfg.is_smp) return 1;
+    return @max(cpu.vm.num_cpus, 1);
+}
+
+export fn w2c_unkernel_wasm_cpu_start(cpu: *Cpu, id: u32, idle: u64) callconv(.c) u32 {
+    if (!cfg.is_smp) return @bitCast(-KW_ENODEV);
+    const vm = cpu.vm;
+    const sc = vm.smp_ctrl orelse return @bitCast(-KW_EINVAL);
+    if (!cpu.isFirst()) return @bitCast(-KW_EINVAL);
+    if (id == 0 or id >= vm.num_cpus or id >= KW_MAX_CPUS) return @bitCast(-KW_EINVAL);
+    if (sc.cpu_pids[id] != 0) return @bitCast(-KW_EINVAL);
+
+    const forked = forkCpu(vm, sc, id) catch return @bitCast(-KW_EAGAIN);
+    if (forked == .parent) return 0;
+
     if (is_linux) {
         const PR_SET_PDEATHSIG: c_int = 1;
         _ = prctl(PR_SET_PDEATHSIG, @as(c_long, @intFromEnum(c.SIG.KILL)), @as(c_long, 0), @as(c_long, 0), @as(c_long, 0));
     }
-    becomeCpuProcess(vm, cpu);
+    // The parent's instance has its call stack, and what the first CPU did.
+    cpu.instantiate() catch c._exit(254);
 
-    if (detEnabled(vm)) |det| {
-        uk_meta_set_fuel_handler(&detFuelExhausted);
-        uk_meta_set_icount_handlers(&detIcountEnter, &detIcountExit);
-        uk_meta_set_det_atomic_hooks(&detAtomicWait32, &detAtomicWait64, &detAtomicNotify);
-        detArmFuel(vm, det, cpu);
-        detWaitForTurn(vm, det);
-    }
-
-    const child_inst = calloc(1, uk_meta_sizeof_inst()) orelse c._exit(254);
-    vm.inst = child_inst;
-    uk_meta_instantiate(child_inst, &vm.env, &vm.uk_env, &vm.wasi_env);
-
-    var rarg: SecondaryRunArg = .{ .vm = vm, .idle = idle };
+    var start: CpuStart = .{ .cpu = cpu, .idle = idle };
     var trap_code: c_int = 0;
     var exit_code: c_int = 0;
-    const status = uk_meta_run_guarded(secondaryEntryTrampoline, &rarg, &trap_code, &exit_code);
+    const status = uk_meta_run_guarded(CpuStart.run, &start, &trap_code, &exit_code);
     endCpuProcess(vm, status, trap_code, exit_code);
 }
 
@@ -2822,7 +2605,7 @@ fn endCpuProcess(vm: *KwW2cVm, status: c_int, trap_code: c_int, exit_code: c_int
     switch (status) {
         -1 => {
             var buf: [96]u8 = undefined;
-            const msg = std.fmt.bufPrint(&buf, "rekernel-host: cpu {d} wasm trap {d}\n", .{ vm.cpu_id, trap_code }) catch "rekernel-host: cpu wasm trap\n";
+            const msg = std.fmt.bufPrint(&buf, "rekernel-host: cpu {d} wasm trap {d}\n", .{ vm.cpu.id, trap_code }) catch "rekernel-host: cpu wasm trap\n";
             writeStderr(msg);
             if (vm.smp_ctrl) |sc| sc.trap_code = trap_code;
             exitMachineFromCpuProcess(vm, 254);
@@ -2848,99 +2631,43 @@ fn exitMachineFromCpuProcess(vm: *KwW2cVm, code: c_int) noreturn {
     c._exit(code);
 }
 
-// ---- Process-Split Wasm64 COW fork() host imports (CONFIG_KW_UNIKERNEL + SMP) ----
-
-const ForkIdleStart = struct {
-    vm: *KwW2cVm,
-    idle_task: u64,
-};
-
-var g_fork_idle_start: ForkIdleStart = .{ .vm = undefined, .idle_task = 0 };
-
-fn forkIdleTrampoline() callconv(.c) void {
-    const vm = g_fork_idle_start.vm;
-    const idle_task = g_fork_idle_start.idle_task;
-    uk_meta_secondary_entry(vm.inst.?, idle_task);
-    c._exit(0);
-}
-
-fn prepareIdleFiber(f: *Fiber, task: u64) bool {
-    const raw = c.mmap(null, FIBER_STACK_SIZE, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
-    if (raw == c.MAP_FAILED) return false;
-    f.* = .{
-        .task = task,
-        .stack = raw,
-        .stack_len = FIBER_STACK_SIZE,
-        .used = true,
-    };
-    const top: usize = (@intFromPtr(raw) + FIBER_STACK_SIZE) & ~@as(usize, 15);
-    if (is_arm64) {
-        f.ctx.sp = top;
-        f.ctx.lr = @intFromPtr(&forkIdleTrampoline);
-    } else if (is_x64) {
-        const sp = top - 8;
-        @as(*u64, @ptrFromInt(sp)).* = 0;
-        f.ctx.rsp = sp;
-        f.ctx.rip = @intFromPtr(&forkIdleTrampoline);
-    }
-    return true;
-}
-
-export fn w2c_unkernel_wasm_uk_cow_init(uk: *W2cUnkernel, cow_start: u64, cow_size: u64) callconv(.c) u32 {
+export fn w2c_unkernel_wasm_uk_cow_init(cpu: *Cpu, cow_start: u64, cow_size: u64) callconv(.c) u32 {
     if (!cfg.is_smp) return 0;
-    const vm = uk.vm.?;
-    const mem = vm.env.mem orelse return @bitCast(-KW_EINVAL);
+    const mem = cpu.vm.mem orelse return @bitCast(-KW_EINVAL);
     const rc = uk_meta_configure_cow(mem, cow_start, cow_size);
-    if (c.getenv("REKERNEL_FORK_TRACE") != null) {
-        var b: [128]u8 = undefined;
-        const s = std.fmt.bufPrint(&b, "[fork-trace] cow_init start=0x{x} size=0x{x} rc={d}\n", .{ cow_start, cow_size, rc }) catch "";
-        writeStderr(s);
-    }
+    traceFork("cow_init start=0x{x} size=0x{x} rc={d}", .{ cow_start, cow_size, rc });
     return if (rc == 0) 0 else @bitCast(-KW_EINVAL);
 }
 
-export fn w2c_unkernel_wasm_uk_cow_reset(uk: *W2cUnkernel, reset_offset: u64, reset_size: u64) callconv(.c) u32 {
-    _ = uk;
+export fn w2c_unkernel_wasm_uk_cow_reset(_: *Cpu, reset_offset: u64, reset_size: u64) callconv(.c) u32 {
     if (!cfg.is_smp) return 0;
     if (uk_meta_reset_cow(reset_offset, reset_size) == 0) return 0;
     perror("rekernel-host: cannot give a program its private memory");
     return @bitCast(-KW_EINVAL);
 }
 
-export fn w2c_unkernel_wasm_uk_fork(
-    uk: *W2cUnkernel,
-    child_cpu: u32,
-    idle_task: u64,
-    child_task: u64,
-    is_child_out_ptr: u64,
-) callconv(.c) u64 {
+/// The first thing that runs on the CPU of a forked process: the kernel brings the CPU up, and
+/// switches to the process.
+fn startIdleTask() callconv(.c) void {
+    const cpu = tls_cpu.?;
+    cpu.tasks.arrived();
+    uk_meta_secondary_entry(cpu.inst.?, cpu.tasks.to);
+    c._exit(0);
+}
+
+/// fork() of a program that is linked into the kernel. The child inherits the shared memory, a copy
+/// of the program's private memory, and the native call stack that this runs on. It may outlive the
+/// process that forked it, as the guest's processes do.
+export fn w2c_unkernel_wasm_uk_fork(cpu: *Cpu, child_cpu: u32, idle_task: u64, child_task: u64, is_child_out_ptr: u64) callconv(.c) u64 {
     if (!cfg.is_smp) return @bitCast(@as(i64, -KW_ENODEV));
-    const vm = uk.vm.?;
+    const vm = cpu.vm;
     const sc = vm.smp_ctrl orelse return @bitCast(@as(i64, -KW_EINVAL));
     if (child_cpu == 0 or child_cpu >= KW_MAX_CPUS) return @bitCast(@as(i64, -KW_EINVAL));
 
     @atomicStore(i32, &sc.cpu_dead[child_cpu], 0, .release);
-
-    if (detEnabled(vm)) |det| {
-        _ = detChargePartialFuel(vm.cpu_id, det);
-        det.cpu_state[child_cpu] = DET_CPU_RUNNABLE;
-        det.cpu_wake_ns[child_cpu] = std.math.maxInt(u64);
-        det.cpu_wait_addr[child_cpu] = 0;
-        det.cpu_wait_result[child_cpu] = 0;
-        det.cpu_last_quantum[child_cpu] = detNextQuantum(det);
-        det.active_mask |= (@as(u64, 1) << @as(u6, @intCast(child_cpu)));
-    }
-
-    const pid = c.fork();
-    if (pid < 0) {
-        if (detEnabled(vm)) |det| {
-            det.cpu_state[child_cpu] = DET_CPU_DEAD;
-            det.active_mask &= ~(@as(u64, 1) << @as(u6, @intCast(child_cpu)));
-        }
-        return @bitCast(@as(i64, -KW_EAGAIN));
-    }
-    if (pid > 0) {
-        // Parent & child both hold open references to every locally-open cluster socket.
+    const forked = forkCpu(vm, sc, child_cpu) catch return @bitCast(@as(i64, -KW_EAGAIN));
+    if (forked == .parent) {
+        // Both hold every socket of the cluster that was open here.
         if (clusterEnabled(vm)) |cl| {
             var mask = g_cluster_local_socks;
             while (mask != 0) {
@@ -2951,117 +2678,59 @@ export fn w2c_unkernel_wasm_uk_fork(
                 }
             }
         }
-        sc.cpu_pids[child_cpu] = pid;
-        if (c.getenv("REKERNEL_FORK_TRACE") != null) {
-            var b: [128]u8 = undefined;
-            const s = std.fmt.bufPrint(&b, "[fork-trace] parent forked cpu={d} pid={d}\n", .{ child_cpu, pid }) catch "";
-            writeStderr(s);
-        }
+        traceFork("parent forked cpu={d} pid={d}", .{ child_cpu, sc.cpu_pids[child_cpu] });
         if (is_child_out_ptr != 0) memWriteU32(vm, is_child_out_ptr, 0);
         return 0;
     }
 
-    // Forked child host process: inherits MAP_SHARED kernel/shm + MAP_PRIVATE COW user
-    // globals/heap/shadow-stack + native C call stack + OS sandbox! It may outlive the process
-    // that forked it, as the guest's processes do.
-    becomeCpuProcess(vm, child_cpu);
-    vm.fiber_hi = 2;
-    vm.cur_fiber = 0;
-
-    if (detEnabled(vm)) |det| {
-        uk_meta_set_fuel_handler(&detFuelExhausted);
-        uk_meta_set_icount_handlers(&detIcountEnter, &detIcountExit);
-        uk_meta_set_det_atomic_hooks(&detAtomicWait32, &detAtomicWait64, &detAtomicNotify);
-        detArmFuel(vm, det, child_cpu);
-        detWaitForTurn(vm, det);
-    }
-
-    // Fiber 0 represents this forked child's live C stack (for child_task).
-    vm.fibers[0] = .{
-        .task = child_task,
-        .unwind = uk_meta_get_unwind_target(),
-        .used = true,
-    };
-
-    // Fiber 1 runs Linux's standard kw_secondary_entry(idle_task) -> kw_secondary_start()
-    // -> cpu_startup_entry(CPUHP_AP_ONLINE_IDLE), which schedules child_task and fiberSwaps
-    // directly back to fiber 0 below!
-    if (!prepareIdleFiber(&vm.fibers[1], idle_task)) {
+    const prev = cpu.tasks.switchTo(child_task, idle_task, &startIdleTask, false) catch {
         reportCpuDead(vm, child_cpu);
         c._exit(254);
-    }
-    g_fork_idle_start = .{ .vm = vm, .idle_task = idle_task };
-    vm.cur_fiber = 1;
-    fiberSwap(&vm.fibers[0].ctx, &vm.fibers[1].ctx);
-
-    // Resumed here when idle_task switched to child_task via wasm_arch_switch!
-    vm.cur_fiber = 0;
-    uk_meta_set_unwind_target(vm.fibers[0].unwind);
-    if (c.getenv("REKERNEL_FORK_TRACE") != null) {
-        var b: [128]u8 = undefined;
-        const s = std.fmt.bufPrint(&b, "[fork-trace] child resumed cpu={d}\n", .{child_cpu}) catch "";
-        writeStderr(s);
-    }
+    };
+    traceFork("child resumed cpu={d}", .{child_cpu});
     if (is_child_out_ptr != 0) memWriteU32(vm, is_child_out_ptr, 1);
-    return vm.switch_prev_result;
+    return prev;
 }
 
-/// This process, which runs `cpu`, is about to end: others may wait for that, or for their turn.
-fn reportCpuDead(vm: *KwW2cVm, cpu: u32) void {
+/// This process, which runs CPU `id`, is about to end: others may wait for that, or for their turn.
+fn reportCpuDead(vm: *KwW2cVm, id: u32) void {
     if (vm.smp_ctrl) |sc| {
-        if (cpu > 0 and cpu < KW_MAX_CPUS) {
-            @atomicStore(i32, &sc.cpu_dead[cpu], 1, .release);
+        if (id > 0 and id < KW_MAX_CPUS) {
+            @atomicStore(i32, &sc.cpu_dead[id], 1, .release);
         }
     }
     if (detEnabled(vm)) |det| {
-        if (cpu < KW_MAX_CPUS) {
-            _ = detChargePartialFuel(cpu, det);
-            det.cpu_state[cpu] = DET_CPU_DEAD;
-            det.cpu_wake_ns[cpu] = std.math.maxInt(u64);
-            det.active_mask &= ~(@as(u64, 1) << @as(u6, @intCast(cpu)));
+        if (id < KW_MAX_CPUS) {
+            _ = detChargePartialFuel(id, det);
+            detRemoveCpu(det, id);
         }
         detScheduleNext(vm, det, true);
     }
 }
 
-export fn w2c_unkernel_wasm_uk_cpu_dead(uk: *W2cUnkernel, cpu: u32) callconv(.c) void {
-    const vm = uk.vm.?;
-    if (c.getenv("REKERNEL_FORK_TRACE") != null) {
-        var b: [128]u8 = undefined;
-        const s = std.fmt.bufPrint(&b, "[fork-trace] cpu_dead cpu={d}\n", .{cpu}) catch "";
-        writeStderr(s);
-    }
-    reportCpuDead(vm, cpu);
+export fn w2c_unkernel_wasm_uk_cpu_dead(cpu: *Cpu, id: u32) callconv(.c) void {
+    traceFork("cpu_dead cpu={d}", .{id});
+    reportCpuDead(cpu.vm, id);
     uk_meta_pgo_flush();
     c._exit(0);
 }
 
-export fn w2c_unkernel_wasm_uk_cpu_is_dead(uk: *W2cUnkernel, cpu: u32) callconv(.c) u32 {
-    const vm = uk.vm.?;
-    const sc = vm.smp_ctrl orelse return 1;
-    if (cpu == 0 or cpu >= KW_MAX_CPUS) return 1;
-    if (@atomicLoad(i32, &sc.cpu_dead[cpu], .acquire) == 0) return 0;
-    const pid = sc.cpu_pids[cpu];
+export fn w2c_unkernel_wasm_uk_cpu_is_dead(cpu: *Cpu, id: u32) callconv(.c) u32 {
+    const sc = cpu.vm.smp_ctrl orelse return 1;
+    if (id == 0 or id >= KW_MAX_CPUS) return 1;
+    if (@atomicLoad(i32, &sc.cpu_dead[id], .acquire) == 0) return 0;
+    const pid = sc.cpu_pids[id];
     if (pid > 0) {
         _ = waitpid(pid, null, 0);
-        sc.cpu_pids[cpu] = 0;
+        sc.cpu_pids[id] = 0;
     }
     return 1;
 }
 
-export fn w2c_unkernel_wasm_stack_drop(uk: *W2cUnkernel, task: u64) callconv(.c) void {
-    const vm = uk.vm.?;
-    const idx = findFiber(vm, task);
-    if (idx >= 0 and idx != vm.cur_fiber) {
-        vm.fibers[@intCast(idx)].dead = true;
-        vm.has_dead_fibers = true;
-    }
-}
-
 // ---- kwdax: Zero-copy FS-DAX host imports (direct MAP_SHARED window at >= 4 GiB) ----
 
-export fn w2c_unkernel_wasm_driver_dax_info(uk: *W2cUnkernel, idx: u32, info_ptr: u64) callconv(.c) i32 {
-    const vm = uk.vm.?;
+export fn w2c_unkernel_wasm_driver_dax_info(cpu: *Cpu, idx: u32, info_ptr: u64) callconv(.c) i32 {
+    const vm = cpu.vm;
     if (idx >= vm.num_dax or !vm.dax_devs[idx].active) return -KW_ENODEV;
     const d = &vm.dax_devs[idx];
     const dst = memPtr(vm, info_ptr, 32);
@@ -3087,9 +2756,9 @@ fn fullFsyncFd(fd: c_int) bool {
     }
 }
 
-export fn w2c_unkernel_wasm_driver_dax_commit(uk: *W2cUnkernel, idx: u32, tag: u64) callconv(.c) i32 {
+export fn w2c_unkernel_wasm_driver_dax_commit(cpu: *Cpu, idx: u32, tag: u64) callconv(.c) i32 {
     _ = tag;
-    const vm = uk.vm.?;
+    const vm = cpu.vm;
     if (idx >= vm.num_dax or !vm.dax_devs[idx].active) return -KW_ENODEV;
     const d = &vm.dax_devs[idx];
     if ((d.flags & KWDAX_F_RO) != 0) return 0;
@@ -3124,9 +2793,9 @@ export fn w2c_unkernel_wasm_driver_dax_commit(uk: *W2cUnkernel, idx: u32, tag: u
     return 0;
 }
 
-export fn w2c_unkernel_wasm_driver_dax_unmap(uk: *W2cUnkernel, idx: u32, off: u64, len: u64, tag: u64) callconv(.c) i32 {
+export fn w2c_unkernel_wasm_driver_dax_unmap(cpu: *Cpu, idx: u32, off: u64, len: u64, tag: u64) callconv(.c) i32 {
     _ = tag;
-    const vm = uk.vm.?;
+    const vm = cpu.vm;
     if (idx >= vm.num_dax or !vm.dax_devs[idx].active) return -KW_ENODEV;
     const d = &vm.dax_devs[idx];
     if ((d.flags & KWDAX_F_RO) != 0) return -KW_EROFS;
@@ -3141,17 +2810,17 @@ export fn w2c_unkernel_wasm_driver_dax_unmap(uk: *W2cUnkernel, idx: u32, off: u6
     return 0;
 }
 
-export fn w2c_unkernel_wasm_driver_dax_reap(_: *W2cUnkernel, _: u64) callconv(.c) i32 {
+export fn w2c_unkernel_wasm_driver_dax_reap(_: *Cpu, _: u64) callconv(.c) i32 {
     return 0;
 }
 
-export fn w2c_unkernel_wasm_driver_dax_changed(_: *W2cUnkernel) callconv(.c) u32 {
+export fn w2c_unkernel_wasm_driver_dax_changed(_: *Cpu) callconv(.c) u32 {
     return 0;
 }
 
-export fn w2c_unkernel_wasm_sync_begin(_: *W2cUnkernel) callconv(.c) void {}
+export fn w2c_unkernel_wasm_sync_begin(_: *Cpu) callconv(.c) void {}
 
-export fn w2c_unkernel_wasm_sync_end(_: *W2cUnkernel) callconv(.c) void {}
+export fn w2c_unkernel_wasm_sync_end(_: *Cpu) callconv(.c) void {}
 
 // ---- kw_host_jit AOT cache & pre-sandbox recorder ----
 
@@ -3310,7 +2979,7 @@ fn jitCountAdd(vm: *KwW2cVm, comptime field: []const u8, delta: u64) void {
     @field(vm, field) += delta;
 }
 
-export fn w2c_unkernel_kw_host_jit_caps(_: *W2cUnkernel) callconv(.c) u32 {
+export fn w2c_unkernel_kw_host_jit_caps(_: *Cpu) callconv(.c) u32 {
     if (g_jit_disabled or uk_meta_has_jit_table() == 0) return 0;
     if (uk_meta_jit_baked_count() == 0 and g_jit_rec_fd < 0) return 0;
     var caps: u32 = KW_JIT_CAP_AVAILABLE | KW_JIT_CAP_TABLE | KW_JIT_CAP_SIMD | KW_JIT_CAP_NO_GROW;
@@ -3319,8 +2988,8 @@ export fn w2c_unkernel_kw_host_jit_caps(_: *W2cUnkernel) callconv(.c) u32 {
     return caps;
 }
 
-export fn w2c_unkernel_kw_host_jit_compile(uk: *W2cUnkernel, ptr: u64, len: u64, slot: u32, flags: u32) callconv(.c) u32 {
-    const vm = uk.vm orelse return @bitCast(@as(i32, -1));
+export fn w2c_unkernel_kw_host_jit_compile(cpu: *Cpu, ptr: u64, len: u64, slot: u32, flags: u32) callconv(.c) u32 {
+    const vm = cpu.vm;
     if (g_jit_disabled or uk_meta_has_jit_table() == 0) return @bitCast(@as(i32, -1));
     if (len < KW_JIT_WASM_MAGIC.len or len > KW_JIT_MAX_MODULE_BYTES) {
         jitCountAdd(vm, "jit_misses", 1);
@@ -3337,8 +3006,8 @@ export fn w2c_unkernel_kw_host_jit_compile(uk: *W2cUnkernel, ptr: u64, len: u64,
     const canon = jit_canon.canonicalize(mod_bytes, &g_jit_canon_buf);
 
     const rc = uk_meta_jit_install(
-        vm.inst.?,
-        &vm.env,
+        cpu.inst.?,
+        cpu,
         slot,
         &canon.sha256,
         flags,
@@ -3377,23 +3046,23 @@ export fn w2c_unkernel_kw_host_jit_compile(uk: *W2cUnkernel, ptr: u64, len: u64,
     return @bitCast(@as(i32, -1));
 }
 
-export fn w2c_unkernel_kw_host_jit_free(uk: *W2cUnkernel, slot: u32) callconv(.c) void {
-    const vm = uk.vm orelse return;
-    if (uk_meta_jit_free(vm.inst.?, slot) == 0) {
+export fn w2c_unkernel_kw_host_jit_free(cpu: *Cpu, slot: u32) callconv(.c) void {
+    const vm = cpu.vm;
+    if (uk_meta_jit_free(vm.cpu.inst.?, slot) == 0) {
         jitCountAdd(vm, "jit_freed", 1);
     }
 }
 
 // ---- Optional host device stubs (disabled in pure AOT builds) ----
 
-export fn w2c_unkernel_wasm_driver_wasm_init(_: *W2cUnkernel) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
-export fn w2c_unkernel_wasm_driver_wasm_kill(_: *W2cUnkernel, _: u32) callconv(.c) void {}
-export fn w2c_unkernel_wasm_driver_wasm_load(_: *W2cUnkernel, _: u64, _: u32, _: u64, _: u32, _: u32) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
-export fn w2c_unkernel_wasm_driver_wasm_poll(_: *W2cUnkernel, _: u32, _: u64, _: u32, _: u64, _: u64, _: u32) callconv(.c) u32 { return 0; }
-export fn w2c_unkernel_wasm_driver_wasm_probe(_: *W2cUnkernel, _: u64, _: u32) callconv(.c) u32 { return 0; }
-export fn w2c_unkernel_wasm_driver_wasm_ready(_: *W2cUnkernel) callconv(.c) u32 { return 0; }
-export fn w2c_unkernel_wasm_driver_wasm_reply(_: *W2cUnkernel, _: u32, _: u64, _: u32) callconv(.c) void {}
-export fn w2c_unkernel_wasm_driver_wasm_start(_: *W2cUnkernel, _: u32, _: u32, _: u64, _: u32, _: u64) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
+export fn w2c_unkernel_wasm_driver_wasm_init(_: *Cpu) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
+export fn w2c_unkernel_wasm_driver_wasm_kill(_: *Cpu, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_driver_wasm_load(_: *Cpu, _: u64, _: u32, _: u64, _: u32, _: u32) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
+export fn w2c_unkernel_wasm_driver_wasm_poll(_: *Cpu, _: u32, _: u64, _: u32, _: u64, _: u64, _: u32) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_wasm_driver_wasm_probe(_: *Cpu, _: u64, _: u32) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_wasm_driver_wasm_ready(_: *Cpu) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_wasm_driver_wasm_reply(_: *Cpu, _: u32, _: u64, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_driver_wasm_start(_: *Cpu, _: u32, _: u32, _: u64, _: u32, _: u64) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
 
 // ---- kwfb (framebuffer), kwinput (evdev), and kwnet (Ethernet) host drivers ----
 
@@ -3463,7 +3132,7 @@ var g_kwnet_vm: ?*KwW2cVm = null;
 fn displayCopyFrameLocked(vm: *KwW2cVm, force: bool) bool {
     if (!g_fb_attached) return false;
     const shm = g_display_shm orelse return false;
-    const mem = vm.env.mem orelse return false;
+    const mem = vm.mem orelse return false;
     const mem_sz = uk_meta_mem_size(mem);
     const total = disp.validateFbAttach(g_fb_addr, g_fb_w, g_fb_h, g_fb_stride, g_fb_format, mem_sz) orelse return false;
     const src = uk_meta_mem_data(mem) + @as(usize, @intCast(g_fb_addr));
@@ -3718,10 +3387,10 @@ fn stopKwnetBroker() void {
     }
 }
 
-export fn w2c_unkernel_wasm_driver_net_init(uk: *W2cUnkernel, mac_ptr: u64) callconv(.c) u64 {
+export fn w2c_unkernel_wasm_driver_net_init(cpu: *Cpu, mac_ptr: u64) callconv(.c) u64 {
     if (g_kwnet_fd < 0) return @bitCast(@as(i64, -KW_ENODEV));
-    const vm = uk.vm orelse return @bitCast(@as(i64, -KW_ENODEV));
-    const mem = vm.env.mem orelse return @bitCast(@as(i64, -KW_ENODEV));
+    const vm = cpu.vm;
+    const mem = vm.mem orelse return @bitCast(@as(i64, -KW_ENODEV));
     const mem_sz = uk_meta_mem_size(mem);
     if (mac_ptr > mem_sz or 6 > mem_sz - mac_ptr) return @bitCast(@as(i64, -KW_EINVAL));
     const dst = uk_meta_mem_data(mem) + @as(usize, @intCast(mac_ptr));
@@ -3729,10 +3398,10 @@ export fn w2c_unkernel_wasm_driver_net_init(uk: *W2cUnkernel, mac_ptr: u64) call
     return 0;
 }
 
-export fn w2c_unkernel_wasm_driver_net_send(uk: *W2cUnkernel, buf_ptr: u64, len: u64) callconv(.c) u64 {
+export fn w2c_unkernel_wasm_driver_net_send(cpu: *Cpu, buf_ptr: u64, len: u64) callconv(.c) u64 {
     if (!g_kwnet_mu_init or g_kwnet_fd < 0 or len < 14 or len > kwnet.MAX_FRAME_LEN) return 0;
-    const vm = uk.vm orelse return 0;
-    const mem = vm.env.mem orelse return 0;
+    const vm = cpu.vm;
+    const mem = vm.mem orelse return 0;
     const mem_sz = uk_meta_mem_size(mem);
     if (buf_ptr > mem_sz or len > mem_sz - buf_ptr) return 0;
     const src = uk_meta_mem_data(mem) + @as(usize, @intCast(buf_ptr));
@@ -3744,7 +3413,7 @@ export fn w2c_unkernel_wasm_driver_net_send(uk: *W2cUnkernel, buf_ptr: u64, len:
     return if (ok) len else 0;
 }
 
-export fn w2c_unkernel_wasm_driver_net_rx_len(_: *W2cUnkernel) callconv(.c) u64 {
+export fn w2c_unkernel_wasm_driver_net_rx_len(_: *Cpu) callconv(.c) u64 {
     if (!g_kwnet_mu_init) return 0;
     _ = pthread_mutex_lock(&g_kwnet_rx_mu);
     const n: u64 = if (g_kwnet_rx_head) |h| h.len else 0;
@@ -3752,10 +3421,10 @@ export fn w2c_unkernel_wasm_driver_net_rx_len(_: *W2cUnkernel) callconv(.c) u64 
     return n;
 }
 
-export fn w2c_unkernel_wasm_driver_net_recv(uk: *W2cUnkernel, buf_ptr: u64, max_len: u64) callconv(.c) u64 {
+export fn w2c_unkernel_wasm_driver_net_recv(cpu: *Cpu, buf_ptr: u64, max_len: u64) callconv(.c) u64 {
     if (!g_kwnet_mu_init) return 0;
-    const vm = uk.vm orelse return 0;
-    const mem = vm.env.mem orelse return 0;
+    const vm = cpu.vm;
+    const mem = vm.mem orelse return 0;
     const mem_sz = uk_meta_mem_size(mem);
     _ = pthread_mutex_lock(&g_kwnet_rx_mu);
     const pkt = g_kwnet_rx_head orelse {
@@ -3776,25 +3445,25 @@ export fn w2c_unkernel_wasm_driver_net_recv(uk: *W2cUnkernel, buf_ptr: u64, max_
     return copy_len;
 }
 
-export fn w2c_unkernel_wasm_driver_shm_init(_: *W2cUnkernel, _: u32) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
-export fn w2c_unkernel_wasm_driver_shm_request(_: *W2cUnkernel, _: u64, _: u32) callconv(.c) u32 { return 0; }
-export fn w2c_unkernel_wasm_driver_shm_attach(_: *W2cUnkernel, _: u32, _: u32, _: u32, _: u64, _: u64, _: u32) callconv(.c) void {}
-export fn w2c_unkernel_wasm_driver_shm_detach(_: *W2cUnkernel, _: u32) callconv(.c) void {}
-export fn w2c_unkernel_wasm_driver_shm_reply(_: *W2cUnkernel, _: u32, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_driver_shm_init(_: *Cpu, _: u32) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
+export fn w2c_unkernel_wasm_driver_shm_request(_: *Cpu, _: u64, _: u32) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_wasm_driver_shm_attach(_: *Cpu, _: u32, _: u32, _: u32, _: u64, _: u64, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_driver_shm_detach(_: *Cpu, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_driver_shm_reply(_: *Cpu, _: u32, _: u32) callconv(.c) void {}
 
-export fn w2c_unkernel_wasm_driver_fb_init(_: *W2cUnkernel) callconv(.c) u64 {
+export fn w2c_unkernel_wasm_driver_fb_init(_: *Cpu) callconv(.c) u64 {
     return if (g_display_enabled) 0 else @bitCast(@as(i64, -KW_ENODEV));
 }
 
-export fn w2c_unkernel_wasm_driver_fb_mode(_: *W2cUnkernel) callconv(.c) u32 {
+export fn w2c_unkernel_wasm_driver_fb_mode(_: *Cpu) callconv(.c) u32 {
     if (!g_display_enabled) return 0;
     return (g_display_req.width << 16) | g_display_req.height;
 }
 
-export fn w2c_unkernel_wasm_driver_fb_attach(uk: *W2cUnkernel, pixels: u64, width: u32, height: u32, stride: u32, format: u32) callconv(.c) u32 {
+export fn w2c_unkernel_wasm_driver_fb_attach(cpu: *Cpu, pixels: u64, width: u32, height: u32, stride: u32, format: u32) callconv(.c) u32 {
     if (!g_display_enabled or !g_display_mu_init) return 0;
-    const vm = uk.vm orelse return 0;
-    const mem = vm.env.mem orelse return 0;
+    const vm = cpu.vm;
+    const mem = vm.mem orelse return 0;
     const mem_sz = uk_meta_mem_size(mem);
 
     _ = pthread_mutex_lock(&g_display_mu);
@@ -3825,14 +3494,14 @@ export fn w2c_unkernel_wasm_driver_fb_attach(uk: *W2cUnkernel, pixels: u64, widt
     return disp.physicalMmPacked(width, height, g_display_req.dpi);
 }
 
-export fn w2c_unkernel_wasm_driver_input_init(_: *W2cUnkernel) callconv(.c) u64 {
+export fn w2c_unkernel_wasm_driver_input_init(_: *Cpu) callconv(.c) u64 {
     return if (g_display_enabled) 0 else @bitCast(@as(i64, -KW_ENODEV));
 }
 
-export fn w2c_unkernel_wasm_driver_input_read(uk: *W2cUnkernel, buf_ptr: u64, max_events: u64) callconv(.c) u64 {
+export fn w2c_unkernel_wasm_driver_input_read(cpu: *Cpu, buf_ptr: u64, max_events: u64) callconv(.c) u64 {
     if (!g_display_enabled or !g_display_mu_init or max_events == 0) return 0;
-    const vm = uk.vm orelse return 0;
-    const mem = vm.env.mem orelse return 0;
+    const vm = cpu.vm;
+    const mem = vm.mem orelse return 0;
     const mem_sz = uk_meta_mem_size(mem);
 
     _ = pthread_mutex_lock(&g_display_mu);
@@ -3852,7 +3521,7 @@ export fn w2c_unkernel_wasm_driver_input_read(uk: *W2cUnkernel, buf_ptr: u64, ma
     return n;
 }
 
-export fn w2c_unkernel_wasm_driver_input_state(_: *W2cUnkernel, mask: u32) callconv(.c) void {
+export fn w2c_unkernel_wasm_driver_input_state(_: *Cpu, mask: u32) callconv(.c) void {
     if (!g_display_enabled or !g_display_mu_init) return;
     _ = pthread_mutex_lock(&g_display_mu);
     g_input_mask = mask;
@@ -3863,68 +3532,60 @@ export fn w2c_unkernel_wasm_driver_input_state(_: *W2cUnkernel, mask: u32) callc
     _ = pthread_mutex_unlock(&g_display_mu);
 }
 
-export fn w2c_unkernel_wasm_driver_sound_init(_: *W2cUnkernel) callconv(.c) u64 { return @bitCast(@as(i64, -KW_ENODEV)); }
-export fn w2c_unkernel_wasm_driver_sound_event(_: *W2cUnkernel, _: u32, _: u32, _: u32, _: u32) callconv(.c) void {}
-export fn w2c_unkernel_wasm_driver_sound_capture_event(_: *W2cUnkernel, _: u32, _: u32, _: u32, _: u32) callconv(.c) void {}
-export fn w2c_unkernel_wasm_driver_sound_read(_: *W2cUnkernel, _: u64, _: u64) callconv(.c) u64 { return 0; }
-export fn w2c_unkernel_wasm_driver_sound_write(_: *W2cUnkernel, _: u64, _: u64) callconv(.c) u64 { return 0; }
+export fn w2c_unkernel_wasm_driver_sound_init(_: *Cpu) callconv(.c) u64 { return @bitCast(@as(i64, -KW_ENODEV)); }
+export fn w2c_unkernel_wasm_driver_sound_event(_: *Cpu, _: u32, _: u32, _: u32, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_driver_sound_capture_event(_: *Cpu, _: u32, _: u32, _: u32, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_driver_sound_read(_: *Cpu, _: u64, _: u64) callconv(.c) u64 { return 0; }
+export fn w2c_unkernel_wasm_driver_sound_write(_: *Cpu, _: u64, _: u64) callconv(.c) u64 { return 0; }
 
-export fn w2c_unkernel_wasm_driver_camera_init(_: *W2cUnkernel) callconv(.c) u64 { return @bitCast(@as(i64, -KW_ENODEV)); }
-export fn w2c_unkernel_wasm_driver_camera_stream(_: *W2cUnkernel, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32) callconv(.c) void {}
-export fn w2c_unkernel_wasm_driver_camera_frame(_: *W2cUnkernel, _: u64, _: u64, _: u64, _: u64) callconv(.c) u64 { return 0; }
+export fn w2c_unkernel_wasm_driver_camera_init(_: *Cpu) callconv(.c) u64 { return @bitCast(@as(i64, -KW_ENODEV)); }
+export fn w2c_unkernel_wasm_driver_camera_stream(_: *Cpu, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_driver_camera_frame(_: *Cpu, _: u64, _: u64, _: u64, _: u64) callconv(.c) u64 { return 0; }
 
-export fn w2c_unkernel_wasm_driver_serial_init(_: *W2cUnkernel) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
-export fn w2c_unkernel_wasm_driver_serial_open(_: *W2cUnkernel, _: u32) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
-export fn w2c_unkernel_wasm_driver_serial_close(_: *W2cUnkernel, _: u32) callconv(.c) void {}
-export fn w2c_unkernel_wasm_driver_serial_config(_: *W2cUnkernel, _: u32, _: u32, _: u32) callconv(.c) void {}
-export fn w2c_unkernel_wasm_driver_serial_write(_: *W2cUnkernel, _: u32, _: u64, _: u32) callconv(.c) u32 { return 0; }
-export fn w2c_unkernel_wasm_driver_serial_read(_: *W2cUnkernel, _: u32, _: u64, _: u32) callconv(.c) u32 { return 0; }
-export fn w2c_unkernel_wasm_driver_serial_set_signals(_: *W2cUnkernel, _: u32, _: u32) callconv(.c) void {}
-export fn w2c_unkernel_wasm_driver_serial_status(_: *W2cUnkernel, _: u32) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_wasm_driver_serial_init(_: *Cpu) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
+export fn w2c_unkernel_wasm_driver_serial_open(_: *Cpu, _: u32) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
+export fn w2c_unkernel_wasm_driver_serial_close(_: *Cpu, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_driver_serial_config(_: *Cpu, _: u32, _: u32, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_driver_serial_write(_: *Cpu, _: u32, _: u64, _: u32) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_wasm_driver_serial_read(_: *Cpu, _: u32, _: u64, _: u32) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_wasm_driver_serial_set_signals(_: *Cpu, _: u32, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_driver_serial_status(_: *Cpu, _: u32) callconv(.c) u32 { return 0; }
 
-export fn w2c_unkernel_wasm_driver_usb_init(_: *W2cUnkernel) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
-export fn w2c_unkernel_wasm_driver_usb_changed(_: *W2cUnkernel) callconv(.c) u32 { return 0; }
-export fn w2c_unkernel_wasm_driver_usb_port(_: *W2cUnkernel, _: u32) callconv(.c) u32 { return 0; }
-export fn w2c_unkernel_wasm_driver_usb_port_op(_: *W2cUnkernel, _: u32, _: u32) callconv(.c) u32 { return 0; }
-export fn w2c_unkernel_wasm_driver_usb_submit(_: *W2cUnkernel, _: u64) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
-export fn w2c_unkernel_wasm_driver_usb_reap(_: *W2cUnkernel, _: u64, _: u32) callconv(.c) u32 { return 0; }
-export fn w2c_unkernel_wasm_driver_usb_cancel(_: *W2cUnkernel, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_driver_usb_init(_: *Cpu) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
+export fn w2c_unkernel_wasm_driver_usb_changed(_: *Cpu) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_wasm_driver_usb_port(_: *Cpu, _: u32) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_wasm_driver_usb_port_op(_: *Cpu, _: u32, _: u32) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_wasm_driver_usb_submit(_: *Cpu, _: u64) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
+export fn w2c_unkernel_wasm_driver_usb_reap(_: *Cpu, _: u64, _: u32) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_wasm_driver_usb_cancel(_: *Cpu, _: u32) callconv(.c) void {}
 
-export fn w2c_unkernel_wasm_driver_bt_init(_: *W2cUnkernel) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
-export fn w2c_unkernel_wasm_driver_bt_status(_: *W2cUnkernel) callconv(.c) u32 { return 0; }
-export fn w2c_unkernel_wasm_driver_bt_info(_: *W2cUnkernel, _: u32) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
-export fn w2c_unkernel_wasm_driver_bt_open(_: *W2cUnkernel, _: u32) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
-export fn w2c_unkernel_wasm_driver_bt_close(_: *W2cUnkernel, _: u32) callconv(.c) void {}
-export fn w2c_unkernel_wasm_driver_bt_send(_: *W2cUnkernel, _: u32, _: u64, _: u32) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
-export fn w2c_unkernel_wasm_driver_bt_rx_len(_: *W2cUnkernel, _: u32) callconv(.c) u32 { return 0; }
-export fn w2c_unkernel_wasm_driver_bt_recv(_: *W2cUnkernel, _: u32, _: u64, _: u32) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_wasm_driver_bt_init(_: *Cpu) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
+export fn w2c_unkernel_wasm_driver_bt_status(_: *Cpu) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_wasm_driver_bt_info(_: *Cpu, _: u32) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
+export fn w2c_unkernel_wasm_driver_bt_open(_: *Cpu, _: u32) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
+export fn w2c_unkernel_wasm_driver_bt_close(_: *Cpu, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_driver_bt_send(_: *Cpu, _: u32, _: u64, _: u32) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
+export fn w2c_unkernel_wasm_driver_bt_rx_len(_: *Cpu, _: u32) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_wasm_driver_bt_recv(_: *Cpu, _: u32, _: u64, _: u32) callconv(.c) u32 { return 0; }
 
-export fn w2c_unkernel_wasm_driver_virtio_init(_: *W2cUnkernel, _: u32) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
-export fn w2c_unkernel_wasm_driver_virtio_features(_: *W2cUnkernel, _: u32) callconv(.c) u64 { return 0; }
-export fn w2c_unkernel_wasm_driver_virtio_set_features(_: *W2cUnkernel, _: u32, _: u64) callconv(.c) u32 { return 0; }
-export fn w2c_unkernel_wasm_driver_virtio_config(_: *W2cUnkernel, _: u32, _: u32, _: u64, _: u32, _: u32) callconv(.c) void {}
-export fn w2c_unkernel_wasm_driver_virtio_status(_: *W2cUnkernel, _: u32, _: u32) callconv(.c) void {}
-export fn w2c_unkernel_wasm_driver_virtio_queue_max(_: *W2cUnkernel, _: u32, _: u32) callconv(.c) u32 { return 0; }
-export fn w2c_unkernel_wasm_driver_virtio_queue_set(_: *W2cUnkernel, _: u32, _: u32, _: u32, _: u64, _: u64, _: u64) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
-export fn w2c_unkernel_wasm_driver_virtio_notify(_: *W2cUnkernel, _: u32, _: u32) callconv(.c) void {}
-export fn w2c_unkernel_wasm_driver_virtio_interrupt(_: *W2cUnkernel, _: u32) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_wasm_driver_virtio_init(_: *Cpu, _: u32) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
+export fn w2c_unkernel_wasm_driver_virtio_features(_: *Cpu, _: u32) callconv(.c) u64 { return 0; }
+export fn w2c_unkernel_wasm_driver_virtio_set_features(_: *Cpu, _: u32, _: u64) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_wasm_driver_virtio_config(_: *Cpu, _: u32, _: u32, _: u64, _: u32, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_driver_virtio_status(_: *Cpu, _: u32, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_driver_virtio_queue_max(_: *Cpu, _: u32, _: u32) callconv(.c) u32 { return 0; }
+export fn w2c_unkernel_wasm_driver_virtio_queue_set(_: *Cpu, _: u32, _: u32, _: u32, _: u64, _: u64, _: u64) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
+export fn w2c_unkernel_wasm_driver_virtio_notify(_: *Cpu, _: u32, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_driver_virtio_interrupt(_: *Cpu, _: u32) callconv(.c) u32 { return 0; }
 
 // ---- Public unkernel_w2c.h C API ----
 
 export fn kw_w2c_raise_irq(vm_opt: ?*KwW2cVm, irq_bit: u32) callconv(.c) void {
     const vm = vm_opt orelse return;
-    if (!vm.instantiated or irq_bit >= 24) return;
-    if (vm.env.mem) |mem| {
-        if (vm.irq_word_addr != 0 and vm.irq_word_addr + 4 <= uk_meta_mem_size(mem)) {
-            const irq_p: *u32 = @ptrCast(@alignCast(uk_meta_mem_data(mem) + @as(usize, @intCast(vm.irq_word_addr))));
-            const prev = @atomicRmw(u32, irq_p, .Or, @as(u32, 1) << @intCast(irq_bit), .acq_rel);
-            if (cfg.is_smp) {
-                if (prev == 0) _ = uk_meta_atomic_notify(mem, vm.irq_word_addr, 1);
-                return;
-            }
-        }
-    }
-    wakeVm(vm);
+    if (vm.cpu.inst == null or irq_bit >= 24) return;
+    const raised = raiseHostIrq(vm, @intCast(irq_bit));
+    // With SMP, an idle CPU waits for the word alone.
+    if (!cfg.is_smp or !raised) wakeVm(vm);
 }
 
 fn vsockDeliverParts(vm: *KwW2cVm, hdr: []const u8, payload: []const u8) c_int {
@@ -3991,279 +3652,182 @@ export fn kw_w2c_set_cpus(vm_opt: ?*KwW2cVm, cpus: u32) callconv(.c) void {
 
 export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
     ensureWasmRtInit();
-    if (!cfg.is_smp) return createVm(cfg_opt);
+    const config: KwW2cConfig = if (cfg_opt) |given| given.* else .{};
+    if (!cfg.is_smp) return createVm(&config) catch null;
     // The host processes of a VM's CPUs have its memory at one address: one VM at a time.
     if (uk_meta_open_cow() != 0) {
         perror("rekernel-host: no file for the guest's private memory");
         return null;
     }
-    return createVm(cfg_opt) orelse {
+    return createVm(&config) catch {
         uk_meta_close_cow();
         return null;
     };
 }
 
-fn createVm(cfg_opt: ?*const KwW2cConfig) ?*KwW2cVm {
-    const raw = calloc(1, @sizeOf(KwW2cVm)) orelse return null;
+/// What went wrong was reported, unless the host is just out of memory.
+fn createVm(config: *const KwW2cConfig) error{Failed}!*KwW2cVm {
+    const raw = calloc(1, @sizeOf(KwW2cVm)) orelse return error.Failed;
     const vm: *KwW2cVm = @ptrCast(@alignCast(raw));
     vm.* = .{};
+    vm.cpu.vm = vm;
+    _ = pthread_mutex_init(&vm.vsock_mu, null);
+    errdefer destroyVm(vm);
 
     const ps = sysconf(SC_PAGESIZE);
     vm.page_size = if (ps > 0) @intCast(ps) else 4096;
-    vm.stdin_fd = if (cfg_opt) |co| co.stdin_fd else -1;
-    _ = pthread_mutex_init(&vm.vsock_mu, null);
+    vm.stdin_fd = config.stdin_fd;
+    if (c.pipe(&vm.wake_pipe) != 0) return error.Failed;
+    for (vm.wake_pipe) |fd| setNonBlockCloexec(fd);
 
-    if (c.pipe(&vm.wake_pipe) != 0) {
-        _ = pthread_mutex_destroy(&vm.vsock_mu);
-        free(raw);
-        return null;
-    }
-    for (0..2) |i| {
-        const fl = c.fcntl(vm.wake_pipe[i], c.F.GETFL, @as(c_int, 0));
-        if (fl >= 0) {
-            const nonblock: c_int = @bitCast(c.O{ .NONBLOCK = true });
-            _ = c.fcntl(vm.wake_pipe[i], c.F.SETFL, fl | nonblock);
-        }
-        _ = c.fcntl(vm.wake_pipe[i], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
-    }
-
-    const emb_mem = uk_meta_embedded_mem_mib();
-    vm.mem_mib = if (cfg_opt != null and cfg_opt.?.mem_mib != 0)
-        cfg_opt.?.mem_mib
-    else if (emb_mem != 0)
-        emb_mem
-    else
-        128;
-
+    const embedded_mib = uk_meta_embedded_mem_mib();
+    vm.mem_mib = if (config.mem_mib != 0) config.mem_mib else if (embedded_mib != 0) embedded_mib else 128;
+    const snapshot: []const u8 = if (cfg.is_snapshot) uk_meta_embedded_snapshot()[0..uk_meta_embedded_snapshot_len()] else &.{};
     if (cfg.is_snapshot) {
-        const snap_len = uk_meta_embedded_snapshot_len();
-        const snap_blob = uk_meta_embedded_snapshot()[0..snap_len];
-        if (wire.parseRksnap01Header(snap_blob)) |sh| {
+        if (wire.parseRksnap01Header(snapshot)) |sh| {
             const snap_mib: usize = @intCast((sh.mem_bytes + (1024 * 1024 - 1)) / (1024 * 1024));
-            if (vm.mem_mib < snap_mib) vm.mem_mib = snap_mib;
+            vm.mem_mib = @max(vm.mem_mib, snap_mib);
         }
     }
 
-    const cmd_z: [*:0]const u8 = if (cfg_opt != null and cfg_opt.?.cmdline != null and cfg_opt.?.cmdline.?[0] != 0)
-        cfg_opt.?.cmdline.?
-    else blk: {
-        const emb = uk_meta_embedded_cmdline();
-        break :blk if (emb[0] != 0) emb else "console=hvc0 quiet";
+    const cmdline = blk: {
+        if (config.cmdline) |given| if (given[0] != 0) break :blk cSpan(given);
+        const embedded = cSpan(uk_meta_embedded_cmdline());
+        break :blk if (embedded.len != 0) embedded else "console=hvc0 quiet";
     };
-    vm.cmdline.append(cSpan(cmd_z)) catch {
+    vm.cmdline.append(cmdline) catch {
         _ = cmdlineTooLong();
-        destroyVm(vm);
-        return null;
+        return error.Failed;
     };
 
-    if (cfg_opt != null and cfg_opt.?.initrd != null) {
-        vm.initrd = cfg_opt.?.initrd;
-        vm.initrd_len = cfg_opt.?.initrd_len;
+    if (config.initrd) |initrd| {
+        vm.initrd = initrd;
+        vm.initrd_len = config.initrd_len;
     } else {
         vm.initrd = uk_meta_embedded_initrd();
         vm.initrd_len = uk_meta_embedded_initrd_len();
     }
 
-    if (cfg_opt) |co| {
-        if (co.disks != null and co.num_disks > 0) {
-            const n = @min(co.num_disks, KW_W2C_MAX_DISKS);
-            for (0..n) |i| vm.disks[i] = co.disks.?[i];
-            vm.num_disks = n;
-        }
-        if (co.vsock) |vs| {
-            vm.vsock_enabled = true;
-            vm.vsock_ops = vs.*;
-        }
-        vm.console_write = co.console_write;
-        vm.console_ctx = co.console_ctx;
+    if (config.disks) |disks| {
+        vm.num_disks = @min(config.num_disks, KW_W2C_MAX_DISKS);
+        @memcpy(vm.disks[0..vm.num_disks], disks[0..vm.num_disks]);
     }
-
-    vm.env.vm = vm;
-    vm.uk_env.vm = vm;
-    vm.wasi_env.vm = vm;
+    if (config.vsock) |ops| {
+        vm.vsock_enabled = true;
+        vm.vsock_ops = ops.*;
+    }
+    vm.console_write = config.console_write;
+    vm.console_ctx = config.console_ctx;
 
     if (cfg.is_smp) {
-        const ncpu = sysconf(SC_NPROCESSORS_ONLN);
-        const def_cpus: u32 = if (ncpu > 0) @min(@as(u32, @intCast(ncpu)), 4) else 2;
-        vm.num_cpus = def_cpus;
-        const sc_raw = c.mmap(null, @sizeOf(SmpCtrl), .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0);
-        if (sc_raw == c.MAP_FAILED) {
-            stopDisplay();
-    stopKwnetBroker();
-    stopExecBroker();
-    stopEgressBroker();
-    destroyVm(vm);
-            return null;
-        }
-        const sc: *SmpCtrl = @ptrCast(@alignCast(sc_raw));
+        const online = sysconf(SC_NPROCESSORS_ONLN);
+        vm.num_cpus = if (online > 0) @min(@as(u32, @intCast(online)), 4) else 2;
+        const shared = c.mmap(null, @sizeOf(SmpCtrl), .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0);
+        if (shared == c.MAP_FAILED) return error.Failed;
+        const sc: *SmpCtrl = @ptrCast(@alignCast(shared));
         sc.* = .{};
         vm.smp_ctrl = sc;
         vm.det = &sc.det;
     } else {
-        vm.num_cpus = 1;
         vm.det = &vm.det_local;
     }
 
-    var pages: u64 = @as(u64, vm.mem_mib) * 16;
-    const min_p = uk_meta_min_mem_pages();
-    const max_p = uk_meta_max_mem_pages();
-    if (pages < min_p) pages = min_p;
-    const alloc_max = if (cfg.is_smp and max_p >= pages) max_p else pages;
-    if (g_want_shared_mem_fd) {
-        const mfd = uk_meta_create_shared_mem_fd(pages * 65536);
-        if (mfd < 0) {
-            stopEgressBroker();
-            destroyVm(vm);
-            return null;
-        }
-        vm.env.mem = uk_meta_alloc_mem_fd(pages, alloc_max, mfd) orelse {
-            _ = c.close(mfd);
-            stopEgressBroker();
-            destroyVm(vm);
-            return null;
-        };
-        g_exec_mem_fd = mfd;
-    } else {
-        vm.env.mem = uk_meta_alloc_mem(pages, alloc_max) orelse {
-            stopEgressBroker();
-            destroyVm(vm);
-            return null;
-        };
-    }
-    vm.mem_data = uk_meta_mem_data(vm.env.mem.?);
-    vm.mem_size = uk_meta_mem_size(vm.env.mem.?);
+    try allocateMemory(vm);
     vm.ram_bytes = vm.mem_size;
-
-    if (cfg_opt) |co| {
-        if (co.dax_devs != null and co.num_dax > 0) {
-            const n = @min(co.num_dax, KW_W2C_MAX_DAX);
-            const dax_ps: u64 = @intCast(vm.page_size);
-            var next_base: u64 = KWDAX_BASE_MIN;
-            for (0..n) |di| {
-                const spec = co.dax_devs.?[di];
-                if (spec.fd < 0) {
-                    writeStderr("rekernel-host: invalid dax fd\n");
-                    stopDisplay();
-    stopKwnetBroker();
-    stopExecBroker();
-    stopEgressBroker();
-    destroyVm(vm);
-                    return null;
-                }
-                const raw_size = fdFileSize(spec.fd) orelse {
-                    perror("rekernel-host: lseek dax");
-                    stopDisplay();
-    stopKwnetBroker();
-    stopExecBroker();
-    stopEgressBroker();
-    destroyVm(vm);
-                    return null;
-                };
-                const disk_size: u64 = raw_size & ~(dax_ps - 1);
-                if (disk_size == 0) {
-                    writeStderr("rekernel-host: dax image smaller than host page size\n");
-                    stopDisplay();
-    stopKwnetBroker();
-    stopExecBroker();
-    stopEgressBroker();
-    destroyVm(vm);
-                    return null;
-                }
-                const window_len: u64 = (disk_size + KWDAX_SUBSECTION_SIZE - 1) & ~(KWDAX_SUBSECTION_SIZE - 1);
-                const section_span: u64 = (window_len + KWDAX_SECTION_SIZE - 1) & ~(KWDAX_SECTION_SIZE - 1);
-                if (next_base > KWDAX_VA_LIMIT or section_span > KWDAX_VA_LIMIT - next_base) {
-                    writeStderr("rekernel-host: dax windows exceed 16 GiB linear VA limit\n");
-                    stopDisplay();
-    stopKwnetBroker();
-    stopExecBroker();
-    stopEgressBroker();
-    destroyVm(vm);
-                    return null;
-                }
-                if (uk_meta_map_dax(vm.env.mem.?, next_base, disk_size, window_len, spec.fd, spec.ro) != 0) {
-                    perror("rekernel-host: mmap dax window");
-                    stopDisplay();
-    stopKwnetBroker();
-    stopExecBroker();
-    stopEgressBroker();
-    destroyVm(vm);
-                    return null;
-                }
-                vm.dax_devs[di] = .{
-                    .fd = spec.fd,
-                    .phys_base = next_base,
-                    .window_len = window_len,
-                    .disk_size = disk_size,
-                    .page_size = @intCast(dax_ps),
-                    .flags = if (spec.ro != 0) KWDAX_F_RO else 0,
-                    .active = true,
-                };
-                vm.num_dax = di + 1;
-                next_base += section_span;
-            }
-            vm.mem_data = uk_meta_mem_data(vm.env.mem.?);
-            vm.mem_size = uk_meta_mem_size(vm.env.mem.?);
-
-            // Cap Linux guest RAM to vm.mem_mib so [ram_bytes, 4 GiB) stays PROT_NONE
-            // while wasm_linear_end covers all mapped DAX windows at >= 4 GiB.
-            vm.cmdline.capMemory(vm.mem_mib);
-        }
-    }
-
+    if (config.dax_devs) |specs| try mapDax(vm, specs[0..@min(config.num_dax, KW_W2C_MAX_DAX)]);
     if (uk_meta_has_a64_app() != 0) {
-        if (uk_meta_a64_configure_cow(vm.env.mem.?) != 0) {
+        if (uk_meta_a64_configure_cow(vm.mem.?) != 0) {
             writeStderr("rekernel-host: failed to map a64app COW arena before boot\n");
-            stopDisplay();
-            stopKwnetBroker();
-            stopExecBroker();
-            stopEgressBroker();
-            destroyVm(vm);
-            return null;
+            return error.Failed;
         }
-        vm.mem_data = uk_meta_mem_data(vm.env.mem.?);
-        vm.mem_size = uk_meta_mem_size(vm.env.mem.?);
         g_a64_arena_mapped = true;
-
-        // Cap Linux guest RAM to vm.mem_mib so Linux keeps memory_end == ram_bytes
-        // while wasm_linear_end covers the a64app COW arena at >= 4 GiB.
-        vm.cmdline.capMemory(vm.mem_mib);
+        memoryGrew(vm);
+    }
+    if (cfg.is_snapshot and !restoreRksnap01(vm, snapshot)) {
+        writeStderr("rekernel-host: failed to restore RKSNAP01 snapshot\n");
+        return error.Failed;
     }
 
-    if (cfg.is_snapshot) {
-        const snap_len = uk_meta_embedded_snapshot_len();
-        const snap_blob = uk_meta_embedded_snapshot()[0..snap_len];
-        if (!restoreRksnap01(vm, snap_blob)) {
-            writeStderr("rekernel-host: failed to restore RKSNAP01 snapshot\n");
-            stopDisplay();
-    stopKwnetBroker();
-    stopExecBroker();
-    stopEgressBroker();
-    destroyVm(vm);
-            return null;
-        }
-    }
-
-    vm.inst = calloc(1, uk_meta_sizeof_inst()) orelse {
-        stopDisplay();
-    stopKwnetBroker();
-    stopExecBroker();
-    stopEgressBroker();
-    destroyVm(vm);
-        return null;
-    };
-    uk_meta_instantiate(vm.inst.?, &vm.env, &vm.uk_env, &vm.wasi_env);
-    vm.instantiated = true;
-    vm.env.table = uk_meta_jit_table_ptr(vm.inst.?);
-    vm.irq_word_addr = uk_meta_irq_word_addr(vm.inst.?);
+    vm.cpu.instantiate() catch return error.Failed;
+    vm.irq_word_addr = uk_meta_irq_word_addr(vm.cpu.inst.?);
     return vm;
+}
+
+fn allocateMemory(vm: *KwW2cVm) error{Failed}!void {
+    const pages = @max(@as(u64, vm.mem_mib) * 16, uk_meta_min_mem_pages());
+    const max_pages = if (cfg.is_smp) @max(uk_meta_max_mem_pages(), pages) else pages;
+    if (g_want_shared_mem_fd) {
+        const fd = uk_meta_create_shared_mem_fd(pages * 65536);
+        if (fd < 0) return error.Failed;
+        vm.mem = uk_meta_alloc_mem_fd(pages, max_pages, fd) orelse {
+            _ = c.close(fd);
+            return error.Failed;
+        };
+        g_exec_mem_fd = fd;
+    } else {
+        vm.mem = uk_meta_alloc_mem(pages, max_pages) orelse return error.Failed;
+    }
+    vm.mem_data = uk_meta_mem_data(vm.mem.?);
+    vm.mem_size = uk_meta_mem_size(vm.mem.?);
+}
+
+/// Something other than RAM was mapped at 4 GiB and above, which guest addresses reach now. The
+/// kernel is told not to take that, and what is in between, for RAM.
+fn memoryGrew(vm: *KwW2cVm) void {
+    vm.mem_data = uk_meta_mem_data(vm.mem.?);
+    vm.mem_size = uk_meta_mem_size(vm.mem.?);
+    vm.cmdline.capMemory(vm.mem_mib);
+}
+
+fn mapDax(vm: *KwW2cVm, specs: []const KwW2cDaxSpec) error{Failed}!void {
+    if (specs.len == 0) return;
+    const page_size: u64 = @intCast(vm.page_size);
+    var base: u64 = KWDAX_BASE_MIN;
+    for (specs, 0..) |spec, i| {
+        if (spec.fd < 0) {
+            writeStderr("rekernel-host: invalid dax fd\n");
+            return error.Failed;
+        }
+        const file_size = fdFileSize(spec.fd) orelse {
+            perror("rekernel-host: lseek dax");
+            return error.Failed;
+        };
+        const disk_size: u64 = file_size & ~(page_size - 1);
+        if (disk_size == 0) {
+            writeStderr("rekernel-host: dax image smaller than host page size\n");
+            return error.Failed;
+        }
+        const window_len = std.mem.alignForward(u64, disk_size, KWDAX_SUBSECTION_SIZE);
+        const span = std.mem.alignForward(u64, window_len, KWDAX_SECTION_SIZE);
+        if (base > KWDAX_VA_LIMIT or span > KWDAX_VA_LIMIT - base) {
+            writeStderr("rekernel-host: dax windows exceed 16 GiB linear VA limit\n");
+            return error.Failed;
+        }
+        if (uk_meta_map_dax(vm.mem.?, base, disk_size, window_len, spec.fd, spec.ro) != 0) {
+            perror("rekernel-host: mmap dax window");
+            return error.Failed;
+        }
+        vm.dax_devs[i] = .{
+            .fd = spec.fd,
+            .phys_base = base,
+            .window_len = window_len,
+            .disk_size = disk_size,
+            .page_size = @intCast(page_size),
+            .flags = if (spec.ro != 0) KWDAX_F_RO else 0,
+            .active = true,
+        };
+        vm.num_dax = i + 1;
+        base += span;
+    }
+    memoryGrew(vm);
 }
 
 fn primaryStartTrampoline(arg: ?*anyopaque) callconv(.c) void {
     const vm: *KwW2cVm = @ptrCast(@alignCast(arg.?));
     if (cfg.is_snapshot) {
-        uk_meta_resume(vm.inst.?);
+        uk_meta_resume(vm.cpu.inst.?);
     } else {
-        uk_meta_start(vm.inst.?);
+        uk_meta_start(vm.cpu.inst.?);
     }
 }
 
@@ -4303,16 +3867,15 @@ fn kw_w2c_configure_det(
 
 export fn kw_w2c_run(vm_opt: ?*KwW2cVm) callconv(.c) c_int {
     const vm = vm_opt orelse return KW_W2C_ERR_INVALID;
-    if (!vm.instantiated) return KW_W2C_ERR_INVALID;
+    if (vm.cpu.inst == null) return KW_W2C_ERR_INVALID;
 
-    const prev_tls = tls_vm;
-    tls_vm = vm;
+    const outer_cpu = tls_cpu;
+    tls_cpu = &vm.cpu;
+    defer tls_cpu = outer_cpu;
     vm.trap_code = 0;
 
     if (detEnabled(vm)) |det| {
-        uk_meta_set_fuel_handler(&detFuelExhausted);
-        uk_meta_set_icount_handlers(&detIcountEnter, &detIcountExit);
-        uk_meta_set_det_atomic_hooks(&detAtomicWait32, &detAtomicWait64, &detAtomicNotify);
+        detInstallHooks();
         if (clusterEnabled(vm)) |cl| {
             // Initial barrier at vtime = 0 so all cluster nodes receive initial horizon = lookahead_ns.
             clusterSync(vm, det, cl, false, 0, false, 0);
@@ -4325,7 +3888,7 @@ export fn kw_w2c_run(vm_opt: ?*KwW2cVm) callconv(.c) c_int {
     const status = uk_meta_run_guarded(primaryStartTrampoline, vm, &trap_code, &exit_code);
     // The process of a guest's fork() is a copy of this one, and what ends it comes here too. The
     // rest is the first process's to do, and nobody called this one.
-    if (cfg.is_smp and vm.is_secondary) endCpuProcess(vm, status, trap_code, exit_code);
+    if (cfg.is_smp and !vm.cpu.isFirst()) endCpuProcess(vm, status, trap_code, exit_code);
     const ret: c_int = switch (status) {
         0 => 0,
         RUN_EXITED => exit_code,
@@ -4355,9 +3918,8 @@ export fn kw_w2c_run(vm_opt: ?*KwW2cVm) callconv(.c) c_int {
     }
 
     reapSmpChildren(vm);
-    freeAllFibers(vm);
+    vm.cpu.tasks.deinit();
     uk_meta_jit_cleanup();
-    tls_vm = prev_tls;
     return ret;
 }
 
@@ -4368,19 +3930,11 @@ export fn kw_w2c_destroy(vm_opt: ?*KwW2cVm) callconv(.c) void {
 
 fn destroyVm(vm: *KwW2cVm) void {
     reapSmpChildren(vm);
-    freeAllFibers(vm);
     uk_meta_jit_cleanup();
-    if (vm.instantiated) {
-        if (vm.inst) |inst| uk_meta_free_inst(inst);
-        vm.instantiated = false;
-    }
-    if (vm.inst) |inst| {
-        free(inst);
-        vm.inst = null;
-    }
-    if (vm.env.mem) |mem| {
+    vm.cpu.deinit();
+    if (vm.mem) |mem| {
         uk_meta_free_mem(mem);
-        vm.env.mem = null;
+        vm.mem = null;
     }
     if (vm.cluster) |cl| {
         _ = c.munmap(@ptrCast(@alignCast(cl)), @sizeOf(ClusterNetState));
@@ -4559,7 +4113,7 @@ var g_signal_vm: ?*KwW2cVm = null;
 
 fn hostTermSignalHandler(sig: c.SIG) callconv(.c) void {
     if (g_signal_vm) |vm| {
-        if (!vm.is_secondary) {
+        if (vm.cpu.isFirst()) {
             if (vm.smp_ctrl) |sc| {
                 @atomicStore(i32, &sc.shutdown, 1, .release);
                 for (1..KW_MAX_CPUS) |k| {
@@ -4905,22 +4459,20 @@ inline fn hnetGetFd(hfd: i32) ?c_int {
     return fd;
 }
 
-export fn w2c_unkernel_wasm_hnet_claim_port(uk: *W2cUnkernel, guest_port: u32) callconv(.c) i32 {
-    if (uk.vm) |vm| {
-        if (clusterEnabled(vm)) |cl| {
-            if (guest_port == 0 or guest_port > 65535) return -KW_EINVAL;
-            const port: u16 = @intCast(guest_port);
-            for (0..CLUSTER_MAX_SOCKS) |i| {
-                if (cl.socks[i].state == CSOCK_LISTENING and cl.socks[i].local_port == port) {
-                    return -KW_EADDRINUSE;
-                }
+export fn w2c_unkernel_wasm_hnet_claim_port(cpu: *Cpu, guest_port: u32) callconv(.c) i32 {
+    if (clusterEnabled(cpu.vm)) |cl| {
+        if (guest_port == 0 or guest_port > 65535) return -KW_EINVAL;
+        const port: u16 = @intCast(guest_port);
+        for (0..CLUSTER_MAX_SOCKS) |i| {
+            if (cl.socks[i].state == CSOCK_LISTENING and cl.socks[i].local_port == port) {
+                return -KW_EADDRINUSE;
             }
-            const idx = clusterAllocSock(cl) orelse return -KW_EMFILE;
-            cl.socks[idx].state = CSOCK_LISTENING;
-            cl.socks[idx].local_port = port;
-            g_cluster_local_socks |= (@as(u64, 1) << @as(u6, @intCast(idx)));
-            return @intCast(idx);
         }
+        const idx = clusterAllocSock(cl) orelse return -KW_EMFILE;
+        cl.socks[idx].state = CSOCK_LISTENING;
+        cl.socks[idx].local_port = port;
+        g_cluster_local_socks |= (@as(u64, 1) << @as(u6, @intCast(idx)));
+        return @intCast(idx);
     }
     const mux = g_hnet_port_mux orelse return -KW_ENOENT;
     for (0..mux.num_listeners) |i| {
@@ -4946,12 +4498,12 @@ export fn w2c_unkernel_wasm_hnet_claim_port(uk: *W2cUnkernel, guest_port: u32) c
     return -KW_ENOENT;
 }
 
-export fn w2c_unkernel_wasm_hnet_accept(uk: *W2cUnkernel, listen_hfd: i32, peer_out_ptr: u64, nonblock: u32) callconv(.c) i32 {
+export fn w2c_unkernel_wasm_hnet_accept(cpu: *Cpu, listen_hfd: i32, peer_out_ptr: u64, nonblock: u32) callconv(.c) i32 {
     _ = nonblock;
-    const vm = uk.vm.?;
+    const vm = cpu.vm;
     if (clusterEnabled(vm)) |cl| {
         const det = detEnabled(vm) orelse return -KW_EINVAL;
-        _ = detChargePartialFuel(vm.cpu_id, det);
+        _ = detChargePartialFuel(vm.cpu.id, det);
         clusterMaterializeDue(vm, det, cl);
         if (listen_hfd < 0 or listen_hfd >= @as(i32, CLUSTER_MAX_SOCKS)) return -KW_EBADF;
         const ls = &cl.socks[@intCast(listen_hfd)];
@@ -4997,11 +4549,11 @@ export fn w2c_unkernel_wasm_hnet_accept(uk: *W2cUnkernel, listen_hfd: i32, peer_
     return slot;
 }
 
-export fn w2c_unkernel_wasm_hnet_recv(uk: *W2cUnkernel, hfd: i32, buf_ptr: u64, len: u64, flags: u32) callconv(.c) i64 {
-    const vm = uk.vm.?;
+export fn w2c_unkernel_wasm_hnet_recv(cpu: *Cpu, hfd: i32, buf_ptr: u64, len: u64, flags: u32) callconv(.c) i64 {
+    const vm = cpu.vm;
     if (clusterEnabled(vm)) |cl| {
         const det = detEnabled(vm) orelse return -KW_EINVAL;
-        _ = detChargePartialFuel(vm.cpu_id, det);
+        _ = detChargePartialFuel(vm.cpu.id, det);
         clusterMaterializeDue(vm, det, cl);
         if (hfd < 0 or hfd >= @as(i32, CLUSTER_MAX_SOCKS)) return -KW_EBADF;
         const s = &cl.socks[@intCast(hfd)];
@@ -5030,12 +4582,12 @@ export fn w2c_unkernel_wasm_hnet_recv(uk: *W2cUnkernel, hfd: i32, buf_ptr: u64, 
     return @intCast(rn);
 }
 
-export fn w2c_unkernel_wasm_hnet_send(uk: *W2cUnkernel, hfd: i32, buf_ptr: u64, len: u64, flags: u32) callconv(.c) i64 {
+export fn w2c_unkernel_wasm_hnet_send(cpu: *Cpu, hfd: i32, buf_ptr: u64, len: u64, flags: u32) callconv(.c) i64 {
     _ = flags;
-    const vm = uk.vm.?;
+    const vm = cpu.vm;
     if (clusterEnabled(vm)) |cl| {
         const det = detEnabled(vm) orelse return -KW_EINVAL;
-        _ = detChargePartialFuel(vm.cpu_id, det);
+        _ = detChargePartialFuel(vm.cpu.id, det);
         clusterMaterializeDue(vm, det, cl);
         if (hfd < 0 or hfd >= @as(i32, CLUSTER_MAX_SOCKS)) return -KW_EBADF;
         const s = &cl.socks[@intCast(hfd)];
@@ -5059,27 +4611,28 @@ export fn w2c_unkernel_wasm_hnet_send(uk: *W2cUnkernel, hfd: i32, buf_ptr: u64, 
 }
 
 export fn w2c_unkernel_wasm_hnet_poll(
-    uk: *W2cUnkernel,
+    cpu: *Cpu,
     hfds_ptr: u64,
     events_ptr: u64,
     revents_ptr: u64,
     nfds: u32,
     timeout_ms: i32,
 ) callconv(.c) i32 {
-    const vm = uk.vm.?;
+    const vm = cpu.vm;
     checkExitRequested(vm);
-    const ready = hnetPoll(vm, hfds_ptr, events_ptr, revents_ptr, nfds, timeout_ms);
+    const ready = hnetPoll(cpu, hfds_ptr, events_ptr, revents_ptr, nfds, timeout_ms);
     checkExitRequested(vm);
     return ready;
 }
 
-fn hnetPoll(vm: *KwW2cVm, hfds_ptr: u64, events_ptr: u64, revents_ptr: u64, nfds: u32, timeout_ms: i32) i32 {
+fn hnetPoll(cpu: *Cpu, hfds_ptr: u64, events_ptr: u64, revents_ptr: u64, nfds: u32, timeout_ms: i32) i32 {
+    const vm = cpu.vm;
     if (nfds > HNET_MAX_FDS) return -KW_EINVAL;
     const count: usize = @intCast(nfds);
 
     if (clusterEnabled(vm)) |cl| {
         const det = detEnabled(vm) orelse return -KW_EINVAL;
-        _ = detChargePartialFuel(vm.cpu_id, det);
+        _ = detChargePartialFuel(cpu.id, det);
         const deadline_ns: u64 = if (timeout_ms < 0)
             std.math.maxInt(u64)
         else
@@ -5105,21 +4658,20 @@ fn hnetPoll(vm: *KwW2cVm, hfds_ptr: u64, events_ptr: u64, revents_ptr: u64, nfds
             }
             if (ready > 0 or timeout_ms == 0 or det.vtime_ns >= deadline_ns or cl.exited_notified != 0) return ready;
 
-            const cpu = vm.cpu_id;
-            det.cpu_state[cpu] = DET_CPU_SOCK_WAIT;
+            det.cpu_state[cpu.id] = DET_CPU_SOCK_WAIT;
             if (count == 1) {
-                det.cpu_wait_hfd[cpu] = std.mem.readInt(i32, hfds_bytes[0..4], .little);
-                det.cpu_wait_hev[cpu] = std.mem.readInt(u32, ev_bytes[0..4], .little);
+                det.cpu_wait_hfd[cpu.id] = std.mem.readInt(i32, hfds_bytes[0..4], .little);
+                det.cpu_wait_hev[cpu.id] = std.mem.readInt(u32, ev_bytes[0..4], .little);
             } else {
-                det.cpu_wait_hfd[cpu] = -2;
-                det.cpu_wait_hev[cpu] = @truncate(cl.rx_delivered_seq);
+                det.cpu_wait_hfd[cpu.id] = -2;
+                det.cpu_wait_hev[cpu.id] = @truncate(cl.rx_delivered_seq);
             }
-            det.cpu_wake_ns[cpu] = deadline_ns;
+            det.cpu_wake_ns[cpu.id] = deadline_ns;
             detScheduleNext(vm, det, false);
         }
     }
 
-    const wake_rfd = hnetWakePipe(vm, vm.cpu_id)[0];
+    const wake_rfd = hnetWakePipe(vm, cpu.id)[0];
 
     // Fast persistent multi-FD kqueue (macOS) / epoll (Linux) path.
     // Handles 1..HNET_MAX_FDS sockets simultaneously with zero per-tick
@@ -5525,30 +5077,29 @@ fn hnetPoll(vm: *KwW2cVm, hfds_ptr: u64, events_ptr: u64, revents_ptr: u64, nfds
     return ready;
 }
 
-export fn w2c_unkernel_wasm_hnet_wake(uk: *W2cUnkernel, cpu: u32) callconv(.c) void {
-    const vm = uk.vm.?;
+export fn w2c_unkernel_wasm_hnet_wake(cpu: *Cpu, id: u32) callconv(.c) void {
+    const vm = cpu.vm;
     if (clusterEnabled(vm) != null) return;
-    const wake_wfd = hnetWakePipe(vm, cpu)[1];
+    const wake_wfd = hnetWakePipe(vm, id)[1];
     if (wake_wfd >= 0) {
         const b: [1]u8 = .{1};
         _ = c.write(wake_wfd, &b, 1);
     }
 }
 
-export fn w2c_unkernel_wasm_hnet_shutdown(uk: *W2cUnkernel, hfd: i32, how: i32) callconv(.c) i32 {
-    if (uk.vm) |vm| {
-        if (clusterEnabled(vm)) |cl| {
-            const det = detEnabled(vm) orelse return -KW_EINVAL;
-            if (hfd < 0 or hfd >= @as(i32, CLUSTER_MAX_SOCKS)) return -KW_EBADF;
-            const s = &cl.socks[@intCast(hfd)];
-            if (s.state == CSOCK_FREE) return -KW_EBADF;
-            if ((how == 1 or how == 2) and s.state == CSOCK_CONNECTED and s.local_shut_wr == 0) {
-                s.local_shut_wr = 1;
-                const dir: u8 = if (s.is_client != 0) 0 else 1;
-                clusterEnqueueTx(vm, det, cl, wire.CLUSTER_EV_FIN, dir, s.peer_node, s.conn_id, s.local_port, s.peer_port, 0, &.{});
-            }
-            return 0;
+export fn w2c_unkernel_wasm_hnet_shutdown(cpu: *Cpu, hfd: i32, how: i32) callconv(.c) i32 {
+    const vm = cpu.vm;
+    if (clusterEnabled(vm)) |cl| {
+        const det = detEnabled(vm) orelse return -KW_EINVAL;
+        if (hfd < 0 or hfd >= @as(i32, CLUSTER_MAX_SOCKS)) return -KW_EBADF;
+        const s = &cl.socks[@intCast(hfd)];
+        if (s.state == CSOCK_FREE) return -KW_EBADF;
+        if ((how == 1 or how == 2) and s.state == CSOCK_CONNECTED and s.local_shut_wr == 0) {
+            s.local_shut_wr = 1;
+            const dir: u8 = if (s.is_client != 0) 0 else 1;
+            clusterEnqueueTx(vm, det, cl, wire.CLUSTER_EV_FIN, dir, s.peer_node, s.conn_id, s.local_port, s.peer_port, 0, &.{});
         }
+        return 0;
     }
     const fd = hnetGetFd(hfd) orelse return -KW_EBADF;
     const h: c_int = switch (how) {
@@ -5560,28 +5111,27 @@ export fn w2c_unkernel_wasm_hnet_shutdown(uk: *W2cUnkernel, hfd: i32, how: i32) 
     return 0;
 }
 
-export fn w2c_unkernel_wasm_hnet_close(uk: *W2cUnkernel, hfd: i32) callconv(.c) i32 {
-    if (uk.vm) |vm| {
-        if (clusterEnabled(vm)) |cl| {
-            const det = detEnabled(vm) orelse return -KW_EINVAL;
-            if (hfd < 0 or hfd >= @as(i32, CLUSTER_MAX_SOCKS)) return -KW_EBADF;
-            const bit: u64 = @as(u64, 1) << @as(u6, @intCast(hfd));
-            if ((g_cluster_local_socks & bit) == 0) return -KW_EBADF;
-            g_cluster_local_socks &= ~bit;
-            const s = &cl.socks[@intCast(hfd)];
-            if (s.state == CSOCK_FREE) return -KW_EBADF;
-            if (s.refcount > 1) {
-                s.refcount -= 1;
-                return 0;
-            }
-            s.refcount = 0;
-            if (s.state == CSOCK_CONNECTED and s.local_shut_wr == 0) {
-                const dir: u8 = if (s.is_client != 0) 0 else 1;
-                clusterEnqueueTx(vm, det, cl, wire.CLUSTER_EV_FIN, dir, s.peer_node, s.conn_id, s.local_port, s.peer_port, 0, &.{});
-            }
-            s.state = CSOCK_FREE;
+export fn w2c_unkernel_wasm_hnet_close(cpu: *Cpu, hfd: i32) callconv(.c) i32 {
+    const vm = cpu.vm;
+    if (clusterEnabled(vm)) |cl| {
+        const det = detEnabled(vm) orelse return -KW_EINVAL;
+        if (hfd < 0 or hfd >= @as(i32, CLUSTER_MAX_SOCKS)) return -KW_EBADF;
+        const bit: u64 = @as(u64, 1) << @as(u6, @intCast(hfd));
+        if ((g_cluster_local_socks & bit) == 0) return -KW_EBADF;
+        g_cluster_local_socks &= ~bit;
+        const s = &cl.socks[@intCast(hfd)];
+        if (s.state == CSOCK_FREE) return -KW_EBADF;
+        if (s.refcount > 1) {
+            s.refcount -= 1;
             return 0;
         }
+        s.refcount = 0;
+        if (s.state == CSOCK_CONNECTED and s.local_shut_wr == 0) {
+            const dir: u8 = if (s.is_client != 0) 0 else 1;
+            clusterEnqueueTx(vm, det, cl, wire.CLUSTER_EV_FIN, dir, s.peer_node, s.conn_id, s.local_port, s.peer_port, 0, &.{});
+        }
+        s.state = CSOCK_FREE;
+        return 0;
     }
     if (hfd < 0 or hfd >= @as(i32, HNET_MAX_FDS)) return -KW_EBADF;
     const idx: usize = @intCast(hfd);
@@ -5873,54 +5423,54 @@ fn stopExecBroker() void {
     }
 }
 
-export fn w2c_unkernel_wasm_exec_caps(_: *W2cUnkernel) callconv(.c) u32 {
+export fn w2c_unkernel_wasm_exec_caps(_: *Cpu) callconv(.c) u32 {
     return if (g_exec_fd >= 0) g_exec_caps else 0;
 }
 
 // Programs that the kernel loads from files need a host that compiles Wasm at run time
 // (unkernel/js/core/programs.ts); here user code is only what was sealed into the image.
-export fn w2c_unkernel_wasm_program_open(_: *W2cUnkernel, _: u64, _: u64, _: u64, _: u64) callconv(.c) i32 {
+export fn w2c_unkernel_wasm_program_open(_: *Cpu, _: u64, _: u64, _: u64, _: u64) callconv(.c) i32 {
     return -KW_ENOSYS;
 }
-export fn w2c_unkernel_wasm_program_write(_: *W2cUnkernel, _: u32, _: u64, _: u64, _: u64) callconv(.c) i32 {
+export fn w2c_unkernel_wasm_program_write(_: *Cpu, _: u32, _: u64, _: u64, _: u64) callconv(.c) i32 {
     return -KW_ENOSYS;
 }
-export fn w2c_unkernel_wasm_program_compile(_: *W2cUnkernel, _: u32, _: u64) callconv(.c) i32 {
+export fn w2c_unkernel_wasm_program_compile(_: *Cpu, _: u32, _: u64) callconv(.c) i32 {
     return -KW_ENOSYS;
 }
-export fn w2c_unkernel_wasm_program_start(_: *W2cUnkernel, _: u32, _: u64) callconv(.c) i64 {
+export fn w2c_unkernel_wasm_program_start(_: *Cpu, _: u32, _: u64) callconv(.c) i64 {
     return -KW_ENOSYS;
 }
-export fn w2c_unkernel_wasm_program_close(_: *W2cUnkernel, _: u32) callconv(.c) void {}
-export fn w2c_unkernel_wasm_program_clone(_: *W2cUnkernel, _: u32) callconv(.c) i32 {
+export fn w2c_unkernel_wasm_program_close(_: *Cpu, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_program_clone(_: *Cpu, _: u32) callconv(.c) i32 {
     return -KW_ENOSYS;
 }
-export fn w2c_unkernel_wasm_program_publish(_: *W2cUnkernel, _: u32, _: u64) callconv(.c) i32 {
+export fn w2c_unkernel_wasm_program_publish(_: *Cpu, _: u32, _: u64) callconv(.c) i32 {
     return -KW_ENOSYS;
 }
-export fn w2c_unkernel_wasm_program_import(_: *W2cUnkernel, _: u64) callconv(.c) i32 {
+export fn w2c_unkernel_wasm_program_import(_: *Cpu, _: u64) callconv(.c) i32 {
     return -KW_ENOSYS;
 }
-export fn w2c_unkernel_wasm_program_unpublish(_: *W2cUnkernel, _: u64) callconv(.c) void {}
-export fn w2c_unkernel_wasm_program_start_mmu(_: *W2cUnkernel, _: u32, _: u32, _: u64, _: u64) callconv(.c) i32 {
+export fn w2c_unkernel_wasm_program_unpublish(_: *Cpu, _: u64) callconv(.c) void {}
+export fn w2c_unkernel_wasm_program_start_mmu(_: *Cpu, _: u32, _: u32, _: u64, _: u64) callconv(.c) i32 {
     return -KW_ENOSYS;
 }
-export fn w2c_unkernel_wasm_mmu_create(_: *W2cUnkernel) callconv(.c) i32 {
+export fn w2c_unkernel_wasm_mmu_create(_: *Cpu) callconv(.c) i32 {
     return -KW_ENOSYS;
 }
-export fn w2c_unkernel_wasm_mmu_destroy(_: *W2cUnkernel, _: u32) callconv(.c) void {}
-export fn w2c_unkernel_wasm_mmu_set_pte(_: *W2cUnkernel, _: u32, _: u32, _: u32, _: u32) callconv(.c) void {}
-export fn w2c_unkernel_wasm_mmu_clear_range(_: *W2cUnkernel, _: u32, _: u32, _: u32, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_mmu_destroy(_: *Cpu, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_mmu_set_pte(_: *Cpu, _: u32, _: u32, _: u32, _: u32) callconv(.c) void {}
+export fn w2c_unkernel_wasm_mmu_clear_range(_: *Cpu, _: u32, _: u32, _: u32, _: u32) callconv(.c) void {}
 
 export fn w2c_unkernel_wasm_exec_spawn(
-    uk: *W2cUnkernel,
+    cpu: *Cpu,
     wasm_ptr: u64,
     wasm_len: u32,
     shm_ptr: u64,
     shm_len: u32,
     flags: u32,
 ) callconv(.c) i32 {
-    const vm = uk.vm.?;
+    const vm = cpu.vm;
     if (vm.snapshot_out_fd >= 0 or g_exec_fd < 0) return -KW_EACCES;
     if (wasm_len < 8 or wasm_len > wire.MAX_WASM_EXEC_BYTES) return -KW_EINVAL;
     if (shm_len < wire.DYN_SHM_MIN_LEN or shm_len > wire.DYN_SHM_MAX_LEN) return -KW_EINVAL;
@@ -5968,12 +5518,12 @@ export fn w2c_unkernel_wasm_exec_spawn(
 }
 
 export fn w2c_unkernel_wasm_exec_wait_state(
-    uk: *W2cUnkernel,
+    cpu: *Cpu,
     shm_ptr: u64,
     expected: u32,
     timeout_ns: i64,
 ) callconv(.c) u32 {
-    const vm = uk.vm.?;
+    const vm = cpu.vm;
     const base = vm.mem_data orelse return 2;
     const state_off: u64 = @offsetOf(wire.RkDynShmHdr, "state");
     if ((shm_ptr & 3) != 0 or shm_ptr > vm.ram_bytes or @sizeOf(wire.RkDynShmHdr) > vm.ram_bytes - shm_ptr) return 1;
@@ -5981,10 +5531,10 @@ export fn w2c_unkernel_wasm_exec_wait_state(
 }
 
 export fn w2c_unkernel_wasm_exec_wake_state(
-    uk: *W2cUnkernel,
+    cpu: *Cpu,
     shm_ptr: u64,
 ) callconv(.c) u32 {
-    const vm = uk.vm.?;
+    const vm = cpu.vm;
     const base = vm.mem_data orelse return 0;
     const state_off: u64 = @offsetOf(wire.RkDynShmHdr, "state");
     if ((shm_ptr & 3) != 0 or shm_ptr > vm.ram_bytes or @sizeOf(wire.RkDynShmHdr) > vm.ram_bytes - shm_ptr) return 0;
@@ -5992,14 +5542,14 @@ export fn w2c_unkernel_wasm_exec_wake_state(
 }
 
 export fn w2c_unkernel_wasm_hnet_connect(
-    uk: *W2cUnkernel,
+    cpu: *Cpu,
     af: u32,
     sock_type: u32,
     addr_ptr: u64,
     port_be: u32,
     nonblock: u32,
 ) callconv(.c) i32 {
-    const vm = uk.vm.?;
+    const vm = cpu.vm;
     if (clusterEnabled(vm)) |cl| {
         const det = detEnabled(vm) orelse return -KW_EINVAL;
         if (af != 2 or sock_type != 1) return -KW_EOPNOTSUPP;
@@ -6009,7 +5559,7 @@ export fn w2c_unkernel_wasm_hnet_connect(
         const dst_port = std.mem.bigToNative(u16, @intCast(port_be & 0xffff));
         if (dst_port == 0) return -KW_EINVAL;
 
-        _ = detChargePartialFuel(vm.cpu_id, det);
+        _ = detChargePartialFuel(vm.cpu.id, det);
         clusterMaterializeDue(vm, det, cl);
 
         const idx = clusterAllocSock(cl) orelse return -KW_EMFILE;
@@ -6091,15 +5641,13 @@ export fn w2c_unkernel_wasm_hnet_connect(
     return slot;
 }
 
-export fn w2c_unkernel_wasm_hnet_so_error(uk: *W2cUnkernel, hfd: i32) callconv(.c) i32 {
-    if (uk.vm) |vm| {
-        if (clusterEnabled(vm)) |cl| {
-            if (hfd < 0 or hfd >= @as(i32, CLUSTER_MAX_SOCKS)) return KW_EBADF;
-            const s = &cl.socks[@intCast(hfd)];
-            const err = s.so_error;
-            s.so_error = 0;
-            return err;
-        }
+export fn w2c_unkernel_wasm_hnet_so_error(cpu: *Cpu, hfd: i32) callconv(.c) i32 {
+    if (clusterEnabled(cpu.vm)) |cl| {
+        if (hfd < 0 or hfd >= @as(i32, CLUSTER_MAX_SOCKS)) return KW_EBADF;
+        const s = &cl.socks[@intCast(hfd)];
+        const err = s.so_error;
+        s.so_error = 0;
+        return err;
     }
     const fd = hnetGetFd(hfd) orelse return KW_EBADF;
     return uk_meta_get_so_error(fd);
@@ -7195,9 +6743,18 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     g_want_shared_mem_fd = enable_wasm_exec or enable_arm64_exec;
 
     const vm = kw_w2c_create(&vm_cfg) orelse {
+        stopDisplay();
         writeStderr("rekernel-host: failed to create VM\n");
         return 255;
     };
+    defer {
+        stopDisplay();
+        stopKwnetBroker();
+        stopJitRecorder();
+        stopExecBroker();
+        stopEgressBroker();
+        kw_w2c_destroy(vm);
+    }
     g_signal_vm = vm;
     var term_sa: c.Sigaction = std.mem.zeroes(c.Sigaction);
     term_sa.handler = .{ .handler = hostTermSignalHandler };
@@ -7221,7 +6778,6 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         const cl_raw = c.mmap(null, @sizeOf(ClusterNetState), .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0);
         if (cl_raw == c.MAP_FAILED) {
             perror("rekernel-host: mmap ClusterNetState");
-            kw_w2c_destroy(vm);
             return 255;
         }
         const cl: *ClusterNetState = @ptrCast(@alignCast(cl_raw));
@@ -7288,10 +6844,6 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     if (!no_net and snapshot_out_fd < 0) {
         if (!spawnEgressBroker(allow_hosts[0..num_allow_hosts], host_dns)) {
             perror("rekernel-host: spawn egress broker");
-            stopDisplay();
-            stopExecBroker();
-            stopEgressBroker();
-            kw_w2c_destroy(vm);
             return 255;
         }
         _ = pthread_mutex_init(&g_kwnet_rx_mu, null);
@@ -7299,11 +6851,6 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         g_kwnet_mu_init = true;
         if (!spawnKwnetBroker(allow_hosts[0..num_allow_hosts])) {
             perror("rekernel-host: spawn kwnet broker");
-            stopDisplay();
-            stopKwnetBroker();
-            stopExecBroker();
-            stopEgressBroker();
-            kw_w2c_destroy(vm);
             return 255;
         }
     }
@@ -7312,11 +6859,6 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     if ((enable_wasm_exec or enable_arm64_exec) and snapshot_out_fd < 0 and g_exec_mem_fd >= 0) {
         if (!spawnExecBroker(g_exec_mem_fd, vm.ram_bytes, @intCast(vm.page_size), wasm_exec_cache, wasm_exec_builder, enable_wasm_exec, enable_arm64_exec)) {
             perror("rekernel-host: spawn dynamic exec broker");
-            stopDisplay();
-            stopKwnetBroker();
-            stopExecBroker();
-            stopEgressBroker();
-            kw_w2c_destroy(vm);
             return 255;
         }
     }
@@ -7328,12 +6870,6 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         if (jit_record_dir) |jdir| {
             if (!spawnJitRecorder(jdir)) {
                 perror("rekernel-host: spawn jit recorder");
-                stopDisplay();
-                stopKwnetBroker();
-                stopJitRecorder();
-                stopExecBroker();
-                stopEgressBroker();
-                kw_w2c_destroy(vm);
                 return 255;
             }
         }
@@ -7364,12 +6900,6 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
 
     if (kw_w2c_apply_sandbox() != 0) {
         perror("rekernel-host: sandbox failed");
-        stopDisplay();
-        stopKwnetBroker();
-        stopJitRecorder();
-        stopExecBroker();
-        stopEgressBroker();
-        kw_w2c_destroy(vm);
         return 255;
     }
 
@@ -7426,12 +6956,6 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         _ = c.close(internal_vsock_pair[0]);
         _ = c.close(internal_vsock_pair[1]);
     }
-    stopDisplay();
-    stopKwnetBroker();
-    stopJitRecorder();
-    stopExecBroker();
-    stopEgressBroker();
-    kw_w2c_destroy(vm);
     for (0..num_disks) |k| {
         if (fd_disks[k].close_on_exit) _ = c.close(fd_disks[k].fd);
     }

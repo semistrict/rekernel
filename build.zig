@@ -95,6 +95,16 @@ pub fn build(b: *std.Build) void {
     });
     const run_cmdline_tests = b.addRunArtifact(cmdline_tests);
 
+    const fibers_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("runtime/fibers.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    const run_fibers_tests = b.addRunArtifact(fibers_tests);
+
     const fuzz_mod = b.createModule(.{
         .root_source_file = b.path("src/fuzz_tests.zig"),
         .target = target,
@@ -119,6 +129,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_jit_canon_tests.step);
     test_step.dependOn(&run_cmdline_tests.step);
+    test_step.dependOn(&run_fibers_tests.step);
     test_step.dependOn(&run_fuzz_tests.step);
 
     // Individual coverage-guided fuzz targets so `zig build fuzz --fuzz=50K`

@@ -5,7 +5,7 @@
 // runtime, and system headers with macros. src/native.zig includes this in the C file that it
 // writes for each image, after the image's data (uk_embedded_*) and
 //
-//   REKERNEL_INST_ARGS   what to call wasm2c_uk_instantiate() with, of `inst`, `env`, `uk`, `wasi`
+//   REKERNEL_INST_ARGS   what to call wasm2c_uk_instantiate() with, of `inst` and `imports`
 //   REKERNEL_HAS_*       what this kernel exports
 
 #include <setjmp.h>
@@ -621,8 +621,9 @@ int uk_meta_map_dax(void *mem, uint64_t phys_base, uint64_t map_len, uint64_t wi
   (void)mem; (void)phys_base; (void)map_len; (void)window_len; (void)fd; (void)ro; return -1;
 #endif
 }
-void uk_meta_instantiate(void *inst, void *env, void *uk, void *wasi) {
-  (void)env; (void)uk; (void)wasi;
+/* Every module that it imports from is the CPU (rekernel_host.zig). */
+void uk_meta_instantiate(void *inst, void *imports) {
+  (void)imports;
   wasm2c_uk_instantiate(REKERNEL_INST_ARGS);
 }
 void uk_meta_free_inst(void *inst) { wasm2c_uk_free((w2c_uk *)inst); }

@@ -574,11 +574,11 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
             const p = std.mem.trim(u8, raw_param, " \t\r\n");
             if (p.len == 0) continue;
             if (std.mem.indexOf(u8, p, "w2c_env") != null) {
-                try inst_args.appendSlice(a, ", (struct w2c_env *)env");
+                try inst_args.appendSlice(a, ", (struct w2c_env *)imports");
             } else if (std.mem.indexOf(u8, p, "w2c_unkernel") != null) {
-                try inst_args.appendSlice(a, ", (struct w2c_unkernel *)uk");
+                try inst_args.appendSlice(a, ", (struct w2c_unkernel *)imports");
             } else if (std.mem.indexOf(u8, p, "w2c_wasi__snapshot__preview1") != null) {
-                try inst_args.appendSlice(a, ", (struct w2c_wasi__snapshot__preview1 *)wasi");
+                try inst_args.appendSlice(a, ", (struct w2c_wasi__snapshot__preview1 *)imports");
             } else {
                 return error.UnsupportedWasmImportModule;
             }
