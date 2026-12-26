@@ -142,6 +142,25 @@ is available for plain NOMMU position-independent programs. In the flake:
 
 `unkernel/guest/src/rk_browser_init.c` is an init for such a guest.
 
+## A Native Image That Builds Software (`selfHostImage`)
+
+`packages.<system>.selfHostImage` is bash, the GNU userland, CMake, Ninja, LLVM 22 and
+`rekernel-toolchain` fused into one native unikernel, with the sysroot and libc++ they compile
+against. Every compiler that Ninja starts is a `fork()` and an `execve()` on a guest CPU of its own,
+so give it more CPUs than jobs. It builds relocatable wasm64 programs, to fuse into the next image:
+
+```sh
+nix build .#selfHostImage
+tar -C my-project -cf source.tar .
+./result/bin/rekernel-selfhost --cpus 32 --disk source.tar:ro -- -c '
+  mkdir /tmp/src && cd /tmp/src && cmake -E tar xf /dev/wda &&
+  cmake -S . -B /tmp/out -G Ninja && ninja -C /tmp/out -j16'
+```
+
+`lib.<system>.mkSelfHostImage` builds one of other `programs`, `assets` and
+[PGO](#profile-guided-optimization-pgo) workload, and `scripts/bench-selfhost.sh` compares it with
+native toolchains.
+
 ## Real-Disk & FS-DAX Persistent Containers (`run` / `exec` / `stop` / `start`)
 
 By default, `rekernel run` and `rekernel mkdisk` back container storage with
@@ -398,6 +417,8 @@ See [test/FUZZING.md](test/FUZZING.md):
 ```sh
 zig build test                                            # unit tests + fuzz corpus replay
 zig build fuzz --fuzz=50K                                 # coverage-guided Zig parser/codec/wire fuzzers
+nix build .#checks.x86_64-linux.cow-fork                  # fork, exec, threads, signals, sockets of a native image
+nix build .#checks.x86_64-linux.selfhost                  # selfHostImage builds a CMake project on 16 jobs
 python3 scripts/fuzz-toolchain.py --phase wasm-exec       # direct full-Wasm64 -> seal (O0/O3/LTO/PGO) -> execute
 python3 scripts/fuzz-toolchain.py --phase all --kit "$KIT" # full E2E including C synthesis & Linux 7.4 adversarial harness
 ```

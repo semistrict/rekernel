@@ -44,7 +44,7 @@ emulation, and zero Node.js dependency.
 
 ## Layout
 
-- `flake.nix` — Nix flake (`packages.{rekernel,toolchain,wasm2c,sysroot,programSysroot,libcxx,llvmWasm64,guestToolchain,zigWasm64,gnuUserland,postgresql_17,redis,codex,guestTools,distroDisk,selfHostDisk}`, `overlays.wasm64`, `lib.{mkUnikernelPkgs,mkDistroPkgs,mkUnikernel,mkKernelKit,mkSysroot,mkLibcxx,mkLlvmWasm64,mkGuestToolchain,mkZigWasm64,mkRustWasm64,mkBrowserToolsDisk,mkWasiGoPackage,mkGuestTools}`, `devShells.default`)
+- `flake.nix` — Nix flake (`packages.{rekernel,toolchain,compilerDriver,wasm2c,sysroot,programSysroot,libcxx,llvmWasm64,guestToolchain,zigWasm64,gnuUserland,postgresql_17,redis,codex,guestTools,distroDisk,selfHostDisk,selfHostImage}`, `checks`, `overlays.wasm64`, `lib.{mkUnikernelPkgs,mkDistroPkgs,mkUnikernel,mkSelfHostImage,mkKernelKit,mkSysroot,mkLibcxx,mkLlvmWasm64,mkGuestToolchain,mkZigWasm64,mkRustWasm64,mkBrowserToolsDisk,mkWasiGoPackage,mkGuestTools}`, `devShells.default`)
 - `nix/pkgs.nix` — SMP `wasm64-unknown-linux-musl` Nixpkgs `crossSystem` powered by `rekernel _toolchain`
 - `nix/mkSysroot.nix` — musl + `compiler_rt` + `crt0` sysroot (`pic` for programs run from files)
 - `nix/mkLibcxx.nix` — LLVM 22 `libc++.a` + `libc++abi.a` with native Wasm EH + pthreads + `<filesystem>`
@@ -56,6 +56,8 @@ emulation, and zero Node.js dependency.
 - `nix/mkGuestTools.nix` & `nix/kwbox.c` — `kwjs`/`node`, `kwwasi`, `kwexecd`, `kwbox` for browser and Node.js guests
 - `nix/overlay.nix` — self-contained Nixpkgs cross-overlay (multi-process `MAP_SHARED` `postgresql_17`, `redis`, `lua5_4`, `sqlite`, `jq`, `curl`, `openssl`, `python3Minimal`, `git`, GNU userland)
 - `nix/mkUnikernel.nix` — declarative Nix unikernel builder invoking `rekernel seal --spec`
+- `nix/mkSelfHostImage.nix` — native image of fused LLVM 22, CMake, Ninja and GNU userland that builds wasm64 programs
+- `nix/checks.nix` — tests of native images (`nix build .#checks.<system>.{cow-fork,selfhost}`)
 - `nix/mkKernelKit.nix` — declarative Nix guest kernel builder with `extraPatches` / `extraConfig` / `extraConfigFragments`
 - `nix/mkBrowserToolsDisk.nix` — declarative Nix builder for sparse ext4/`.kwsparse.gz` browser tools disks (thin `wasm64` OS core + `kwwasi` `wasm32-wasip1` tools + `kwjs` JS tools)
 - `nix/mkWasiGoPackage.nix` — zero-patch `GOOS=wasip1 GOARCH=wasm` Go WASI CLI builder (e.g. `tsgo`)
@@ -64,6 +66,7 @@ emulation, and zero Node.js dependency.
 - `src/main.zig` — CLI entrypoint (`build`, `seal`, `run`, `exec`, `ps`, `stop`, `start`, `rm`, `mkdisk`, `_toolchain`)
 - `src/spec.zig` — declarative JSON manifest (`--spec`) & CLI flag parser (`EnvPair`, `PortSpec`, `AppSpec`, `AssetMapping`)
 - `src/toolchain.zig` — pure-Zig zero-Node `wasm64-unknown-linux-musl` SMP cross-compiler/linker driver
+- `src/toolchain_host_main.zig` & `src/toolchain_guest_main.zig` — the same driver as a program of its own (`rekernel-toolchain`), for the Nix builders and for the guest
 - `src/cpio.zig` — reproducible SVR4 `newc` CPIO reader/writer & `RootfsOverlay`
 - `src/xfs.zig` — pure-Zig sparse XFS v5 materializer (embedded `src/xfs_template.bin` + UUID/label/CRC32C stamper; grown online in guest via `XFS_IOC_FSGROWFSDATA`)
 - `src/ext2.zig` — pure-Zig sparse Linux `ext2`/`ext4`-mountable disk formatter
@@ -79,6 +82,7 @@ emulation, and zero Node.js dependency.
 - `src/container.zig` — Docker-like real-disk container lifecycle & Unix control socket supervisor
 - `src/seal.zig` — orchestrates asset packing, pure-Wasm64 unikernel linking, and `wasm2c` AOT sealing
 - `scripts/apply-kernel-patches.py` — applies guest kernel patches from `unkernel/kernel/patches/linux/` + downstream `--extra-patch` / `--extra-config`
+- `scripts/bench-selfhost.sh` — times a CMake + Ninja build in `selfHostImage` against native toolchains
 - `scripts/build-program-test.sh` — builds the kernel of `unkernel/test/programs.test.ts` (programs run from files)
 - `SECURITY.md` — Wasm SFI + process-split SMP COW + Seatbelt/seccomp security model
 - `runtime/` — host runtimes (`rekernel_host.zig`, `rekernel-snapshot-host.c`)

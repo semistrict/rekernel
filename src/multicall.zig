@@ -69,22 +69,58 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\#include <sys/syscall.h>
         \\#include <unistd.h>
         \\#include "kw_unikernel.h"
+        \\#define RK_AUXV_WORDS 20
         \\
         \\extern void __init_libc(char **envp, char *pn);
         \\extern char **environ;
         \\extern void __uk_run_user_ctors(void);
-        \\extern void __wasm_init_tls(void *memory) __attribute__((weak));
+        \\extern void __wasm_init_tls(void *memory);
         \\
         \\/* Satisfy musl pthread_cancel.o references on wasm64 (no signal ucontext PC jump). */
         \\__attribute__((weak)) const char __cp_begin[1];
         \\__attribute__((weak)) const char __cp_end[1];
         \\__attribute__((weak)) const char __cp_cancel[1];
         \\
-        \\/* Main-process Wasm TLS block (lives in .uk.user.bss -> COW-private per fork). */
-        \\static unsigned char __uk_main_tls[65536] __attribute__((aligned(64)));
+        \\/* What musl wants to know of a process, at the end of its environment: the caller reserves
+        \\ * RK_AUXV_WORDS. Returns the end. */
+        \\size_t *rk_write_auxv(size_t *w, size_t random) {
+        \\    *w++ = AT_PAGESZ; *w++ = 4096;
+        \\    *w++ = AT_UID;    *w++ = getuid();
+        \\    *w++ = AT_EUID;   *w++ = geteuid();
+        \\    *w++ = AT_GID;    *w++ = getgid();
+        \\    *w++ = AT_EGID;   *w++ = getegid();
+        \\    *w++ = AT_RANDOM; *w++ = random;
+        \\    *w++ = AT_PHDR;   *w++ = 0; /* rk_describe_tls() */
+        \\    *w++ = AT_PHENT;  *w++ = sizeof(Elf64_Phdr);
+        \\    *w++ = AT_PHNUM;  *w++ = 0;
+        \\    *w++ = AT_NULL;   *w++ = 0;
+        \\    return w;
+        \\}
         \\
-        \\static void rk_init_wasm_tls(void) {
-        \\    if (__wasm_init_tls) __wasm_init_tls(__uk_main_tls);
+        \\/* musl gives each thread a copy of the program's TLS segment, which it finds in the program
+        \\ * headers. There are none, so make that one for it, with a copy of the segment that wasm-ld's
+        \\ * function fills in, in the memory of the new program. */
+        \\int rk_describe_tls(size_t *auxv) {
+        \\#ifdef __wasm_atomics__ /* Otherwise nothing is thread-local. */
+        \\    static Elf64_Phdr phdr;
+        \\    const size_t size = __builtin_wasm_tls_size(), align = __builtin_wasm_tls_align();
+        \\    if (size == 0) return 0;
+        \\    char *image = mmap(NULL, size + align, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        \\    if (image == MAP_FAILED) return -1;
+        \\    /* Only for one that is aligned does musl put the copies where the kernel has the threads
+        \\     * look for them (kw_uk_tls_store()). */
+        \\    image += -(size_t)image & (align - 1);
+        \\    __wasm_init_tls(image);
+        \\    phdr.p_type = PT_TLS;
+        \\    phdr.p_vaddr = (size_t)image;
+        \\    phdr.p_filesz = phdr.p_memsz = size;
+        \\    phdr.p_align = align;
+        \\    for (; auxv[0] != AT_NULL; auxv += 2) {
+        \\        if (auxv[0] == AT_PHDR) auxv[1] = (size_t)&phdr;
+        \\        if (auxv[0] == AT_PHNUM) auxv[1] = 1;
+        \\    }
+        \\#endif
+        \\    return 0;
         \\}
         \\
         \\int __uk_argc;
@@ -686,10 +722,141 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\    }
         \\}
         \\
+        \\#ifdef RK_COW_FORK
+        \\__attribute__((import_module("unkernel"), import_name("wasm_uk_cow_reset")))
+        \\extern uint32_t rk_wasm_uk_cow_reset(uint64_t reset_offset, uint64_t reset_size);
+        \\/* The process's private heap ends at the first; from there to the second is its main stack.
+        \\ * Both are 0 if there was too little memory for either. */
+        \\extern unsigned long kw_uk_priv_heap_end, kw_uk_cow_heap_end;
+        \\extern long kw_uk_call_on_stack(long (*fn)(void *), void *arg, unsigned long sp);
+        \\/* The kernel's part of a process's private memory that is its descriptors', which stay. */
+        \\extern void *const kw_uk_exec_keep;
+        \\extern const unsigned long kw_uk_exec_keep_size;
+        \\/* What execve() does to threads, timers, signals and descriptors. */
+        \\extern long kw_uk_begin_exec(void);
+        \\#endif
+        \\
         \\extern long kw_sys_execve(long path, long argv, long envp);
         \\
+        \\#ifdef RK_COW_FORK
+        \\/* A new program's arguments, on their way to the top of the main stack, where
+        \\ * its pointers already point (at self). */
+        \\struct rk_exec {
+        \\    struct rk_exec *self;
+        \\    size_t size; /* of all, the strings included */
+        \\    kw_prog_tramp_t tramp;
+        \\    size_t argc;
+        \\    size_t auxv; /* where in this */
+        \\    size_t words[]; /* argv, 0, envp, 0, auxv; then the strings */
+        \\};
+        \\
+        \\/* The rest of execve(), on the main stack just below from->self: from the copy
+        \\ * on, nothing of the old program's is used, whose stacks, heap and static data go. */
+        \\static long rk_exec_start(void *from) {
+        \\    struct rk_exec *x = ((struct rk_exec *)from)->self;
+        \\    memcpy(x, from, ((struct rk_exec *)from)->size);
+        \\    (void)munmap(from, x->size);
+        \\    char **argv = (char **)x->words;
+        \\    uintptr_t start = (uintptr_t)__uk_cow_start, end = (uintptr_t)_end;
+        \\    uintptr_t keep = (uintptr_t)kw_uk_exec_keep, resume = keep + kw_uk_exec_keep_size;
+        \\    /* Bit 62: the heap too. The host says what went wrong. */
+        \\    if (rk_wasm_uk_cow_reset(start, (keep - start) | (1ULL << 62)) != 0 ||
+        \\        rk_wasm_uk_cow_reset(resume, end - resume) != 0) {
+        \\        _exit(127);
+        \\    }
+        \\    if (rk_describe_tls((size_t *)((char *)x + x->auxv)) != 0) _exit(127);
+        \\    __init_libc(argv + x->argc + 1, argv[0]);
+        \\    __uk_run_user_ctors();
+        \\    exit(x->tramp((int)x->argc, argv, environ));
+        \\}
+        \\
+        \\/* Replace the process's program. Returns only on failure, with the old one intact. What that
+        \\ * one has not written yet of its streams is lost with it, as anywhere. */
+        \\static int rk_exec_replace(kw_prog_tramp_t tramp, int argc, char *const *argv, int envc, char *const *envp) {
+        \\    if (!kw_uk_priv_heap_end) {
+        \\        errno = ENOMEM;
+        \\        return -1;
+        \\    }
+        \\    uintptr_t stack_top = (uintptr_t)kw_uk_cow_heap_end;
+        \\    size_t stack_size = stack_top - (uintptr_t)kw_uk_priv_heap_end;
+        \\    size_t words = (size_t)argc + 1 + (size_t)envc + 1 + RK_AUXV_WORDS;
+        \\    size_t size = sizeof(struct rk_exec) + words * sizeof(size_t) + 16; /* AT_RANDOM's */
+        \\    for (int i = 0; i < argc; i++) size += strlen(argv[i]) + 1;
+        \\    for (int i = 0; i < envc; i++) size += strlen(envp[i]) + 1;
+        \\    if (size > stack_size / 4) { /* As on Linux. */
+        \\        errno = E2BIG;
+        \\        return -1;
+        \\    }
+        \\    /* Shared memory, as the reset leaves alone, and the old program's arguments
+        \\     * may be where the new one's go. */
+        \\    struct rk_exec *x = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        \\    if (x == MAP_FAILED) return -1;
+        \\    x->self = (struct rk_exec *)((stack_top - size) & ~(uintptr_t)15);
+        \\    x->size = size;
+        \\    x->tramp = tramp;
+        \\    x->argc = (size_t)argc;
+        \\    intptr_t move = (char *)x->self - (char *)x;
+        \\    size_t *w = x->words;
+        \\    char *str = (char *)(x->words + words);
+        \\    size_t random = (size_t)(str + move);
+        \\    if (getrandom(str, 16, GRND_INSECURE) != 16) goto fail;
+        \\    str += 16;
+        \\    for (int i = 0; i < argc; i++) {
+        \\        *w++ = (size_t)(str + move);
+        \\        str = stpcpy(str, argv[i]) + 1;
+        \\    }
+        \\    *w++ = 0;
+        \\    for (int i = 0; i < envc; i++) {
+        \\        *w++ = (size_t)(str + move);
+        \\        str = stpcpy(str, envp[i]) + 1;
+        \\    }
+        \\    *w++ = 0;
+        \\    x->auxv = (size_t)((char *)w - (char *)x);
+        \\    (void)rk_write_auxv(w, random);
+        \\    long failed = kw_uk_begin_exec();
+        \\    if (failed == -ENOSYS) { /* The memory is the parent's, too. */
+        \\        errno = ENOSYS;
+        \\        goto fail;
+        \\    }
+        \\    if (failed != 0) _exit(127); /* Too late to go back. */
+        \\    (void)kw_uk_call_on_stack(rk_exec_start, x, (unsigned long)x->self);
+        \\    __builtin_unreachable();
+        \\fail:;
+        \\    int e = errno;
+        \\    (void)munmap(x, size);
+        \\    errno = e;
+        \\    return -1;
+        \\}
+        \\#else
+        \\/* All programs are in one memory, which stays as it is. */
+        \\static int rk_exec_replace(kw_prog_tramp_t tramp, int argc, char *const *argv, int envc, char *const *envp) {
+        \\    (void)envc;
+        \\    fflush(NULL);
+        \\    struct sigaction cur, dfl;
+        \\    memset(&dfl, 0, sizeof(dfl));
+        \\    dfl.sa_handler = SIG_DFL;
+        \\    for (int sig = 1; sig <= 64; sig++) {
+        \\        if (sigaction(sig, NULL, &cur) == 0 && cur.sa_handler != SIG_IGN && cur.sa_handler != SIG_DFL) {
+        \\            (void)sigaction(sig, &dfl, NULL);
+        \\        }
+        \\    }
+        \\    for (int cfd = 0, end = (int)sysconf(_SC_OPEN_MAX); cfd < end; cfd++) {
+        \\        int fl = fcntl(cfd, F_GETFD);
+        \\        if (fl > 0 && (fl & FD_CLOEXEC)) close(cfd);
+        \\    }
+        \\    environ = (char **)envp;
+        \\    exit(tramp(argc, (char **)argv, environ));
+        \\}
+        \\#endif
         \\int execve(const char *path, char *const argv[], char *const envp[]) {
+        \\    /* The file that path names may be a link to a program: /bin/sh -> /usr/bin/bash. */
+        \\    char real[PATH_MAX];
+        \\    const char *file = path;
         \\    const kw_prog_entry_t *entry = kw_multicall_lookup_exact(path);
+        \\    if (!entry && path && realpath(path, real)) {
+        \\        file = real;
+        \\        entry = kw_multicall_lookup_exact(file);
+        \\    }
         \\    if (!entry) {
         \\        /* A position-independent program or a script: returns only if the kernel cannot run
         \\         * it, as on a native host, which compiles no Wasm at run time (-ENOSYS). */
@@ -719,7 +886,8 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\                }
         \\            }
         \\        }
-        \\        entry = kw_multicall_lookup(path);
+        \\        entry = kw_multicall_lookup(file);
+        \\        if (!entry && file != path) entry = kw_multicall_lookup(path);
         \\        if (!entry) {
         \\            return rk_execve_dynamic_wasm(path, argv, envp);
         \\        }
@@ -727,13 +895,21 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\    int argc = 0;
         \\    if (argv) while (argv[argc] != NULL) argc++;
         \\    char *fallback_argv[2] = { (char *)entry->name, NULL };
-        \\    char **call_argv = (argc > 0 && argv) ? (char **)argv : fallback_argv;
+        \\    char *const *src_argv = (argc > 0 && argv) ? argv : fallback_argv;
         \\    int call_argc = (argc > 0 && argv) ? argc : 1;
-        \\    if (envp) environ = (char **)envp;
-        \\    fflush(NULL);
-        \\    int rc = entry->tramp(call_argc, call_argv, environ);
-        \\    exit(rc);
+        \\    char *const *src_envp = envp ? envp : (char *const *)environ;
+        \\    int envc = 0;
+        \\    if (src_envp) while (src_envp[envc] != NULL) envc++;
+        \\    return rk_exec_replace(entry->tramp, call_argc, src_argv, envc, src_envp);
         \\}
+        \\
+        \\#ifdef RK_COW_FORK
+        \\/* musl's fails: no function returns twice on Wasm. A process that is a host process does.
+        \\ * (And musl's posix_spawn() gets a copy of the memory from kw_uk_clone().) */
+        \\pid_t vfork(void) {
+        \\    return fork();
+        \\}
+        \\#endif
         \\#endif /* !RK_MULTICALL_NO_EXEC */
         \\
         \\int kw_unikernel_main(int argc, char **argv, char **envp) {
@@ -753,12 +929,11 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\        if (KW_DEFAULT_ARGC > 0) {
         \\            const kw_prog_entry_t *def_entry = kw_multicall_lookup(kw_default_argv[0]);
         \\            if (def_entry) {
-        \\                char *merged[256];
-        \\                int n = 0;
-        \\                merged[n++] = kw_default_argv[0];
-        \\                for (int i = 1; i < argc && n < 255; i++) merged[n++] = argv[i];
-        \\                merged[n] = NULL;
-        \\                return def_entry->tramp(n, merged, envp);
+        \\                char *merged[argc + 1];
+        \\                merged[0] = kw_default_argv[0];
+        \\                for (int i = 1; i < argc; i++) merged[i] = argv[i];
+        \\                merged[argc] = NULL;
+        \\                return def_entry->tramp(argc, merged, envp);
         \\            }
         \\        }
         \\        if (KW_PROG_COUNT == 1) return kw_prog_table[0].tramp(argc, argv, envp);
@@ -775,7 +950,6 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\    return kw_prog_table[0].tramp(argc, argv, envp);
         \\}
         \\
-        \\#define MAX_ENV 256
         \\static int kw_env_key_matches(const char *a, const char *b) {
         \\    while (*a && *b && *a != '=' && *b != '=') {
         \\        if (*a != *b) return 0;
@@ -892,21 +1066,45 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\#ifdef RK_HAS_DIRECT_SYS
         \\extern long kw_sys_getrandom(long buf, long buflen, long flags);
         \\#endif
+        \\#ifdef RK_COW_FORK
+        \\extern unsigned char __uk_cow_start[], _end[];
+        \\extern unsigned long kw_uk_priv_heap_end, kw_uk_cow_heap_end;
+        \\__attribute__((import_module("unkernel"), import_name("wasm_uk_cow_reset")))
+        \\extern uint32_t rk_wasm_uk_cow_reset_entry(uint64_t reset_offset, uint64_t reset_size);
+        \\#endif
         \\
         \\__attribute__((visibility("default")))
         \\int kw_unikernel_entry(int argc, char **argv, char **envp) {
-        \\    size_t block[MAX_ENV + 1 + 16];
-        \\    unsigned char rand_bytes[16];
+        \\#ifdef RK_COW_FORK
+        \\    /* The memory that every program starts with: as it is now that the kernel has set its
+        \\     * part up, and before libc or a constructor has written to it. */
+        \\    if (kw_uk_cow_heap_end) {
+        \\        uint64_t size = (uint64_t)(_end - __uk_cow_start);
+        \\        uint64_t stack = ((uint64_t)(kw_uk_cow_heap_end - kw_uk_priv_heap_end) + 65535) >> 16;
+        \\        if (rk_wasm_uk_cow_reset_entry((uint64_t)(uintptr_t)__uk_cow_start,
+        \\                                       size | (1ULL << 63) | (stack << 48)) != 0) {
+        \\            return 126; /* The host says why. */
+        \\        }
+        \\    }
+        \\#endif
+        \\    /* The environment, 0, the auxiliary vector and AT_RANDOM's bytes. */
+        \\    size_t words = 1 + RK_AUXV_WORDS;
+        \\    for (size_t j = 0; kw_baked_env[j]; j++) words++;
+        \\    for (size_t j = 0; envp && envp[j]; j++) words++;
+        \\    size_t *block = mmap(NULL, words * sizeof(*block) + 16, PROT_READ | PROT_WRITE,
+        \\                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        \\    if (block == MAP_FAILED) return 126;
+        \\    unsigned char *rand_bytes = (unsigned char *)(block + words);
         \\    size_t n_env = 0;
         \\#ifdef RK_HAS_DIRECT_SYS
-        \\    long gr_rc = kw_sys_getrandom((long)rand_bytes, sizeof(rand_bytes), 0);
+        \\    long gr_rc = kw_sys_getrandom((long)rand_bytes, 16, 0);
         \\#else
-        \\    long gr_rc = kw_uk_syscall(SYS_getrandom, (long)rand_bytes, sizeof(rand_bytes), 0, 0, 0, 0);
+        \\    long gr_rc = kw_uk_syscall(SYS_getrandom, (long)rand_bytes, 16, 0, 0, 0, 0);
         \\#endif
-        \\    if (gr_rc != (long)sizeof(rand_bytes)) {
-        \\        for (size_t k = 0; k < sizeof(rand_bytes); k++) rand_bytes[k] = (unsigned char)(0xa5 ^ (k * 37));
+        \\    if (gr_rc != 16) {
+        \\        for (size_t k = 0; k < 16; k++) rand_bytes[k] = (unsigned char)(0xa5 ^ (k * 37));
         \\    }
-        \\    for (size_t j = 0; kw_baked_env[j] && n_env < MAX_ENV; j++) block[n_env++] = (size_t)kw_baked_env[j];
+        \\    for (size_t j = 0; kw_baked_env[j]; j++) block[n_env++] = (size_t)kw_baked_env[j];
         \\    if (envp) {
         \\        for (size_t j = 0; envp[j]; j++) {
         \\            int replaced = 0;
@@ -917,22 +1115,15 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\                    break;
         \\                }
         \\            }
-        \\            if (!replaced && n_env < MAX_ENV) block[n_env++] = (size_t)envp[j];
+        \\            if (!replaced) block[n_env++] = (size_t)envp[j];
         \\        }
         \\    }
-        \\    size_t i = n_env;
-        \\    block[i++] = 0;
-        \\    block[i++] = AT_PAGESZ; block[i++] = 4096;
-        \\    block[i++] = AT_UID;    block[i++] = 0;
-        \\    block[i++] = AT_EUID;   block[i++] = 0;
-        \\    block[i++] = AT_GID;    block[i++] = 0;
-        \\    block[i++] = AT_EGID;   block[i++] = 0;
-        \\    block[i++] = AT_RANDOM; block[i++] = (size_t)rand_bytes;
-        \\    block[i++] = AT_NULL;   block[i++] = 0;
+        \\    block[n_env] = 0;
+        \\    (void)rk_write_auxv(block + n_env + 1, (size_t)rand_bytes);
+        \\    if (rk_describe_tls(block + n_env + 1) != 0) return 126;
         \\
         \\    char *prog = (argc > 0 && argv && argv[0]) ? argv[0] : (char *)kw_binary_name;
         \\    __init_libc((char **)block, prog);
-        \\    rk_init_wasm_tls();
         \\    __uk_argc = argc;
         \\    __uk_argv = argv;
         \\    __uk_envp = environ;

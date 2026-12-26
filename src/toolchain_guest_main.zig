@@ -137,7 +137,7 @@ pub export fn tc_guest_main(argc: c_int, argv: [*][*:0]u8) c_int {
         mode = args[1];
         rest = args[2..];
     } else {
-        tc_os.writeStderr({}, "usage: rekernel-toolchain <cc|c++|ld|ar|ranlib|nm|strip|objdump|readelf|pkg-config> [args...]\n") catch {};
+        tc_os.writeStderr({}, "usage: rekernel-toolchain " ++ toolchain.MODES ++ " [args...]\n") catch {};
         return 2;
     }
 

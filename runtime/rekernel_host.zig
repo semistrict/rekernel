@@ -16,6 +16,7 @@ const builtin = @import("builtin");
 const c = std.c;
 const cfg = @import("uk_cfg");
 const wire = @import("host_wire.zig");
+const Cmdline = @import("cmdline.zig").Cmdline;
 const exec_broker = @import("exec_broker.zig");
 const disp = @import("display_wire.zig");
 const kwnet = @import("kwnet_broker.zig");
@@ -100,7 +101,7 @@ const WASM_RT_TRAP_EXHAUSTION: c_int = 10;
 
 const MAX_OPEN_FILES: usize = 16;
 const MAX_FIBERS: usize = 1024;
-const FIBER_STACK_SIZE: usize = 1024 * 1024;
+const FIBER_STACK_SIZE: usize = 4 * 1024 * 1024;
 const VSOCK_RX_MAX_PACKETS: usize = 4096;
 const VSOCK_RX_MAX_BYTES: usize = 32 * 1024 * 1024;
 const KW_MAX_CPUS: usize = 64;
@@ -182,7 +183,11 @@ extern "c" fn uk_meta_set_det_atomic_hooks(
 ) void;
 extern "c" fn uk_meta_futex_wait32(addr: *anyopaque, expected: u32, timeout_ns: i64) u32;
 extern "c" fn uk_meta_futex_wake32(addr: *anyopaque, count: u32) u32;
+extern "c" fn uk_meta_hugepage_text() void;
+extern "c" fn uk_meta_open_cow() c_int;
+extern "c" fn uk_meta_close_cow() void;
 extern "c" fn uk_meta_configure_cow(mem: *anyopaque, cow_offset: u64, cow_size: u64) c_int;
+extern "c" fn uk_meta_reset_cow(reset_offset: u64, reset_size: u64) c_int;
 extern "c" fn uk_meta_map_dax(mem: *anyopaque, phys_base: u64, map_len: u64, window_len: u64, fd: c_int, ro: c_int) c_int;
 extern "c" fn uk_meta_format_backtrace(buf: [*]u8, cap: usize, stack_lo: usize, stack_hi: usize) usize;
 extern "c" fn uk_meta_instantiate(inst: *anyopaque, env: *anyopaque, uk: *anyopaque, wasi: *anyopaque) void;
@@ -512,12 +517,20 @@ var g_cluster_local_socks: u64 = 0;
 
 /// Host-private SMP control plane allocated via MAP_SHARED completely OUTSIDE
 /// Wasm linear memory (see SECURITY.md). Wasm code cannot read or forge PIDs.
+// What uk_meta_run_guarded() returns, but for 0 (the guest came back) and -1 (this process trapped):
+// how uk_meta_exit_longjmp() ended it.
+const RUN_EXITED: c_int = 1; // with an exit code
+const RUN_STOPPED: c_int = 2; // kw_w2c_request_stop()
+const RUN_TRAPPED: c_int = 3; // another CPU's process did, with a trap code
+
 const SmpCtrl = extern struct {
     cpu_pids: [KW_MAX_CPUS]c.pid_t = @splat(0),
     cpu_dead: [KW_MAX_CPUS]i32 = @splat(0),
     shutdown: i32 = 0,
+    // The machine ends: by a trap if there is a trap_code, else with exit_code.
     exit_requested: i32 = 0,
     exit_code: i32 = 0,
+    trap_code: i32 = 0,
     vsock_tx_lock: i32 = 0,
     egress_lock: i32 = 0,
     exec_lock: i32 = 0,
@@ -585,7 +598,7 @@ pub const KwW2cVm = struct {
     snapshot_out_fd: c_int = -1,
     in_snapshot_resume: bool = false,
 
-    cmdline: [16384]u8 = @splat(0),
+    cmdline: Cmdline = .{},
     initrd: ?[*]const u8 = null,
     initrd_len: usize = 0,
     files: [MAX_OPEN_FILES]OpenFile = @splat(.{}),
@@ -622,6 +635,7 @@ pub const KwW2cVm = struct {
 
     exit_code: c_int = 0,
     trap_code: c_int = 0,
+    trap_reported: bool = false, // by the process that trapped
     stop_requested: i32 = 0,
     instantiated: bool = false,
 };
@@ -770,38 +784,6 @@ export fn w2c_env_kw_uk_syscall(
     return uk_meta_uk_syscall(uk_inst, nr, a0, a1, a2, a3, a4, a5);
 }
 
-fn a64NextCmdTok(s: []const u8, pos: *usize, out: []u8) ?[]const u8 {
-    var i = pos.*;
-    while (i < s.len and (s[i] == ' ' or s[i] == '\t')) i += 1;
-    if (i >= s.len) {
-        pos.* = i;
-        return null;
-    }
-    var n: usize = 0;
-    if (s[i] == '"') {
-        i += 1;
-        while (i < s.len and s[i] != '"') {
-            if (s[i] == '\\' and i + 1 < s.len) i += 1;
-            if (n < out.len) {
-                out[n] = s[i];
-                n += 1;
-            }
-            i += 1;
-        }
-        if (i < s.len and s[i] == '"') i += 1;
-    } else {
-        while (i < s.len and s[i] != ' ' and s[i] != '\t') {
-            if (n < out.len) {
-                out[n] = s[i];
-                n += 1;
-            }
-            i += 1;
-        }
-    }
-    pos.* = i;
-    return out[0..n];
-}
-
 export fn rekernel_a64_enter_main(uk_inst: ?*anyopaque, orig_argc: u32, orig_argv: u64) callconv(.c) u32 {
     const vm = tls_vm orelse return 1;
     const inst = uk_inst orelse vm.inst orelse return 1;
@@ -862,10 +844,9 @@ export fn rekernel_a64_enter_main(uk_inst: ?*anyopaque, orig_argc: u32, orig_arg
     var argv0_override: [256]u8 = undefined;
     var argv0_len: usize = 0;
     var saw_sep = false;
-    const cmd = cmdlineSlice(vm);
-    var pos: usize = 0;
+    var words = vm.cmdline.words();
     var tok_buf: [2048]u8 = undefined;
-    while (a64NextCmdTok(cmd, &pos, &tok_buf)) |tok| {
+    while (words.next(&tok_buf)) |tok| {
         if (std.mem.startsWith(u8, tok, "kw.env.")) {
             const kv = tok["kw.env.".len..];
             const p = writeStr(vm, &str_cursor, scratch_end, kv);
@@ -1331,7 +1312,7 @@ fn clusterSync(
     if (!writeAllFd(g_cluster_fd, @ptrCast(&req), @sizeOf(wire.ClusterSyncReq))) {
         if (!exiting) {
             vm.exit_code = 253;
-            uk_meta_exit_longjmp(1, 253);
+            uk_meta_exit_longjmp(RUN_EXITED, 253);
         }
         return;
     }
@@ -1348,7 +1329,7 @@ fn clusterSync(
     if (!readAllFd(g_cluster_fd, @ptrCast(&resp), @sizeOf(wire.ClusterSyncResp))) {
         if (!exiting) {
             vm.exit_code = 253;
-            uk_meta_exit_longjmp(1, 253);
+            uk_meta_exit_longjmp(RUN_EXITED, 253);
         }
         return;
     }
@@ -1369,7 +1350,7 @@ fn clusterSync(
     }
     if ((resp.flags & wire.CLUSTER_RESP_FLAG_SHUTDOWN) != 0) {
         vm.exit_code = 253;
-        uk_meta_exit_longjmp(1, 253);
+        uk_meta_exit_longjmp(RUN_EXITED, 253);
     }
     if (resp.jump_vtime_ns > det.vtime_ns) {
         det.vtime_ns = resp.jump_vtime_ns;
@@ -1712,7 +1693,7 @@ fn detScheduleNext(vm: *KwW2cVm, det: *DetState, handoff_on_death: bool) void {
         _ = uk_meta_futex_wake32(@ptrCast(&det.turn_cpu), KW_MAX_CPUS);
         if (vm.is_secondary) c._exit(253);
         vm.exit_code = 253;
-        uk_meta_exit_longjmp(1, 253);
+        uk_meta_exit_longjmp(RUN_EXITED, 253);
     }
 
     const next_cpu = detPickNextCpu(det, self_cpu, runnable_buf[0..n_runnable]);
@@ -1927,12 +1908,13 @@ fn guestMonoNs(vm: *const KwW2cVm) u64 {
 
 fn checkExitRequested(vm: *KwW2cVm) void {
     if (@atomicLoad(i32, &vm.stop_requested, .acquire) != 0) {
-        uk_meta_exit_longjmp(2, 0);
+        uk_meta_exit_longjmp(RUN_STOPPED, 0);
     }
     if (cfg.is_smp) {
         if (vm.smp_ctrl) |sc| {
             if (@atomicLoad(i32, &sc.exit_requested, .acquire) != 0) {
-                uk_meta_exit_longjmp(1, sc.exit_code);
+                if (sc.trap_code != 0) uk_meta_exit_longjmp(RUN_TRAPPED, sc.trap_code);
+                uk_meta_exit_longjmp(RUN_EXITED, sc.exit_code);
             }
         }
     }
@@ -1945,20 +1927,29 @@ fn wakeVm(vm: *KwW2cVm) void {
     }
 }
 
+/// Have the first process look at checkExitRequested(), wherever it waits.
+fn wakeToExit(vm: *KwW2cVm) void {
+    if (cfg.is_smp) {
+        if (vm.env.mem) |mem| {
+            if (vm.irq_word_addr != 0 and vm.irq_word_addr + 4 <= uk_meta_mem_size(mem)) {
+                const irq_p: *u32 = @ptrCast(@alignCast(uk_meta_mem_data(mem) + @as(usize, @intCast(vm.irq_word_addr))));
+                _ = @atomicRmw(u32, irq_p, .Or, 1 << 7, .release);
+                _ = uk_meta_atomic_notify(mem, vm.irq_word_addr, 1);
+            }
+        }
+    }
+    wakeVm(vm);
+}
+
 fn drainWakePipe(vm: *KwW2cVm) void {
     if (vm.wake_pipe[0] < 0) return;
     var tmp: [64]u8 = undefined;
     while (c.read(vm.wake_pipe[0], &tmp, tmp.len) > 0) {}
 }
 
-fn cmdlineSlice(vm: *const KwW2cVm) []const u8 {
-    const end = std.mem.indexOfScalar(u8, &vm.cmdline, 0) orelse vm.cmdline.len;
-    return vm.cmdline[0..end];
-}
-
 export fn w2c_wasi__snapshot__preview1_args_sizes_get(w: *W2cWasi, argc_out: u32, buf_size_out: u32) callconv(.c) u32 {
     const vm = w.vm.?;
-    const cmd = cmdlineSlice(vm);
+    const cmd = vm.cmdline.slice();
     const sz: u32 = @intCast("vmlinux".len + 1 + cmd.len + 1);
     memWriteU32(vm, argc_out, 2);
     memWriteU32(vm, buf_size_out, sz);
@@ -1968,7 +1959,7 @@ export fn w2c_wasi__snapshot__preview1_args_sizes_get(w: *W2cWasi, argc_out: u32
 export fn w2c_wasi__snapshot__preview1_args_get(w: *W2cWasi, argv_ptr: u32, buf_ptr: u32) callconv(.c) u32 {
     const vm = w.vm.?;
     const a0 = "vmlinux\x00";
-    const cmd = cmdlineSlice(vm);
+    const cmd = vm.cmdline.slice();
     memWriteU32(vm, argv_ptr, buf_ptr);
     @memcpy(memPtr(vm, buf_ptr, a0.len)[0..a0.len], a0);
     const p1: u32 = buf_ptr + @as(u32, @intCast(a0.len));
@@ -2367,27 +2358,9 @@ export fn w2c_wasi__snapshot__preview1_sched_yield(w: *W2cWasi) callconv(.c) u32
 
 export fn w2c_wasi__snapshot__preview1_proc_exit(w: *W2cWasi, code: u32) callconv(.c) void {
     const vm = w.vm.?;
-    if (cfg.is_smp and vm.is_secondary) {
-        if (vm.smp_ctrl) |sc| {
-            sc.exit_code = @intCast(code);
-            @atomicStore(i32, &sc.exit_requested, 1, .release);
-        }
-        if (detEnabled(vm)) |det| {
-            @atomicStore(u32, &det.turn_cpu, 0, .release);
-            _ = uk_meta_futex_wake32(@ptrCast(&det.turn_cpu), KW_MAX_CPUS);
-        }
-        if (vm.env.mem) |mem| {
-            if (vm.irq_word_addr != 0 and vm.irq_word_addr + 4 <= uk_meta_mem_size(mem)) {
-                const irq_p: *u32 = @ptrCast(@alignCast(uk_meta_mem_data(mem) + @as(usize, @intCast(vm.irq_word_addr))));
-                _ = @atomicRmw(u32, irq_p, .Or, 1 << 7, .release);
-                _ = uk_meta_atomic_notify(mem, vm.irq_word_addr, 1);
-            }
-        }
-        wakeVm(vm);
-        c._exit(@intCast(code));
-    }
+    if (cfg.is_smp and vm.is_secondary) exitMachineFromCpuProcess(vm, @intCast(code));
     vm.exit_code = @intCast(code);
-    uk_meta_exit_longjmp(1, @intCast(code));
+    uk_meta_exit_longjmp(RUN_EXITED, @intCast(code));
 }
 
 // ---- unkernel host imports ----
@@ -2476,12 +2449,12 @@ export fn w2c_unkernel_wasm_snapshot_point(
         }
         writeStderr(")\n");
         vm.exit_code = 1;
-        uk_meta_exit_longjmp(1, 1);
+        uk_meta_exit_longjmp(RUN_EXITED, 1);
     }
 
     const base = vm.mem_data orelse {
         vm.exit_code = 1;
-        uk_meta_exit_longjmp(1, 1);
+        uk_meta_exit_longjmp(RUN_EXITED, 1);
     };
     // Strictly capture guest RAM [0, mem_mib*1MiB), never >= 4 GiB DAX windows.
     const ram_bytes: u64 = @min(@as(u64, vm.mem_mib) * 1024 * 1024, vm.mem_size);
@@ -2506,7 +2479,7 @@ export fn w2c_unkernel_wasm_snapshot_point(
     std.mem.writeInt(u64, hdr[24..32], free_pages * 4096, .little);
     if (!snapWriteAll(vm.snapshot_out_fd, &hdr)) {
         vm.exit_code = 1;
-        uk_meta_exit_longjmp(1, 1);
+        uk_meta_exit_longjmp(RUN_EXITED, 1);
     }
 
     const zero_page: [4096]u8 = @splat(0);
@@ -2520,7 +2493,7 @@ export fn w2c_unkernel_wasm_snapshot_point(
         if (is_free) {
             if (!snapWriteAll(vm.snapshot_out_fd, &zero_page)) {
                 vm.exit_code = 1;
-                uk_meta_exit_longjmp(1, 1);
+                uk_meta_exit_longjmp(RUN_EXITED, 1);
             }
             pfn += 1;
         } else {
@@ -2538,7 +2511,7 @@ export fn w2c_unkernel_wasm_snapshot_point(
             const len: usize = @intCast((pfn - start_pfn) * 4096);
             if (!snapWriteAll(vm.snapshot_out_fd, base[off .. off + len])) {
                 vm.exit_code = 1;
-                uk_meta_exit_longjmp(1, 1);
+                uk_meta_exit_longjmp(RUN_EXITED, 1);
             }
         }
     }
@@ -2547,7 +2520,7 @@ export fn w2c_unkernel_wasm_snapshot_point(
     _ = c.close(vm.snapshot_out_fd);
     vm.snapshot_out_fd = -1;
     vm.exit_code = 0;
-    uk_meta_exit_longjmp(1, 0);
+    uk_meta_exit_longjmp(RUN_EXITED, 0);
 }
 
 // ---- kwblk: host-backed block devices (/dev/wda .. /dev/wdp) ----
@@ -2737,6 +2710,30 @@ fn reapSmpChildren(vm: *KwW2cVm) void {
     }
 }
 
+/// In a child of fork(): this host process runs `cpu` from now on, and nothing of its parent's.
+fn becomeCpuProcess(vm: *KwW2cVm, cpu: u32) void {
+    closeHostOnlyFdsInChild();
+    hnetResetKqueueAfterFork();
+    // The first process waits for the CPUs that go down (wasm_uk_cpu_is_dead), but only for its
+    // own children: nobody would wait for this one's.
+    var ignore: c.Sigaction = std.mem.zeroes(c.Sigaction);
+    ignore.handler = .{ .handler = c.SIG.IGN };
+    _ = c.sigemptyset(&ignore.mask);
+    _ = c.sigaction(c.SIG.CHLD, &ignore, null);
+    vm.is_secondary = true;
+    vm.cpu_id = cpu;
+    tls_vm = vm;
+
+    // The parent's stacks stay mapped.
+    vm.fibers = @splat(.{});
+    vm.fiber_hi = 0;
+    vm.has_dead_fibers = false;
+    vm.cur_fiber = -1;
+
+    // fork() leaves no alternate stack for signals.
+    wasm_rt_init_thread();
+}
+
 const SecondaryRunArg = struct {
     vm: *KwW2cVm,
     idle: u64,
@@ -2798,20 +2795,7 @@ export fn w2c_unkernel_wasm_cpu_start(uk: *W2cUnkernel, cpu: u32, idle: u64) cal
         const PR_SET_PDEATHSIG: c_int = 1;
         _ = prctl(PR_SET_PDEATHSIG, @as(c_long, @intFromEnum(c.SIG.KILL)), @as(c_long, 0), @as(c_long, 0), @as(c_long, 0));
     }
-    closeHostOnlyFdsInChild();
-    hnetResetKqueueAfterFork();
-    vm.is_secondary = true;
-    vm.cpu_id = cpu;
-    tls_vm = vm;
-
-    // Reset this child process's COW fiber table without unmapping parent's stacks.
-    vm.fibers = @splat(.{});
-    vm.fiber_hi = 0;
-    vm.has_dead_fibers = false;
-    vm.cur_fiber = -1;
-
-    // Re-install signal altstack cleared by POSIX fork().
-    wasm_rt_init_thread();
+    becomeCpuProcess(vm, cpu);
 
     if (detEnabled(vm)) |det| {
         uk_meta_set_fuel_handler(&detFuelExhausted);
@@ -2829,21 +2813,39 @@ export fn w2c_unkernel_wasm_cpu_start(uk: *W2cUnkernel, cpu: u32, idle: u64) cal
     var trap_code: c_int = 0;
     var exit_code: c_int = 0;
     const status = uk_meta_run_guarded(secondaryEntryTrampoline, &rarg, &trap_code, &exit_code);
-    if (status == -1) {
-        var buf: [96]u8 = undefined;
-        const msg = std.fmt.bufPrint(&buf, "rekernel-host: cpu {d} wasm trap {d}\n", .{ cpu, trap_code }) catch "rekernel-host: cpu wasm trap\n";
-        writeStderr(msg);
-        sc.exit_code = 254;
-        @atomicStore(i32, &sc.exit_requested, 1, .release);
-        if (detEnabled(vm)) |det| {
-            @atomicStore(u32, &det.turn_cpu, 0, .release);
-            _ = uk_meta_futex_wake32(@ptrCast(&det.turn_cpu), KW_MAX_CPUS);
-        }
-        wakeVm(vm);
-        c._exit(254);
+    endCpuProcess(vm, status, trap_code, exit_code);
+}
+
+/// The host process of a CPU ends with what uk_meta_run_guarded() returned in it. A trap ends the
+/// whole machine: the CPU went away with its locks, and with whatever others wait for.
+fn endCpuProcess(vm: *KwW2cVm, status: c_int, trap_code: c_int, exit_code: c_int) noreturn {
+    switch (status) {
+        -1 => {
+            var buf: [96]u8 = undefined;
+            const msg = std.fmt.bufPrint(&buf, "rekernel-host: cpu {d} wasm trap {d}\n", .{ vm.cpu_id, trap_code }) catch "rekernel-host: cpu wasm trap\n";
+            writeStderr(msg);
+            if (vm.smp_ctrl) |sc| sc.trap_code = trap_code;
+            exitMachineFromCpuProcess(vm, 254);
+        },
+        RUN_EXITED => c._exit(exit_code),
+        RUN_TRAPPED => c._exit(254),
+        else => c._exit(0),
     }
-    if (status == 1) c._exit(exit_code);
-    c._exit(0);
+}
+
+/// End the machine with `code`, from the host process of another CPU than the first, which returns
+/// that from kw_w2c_run() where it waits next.
+fn exitMachineFromCpuProcess(vm: *KwW2cVm, code: c_int) noreturn {
+    if (vm.smp_ctrl) |sc| {
+        sc.exit_code = code;
+        @atomicStore(i32, &sc.exit_requested, 1, .release);
+    }
+    if (detEnabled(vm)) |det| {
+        @atomicStore(u32, &det.turn_cpu, 0, .release);
+        _ = uk_meta_futex_wake32(@ptrCast(&det.turn_cpu), KW_MAX_CPUS);
+    }
+    wakeToExit(vm);
+    c._exit(code);
 }
 
 // ---- Process-Split Wasm64 COW fork() host imports (CONFIG_KW_UNIKERNEL + SMP) ----
@@ -2895,6 +2897,14 @@ export fn w2c_unkernel_wasm_uk_cow_init(uk: *W2cUnkernel, cow_start: u64, cow_si
         writeStderr(s);
     }
     return if (rc == 0) 0 else @bitCast(-KW_EINVAL);
+}
+
+export fn w2c_unkernel_wasm_uk_cow_reset(uk: *W2cUnkernel, reset_offset: u64, reset_size: u64) callconv(.c) u32 {
+    _ = uk;
+    if (!cfg.is_smp) return 0;
+    if (uk_meta_reset_cow(reset_offset, reset_size) == 0) return 0;
+    perror("rekernel-host: cannot give a program its private memory");
+    return @bitCast(-KW_EINVAL);
 }
 
 export fn w2c_unkernel_wasm_uk_fork(
@@ -2952,25 +2962,11 @@ export fn w2c_unkernel_wasm_uk_fork(
     }
 
     // Forked child host process: inherits MAP_SHARED kernel/shm + MAP_PRIVATE COW user
-    // globals/heap/shadow-stack + native C call stack + OS sandbox!
-    if (is_linux) {
-        const PR_SET_PDEATHSIG: c_int = 1;
-        _ = prctl(PR_SET_PDEATHSIG, @as(c_long, @intFromEnum(c.SIG.KILL)), @as(c_long, 0), @as(c_long, 0), @as(c_long, 0));
-    }
-    closeHostOnlyFdsInChild();
-    hnetResetKqueueAfterFork();
-    vm.is_secondary = true;
-    vm.cpu_id = child_cpu;
-    tls_vm = vm;
-
-    // Reset inherited fiber table without unmapping parent's stacks.
-    vm.fibers = @splat(.{});
+    // globals/heap/shadow-stack + native C call stack + OS sandbox! It may outlive the process
+    // that forked it, as the guest's processes do.
+    becomeCpuProcess(vm, child_cpu);
     vm.fiber_hi = 2;
-    vm.has_dead_fibers = false;
     vm.cur_fiber = 0;
-
-    // Re-install signal altstack cleared by POSIX fork().
-    wasm_rt_init_thread();
 
     if (detEnabled(vm)) |det| {
         uk_meta_set_fuel_handler(&detFuelExhausted);
@@ -2991,7 +2987,7 @@ export fn w2c_unkernel_wasm_uk_fork(
     // -> cpu_startup_entry(CPUHP_AP_ONLINE_IDLE), which schedules child_task and fiberSwaps
     // directly back to fiber 0 below!
     if (!prepareIdleFiber(&vm.fibers[1], idle_task)) {
-        @atomicStore(i32, &sc.cpu_dead[child_cpu], 1, .release);
+        reportCpuDead(vm, child_cpu);
         c._exit(254);
     }
     g_fork_idle_start = .{ .vm = vm, .idle_task = idle_task };
@@ -3010,13 +3006,8 @@ export fn w2c_unkernel_wasm_uk_fork(
     return vm.switch_prev_result;
 }
 
-export fn w2c_unkernel_wasm_uk_cpu_dead(uk: *W2cUnkernel, cpu: u32) callconv(.c) void {
-    const vm = uk.vm.?;
-    if (c.getenv("REKERNEL_FORK_TRACE") != null) {
-        var b: [128]u8 = undefined;
-        const s = std.fmt.bufPrint(&b, "[fork-trace] cpu_dead cpu={d}\n", .{cpu}) catch "";
-        writeStderr(s);
-    }
+/// This process, which runs `cpu`, is about to end: others may wait for that, or for their turn.
+fn reportCpuDead(vm: *KwW2cVm, cpu: u32) void {
     if (vm.smp_ctrl) |sc| {
         if (cpu > 0 and cpu < KW_MAX_CPUS) {
             @atomicStore(i32, &sc.cpu_dead[cpu], 1, .release);
@@ -3031,6 +3022,16 @@ export fn w2c_unkernel_wasm_uk_cpu_dead(uk: *W2cUnkernel, cpu: u32) callconv(.c)
         }
         detScheduleNext(vm, det, true);
     }
+}
+
+export fn w2c_unkernel_wasm_uk_cpu_dead(uk: *W2cUnkernel, cpu: u32) callconv(.c) void {
+    const vm = uk.vm.?;
+    if (c.getenv("REKERNEL_FORK_TRACE") != null) {
+        var b: [128]u8 = undefined;
+        const s = std.fmt.bufPrint(&b, "[fork-trace] cpu_dead cpu={d}\n", .{cpu}) catch "";
+        writeStderr(s);
+    }
+    reportCpuDead(vm, cpu);
     uk_meta_pgo_flush();
     c._exit(0);
 }
@@ -3053,6 +3054,7 @@ export fn w2c_unkernel_wasm_stack_drop(uk: *W2cUnkernel, task: u64) callconv(.c)
     const idx = findFiber(vm, task);
     if (idx >= 0 and idx != vm.cur_fiber) {
         vm.fibers[@intCast(idx)].dead = true;
+        vm.has_dead_fibers = true;
     }
 }
 
@@ -3970,16 +3972,7 @@ export fn kw_w2c_vsock_notify(vm_opt: ?*KwW2cVm) callconv(.c) void {
 export fn kw_w2c_request_stop(vm_opt: ?*KwW2cVm) callconv(.c) void {
     const vm = vm_opt orelse return;
     @atomicStore(i32, &vm.stop_requested, 1, .release);
-    if (cfg.is_smp) {
-        if (vm.env.mem) |mem| {
-            if (vm.irq_word_addr != 0 and vm.irq_word_addr + 4 <= uk_meta_mem_size(mem)) {
-                const irq_p: *u32 = @ptrCast(@alignCast(uk_meta_mem_data(mem) + @as(usize, @intCast(vm.irq_word_addr))));
-                _ = @atomicRmw(u32, irq_p, .Or, 1 << 7, .release);
-                _ = uk_meta_atomic_notify(mem, vm.irq_word_addr, 1);
-            }
-        }
-    }
-    wakeVm(vm);
+    wakeToExit(vm);
 }
 
 export fn kw_w2c_last_trap(vm_opt: ?*const KwW2cVm) callconv(.c) c_int {
@@ -3998,6 +3991,19 @@ export fn kw_w2c_set_cpus(vm_opt: ?*KwW2cVm, cpus: u32) callconv(.c) void {
 
 export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
     ensureWasmRtInit();
+    if (!cfg.is_smp) return createVm(cfg_opt);
+    // The host processes of a VM's CPUs have its memory at one address: one VM at a time.
+    if (uk_meta_open_cow() != 0) {
+        perror("rekernel-host: no file for the guest's private memory");
+        return null;
+    }
+    return createVm(cfg_opt) orelse {
+        uk_meta_close_cow();
+        return null;
+    };
+}
+
+fn createVm(cfg_opt: ?*const KwW2cConfig) ?*KwW2cVm {
     const raw = calloc(1, @sizeOf(KwW2cVm)) orelse return null;
     const vm: *KwW2cVm = @ptrCast(@alignCast(raw));
     vm.* = .{};
@@ -4044,10 +4050,11 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
         const emb = uk_meta_embedded_cmdline();
         break :blk if (emb[0] != 0) emb else "console=hvc0 quiet";
     };
-    const cmd_s = cSpan(cmd_z);
-    const copy_len = @min(cmd_s.len, vm.cmdline.len - 1);
-    @memcpy(vm.cmdline[0..copy_len], cmd_s[0..copy_len]);
-    vm.cmdline[copy_len] = 0;
+    vm.cmdline.append(cSpan(cmd_z)) catch {
+        _ = cmdlineTooLong();
+        destroyVm(vm);
+        return null;
+    };
 
     if (cfg_opt != null and cfg_opt.?.initrd != null) {
         vm.initrd = cfg_opt.?.initrd;
@@ -4085,7 +4092,7 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
     stopKwnetBroker();
     stopExecBroker();
     stopEgressBroker();
-    kw_w2c_destroy(vm);
+    destroyVm(vm);
             return null;
         }
         const sc: *SmpCtrl = @ptrCast(@alignCast(sc_raw));
@@ -4106,20 +4113,20 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
         const mfd = uk_meta_create_shared_mem_fd(pages * 65536);
         if (mfd < 0) {
             stopEgressBroker();
-            kw_w2c_destroy(vm);
+            destroyVm(vm);
             return null;
         }
         vm.env.mem = uk_meta_alloc_mem_fd(pages, alloc_max, mfd) orelse {
             _ = c.close(mfd);
             stopEgressBroker();
-            kw_w2c_destroy(vm);
+            destroyVm(vm);
             return null;
         };
         g_exec_mem_fd = mfd;
     } else {
         vm.env.mem = uk_meta_alloc_mem(pages, alloc_max) orelse {
             stopEgressBroker();
-            kw_w2c_destroy(vm);
+            destroyVm(vm);
             return null;
         };
     }
@@ -4140,7 +4147,7 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
     stopKwnetBroker();
     stopExecBroker();
     stopEgressBroker();
-    kw_w2c_destroy(vm);
+    destroyVm(vm);
                     return null;
                 }
                 const raw_size = fdFileSize(spec.fd) orelse {
@@ -4149,7 +4156,7 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
     stopKwnetBroker();
     stopExecBroker();
     stopEgressBroker();
-    kw_w2c_destroy(vm);
+    destroyVm(vm);
                     return null;
                 };
                 const disk_size: u64 = raw_size & ~(dax_ps - 1);
@@ -4159,7 +4166,7 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
     stopKwnetBroker();
     stopExecBroker();
     stopEgressBroker();
-    kw_w2c_destroy(vm);
+    destroyVm(vm);
                     return null;
                 }
                 const window_len: u64 = (disk_size + KWDAX_SUBSECTION_SIZE - 1) & ~(KWDAX_SUBSECTION_SIZE - 1);
@@ -4170,7 +4177,7 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
     stopKwnetBroker();
     stopExecBroker();
     stopEgressBroker();
-    kw_w2c_destroy(vm);
+    destroyVm(vm);
                     return null;
                 }
                 if (uk_meta_map_dax(vm.env.mem.?, next_base, disk_size, window_len, spec.fd, spec.ro) != 0) {
@@ -4179,7 +4186,7 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
     stopKwnetBroker();
     stopExecBroker();
     stopEgressBroker();
-    kw_w2c_destroy(vm);
+    destroyVm(vm);
                     return null;
                 }
                 vm.dax_devs[di] = .{
@@ -4199,14 +4206,7 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
 
             // Cap Linux guest RAM to vm.mem_mib so [ram_bytes, 4 GiB) stays PROT_NONE
             // while wasm_linear_end covers all mapped DAX windows at >= 4 GiB.
-            const cur_cmd = cmdlineSlice(vm);
-            if (std.mem.indexOf(u8, cur_cmd, "mem=") == null) {
-                var new_cmd: [16384]u8 = @splat(0);
-                const prefixed = std.fmt.bufPrint(&new_cmd, "mem={d}M {s}", .{ vm.mem_mib, cur_cmd }) catch cur_cmd;
-                const copy_n = @min(prefixed.len, vm.cmdline.len - 1);
-                @memcpy(vm.cmdline[0..copy_n], prefixed[0..copy_n]);
-                vm.cmdline[copy_n] = 0;
-            }
+            vm.cmdline.capMemory(vm.mem_mib);
         }
     }
 
@@ -4217,7 +4217,7 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
             stopKwnetBroker();
             stopExecBroker();
             stopEgressBroker();
-            kw_w2c_destroy(vm);
+            destroyVm(vm);
             return null;
         }
         vm.mem_data = uk_meta_mem_data(vm.env.mem.?);
@@ -4226,14 +4226,7 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
 
         // Cap Linux guest RAM to vm.mem_mib so Linux keeps memory_end == ram_bytes
         // while wasm_linear_end covers the a64app COW arena at >= 4 GiB.
-        const cur_cmd = cmdlineSlice(vm);
-        if (std.mem.indexOf(u8, cur_cmd, "mem=") == null) {
-            var new_cmd: [16384]u8 = @splat(0);
-            const prefixed = std.fmt.bufPrint(&new_cmd, "mem={d}M {s}", .{ vm.mem_mib, cur_cmd }) catch cur_cmd;
-            const copy_n = @min(prefixed.len, vm.cmdline.len - 1);
-            @memcpy(vm.cmdline[0..copy_n], prefixed[0..copy_n]);
-            vm.cmdline[copy_n] = 0;
-        }
+        vm.cmdline.capMemory(vm.mem_mib);
     }
 
     if (cfg.is_snapshot) {
@@ -4245,7 +4238,7 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
     stopKwnetBroker();
     stopExecBroker();
     stopEgressBroker();
-    kw_w2c_destroy(vm);
+    destroyVm(vm);
             return null;
         }
     }
@@ -4255,7 +4248,7 @@ export fn kw_w2c_create(cfg_opt: ?*const KwW2cConfig) callconv(.c) ?*KwW2cVm {
     stopKwnetBroker();
     stopExecBroker();
     stopEgressBroker();
-    kw_w2c_destroy(vm);
+    destroyVm(vm);
         return null;
     };
     uk_meta_instantiate(vm.inst.?, &vm.env, &vm.uk_env, &vm.wasi_env);
@@ -4330,10 +4323,18 @@ export fn kw_w2c_run(vm_opt: ?*KwW2cVm) callconv(.c) c_int {
     var trap_code: c_int = 0;
     var exit_code: c_int = 0;
     const status = uk_meta_run_guarded(primaryStartTrampoline, vm, &trap_code, &exit_code);
+    // The process of a guest's fork() is a copy of this one, and what ends it comes here too. The
+    // rest is the first process's to do, and nobody called this one.
+    if (cfg.is_smp and vm.is_secondary) endCpuProcess(vm, status, trap_code, exit_code);
     const ret: c_int = switch (status) {
         0 => 0,
-        1 => exit_code,
-        2 => KW_W2C_ERR_STOPPED,
+        RUN_EXITED => exit_code,
+        RUN_STOPPED => KW_W2C_ERR_STOPPED,
+        RUN_TRAPPED => blk: {
+            vm.trap_code = exit_code;
+            vm.trap_reported = true;
+            break :blk KW_W2C_ERR_TRAP;
+        },
         else => blk: {
             vm.trap_code = trap_code;
             break :blk KW_W2C_ERR_TRAP;
@@ -4361,7 +4362,11 @@ export fn kw_w2c_run(vm_opt: ?*KwW2cVm) callconv(.c) c_int {
 }
 
 export fn kw_w2c_destroy(vm_opt: ?*KwW2cVm) callconv(.c) void {
-    const vm = vm_opt orelse return;
+    destroyVm(vm_opt orelse return);
+    if (cfg.is_smp) uk_meta_close_cow();
+}
+
+fn destroyVm(vm: *KwW2cVm) void {
     reapSmpChildren(vm);
     freeAllFibers(vm);
     uk_meta_jit_cleanup();
@@ -4821,7 +4826,7 @@ const PortForwardMux = struct {
 
 const HNET_MAX_FDS: usize = 1024;
 var g_hnet_fds: [HNET_MAX_FDS]c_int = @splat(-1);
-var g_hnet_wake_pipes: [KW_MAX_CPUS][2]c_int = @splat(.{ -1, -1 });
+var g_hnet_wake_pipes: [KW_MAX_CPUS][2]c_int = @splat(.{ -1, -1 }); // but for CPU 0's: hnetWakePipe()
 var g_hnet_port_mux: ?*PortForwardMux = null;
 
 // Per-process persistent multi-FD kqueue (macOS) / epoll (Linux) cache (reset across fork()).
@@ -4838,6 +4843,13 @@ var g_hnet_ep_req_idx: [HNET_MAX_FDS]u16 = @splat(0);
 var g_hnet_ep_active: [HNET_MAX_FDS]u16 = undefined;
 var g_hnet_ep_active_len: usize = 0;
 var g_hnet_ep_gen: u64 = 0;
+
+/// What ends the wait of `cpu` for host sockets. The first CPU's is the VM's own, so that an
+/// interrupt from the host, or the end of the machine, does too.
+fn hnetWakePipe(vm: *const KwW2cVm, cpu: u32) [2]c_int {
+    if (cpu == 0) return vm.wake_pipe;
+    return if (cpu < KW_MAX_CPUS) g_hnet_wake_pipes[cpu] else .{ -1, -1 };
+}
 
 fn hnetResetKqueueAfterFork() void {
     if (comptime is_linux) {
@@ -5055,6 +5067,13 @@ export fn w2c_unkernel_wasm_hnet_poll(
     timeout_ms: i32,
 ) callconv(.c) i32 {
     const vm = uk.vm.?;
+    checkExitRequested(vm);
+    const ready = hnetPoll(vm, hfds_ptr, events_ptr, revents_ptr, nfds, timeout_ms);
+    checkExitRequested(vm);
+    return ready;
+}
+
+fn hnetPoll(vm: *KwW2cVm, hfds_ptr: u64, events_ptr: u64, revents_ptr: u64, nfds: u32, timeout_ms: i32) i32 {
     if (nfds > HNET_MAX_FDS) return -KW_EINVAL;
     const count: usize = @intCast(nfds);
 
@@ -5100,7 +5119,7 @@ export fn w2c_unkernel_wasm_hnet_poll(
         }
     }
 
-    const wake_rfd: c_int = if (vm.cpu_id < KW_MAX_CPUS) g_hnet_wake_pipes[vm.cpu_id][0] else -1;
+    const wake_rfd = hnetWakePipe(vm, vm.cpu_id)[0];
 
     // Fast persistent multi-FD kqueue (macOS) / epoll (Linux) path.
     // Handles 1..HNET_MAX_FDS sockets simultaneously with zero per-tick
@@ -5343,9 +5362,10 @@ export fn w2c_unkernel_wasm_hnet_poll(
                         .events = linux.EPOLL.IN,
                         .data = .{ .u64 = HNET_WAKE_TAG },
                     };
-                    if (linux.errno(linux.epoll_ctl(g_hnet_kq, linux.EPOLL.CTL_ADD, wake_rfd, &wev)) == .SUCCESS) {
-                        g_hnet_kq_wake_fd = wake_rfd;
-                    }
+                    const arc = linux.epoll_ctl(g_hnet_kq, linux.EPOLL.CTL_ADD, wake_rfd, &wev);
+                    // The host limits how much a user's epolls watch; poll() needs none of that.
+                    g_hnet_kq_wake_fd = if (linux.errno(arc) == .SUCCESS) wake_rfd else -1;
+                    if (g_hnet_kq_wake_fd < 0) break :fast_path;
                 }
 
                 // 1. Add/update any new or changed sockets in epoll (0 syscalls in steady state!).
@@ -5373,13 +5393,13 @@ export fn w2c_unkernel_wasm_hnet_poll(
                             .events = ep_ev,
                             .data = .{ .u64 = @intCast(hfd_u) },
                         };
-                        if (cur_fd == fd and cur_mask != 0) {
-                            const mrc = linux.epoll_ctl(g_hnet_kq, linux.EPOLL.CTL_MOD, fd, &ev);
-                            if (linux.errno(mrc) != .SUCCESS) {
-                                _ = linux.epoll_ctl(g_hnet_kq, linux.EPOLL.CTL_ADD, fd, &ev);
-                            }
-                        } else {
-                            _ = linux.epoll_ctl(g_hnet_kq, linux.EPOLL.CTL_ADD, fd, &ev);
+                        const known = cur_fd == fd and cur_mask != 0 and
+                            linux.errno(linux.epoll_ctl(g_hnet_kq, linux.EPOLL.CTL_MOD, fd, &ev)) == .SUCCESS;
+                        if (!known and linux.errno(linux.epoll_ctl(g_hnet_kq, linux.EPOLL.CTL_ADD, fd, &ev)) != .SUCCESS) {
+                            if (was_active) hnetEpRemoveActiveSlot(hfd_u);
+                            g_hnet_ep_fd[hfd_u] = -1;
+                            g_hnet_ep_mask[hfd_u] = 0;
+                            break :fast_path;
                         }
                         if (!was_active) {
                             g_hnet_ep_active[g_hnet_ep_active_len] = @intCast(hfd_u);
@@ -5506,12 +5526,12 @@ export fn w2c_unkernel_wasm_hnet_poll(
 }
 
 export fn w2c_unkernel_wasm_hnet_wake(uk: *W2cUnkernel, cpu: u32) callconv(.c) void {
-    if (uk.vm) |vm| {
-        if (clusterEnabled(vm) != null) return;
-    }
-    if (cpu < KW_MAX_CPUS and g_hnet_wake_pipes[cpu][1] >= 0) {
+    const vm = uk.vm.?;
+    if (clusterEnabled(vm) != null) return;
+    const wake_wfd = hnetWakePipe(vm, cpu)[1];
+    if (wake_wfd >= 0) {
         const b: [1]u8 = .{1};
-        _ = c.write(g_hnet_wake_pipes[cpu][1], &b, 1);
+        _ = c.write(wake_wfd, &b, 1);
     }
 }
 
@@ -6505,54 +6525,10 @@ fn portForwardLoop(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
     return null;
 }
 
-fn bufLen(buf: []const u8) usize {
-    return std.mem.indexOfScalar(u8, buf, 0) orelse buf.len;
-}
-
-fn appendCmdline(dst: []u8, s: []const u8) void {
-    var cur = bufLen(dst);
-    if (cur + 2 >= dst.len) return;
-    if (cur > 0) {
-        dst[cur] = ' ';
-        cur += 1;
-    }
-    const take = @min(s.len, dst.len - 1 - cur);
-    @memcpy(dst[cur .. cur + take], s[0..take]);
-    dst[cur + take] = 0;
-}
-
-fn appendQuotedArg(dst: []u8, s: []const u8) void {
-    var needs_quote = s.len == 0;
-    for (s) |ch| {
-        if (ch == ' ' or ch == '\t' or ch == '"' or ch == '\\') {
-            needs_quote = true;
-            break;
-        }
-    }
-    if (!needs_quote) {
-        appendCmdline(dst, s);
-        return;
-    }
-    var cur = bufLen(dst);
-    if (cur + 4 >= dst.len) return;
-    if (cur > 0) {
-        dst[cur] = ' ';
-        cur += 1;
-    }
-    dst[cur] = '"';
-    cur += 1;
-    for (s) |ch| {
-        if (cur + 3 >= dst.len) break;
-        if (ch == '"' or ch == '\\') {
-            dst[cur] = '\\';
-            cur += 1;
-        }
-        dst[cur] = ch;
-        cur += 1;
-    }
-    dst[cur] = '"';
-    cur += 1;
-    dst[cur] = 0;
+/// The exit status of a host that was given more than the guest's command line takes.
+fn cmdlineTooLong() c_int {
+    writeStderr("rekernel-host: " ++ Cmdline.TOO_LONG ++ "\n");
+    return 1;
 }
 
 fn fdFileSize(fd: c_int) ?u64 {
@@ -6605,10 +6581,10 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     const emb_mem = uk_meta_embedded_mem_mib();
     var mem_mib: usize = if (emb_mem != 0) emb_mem else 128;
 
-    var cmdline: [16384]u8 = @splat(0);
-    var app_cmdline: [8192]u8 = @splat(0);
+    var cmdline: Cmdline = .{};
+    var app_cmdline: Cmdline = .{};
     const emb_cmd = cSpan(uk_meta_embedded_cmdline());
-    appendCmdline(&cmdline, if (emb_cmd.len > 0) emb_cmd else "console=hvc0 quiet");
+    cmdline.append(if (emb_cmd.len > 0) emb_cmd else "console=hvc0 quiet") catch return cmdlineTooLong();
 
     var ports: [MAX_PORT_MAPPINGS]PortMapping = @splat(.{});
     var num_ports: usize = 0;
@@ -6680,9 +6656,9 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         }
         if (!passthrough and std.mem.eql(u8, arg, "--cmdline") and i + 1 < uargc) {
             i += 1;
-            cmdline = @splat(0);
-            app_cmdline = @splat(0);
-            appendCmdline(&cmdline, cSpan(argv[i].?));
+            cmdline = .{};
+            app_cmdline = .{};
+            cmdline.append(cSpan(argv[i].?)) catch return cmdlineTooLong();
             have_app_args = false;
             continue;
         }
@@ -6978,13 +6954,13 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         }
         if (!passthrough and std.mem.eql(u8, arg, "--env") and i + 1 < uargc) {
             i += 1;
-            var env_buf: [4096]u8 = undefined;
-            const kv = std.fmt.bufPrint(&env_buf, "kw.env.{s}", .{cSpan(argv[i].?)}) catch continue;
-            appendQuotedArg(&cmdline, kv);
+            var env_buf: [Cmdline.SIZE]u8 = undefined;
+            const kv = std.fmt.bufPrint(&env_buf, "kw.env.{s}", .{cSpan(argv[i].?)}) catch return cmdlineTooLong();
+            cmdline.appendArg(kv) catch return cmdlineTooLong();
             continue;
         }
         have_app_args = true;
-        appendQuotedArg(&app_cmdline, arg);
+        app_cmdline.appendArg(arg) catch return cmdlineTooLong();
     }
 
     var cluster_hello: wire.ClusterHello = .{};
@@ -7035,7 +7011,7 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
             "kw.env.REKERNEL_NODE_ID={d} kw.env.REKERNEL_CLUSTER_NODES={d} kw.env.REKERNEL_NODE_IP={d}.{d}.{d}.{d}",
             .{ cluster_hello.node_id, cluster_hello.num_nodes, ip4[0], ip4[1], ip4[2], ip4[3] },
         ) catch "";
-        if (cenv.len > 0) appendCmdline(&cmdline, cenv);
+        if (cenv.len > 0) cmdline.append(cenv) catch return cmdlineTooLong();
     }
 
     if (det_enabled) {
@@ -7173,31 +7149,29 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
             const gstr = std.fmt.bufPrint(ports_env_buf[pos..], "{d}", .{ports[pi].guest_port}) catch "";
             pos += gstr.len;
         }
-        appendCmdline(&cmdline, ports_env_buf[0..pos]);
+        cmdline.append(ports_env_buf[0..pos]) catch return cmdlineTooLong();
     } else if (no_ports and ports_overridden) {
-        appendCmdline(&cmdline, "kw.env.REKERNEL_PORTS=");
+        cmdline.append("kw.env.REKERNEL_PORTS=") catch return cmdlineTooLong();
     }
 
     var host_dns: HostDnsInfo = .{};
     if (!no_net and snapshot_out_fd < 0) {
         host_dns = detectHostDnsServers();
-        if (host_dns.cmdline_len > 0 and std.mem.indexOf(u8, cmdline[0..bufLen(&cmdline)], "kw.dns=") == null) {
-            appendCmdline(&cmdline, host_dns.cmdline_buf[0..host_dns.cmdline_len]);
+        if (host_dns.cmdline_len > 0 and !cmdline.hasOption("kw.dns=")) {
+            cmdline.append(host_dns.cmdline_buf[0..host_dns.cmdline_len]) catch return cmdlineTooLong();
         }
     }
 
     if (have_app_args) {
-        if (std.mem.indexOf(u8, cmdline[0..bufLen(&cmdline)], " -- ") == null) {
-            appendCmdline(&cmdline, "--");
-        }
-        appendCmdline(&cmdline, app_cmdline[0..bufLen(&app_cmdline)]);
+        if (!cmdline.hasArguments()) cmdline.append("--") catch return cmdlineTooLong();
+        cmdline.append(app_cmdline.slice()) catch return cmdlineTooLong();
     }
 
     var vsock_bridge: VsockFdBridge = .{};
     var vsock_ops: KwW2cVsockOps = .{};
     var vm_cfg: KwW2cConfig = .{
         .mem_mib = mem_mib,
-        .cmdline = @ptrCast(&cmdline),
+        .cmdline = @ptrCast(&cmdline.buf),
         .initrd = initrd_buf,
         .initrd_len = initrd_len,
         .disks = if (num_disks > 0) &blk_ops else null,
@@ -7283,10 +7257,10 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         }
     }
 
-    // Pre-create per-CPU hnet wake pipes BEFORE entering Seatbelt/seccomp so forked
+    // Pre-create the other CPUs' hnet wake pipes BEFORE entering Seatbelt/seccomp so forked
     // vCPU host processes inherit them and can wake each other out of host poll().
     const wake_cpu_count: usize = if (cfg.is_smp) @min(if (req_cpus > 0) req_cpus else KW_MAX_CPUS, KW_MAX_CPUS) else 1;
-    for (0..wake_cpu_count) |ci| {
+    for (1..wake_cpu_count) |ci| {
         var pfd: [2]c_int = .{ -1, -1 };
         if (c.pipe(&pfd) == 0) {
             setNonBlockCloexec(pfd[0]);
@@ -7386,6 +7360,7 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     }
 
     uk_meta_pgo_init();
+    if (cfg.is_smp) uk_meta_hugepage_text();
 
     if (kw_w2c_apply_sandbox() != 0) {
         perror("rekernel-host: sandbox failed");
@@ -7402,9 +7377,11 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     uk_meta_pgo_flush();
     var exit_code: c_int = 0;
     if (rc == KW_W2C_ERR_TRAP) {
-        var buf: [96]u8 = undefined;
-        const msg = std.fmt.bufPrint(&buf, "rekernel-host: wasm trap {d}\n", .{kw_w2c_last_trap(vm)}) catch "rekernel-host: wasm trap\n";
-        writeStderr(msg);
+        if (!vm.trap_reported) {
+            var buf: [96]u8 = undefined;
+            const msg = std.fmt.bufPrint(&buf, "rekernel-host: wasm trap {d}\n", .{kw_w2c_last_trap(vm)}) catch "rekernel-host: wasm trap\n";
+            writeStderr(msg);
+        }
         exit_code = 254;
     } else if (rc < 0) {
         exit_code = 255;

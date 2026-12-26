@@ -51,8 +51,38 @@
             '';
           };
 
-          # What compiles everything for the guest, with only what that needs: all of it is built
-          # again when this changes.
+          # What compiles everything for the guest, from only the sources that it needs: all of it,
+          # LLVM among it, is built again when this changes.
+          compilerDriver = pkgs.stdenv.mkDerivation {
+            pname = "rekernel-toolchain";
+            version = "0.2.0";
+            src = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = pkgs.lib.fileset.unions [
+                ./src/toolchain.zig
+                ./src/toolchain_host_main.zig
+                ./src/toolchain_guest_main.zig
+                ./src/tc_os.zig
+                ./src/tc_guest_posix.c
+                ./src/wasm_obj.zig
+                ./src/wasm_pic.zig
+                ./src/wasm_fork.zig
+                ./src/wasm_mmu.zig
+              ];
+            };
+            nativeBuildInputs = [ pkgs.zig ];
+            dontConfigure = true;
+            buildPhase = ''
+              export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-cache"
+              export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local"
+              mkdir -p "$out/bin"
+              zig build-exe -OReleaseSafe -lc -femit-bin="$out/bin/rekernel-toolchain" src/toolchain_host_main.zig
+            '';
+            installPhase = "true";
+            meta.mainProgram = "rekernel-toolchain";
+          };
+
+          # The `rekernel` that builds images.
           toolchain = pkgs.stdenv.mkDerivation {
             pname = "rekernel";
             version = "0.2.0";
@@ -75,11 +105,12 @@
               zig build -Doptimize=ReleaseSafe --prefix "$out"
             '';
             installPhase = ''
-              mkdir -p "$out/share/rekernel/runtime" "$out/share/rekernel/wabt/wasm2c" "$out/share/rekernel/wabt/third_party" "$out/share/licenses/rekernel"
+              mkdir -p "$out/share/rekernel/runtime" "$out/share/rekernel/wabt/wasm2c" "$out/share/rekernel/wabt/third_party" "$out/share/rekernel/unkernel/unikernel" "$out/share/licenses/rekernel"
               cp LICENSE "$out/share/licenses/rekernel/LICENSE"
               cp -r runtime/* "$out/share/rekernel/runtime/"
               cp -r "${wabt}/wasm2c/"* "$out/share/rekernel/wabt/wasm2c/"
               cp -r "${wabt}/third_party/simde" "$out/share/rekernel/wabt/third_party/simde"
+              cp -r "${unkernelDir "unikernel/include"}" "$out/share/rekernel/unkernel/unikernel/include"
             '';
             meta = {
               description = "Nix-driven pure-Wasm64 SMP Linux 7.4 unikernel builder & real-disk container runtime";
@@ -244,11 +275,50 @@
               "/etc/ssl/certs/ca-certificates.crt" = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
             };
           };
+
+          # The same tools, but fused into a native image with a kernel, which builds what goes into
+          # the next one: LLVM runs at native speed, on as many CPUs as there are.
+          fusedLibcxx = self.lib.${system}.mkLibcxx { inherit sysroot; pic = false; };
+          fusedPkgs = self.lib.${system}.mkUnikernelPkgs { cxxSysroot = fusedLibcxx; };
+          selfHostImage = self.lib.${system}.mkSelfHostImage {
+            name = "rekernel-selfhost";
+            kitDir = kernelKit;
+            inherit sysroot;
+            libcxx = fusedLibcxx;
+            llvm = self.lib.${system}.mkLlvmWasm64 {
+              inherit sysroot;
+              libcxx = fusedLibcxx;
+              linkMode = "relocatable";
+              buildDevLibs = false;
+            };
+            guestToolchain = self.lib.${system}.mkGuestToolchain { inherit sysroot; linkMode = "relocatable"; };
+            programs = [
+              { pkg = fusedPkgs.gnuBash; bins = [ "bash" ]; }
+              { pkg = fusedPkgs.coreutils; bins = [ "coreutils" ]; }
+              { pkg = fusedPkgs.gnumake; bins = [ "make" ]; }
+              { pkg = fusedPkgs.ninja; bins = [ "ninja" ]; }
+              { pkg = fusedPkgs.cmake; bins = [ "cmake" ]; }
+              { pkg = fusedPkgs.gnused; bins = [ "sed" ]; }
+              { pkg = fusedPkgs.gnugrep; bins = [ "grep" ]; }
+              { pkg = fusedPkgs.gawk; bins = [ "gawk" ]; }
+              { pkg = fusedPkgs.findutils; bins = [ "find" "xargs" ]; }
+              { pkg = fusedPkgs.diffutils; bins = [ "diff" "cmp" ]; }
+            ];
+            pgoWorkload = ''
+              "$REKERNEL_PGO_BIN" --cpus 32 -- -c "$(cat ${./test/fixtures/selfhost-build.sh})" < /dev/null
+            '';
+          };
         in
         {
-          inherit rekernel toolchain wasm2c kernelLld kernelKit sysroot programSysroot libcxx llvmWasm64 guestToolchain zigWasm64 python gnuUserland codex guestTools postgresql_17 redis distroDisk selfHostDisk;
+          inherit rekernel toolchain compilerDriver wasm2c kernelLld kernelKit sysroot programSysroot libcxx llvmWasm64 guestToolchain zigWasm64 python gnuUserland codex guestTools postgresql_17 redis distroDisk selfHostDisk selfHostImage;
           default = rekernel;
         });
+
+      checks = forAllSystems (system: import ./nix/checks.nix {
+        pkgs = import nixpkgs { inherit system; };
+        inherit (self.lib.${system}) mkUnikernel;
+        inherit (self.packages.${system}) rekernel kernelKit selfHostImage;
+      });
 
       # Individual pure-wasm64 distro packages (every package from `mkDistroPkgs`, plus
       # the overridden `python`, `codex`, `guestTools`, `gnuUserland`, and `gnuUserlandPackages`)
@@ -302,25 +372,25 @@
 
           mkLlvmWasm64 = import ./nix/mkLlvmWasm64.nix {
             inherit pkgs;
-            rekernel = pkgSet.toolchain;
+            driver = pkgSet.compilerDriver;
           };
 
           mkGuestToolchain = import ./nix/mkGuestToolchain.nix {
             inherit pkgs;
-            rekernel = pkgSet.toolchain;
-            src = pkgSet.toolchain.src;
+            driver = pkgSet.compilerDriver;
+            src = pkgSet.compilerDriver.src;
           };
 
           mkZigWasm64 = import ./nix/mkZigWasm64.nix {
             inherit pkgs;
-            rekernel = pkgSet.toolchain;
+            driver = pkgSet.compilerDriver;
             patchZigWasm64 = ./scripts/patch-zig-wasm64.py;
           };
 
           mkUnikernelPkgs = args:
             import ./nix/pkgs.nix ({
               inherit nixpkgs;
-              rekernel = pkgSet.toolchain;
+              driver = pkgSet.compilerDriver;
               localSystem = system;
               kitDir = pkgSet.sysroot;
             } // args);
@@ -330,7 +400,7 @@
           mkDistroPkgs = args:
             import ./nix/pkgs.nix ({
               inherit nixpkgs;
-              rekernel = pkgSet.toolchain;
+              driver = pkgSet.compilerDriver;
               localSystem = system;
               kitDir = pkgSet.programSysroot;
               cxxSysroot = pkgSet.libcxx;
@@ -342,6 +412,11 @@
             rekernel = pkgSet.toolchain;
             wasm2c = pkgSet.wasm2c;
             kernelLld = pkgSet.kernelLld;
+          };
+
+          mkSelfHostImage = import ./nix/mkSelfHostImage.nix {
+            inherit pkgs;
+            inherit (self.lib.${system}) mkUnikernel;
           };
 
           mkKernelKit = import ./nix/mkKernelKit.nix {
@@ -375,7 +450,7 @@
 
           mkRustWasm64 = import ./nix/mkRustWasm64.nix {
             inherit pkgs;
-            rekernel = pkgSet.toolchain;
+            driver = pkgSet.compilerDriver;
             sysroot = pkgSet.programSysroot;
             targetSpec = ./examples/codex-wasm64/wasm64-unknown-linux-musl.json;
             patchesDir = ./examples/codex-wasm64/patches;
