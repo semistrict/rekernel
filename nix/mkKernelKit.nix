@@ -80,18 +80,15 @@ in
   postPatch ? "",
 }:
 let
-  realLlvmPrefix =
-    if llvmBinDir != null then
-      "${llvmBinDir}/"
-    else
-      "${pkgs.symlinkJoin {
-        name = "rekernel-kernel-llvm";
-        paths = [
-          llvmPkgs.clang-unwrapped
-          kernelLld
-          llvmPkgs.llvm
-        ];
-      }}/bin/";
+  defaultLlvm = pkgs.symlinkJoin {
+    name = "rekernel-kernel-llvm";
+    paths = [
+      llvmPkgs.clang-unwrapped
+      kernelLld
+      llvmPkgs.llvm
+    ];
+  };
+  realLlvmPrefix = if llvmBinDir != null then "${llvmBinDir}/" else "${defaultLlvm}/bin/";
 
   kbuildLlvmFlags =
     if fakeLlvmDir != null then
@@ -133,6 +130,9 @@ pkgs.stdenv.mkDerivation {
     kernelLld
     llvmPkgs.llvm
   ];
+
+  # For builds of the same kernel outside Nix (scripts/kernel-kit-dev.sh).
+  passthru.llvm = defaultLlvm;
 
   dontConfigure = true;
   dontPatchELF = true;

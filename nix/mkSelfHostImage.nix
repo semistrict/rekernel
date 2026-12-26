@@ -69,7 +69,7 @@ let
     rm -rf "$out"/usr/share/{doc,info,man,locale,bash-completion,emacs,vim} "$out"/usr/share/cmake-*/Help
   '';
 in
-mkUnikernel (
+{ inherit rootfs; } // mkUnikernel (
   {
     lto = true;
     env = {

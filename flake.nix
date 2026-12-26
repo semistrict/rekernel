@@ -68,6 +68,7 @@
                 ./src/wasm_pic.zig
                 ./src/wasm_fork.zig
                 ./src/wasm_mmu.zig
+                ./src/wasm_window.zig
               ];
             };
             nativeBuildInputs = [ pkgs.zig ];
@@ -280,7 +281,34 @@
           # the next one: LLVM runs at native speed, on as many CPUs as there are.
           fusedLibcxx = self.lib.${system}.mkLibcxx { inherit sysroot; pic = false; };
           fusedPkgs = self.lib.${system}.mkUnikernelPkgs { cxxSysroot = fusedLibcxx; };
-          selfHostImage = self.lib.${system}.mkSelfHostImage {
+          # Comparison for prototype/host-mmu: the image without LTO and PGO, and its programs for windows.
+          selfHostImagePlain = self.lib.${system}.mkSelfHostImage (selfHostImageArgs // { lto = false; pgoWorkload = null; });
+          selfHostRootfs = selfHostImagePlain.rootfs;
+          windowPkgs = self.lib.${system}.mkDistroPkgs { linkMode = "pic-fork-window"; };
+          windowLlvm = self.lib.${system}.mkLlvmWasm64 {
+            sysroot = programSysroot;
+            inherit libcxx;
+            linkMode = "pic-fork-window";
+            buildDevLibs = false;
+          };
+          windowToolchain = self.lib.${system}.mkGuestToolchain { sysroot = programSysroot; linkMode = "pic-fork-window"; };
+          windowPrograms = pkgs.linkFarm "rekernel-window-programs" (map (p: { name = p.name; path = p.path; }) ([
+            { name = "llvm"; path = "${windowLlvm}/libexec/llvm/llvm"; }
+            { name = "rekernel-toolchain"; path = "${windowToolchain}/bin/rekernel-toolchain"; }
+          ] ++ nixpkgs.lib.concatMap (p: map (bin: { name = bin; path = "${nixpkgs.lib.getBin windowPkgs.${p.attr}}/bin/${bin}"; }) p.bins) [
+            { attr = "gnuBash"; bins = [ "bash" ]; }
+            { attr = "coreutils"; bins = [ "coreutils" ]; }
+            { attr = "gnumake"; bins = [ "make" ]; }
+            { attr = "ninja"; bins = [ "ninja" ]; }
+            { attr = "cmake"; bins = [ "cmake" ]; }
+            { attr = "gnused"; bins = [ "sed" ]; }
+            { attr = "gnugrep"; bins = [ "grep" ]; }
+            { attr = "gawk"; bins = [ "gawk" ]; }
+            { attr = "findutils"; bins = [ "find" "xargs" ]; }
+            { attr = "diffutils"; bins = [ "diff" "cmp" ]; }
+          ]));
+          selfHostImage = self.lib.${system}.mkSelfHostImage selfHostImageArgs;
+          selfHostImageArgs = {
             name = "rekernel-selfhost";
             kitDir = kernelKit;
             inherit sysroot;
@@ -310,7 +338,7 @@
           };
         in
         {
-          inherit rekernel toolchain compilerDriver wasm2c kernelLld kernelKit sysroot programSysroot libcxx llvmWasm64 guestToolchain zigWasm64 python gnuUserland codex guestTools postgresql_17 redis distroDisk selfHostDisk selfHostImage;
+          inherit rekernel toolchain compilerDriver wasm2c kernelLld kernelKit sysroot programSysroot libcxx llvmWasm64 guestToolchain zigWasm64 python gnuUserland codex guestTools postgresql_17 redis distroDisk selfHostDisk selfHostImage selfHostImagePlain selfHostRootfs windowPrograms windowLlvm;
           default = rekernel;
         });
 
