@@ -14,6 +14,21 @@ const wasm_obj = @import("wasm_obj.zig");
 
 pub const WasmAppInput = spec.AppSpec;
 
+/// The kernels that a kit may have.
+pub const PageSize = enum(u32) {
+    @"4k" = 4 << 10,
+    /// For native images with programs, on hosts whose pages are as large: those map the programs' memory.
+    @"16k" = 16 << 10,
+
+    /// Where the kit has that kernel.
+    fn kernelDir(size: PageSize) []const u8 {
+        return switch (size) {
+            .@"4k" => "kernel",
+            .@"16k" => "kernel-16k",
+        };
+    }
+};
+
 pub const LinkUnikernelOptions = struct {
     kit_dir: []const u8,
     repo_root: []const u8,
@@ -36,6 +51,8 @@ pub const LinkUnikernelOptions = struct {
     ///   - connects through its own TCP/IP (`kwnet`), not through sockets of the host (`uk_hnet`),
     ///     which those processes would have.
     runs_programs: bool = false,
+    /// Of the kernel's pages, for which the kit has to have one.
+    page_size: PageSize = .@"4k",
     /// PID 1 when the command is a program from a file: the function that `guest/init.c` defines.
     /// Without apps, it always is.
     has_init: bool = false,
@@ -223,7 +240,7 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
     if (opts.apps.len == 0 and !opts.has_init) return error.NoAppsSpecified;
 
     const kit_dir = try std.fs.path.resolve(a, &.{opts.kit_dir});
-    const kernel_dir = try std.fmt.allocPrint(a, "{s}/kernel", .{kit_dir});
+    const kernel_dir = try std.fmt.allocPrint(a, "{s}/{s}", .{ kit_dir, opts.page_size.kernelDir() });
     const sysroot_dir = try std.fmt.allocPrint(a, "{s}/sysroot", .{kit_dir});
     const sysroot_inc = try std.fmt.allocPrint(a, "{s}/include", .{sysroot_dir});
     const libc_a = try std.fmt.allocPrint(a, "{s}/lib/libc.a", .{sysroot_dir});

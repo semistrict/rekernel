@@ -155,11 +155,21 @@ extern const unsigned char uk_embedded_snapshot[];
 size_t uk_meta_sizeof_inst(void) { return sizeof(w2c_uk); }
 static int uk_meta_shared_mem_fd = -1;
 static int uk_meta_up_mmap_active = 0;
+/* A file without a name, to map more than once. One that starts with a @size keeps it. */
 int uk_meta_create_shared_mem_fd(uint64_t size) {
   int fd = -1;
 #if defined(__linux__) && defined(SYS_memfd_create)
   fd = (int)syscall(SYS_memfd_create, "rekernel-mem", 0);
   if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
+#elif defined(__APPLE__)
+  /* What is written to a file goes to the disk. Shared memory does not, but nothing can write() to it. */
+  for (int i = 0; size > 0 && fd < 0 && i < 16; i++) {
+    char name[32];
+    snprintf(name, sizeof(name), "/rekernel-%08x", arc4random());
+    fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (fd >= 0) shm_unlink(name);
+    else if (errno != EEXIST) break;
+  }
 #endif
   if (fd < 0) {
     const char *tmp = getenv("TMPDIR");
@@ -180,6 +190,7 @@ int uk_meta_create_shared_mem_fd(uint64_t size) {
   }
   return fd;
 }
+/* @mem_fd has the size of @pages. */
 void *uk_meta_alloc_mem_fd(uint64_t pages, uint64_t max_pages, int mem_fd) {
   uk_meta_shared_mem_fd = -1;
   uk_meta_up_mmap_active = 0;
@@ -188,11 +199,6 @@ void *uk_meta_alloc_mem_fd(uint64_t pages, uint64_t max_pages, int mem_fd) {
   if (!m) return NULL;
   wasm_rt_allocate_memory_shared(m, pages, max_pages, true, 65536);
   if (mem_fd >= 0) {
-    if (ftruncate(mem_fd, (off_t)m->size) != 0) {
-      wasm_rt_free_memory_shared(m);
-      free(m);
-      return NULL;
-    }
     void *mapped = mmap((void *)m->data, (size_t)m->size, PROT_READ | PROT_WRITE,
                         MAP_SHARED | MAP_FIXED, mem_fd, 0);
     if (mapped != (void *)m->data) {
@@ -207,11 +213,6 @@ void *uk_meta_alloc_mem_fd(uint64_t pages, uint64_t max_pages, int mem_fd) {
   if (!m) return NULL;
   wasm_rt_allocate_memory(m, pages, max_pages, true, 65536);
   if (mem_fd >= 0) {
-    if (ftruncate(mem_fd, (off_t)m->size) != 0) {
-      wasm_rt_free_memory(m);
-      free(m);
-      return NULL;
-    }
     void *mapped = mmap(NULL, (size_t)m->size, PROT_READ | PROT_WRITE,
                         MAP_SHARED, mem_fd, 0);
     if (mapped == MAP_FAILED) {

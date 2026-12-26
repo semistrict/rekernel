@@ -6,12 +6,14 @@
 // addresses and protects the programs from each other. The guest's kernel has the page tables, and a
 // window is a cache of them: a page that is missing raises a signal, for which the kernel maps it
 // (wasm_mmu_map_range), so anything may be taken out of a window at any time.
+//
+// The kernel's pages have to be as large as the host's, or larger.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const c = std.c;
 
-/// The kernel counts in these, whatever the host's pages are.
+/// The kernel counts in these, whatever its pages and the host's are.
 pub const page_size = 4096;
 /// A program's addresses.
 pub const len = 4 << 30;
@@ -48,8 +50,8 @@ pub const Window = struct {
 
 pub const Windows = struct {
     regions: []const Region,
-    /// Every page of a mapping of an empty file raises SIGBUS.
-    empty: c.fd_t,
+    /// What is where a window has no page.
+    empty: Empty,
     /// Make what the program's code knows a window by, from its address: a memory of wasm2c's runtime.
     describe: *const fn (usize) callconv(.c) ?*anyopaque,
     lock: c.pthread_mutex_t = c.PTHREAD_MUTEX_INITIALIZER,
@@ -57,9 +59,9 @@ pub const Windows = struct {
     /// Behind the last that was ever used. The first is none, as the kernel takes 0 for no window.
     end: std.atomic.Value(u32) = .init(1),
 
-    /// `regions` stay the caller's, `empty` does not.
-    pub fn init(regions: []const Region, empty: c.fd_t, describe: *const fn (usize) callconv(.c) ?*anyopaque) Windows {
-        return .{ .regions = regions, .empty = empty, .describe = describe };
+    /// `regions` stay the caller's.
+    pub fn init(regions: []const Region, describe: *const fn (usize) callconv(.c) ?*anyopaque) Error!Windows {
+        return .{ .regions = regions, .empty = try .init(), .describe = describe };
     }
 
     pub fn deinit(self: *Windows) void {
@@ -67,7 +69,7 @@ pub const Windows = struct {
             const base = window.base.load(.acquire);
             if (base != 0) _ = c.munmap(@ptrFromInt(base), reach);
         }
-        _ = c.close(self.empty);
+        self.empty.deinit();
     }
 
     /// A window with nothing in it.
@@ -79,13 +81,12 @@ pub const Windows = struct {
         } else return error.OutOfMemory;
         const window = &self.list[id];
         if (window.base.load(.monotonic) == 0) {
-            const base = c.mmap(null, reach, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .NORESERVE = true }, self.empty, 0);
-            if (base == c.MAP_FAILED) return error.OutOfMemory;
-            window.memory = self.describe(@intFromPtr(base)) orelse {
-                _ = c.munmap(@alignCast(base), reach);
+            const base = self.empty.map(null, reach) orelse return error.OutOfMemory;
+            window.memory = self.describe(base) orelse {
+                _ = c.munmap(@ptrFromInt(base), reach);
                 return error.OutOfMemory;
             };
-            window.base.store(@intFromPtr(base), .release);
+            window.base.store(base, .release);
         }
         window.used.store(true, .release);
         if (id >= self.end.raw) self.end.store(@intCast(id + 1), .release);
@@ -116,6 +117,7 @@ pub const Windows = struct {
         } else return error.BadRange;
         const offset = address - region.start;
         if (range.len > region.len - offset or (write and !region.writable)) return error.BadRange;
+        if (offset % std.heap.pageSize() != 0) return error.BadRange;
         if (mapFile(window, range, region.fd, offset, write)) return;
         // The host lets a process have only so many mappings. Those of this window can go.
         self.clear(window, 0, len);
@@ -139,12 +141,10 @@ pub const Windows = struct {
 
     /// The program must not see any more what was there, so this cannot fail.
     fn clear(self: *Windows, window: *Window, start: u64, length: u64) void {
-        const protection: c.PROT = .{ .READ = true, .WRITE = true };
-        const flags: c.MAP = .{ .TYPE = .SHARED, .FIXED = true, .NORESERVE = true };
         const base = window.base.raw;
-        if (c.mmap(@ptrFromInt(base + start), length, protection, flags, self.empty, 0) != c.MAP_FAILED) return;
+        if (self.empty.map(base + start, length) != null) return;
         // That can take one more mapping than before, but the whole window is a single one.
-        if (c.mmap(@ptrFromInt(base), len, protection, flags, self.empty, 0) != c.MAP_FAILED) return;
+        if (self.empty.map(base, len) != null) return;
         std.debug.panic("rekernel-host: cannot take pages away from a program: {t}", .{c.errno(-1)});
     }
 
@@ -155,11 +155,42 @@ pub const Windows = struct {
     }
 };
 
+/// Pages that raise a signal. For Linux those of an empty file, so that it is SIGBUS: SIGSEGV is what else a program
+/// must not do. On macOS it is SIGBUS for both, and a file would only take longer.
+const Empty = struct {
+    fd: if (is_file) c.fd_t else void,
+
+    const is_file = builtin.os.tag == .linux;
+
+    fn init() error{OutOfMemory}!Empty {
+        if (!is_file) return .{ .fd = {} };
+        const result = std.os.linux.memfd_create("rekernel-empty", std.os.linux.MFD.CLOEXEC);
+        if (std.os.linux.errno(result) != .SUCCESS) return error.OutOfMemory;
+        return .{ .fd = @intCast(result) };
+    }
+    fn deinit(self: Empty) void {
+        if (is_file) _ = c.close(self.fd);
+    }
+
+    /// Where they are: at `address`, instead of what is there, if that is not null.
+    fn map(self: Empty, address: ?usize, length: usize) ?usize {
+        const at: ?*align(std.heap.page_size_min) anyopaque = if (address) |a| @ptrFromInt(a) else null;
+        const fixed = address != null;
+        const mapped = if (is_file)
+            c.mmap(at, length, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .FIXED = fixed, .NORESERVE = true }, self.fd, 0)
+        else
+            c.mmap(at, length, .{}, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .FIXED = fixed, .NORESERVE = true }, -1, 0);
+        return if (mapped == c.MAP_FAILED) null else @intFromPtr(mapped);
+    }
+};
+
 const Range = struct { start: u64, len: u64 };
 
+/// Whole pages of the host's, for it would map more than that.
 fn rangeOf(at: u32, count: u32) Error!Range {
     const range: Range = .{ .start = @as(u64, at) * page_size, .len = @as(u64, count) * page_size };
     if (count == 0 or range.start + range.len > len) return error.BadRange;
+    if ((range.start | range.len) % std.heap.pageSize() != 0) return error.BadRange;
     return range;
 }
 
@@ -202,7 +233,7 @@ const TestMachine = struct {
         const mapped = c.mmap(null, ram_len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, ram, 0);
         if (mapped == c.MAP_FAILED) return error.OutOfMemory;
         self.ram = @as([*]align(std.heap.page_size_min) u8, @ptrCast(@alignCast(mapped)))[0..ram_len];
-        self.windows = .init(&self.regions, try file(0), &describe);
+        self.windows = try .init(&self.regions, &describe);
     }
 
     fn describe(base: usize) callconv(.c) ?*anyopaque {
@@ -320,6 +351,12 @@ test "a program can only get memory of the guest" {
     try testing.expectError(error.BadRange, windows.mapPages(id, len / page_size - n, 2 * n, 0, true));
     try testing.expectError(error.BadRange, windows.mapPages(id, 0, 0, 0, true));
     try testing.expectError(error.BadRange, windows.clearPages(id, std.math.maxInt(u32), std.math.maxInt(u32)));
+    // Not all of a page of the host's.
+    if (n > 1) {
+        try testing.expectError(error.BadRange, windows.mapPages(id, 1, n, 0, true));
+        try testing.expectError(error.BadRange, windows.mapPages(id, 0, n + 1, 0, true));
+        try testing.expectError(error.BadRange, windows.mapPages(id, 0, n, 1, true));
+    }
     // Other windows than there are.
     for ([_]u32{ 0, id + 1, max, std.math.maxInt(u32) }) |none| {
         try testing.expectError(error.NoSuchWindow, windows.mapPages(none, 0, n, 0, true));

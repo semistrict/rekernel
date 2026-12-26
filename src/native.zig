@@ -26,6 +26,8 @@ pub const NativeBuildOptions = struct {
     wasm_path: []const u8,
     /// The kernel has to be linked for them (`LinkUnikernelOptions.runs_programs`).
     programs: []const Program = &.{},
+    /// Of the kernel's pages, in bytes.
+    page_size: u32 = 4096,
     output_path: []const u8,
     repo_root: []const u8,
     host_src: []const u8,
@@ -1081,8 +1083,9 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
             \\pub const is_lib: bool = {};
             \\pub const is_snapshot: bool = {};
             \\pub const has_programs: bool = {};
+            \\pub const page_size: usize = {d};
             \\
-        , .{ is_smp, opts.lib, opts.snapshot_blob != null, has_programs });
+        , .{ is_smp, opts.lib, opts.snapshot_blob != null, has_programs, opts.page_size });
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = uk_cfg_path, .data = cfg_src });
         const host_obj = try std.fmt.allocPrint(a, "{s}/host.o", .{tmp});
         const mroot = try std.fmt.allocPrint(a, "-Mroot={s}", .{opts.host_src});

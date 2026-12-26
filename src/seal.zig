@@ -7,6 +7,7 @@
 // into a standalone sandboxed native Mach-O/ELF executable (or `.a` library).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const c = std.c;
 const cpio = @import("cpio.zig");
 const image_programs = @import("image_programs.zig");
@@ -279,6 +280,18 @@ fn checkRunsPrograms(opts: SealOptions) !void {
         std.debug.print("rekernel seal: {s} is not for an image with programs of their own address spaces\n", .{r.what});
         return error.NotWithPrograms;
     };
+    if (builtin.os.tag == .macos and builtin.cpu.arch != .aarch64) {
+        std.debug.print("rekernel seal: programs with address spaces of their own need a Mac with Apple silicon\n", .{});
+        return error.NotWithPrograms;
+    }
+}
+
+/// The pages of the kernel for a native image with programs. This host maps them, or others that are like it.
+fn hostPageSize() !unikernel.PageSize {
+    return std.enums.fromInt(unikernel.PageSize, std.heap.pageSize()) orelse {
+        std.debug.print("rekernel seal: no kernel has programs for a host with pages of {d} KiB\n", .{std.heap.pageSize() >> 10});
+        return error.NotWithPrograms;
+    };
 }
 
 pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !SealResult {
@@ -342,6 +355,7 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
     for (linked_programs.items) |p| try asset_overlay.addFile(p.path, p.file, 0o755);
     const programs = try image_programs.finishAll(a, &asset_overlay, opts.target);
     if (programs.to_compile.len > 0) try checkRunsPrograms(opts);
+    const page_size: unikernel.PageSize = if (programs.to_compile.len > 0) try hostPageSize() else .@"4k";
     const initrd_bytes: []const u8 = blk: {
         if (asset_overlay.count() > 0) {
             if (embedded_initrd) |ei| {
@@ -401,6 +415,7 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
             .wasm_ld_override = opts.wasm_ld,
             .clang_override = opts.wasm_clang,
             .runs_programs = opts.target == .web or programs.to_compile.len > 0,
+            .page_size = page_size,
             .has_init = programs.files > 0,
         });
         defer gpa.free(linked.wasm_path);
@@ -648,6 +663,7 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
     const built = try buildFinalOrAutoPgo(gpa, a, io, .{
         .wasm_path = wasm_to_seal,
         .programs = programs.to_compile,
+        .page_size = @backingInt(page_size),
         .output_path = output_abs,
         .repo_root = opts.repo_root,
         .host_src = host_src,

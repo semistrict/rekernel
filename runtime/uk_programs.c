@@ -134,10 +134,6 @@ static uint32_t uk_wrote(const ucontext_t *uc) {
 #define UK_PC(uc) (uc)->uc_mcontext->__ss.__pc
 #define UK_SP(uc) (uc)->uc_mcontext->__ss.__sp
 static uint32_t uk_wrote(const ucontext_t *uc) { return (uint32_t)uc->uc_mcontext->__es.__esr >> 6 & 1; }
-#elif defined(__APPLE__) && defined(__x86_64__)
-#define UK_PC(uc) (uc)->uc_mcontext->__ss.__rip
-#define UK_SP(uc) (uc)->uc_mcontext->__ss.__rsp
-static uint32_t uk_wrote(const ucontext_t *uc) { return (uint32_t)uc->uc_mcontext->__es.__err >> 1 & 1; }
 #else
 #error "no signal context for this host"
 #endif
@@ -161,3 +157,37 @@ void uk_signal_continue(void *context, void (*function)(void), uintptr_t sp) {
   UK_PC(uc) = (__typeof__(UK_PC(uc)))(uintptr_t)function;
   UK_SP(uc) = (__typeof__(UK_SP(uc)))sp;
 }
+
+#if defined(__APPLE__)
+/* The thread is on the signal's stack, but has to call @function on its own, and then go on where it was. What it has
+ * in its registers waits there. Only the return from a signal gives them all back, so there is another one. */
+struct uk_call {
+  struct __darwin_mcontext64 registers;
+  void (*function)(uint64_t address, uint32_t write);
+  uint64_t address;
+  uint32_t write;
+};
+_Noreturn void uk_call_ended(struct uk_call *call);
+__asm__(".text\n.p2align 2\n.globl _uk_call_ended\n_uk_call_ended:\n  brk #0x524b\n");
+
+_Noreturn static void uk_call(struct uk_call *call) {
+  call->function(call->address, call->write);
+  uk_call_ended(call);
+}
+void uk_signal_call(void *context, void (*function)(uint64_t address, uint32_t write), uint64_t address, uint32_t write) {
+  ucontext_t *uc = context;
+  const uintptr_t red_zone = 128;
+  struct uk_call *call = (void *)((UK_SP(uc) - red_zone - sizeof(*call)) & ~(uintptr_t)15);
+  *call = (struct uk_call){ .registers = *uc->uc_mcontext, .function = function, .address = address, .write = write };
+  uc->uc_mcontext->__ss.__x[0] = (uintptr_t)call;
+  UK_PC(uc) = (uintptr_t)uk_call;
+  UK_SP(uc) = (uintptr_t)call;
+}
+/* Whether the signal is that of uk_call_ended(). The thread goes on with what uk_signal_call() had stopped. */
+int uk_signal_called(void *context) {
+  ucontext_t *uc = context;
+  if (UK_PC(uc) != (uintptr_t)uk_call_ended) return 0;
+  *uc->uc_mcontext = ((const struct uk_call *)uc->uc_mcontext->__ss.__x[0])->registers;
+  return 1;
+}
+#endif

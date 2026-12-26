@@ -486,8 +486,7 @@ const TestMachine = struct {
 
     fn create() !*TestMachine {
         const self = try testing.allocator.create(TestMachine);
-        const nothing = c.open("/dev/null", .{ .ACCMODE = .RDWR });
-        self.* = .{ .windows = .init(&.{}, nothing, undefined), .programs = undefined, .cpu = undefined };
+        self.* = .{ .windows = try .init(&.{}, undefined), .programs = undefined, .cpu = undefined };
         self.programs = .init(&self.table, &self.windows);
         self.cpu.init(&self.programs, &self.kernel, .{ .fail = &failed, .returned = &returned });
         self.cpu.stack_limit = 77;

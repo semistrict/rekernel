@@ -45,6 +45,10 @@ extern "c" fn uk_program_preempt(kernel: *anyopaque) void;
 extern "c" fn uk_program_trap(kernel: *anyopaque, signal: u32) void;
 extern "c" fn uk_signal_read(info: *const c.siginfo_t, context: *const anyopaque, signal: *Signal) void;
 extern "c" fn uk_signal_continue(context: *anyopaque, function: *const fn () callconv(.c) noreturn, sp: usize) void;
+extern "c" fn uk_signal_call(context: *anyopaque, function: Call, address: u64, write: u32) void;
+extern "c" fn uk_signal_called(context: *anyopaque) c_int;
+
+const Call = *const fn (address: u64, write: u32) callconv(.c) void;
 
 /// The programs of this image, from src/program_glue.zig.
 fn table() []const Program {
@@ -66,8 +70,6 @@ pub const ProgramHost = struct {
     pub fn create(vm: *KwW2cVm, ram: c.fd_t) error{OutOfMemory}!*ProgramHost {
         const self = try std.heap.c_allocator.create(ProgramHost);
         errdefer std.heap.c_allocator.destroy(self);
-        const empty = host.uk_meta_create_shared_mem_fd(0);
-        if (empty < 0) return error.OutOfMemory;
         self.regions[0] = .{ .fd = ram, .start = 0, .len = vm.ram_bytes };
         for (vm.dax_devs[0..vm.num_dax], self.regions[1..][0..vm.num_dax]) |dev, *region| region.* = .{
             .fd = dev.fd,
@@ -75,7 +77,7 @@ pub const ProgramHost = struct {
             .len = dev.disk_size,
             .writable = dev.flags & host.KWDAX_F_RO == 0,
         };
-        self.windows = .init(self.regions[0 .. 1 + vm.num_dax], empty, &uk_program_memory);
+        self.windows = Windows.init(self.regions[0 .. 1 + vm.num_dax], &uk_program_memory) catch return error.OutOfMemory;
         self.programs = .init(table(), &self.windows);
         self.cpus = @splat(.init(null));
         self.ticker = .{ .cpus = &self.cpus, .interval_ns = tickInterval() };
@@ -84,9 +86,10 @@ pub const ProgramHost = struct {
 
     /// Before the first CPU.
     pub fn start(self: *ProgramHost) error{NoThread}!void {
-        handle(.BUS, onBus, c.SA.NODEFER);
+        handle(.BUS, onBus, stops_program);
         handle(.SEGV, onSegv, c.SA.ONSTACK);
-        handle(OnCpu.interrupt_signal, onInterrupt, c.SA.NODEFER);
+        handle(OnCpu.interrupt_signal, onInterrupt, stops_program);
+        if (on_other_stack) handle(.TRAP, onCalled, c.SA.ONSTACK);
         try self.ticker.start();
     }
 
@@ -135,6 +138,11 @@ fn tickInterval() u64 {
 /// Where the host handles a signal if the stack of the task may be at its end.
 const signal_stack_size = 64 << 10;
 
+/// macOS ends a process whose stack has no room for a signal, so there it handles all of them on the other stack.
+const on_other_stack = builtin.os.tag == .macos;
+/// For the signals at which the kernel may go on with another task. That has to happen on the task's own stack.
+const stops_program: c_uint = if (on_other_stack) c.SA.ONSTACK else c.SA.NODEFER;
+
 /// The kernel called a program that is none, or the host has no memory for it.
 fn failed(err: Error) noreturn {
     host.wasm_rt_trap(switch (err) {
@@ -148,7 +156,7 @@ fn failed(err: Error) noreturn {
 const Handler = *const fn (*Cpu, *const Signal, *anyopaque) Handled;
 const Handled = enum { done, not_ours };
 
-/// A signal may stop a program, but not `onSegv`: that has the thread's one alternate stack.
+/// Another signal may stop a handler, but not one that has the thread's one alternate stack.
 fn handle(comptime signal: c.SIG, comptime handler: Handler, flags: c_uint) void {
     const Entry = struct {
         fn run(_: c.SIG, info: *const c.siginfo_t, context: ?*anyopaque) callconv(.c) void {
@@ -166,17 +174,31 @@ fn handle(comptime signal: c.SIG, comptime handler: Handler, flags: c_uint) void
     _ = c.sigaction(signal, &action, null);
 }
 
-/// The program touched a page that its window does not have. Runs on its own stack, for the kernel may go on with
-/// another task.
+/// The program that a signal stopped calls `function`, and then goes on.
+fn callFrom(context: *anyopaque, function: Call, address: u64, write: bool) void {
+    if (on_other_stack) return uk_signal_call(context, function, address, @intFromBool(write));
+    function(address, @intFromBool(write));
+}
+
+/// `function` returned, for which `uk_signal_call` has a signal of its own.
+fn onCalled(_: *Cpu, _: *const Signal, context: *anyopaque) Handled {
+    return if (uk_signal_called(context) != 0) .done else .not_ours;
+}
+
+/// The program touched a page that its window does not have, or, on macOS, does not let it write to.
 fn onBus(cpu: *Cpu, signal: *const Signal, context: *anyopaque) Handled {
     const on_cpu = &cpu.programs;
     const touched = on_cpu.touched(signal.address) orelse return onSegv(cpu, signal, context);
     if (signal.sp < on_cpu.stack_limit) return stackEnded(cpu, context);
-    const write = on_cpu.writes(signal.address, signal.write != 0);
-    on_cpu.in_program.store(0, .release);
-    uk_program_fault(cpu.inst.?, touched.@"1", @intFromBool(write));
-    on_cpu.in_program.store(1, .release);
+    callFrom(context, &allow, touched.@"1", on_cpu.writes(signal.address, signal.write != 0));
     return .done;
+}
+
+fn allow(address: u64, write: u32) callconv(.c) void {
+    const cpu = host.tls_cpu.?;
+    cpu.programs.in_program.store(0, .release);
+    uk_program_fault(cpu.inst.?, address, @intCast(write));
+    cpu.programs.in_program.store(1, .release);
 }
 
 fn onSegv(cpu: *Cpu, signal: *const Signal, context: *anyopaque) Handled {
@@ -212,13 +234,16 @@ fn outOfBounds() callconv(.c) noreturn {
     host.wasm_rt_trap(host.WASM_RT_TRAP_OOB);
 }
 
-fn onInterrupt(cpu: *Cpu, signal: *const Signal, _: *anyopaque) Handled {
-    const on_cpu = &cpu.programs;
-    if (!on_cpu.interruptible(signal.sp)) return .done;
-    on_cpu.in_program.store(0, .release);
-    uk_program_preempt(cpu.inst.?);
-    on_cpu.in_program.store(1, .release);
+fn onInterrupt(cpu: *Cpu, signal: *const Signal, context: *anyopaque) Handled {
+    if (cpu.programs.interruptible(signal.sp)) callFrom(context, &interrupt, 0, false);
     return .done;
+}
+
+fn interrupt(_: u64, _: u32) callconv(.c) void {
+    const cpu = host.tls_cpu.?;
+    cpu.programs.in_program.store(0, .release);
+    uk_program_preempt(cpu.inst.?);
+    cpu.programs.in_program.store(1, .release);
 }
 
 /// A bug of the host. The signal ends the process when it comes again.
@@ -342,11 +367,11 @@ export fn w2c_unkernel_wasm_mmu_destroy(cpu: *Cpu, window: u32) callconv(.c) voi
 }
 export fn w2c_unkernel_wasm_mmu_map_range(cpu: *Cpu, window: u32, page: u32, count: u32, frame: u32, write: u32) callconv(.c) void {
     if (!cfg.has_programs) return;
-    cpu.vm.program_host.windows.mapPages(window, page, count, frame, write != 0) catch |err| switch (err) {
-        // The program would touch the page again, and again.
-        error.OutOfMemory => failed(error.OutOfMemory),
-        error.BadRange, error.NoSuchWindow => {},
-    };
+    // Without the page, the program would touch it again, and again.
+    cpu.vm.program_host.windows.mapPages(window, page, count, frame, write != 0) catch |err| failed(switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.BadRange, error.NoSuchWindow => error.BadHandle,
+    });
 }
 /// All that the pages allow goes, even where the kernel would only take back that a program may write to them.
 export fn w2c_unkernel_wasm_mmu_clear_range(cpu: *Cpu, window: u32, page: u32, count: u32, _: u32) callconv(.c) void {

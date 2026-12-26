@@ -170,6 +170,7 @@ let
           extraConfigFragments = extraKernelConfigFragments;
           llvmBinDir = kernelLlvmBinDir;
           postPatch = kernelPostPatch;
+          pageSizes = [ 4 ];
         }
         // lib.optionalAttrs (linuxSrc != null) { inherit linuxSrc; }
         // lib.optionalAttrs (kernelFakeLlvmDir != null) { fakeLlvmDir = kernelFakeLlvmDir; }

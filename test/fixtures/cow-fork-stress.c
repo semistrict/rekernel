@@ -369,7 +369,7 @@ static void run_exec_child(int n)
 }
 
 /* With the pages that each CPU keeps at hand, more and more of them the more it uses. */
-static long mem_available_kb(void)
+static long mem_available_now_kb(void)
 {
 	char line[128];
 	long kb = -1, count;
@@ -387,6 +387,21 @@ static long mem_available_kb(void)
 			kb += count * (sysconf(_SC_PAGESIZE) / 1024);
 	fclose(f);
 	return kb;
+}
+
+/* What a process had is free a little after it has ended (RCU). */
+static long mem_available_kb(void)
+{
+	long most = 0;
+
+	for (int i = 0; i < 20; i++) {
+		long kb = mem_available_now_kb();
+
+		if (kb > most)
+			most = kb;
+		usleep(5000);
+	}
+	return most;
 }
 
 static void test_exec(void)

@@ -31,7 +31,6 @@ const cpu_threads = @import("cpu_threads.zig");
 const program_host = @import("program_host.zig");
 const programs = @import("programs.zig");
 const sandbox = @import("sandbox.zig");
-const windows = @import("windows.zig");
 
 const is_macos = builtin.os.tag == .macos;
 const is_linux = builtin.os.tag == .linux;
@@ -3825,8 +3824,8 @@ fn createVm(config: *const KwW2cConfig) error{Failed}!*KwW2cVm {
 
     if (cfg.has_programs) {
         // The kernel gives pages of its own size to programs, which the host has to map.
-        if (vm.page_size != windows.page_size) {
-            writeStderr("rekernel-host: this image needs a host with pages of 4 KiB\n");
+        if (cfg.page_size % vm.page_size != 0) {
+            writeStderr(std.fmt.comptimePrint("rekernel-host: this image needs a host with pages of {d} KiB\n", .{cfg.page_size >> 10}));
             return error.Failed;
         }
         vm.program_host = program_host.ProgramHost.create(vm, g_ram_fd) catch {

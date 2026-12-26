@@ -78,6 +78,9 @@ in
   fakeLlvmDir ? defaultFakeLlvm,
   # Optional shell snippet run in the patched Linux source tree right before `olddefconfig`.
   postPatch ? "",
+  # The kernels of the kit, by the KiB of their pages: `kernel/` has 4, and `kernel-16k/` 16, for native images
+  # with programs on hosts whose own pages are as large (`kernelDir` in src/unikernel.zig).
+  pageSizes ? [ 4 ] ++ lib.optional pkgs.stdenv.hostPlatform.isAarch64 16,
 }:
 let
   defaultLlvm = pkgs.symlinkJoin {
@@ -108,6 +111,35 @@ let
   extraConfigArgs =
     (lib.mapAttrsToList (k: v: "${k}=${toString v}") extraConfig)
     ++ (map toString extraConfigFragments);
+
+  # How to link each kernel (src/unikernel.zig).
+  linkKit = pkgs.writeText "link-kit.json" (builtins.toJSON {
+    version = 1;
+    lds = "vmlinux.lds";
+    cow_fork = true;
+    flags = [
+      "-no-gc-sections"
+      "--no-merge-data-segments"
+      "--no-entry"
+      "--import-memory"
+      "--shared-memory"
+      "--max-memory=17179869184"
+      "--import-undefined"
+      "--export-table"
+      "--export=_start"
+      "--export=ret_from_fork"
+      "--export=kw_resume"
+      "--export=wasm_host_irqs"
+      "--export=linux_banner"
+      "--export=_end"
+      "--export=kw_prof"
+      "--export-if-defined=kw_secondary_entry"
+      "--export-if-defined=kw_secondary_resume"
+      "--export-if-defined=__wasm_init_memory_flag"
+      "--export-if-defined=kw_abi_version"
+    ];
+    inputs = [ "vmlinux.o" "vmlinux.export.o" "version-timestamp.o" "libuk_dynsys.a" ];
+  });
 
   patchFlags =
     (lib.concatMap (p: [ "--extra-patch" "${p}" ]) extraPatches)
@@ -149,11 +181,16 @@ pkgs.stdenv.mkDerivation {
 
     ${postPatch}
 
-    mkdir -p "$TMPDIR/kbuild"
-    cp arch/wasm/configs/kw_unikernel_smp_defconfig "$TMPDIR/kbuild/.config"
-
-    make O="$TMPDIR/kbuild" ARCH=wasm ${lib.escapeShellArgs kbuildLlvmFlags} olddefconfig
-    make O="$TMPDIR/kbuild" ARCH=wasm ${lib.escapeShellArgs kbuildLlvmFlags} -j"$NIX_BUILD_CORES" vmlinux
+    for kib in ${toString pageSizes}; do
+      kbuild="$TMPDIR/kbuild-$kib"
+      mkdir -p "$kbuild"
+      cp arch/wasm/configs/kw_unikernel_smp_defconfig "$kbuild/.config"
+      if [ "$kib" != 4 ]; then
+        cat arch/wasm/configs/kw_pages_"$kib"k.config >> "$kbuild/.config"
+      fi
+      make O="$kbuild" ARCH=wasm ${lib.escapeShellArgs kbuildLlvmFlags} olddefconfig
+      make O="$kbuild" ARCH=wasm ${lib.escapeShellArgs kbuildLlvmFlags} -j"$NIX_BUILD_CORES" vmlinux
+    done
 
     runHook postBuild
   '';
@@ -161,59 +198,19 @@ pkgs.stdenv.mkDerivation {
   installPhase = ''
     runHook preInstall
 
-    mkdir -p "$out/kernel"
-    cp "$TMPDIR/kbuild/vmlinux.o" "$out/kernel/vmlinux.o"
-    cp "$TMPDIR/kbuild/.config" "$out/kernel/vmlinux.config"
-    if [ -f "$TMPDIR/kbuild/.vmlinux.export.o" ]; then
-      cp "$TMPDIR/kbuild/.vmlinux.export.o" "$out/kernel/vmlinux.export.o"
-    fi
-    if [ -f "$TMPDIR/kbuild/init/version-timestamp.o" ]; then
-      cp "$TMPDIR/kbuild/init/version-timestamp.o" "$out/kernel/version-timestamp.o"
-    fi
-    if [ -f "$TMPDIR/kbuild/arch/wasm/kernel/vmlinux.lds" ]; then
-      cp "$TMPDIR/kbuild/arch/wasm/kernel/vmlinux.lds" "$out/kernel/vmlinux.lds"
-    fi
-    if [ -f "$TMPDIR/kbuild/arch/wasm/kernel/uk_dyn_syscall.o" ] && [ -f "$TMPDIR/kbuild/arch/wasm/kernel/syscall_table.o" ]; then
-      "${realLlvmPrefix}llvm-ar" rcs "$out/kernel/libuk_dynsys.a" \
-        "$TMPDIR/kbuild/arch/wasm/kernel/uk_dyn_syscall.o" \
-        "$TMPDIR/kbuild/arch/wasm/kernel/syscall_table.o"
-    fi
-
-    python3 - "$out/kernel" <<'KIT_JSON_PY'
-import json, os, sys
-kdir = sys.argv[1]
-inputs = [n for n in ("vmlinux.o", "vmlinux.export.o", "version-timestamp.o", "libuk_dynsys.a") if os.path.exists(os.path.join(kdir, n))]
-kit = {
-    "version": 1,
-    "lds": "vmlinux.lds",
-    "cow_fork": True,
-    "flags": [
-        "-no-gc-sections",
-        "--no-merge-data-segments",
-        "--no-entry",
-        "--import-memory",
-        "--shared-memory",
-        "--max-memory=17179869184",
-        "--import-undefined",
-        "--export-table",
-        "--export=_start",
-        "--export=ret_from_fork",
-        "--export=kw_resume",
-        "--export=wasm_host_irqs",
-        "--export=linux_banner",
-        "--export=_end",
-        "--export=kw_prof",
-        "--export-if-defined=kw_secondary_entry",
-        "--export-if-defined=kw_secondary_resume",
-        "--export-if-defined=__wasm_init_memory_flag",
-        "--export-if-defined=kw_abi_version",
-    ],
-    "inputs": inputs,
-}
-with open(os.path.join(kdir, "link-kit.json"), "w") as f:
-    json.dump(kit, f, indent=2)
-    f.write("\n")
-KIT_JSON_PY
+    for kib in ${toString pageSizes}; do
+      kbuild="$TMPDIR/kbuild-$kib"
+      kernel="$out/kernel"
+      [ "$kib" = 4 ] || kernel="$out/kernel-''${kib}k"
+      mkdir -p "$kernel"
+      cp "$kbuild/vmlinux.o" "$kbuild/init/version-timestamp.o" "$kbuild/arch/wasm/kernel/vmlinux.lds" "$kernel/"
+      cp "$kbuild/.vmlinux.export.o" "$kernel/vmlinux.export.o"
+      cp "$kbuild/.config" "$kernel/vmlinux.config"
+      "${realLlvmPrefix}llvm-ar" rcs "$kernel/libuk_dynsys.a" \
+        "$kbuild/arch/wasm/kernel/uk_dyn_syscall.o" \
+        "$kbuild/arch/wasm/kernel/syscall_table.o"
+      cp ${linkKit} "$kernel/link-kit.json"
+    done
 
     ${lib.optionalString (baseKitDir != null) ''
       for entry in sysroot uctors.o uapi-headers bin; do

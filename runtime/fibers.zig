@@ -11,7 +11,8 @@ const c = std.c;
 /// Below a stack are pages that nobody can touch, which stop a task that overflows it, and below
 /// those is room for what has to run then: the frames above may still be needed.
 pub const stack_size = 16 << 20;
-const guard_size = 64 << 10;
+/// More than a frame has where compilers do not touch each page of one (-fstack-clash-protection).
+const guard_size = if (builtin.os.tag == .linux) 64 << 10 else 1 << 20;
 const reserve_size = kernel_room;
 
 /// Enough of a stack for whatever the guest's kernel does in one go.
