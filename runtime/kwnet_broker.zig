@@ -1089,47 +1089,44 @@ fn handleUdpFlow(
     now: u64,
 ) void {
     const destination = policy.destination(dst_ip, dport) orelse return;
-    var found: ?*UdpFlow = null;
-    for (flows) |*fl| {
-        if (fl.active and fl.guest_port == sport and fl.remote_port == dport and
-            std.mem.eql(u8, &fl.remote_ip, &dst_ip))
-        {
-            found = fl;
-            break;
+    const flow = for (flows) |*flow| {
+        if (flow.active and flow.guest_port == sport and flow.remote_port == dport and
+            std.mem.eql(u8, &flow.remote_ip, &dst_ip)) break flow;
+    } else start: {
+        const fd = c.socket(c.AF.INET, c.SOCK.DGRAM, 0);
+        if (fd < 0) return;
+        setNonBlockCloexec(fd);
+        var sa = makeSockAddrIn(destination, dport);
+        if (c.connect(fd, @ptrCast(&sa), @sizeOf(SockAddrIn)) != 0) {
+            _ = c.close(fd);
+            return;
         }
+        const flow = leastUsed(flows);
+        flow.close();
+        flow.* = .{
+            .active = true,
+            .host_fd = fd,
+            .gen = flow.gen,
+            .guest_mac = src_mac,
+            .guest_ip = src_ip,
+            .guest_port = sport,
+            .remote_ip = dst_ip,
+            .remote_port = dport,
+        };
+        break :start flow;
+    };
+    flow.last_act_ms = now;
+    _ = c.send(flow.host_fd, payload.ptr, payload.len, 0);
+}
+
+/// One that is free, or else the one that has been idle for longest: nothing says when a flow ends.
+fn leastUsed(flows: *[MAX_UDP_FLOWS]UdpFlow) *UdpFlow {
+    var least = &flows[0];
+    for (flows) |*flow| {
+        if (!flow.active) return flow;
+        if (flow.last_act_ms < least.last_act_ms) least = flow;
     }
-    if (found == null) {
-        for (flows) |*fl| {
-            if (!fl.active) {
-                const fd = c.socket(c.AF.INET, c.SOCK.DGRAM, 0);
-                if (fd < 0) return;
-                setNonBlockCloexec(fd);
-                var sa = makeSockAddrIn(destination, dport);
-                if (c.connect(fd, @ptrCast(&sa), @sizeOf(SockAddrIn)) != 0) {
-                    _ = c.close(fd);
-                    return;
-                }
-                const next_gen = fl.gen +% 1;
-                fl.* = .{
-                    .active = true,
-                    .host_fd = fd,
-                    .gen = next_gen,
-                    .guest_mac = src_mac,
-                    .guest_ip = src_ip,
-                    .guest_port = sport,
-                    .remote_ip = dst_ip,
-                    .remote_port = dport,
-                    .last_act_ms = now,
-                };
-                found = fl;
-                break;
-            }
-        }
-    }
-    if (found) |fl| {
-        fl.last_act_ms = now;
-        _ = c.send(fl.host_fd, payload.ptr, payload.len, 0);
-    }
+    return least;
 }
 
 fn handleGuestFrame(
