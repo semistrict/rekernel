@@ -180,9 +180,15 @@ failure to apply the sandbox aborts startup):
   disks (`:ro`) are opened `O_RDONLY` on the host, so even a compromised guest
   kernel cannot write to a read-only image (`-EROFS` in guest and `EBADF` in the
   host OS).
-- **Control / Exec (`kwvsock`):** `rekernel exec` talks to the container over a
-  pre-connected Unix domain socket (`~/.rekernel/run/<name>.sock`) bridged
-  through `--vsock-fd`.
+- **Control / Exec (`kwvsock`):** `rekernel exec` and `stop` talk to the
+  container's supervisor over a Unix domain socket in the container's directory
+  (`~/.rekernel/containers/<name>/control.sock`): who may write to that directory
+  may run programs in the container. The supervisor connects `exec` to the guest
+  over a pre-connected socket (`--vsock-fd`). It is outside of the sandbox, so
+  it takes the guest's packets as those of an adversary: each is checked, what the
+  guest can make it keep has bounds (`src/vsock.zig`), and it passes the data of a
+  connection on without looking at it. The guest's exec server accepts connections
+  from the host only.
 - **Outbound Networking (Pre-Sandbox `SCM_RIGHTS` Egress & `kwnet` Ethernet Brokers):**
   - Unless `--no-net` is passed (or during Wizer `--snapshot` capture, where
     egress is unconditionally disabled), the host spawns two minimal pre-sandbox

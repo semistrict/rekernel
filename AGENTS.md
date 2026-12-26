@@ -26,15 +26,15 @@ emulation, and zero Node.js dependency.
      projects can apply custom guest kernel patches cleanly without forking
      `rekernel`.
 2. **Real-disk & Host-File FS-DAX container lifecycle (`run` / `exec` / `ps` / `stop` / `start` / `rm`):**
-   - Backed by persistent sparse `ext2`/`ext4` block device images (`kwblk`
-     `/dev/wda`, formatted in pure Zig via `src/ext2.zig`) under
-     `~/.rekernel/containers/<name>/root.img`, extra `--disk` volumes, and
-     zero-copy host-file FS-DAX images (`--dax PATH[:ro]` -> `/dev/kwdax0`,
-     mapped `MAP_SHARED` at `>= 4 GiB` for XFS `-o dax=always` with zero guest
-     page-cache duplication across processes).
-   - Control socket (`~/.rekernel/run/<name>.sock`) bridged over `AF_VSOCK`
-     (`--vsock-fd`) so multiple `rekernel exec` calls enter the live running
-     container against its real disk.
+   - All that there is of a container is in `~/.rekernel/containers/<name>/`. Its
+     root directory is an overlay (`guest/disks.c`): the image's files, and above
+     them a persistent sparse disk, `root.img`: a zero-copy host-file FS-DAX
+     image (XFS, `/dev/kwdax<n>`, mapped `MAP_SHARED` at `>= 4 GiB`), or a block
+     device (ext4, `kwblk` `/dev/wd<x>`) with `--root-mode blk`. Extra volumes
+     are `--dax PATH[:ro]` and `--disk PATH[:ro]`.
+   - A container is one run of the image's command. Its supervisor connects the
+     control socket (`control.sock`) with `AF_VSOCK` (`--vsock-fd`) so that
+     `rekernel exec` runs programs beside the command.
 3. **Single Security Model: Wasm SFI + Process-Split SMP COW `fork()` + OS Sandbox:**
    - Compiles Linux 7.4 + pure-Wasm64 userspace via `wasm2c` AOT (Wasm
      linear-memory SFI + typed CFI + zero JIT) with one host OS process per
@@ -80,21 +80,28 @@ emulation, and zero Node.js dependency.
 - `src/wasm_window.zig` — pass over programs of native images, whose address spaces are the host MMU's
 - `src/image_programs.zig` — finds and finishes the programs of an image; the guest's file for one only names it
 - `src/program_glue.zig` — C code between the compiled programs and the compiled kernel
-- `guest/init.c` — PID 1 of an image whose command is a program from a file
+- `guest/init.c` — PID 1 of an image whose command is a program from a file; `rekernel exec` runs programs by its exec server
+- `guest/disks.c` — mounts an image's disks before its first program runs
 - `src/multicall.zig` — native Wasm64 C multicall dispatcher + forked SMP `AF_VSOCK` `PORT` forwarder (`rk_netd`)
 - `src/unikernel.zig` — pure-Wasm64 `CONFIG_KW_UNIKERNEL` linker driver (`--kit`, `--app`, `wasm-ld --shared-memory`)
 - `src/native.zig` — pure-Zig parallel `wasm2c` + C shard compiler driver
-- `src/vsock.zig` — native `AF_VSOCK` (`kwvsock`) multiplexer + `kwtty` client
-- `src/container.zig` — Docker-like real-disk container lifecycle & Unix control socket supervisor
+- `src/container.zig` & `src/container_cli.zig` — container lifecycle, and its command line
+- `src/container_state.zig` — a container's directory: state, lock, names
+- `src/supervisor.zig` — the process that runs a container, and connects `rekernel exec` to it
+- `src/control.zig` — the Unix socket between the two
+- `src/vsock.zig` & `src/guest_exec.zig` — the host's end of `AF_VSOCK` (`kwvsock`), and the protocol of the guest's exec server
+- `src/disk_image.zig` — new disk images (`mkdisk`, roots of containers)
 - `src/seal.zig` — orchestrates asset packing, pure-Wasm64 unikernel linking, and `wasm2c` AOT sealing
 - `scripts/apply-kernel-patches.py` — applies guest kernel patches from `unkernel/kernel/patches/linux/` + downstream `--extra-patch` / `--extra-config`
 - `scripts/bench-selfhost.sh` — times a CMake + Ninja build in self-hosting images against each other and native toolchains
 - `test/sockets.sh` — tests connections between programs of a native image and the host
+- `test/containers.sh` — tests the life of containers
 - `scripts/build-program-test.sh` — builds the kernel of `unkernel/test/programs.test.ts` (programs run from files)
 - `SECURITY.md` — Wasm SFI + process-split SMP COW + Seatbelt/seccomp security model
 - `runtime/` — host runtimes (`rekernel_host.zig`, `rekernel-snapshot-host.c`)
 - `runtime/sandbox.zig` — the host's sandbox (Seatbelt, seccomp-bpf)
 - `runtime/fibers.zig` — a native stack for each of the guest's tasks
+- `runtime/power_button.zig` — SIGTERM and SIGINT, by which the image's command ends in good order
 - `runtime/kwnet_broker.zig` — the other end of the guest's Ethernet device, outside of the sandbox
 - `runtime/{host_tcp,tcp_calls,fd_passing}.zig` — TCP connections of the guest that are sockets of the host
 - `runtime/{program_host,programs,windows,cpu_threads,ticker}.zig` & `runtime/uk_programs.{c,h}` — programs with address

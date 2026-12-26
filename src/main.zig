@@ -2,7 +2,7 @@
 // Copyright (C) 2026 rekernel contributors
 // Native Zig CLI for rekernel: Nix-driven Wasm64 SMP unikernel sealing (`seal` / `build`),
 // wasm64-unknown-linux-musl cross-toolchain driver (`_toolchain`), persistent real-disk
-// container lifecycle (`run` / `exec` / `ps` / `stop` / `start` / `rm`), and `mkdisk`.
+// container lifecycle (container_cli.zig), and `mkdisk`.
 
 const std = @import("std");
 const c = std.c;
@@ -25,6 +25,11 @@ pub const toolchain = @import("toolchain.zig");
 pub const native = @import("native.zig");
 pub const vsock = @import("vsock.zig");
 pub const container = @import("container.zig");
+pub const container_cli = @import("container_cli.zig");
+pub const container_state = @import("container_state.zig");
+pub const control = @import("control.zig");
+pub const disk_image = @import("disk_image.zig");
+pub const guest_exec = @import("guest_exec.zig");
 pub const seal = @import("seal.zig");
 pub const image_programs = @import("image_programs.zig");
 pub const wasm_builder = @import("wasm_builder.zig");
@@ -36,14 +41,12 @@ const USAGE =
     \\  rekernel seal -o <out> [--spec manifest.json] [--kit DIR] [--app NAME=PATH]... [options]
     \\  rekernel build-builder --kit DIR [-o DIR] [--opt O2] [--snapshot] [tool-options]
     \\  rekernel patch-kernel <linux-src> [--extra-patch PATH]... [--extra-config K=V|FILE]...
-    \\  rekernel run [-d] --name <name> [--cpus N] [-p [HOST:]GUEST] [--no-net] [--allow-host HOST[:PORT]] [--enable-wasm-exec] [--enable-arm64-exec] [--wasm-exec-cache DIR] [--wasm-exec-builder PATH] [--root-size MiB] [--root-mode dax|blk] [--disk PATH[:ro]] [--dax PATH[:ro]] <binary>
-    \\  rekernel exec [-e K=V] [-w DIR] <name> <cmd> [args...]
-    \\  rekernel ps
-    \\  rekernel stop <name>
-    \\  rekernel start <name>
-    \\  rekernel rm [-f] <name>
+    \\
+++ container_cli.usage ++
     \\  rekernel mkdisk <out.img> [--size MiB] [--label NAME] [--fs xfs|ext4|ext2]
     \\  rekernel cluster [--nodes N] [--seed U64] [--epoch U64] [--lookahead-ns U64] [--schedule U64] [--verify-hash] <binary> [-- <guest-args>...]
+    \\
+++ container_cli.run_usage ++
     \\
     \\Seal options:
     \\  -o, --output PATH       Output executable (.wasm, native binary, or .a with --lib)
@@ -186,7 +189,7 @@ pub fn main(init: std.process.Init) !void {
         const out_path = rest[0];
         var size_mib: u32 = 256;
         var label: []const u8 = "rekernel-data";
-        var fs_opt: ?[]const u8 = null;
+        var file_system: disk_image.FileSystem = .xfs;
         var i: usize = 1;
         while (i < rest.len) : (i += 1) {
             if (std.mem.eql(u8, rest[i], "--size") and i + 1 < rest.len) {
@@ -197,13 +200,16 @@ pub fn main(init: std.process.Init) !void {
                 label = rest[i];
             } else if (std.mem.eql(u8, rest[i], "--fs") and i + 1 < rest.len) {
                 i += 1;
-                if (!std.mem.eql(u8, rest[i], "auto")) fs_opt = rest[i];
+                file_system = std.meta.stringToEnum(disk_image.FileSystem, rest[i]) orelse {
+                    try std.Io.File.stderr().writeStreamingAll(io, "rekernel mkdisk: --fs is xfs, ext4 or ext2\n");
+                    c._exit(1);
+                };
             } else {
                 try std.Io.File.stderr().writeStreamingAll(io, "rekernel mkdisk: unknown option\n");
                 c._exit(1);
             }
         }
-        const created_fs = container.mkfsDaxImage(gpa, io, out_path, size_mib, label, fs_opt) catch |err| switch (err) {
+        disk_image.create(gpa, io, out_path, size_mib, label, file_system) catch |err| switch (err) {
             error.ImageTooSmall => {
                 const emsg = try std.fmt.allocPrint(arena, "rekernel mkdisk: XFS requires --size >= {d} MiB (or pass --fs ext4|ext2 for smaller images)\n", .{xfs.MIN_SIZE_MIB});
                 try std.Io.File.stderr().writeStreamingAll(io, emsg);
@@ -211,7 +217,7 @@ pub fn main(init: std.process.Init) !void {
             },
             else => return err,
         };
-        const msg = try std.fmt.allocPrint(arena, "rekernel: created {d} MiB sparse {s} FS-DAX disk {s} (label={s})\n", .{ size_mib, created_fs, out_path, label });
+        const msg = try std.fmt.allocPrint(arena, "rekernel: created {d} MiB sparse {t} FS-DAX disk {s} (label={s})\n", .{ size_mib, file_system, out_path, label });
         try std.Io.File.stdout().writeStreamingAll(io, msg);
         return;
     }
@@ -308,21 +314,9 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    if (std.mem.eql(u8, sub, "_supervise")) {
-        var home: []const u8 = "";
-        var name: []const u8 = "";
-        var i: usize = 0;
-        while (i < rest.len) : (i += 1) {
-            if (std.mem.eql(u8, rest[i], "--home") and i + 1 < rest.len) {
-                i += 1;
-                home = rest[i];
-            } else {
-                name = rest[i];
-            }
-        }
-        try container.runSuperviseEntry(gpa, io, home, name);
-        return;
-    }
+    // Their threads may still be busy, and end with the process.
+    if (std.mem.eql(u8, sub, "_supervise")) c._exit(try container.superviseMain(arena, io, rest));
+    if (try container_cli.main(arena, io, env_map, sub, rest)) |code| c._exit(code);
 
     if (std.mem.eql(u8, sub, "build-builder")) {
         var kit_dir: ?[]const u8 = env_map.get("REKERNEL_KIT");
@@ -430,222 +424,6 @@ pub fn main(init: std.process.Init) !void {
             .exited => |code| if (code != 0) c._exit(code),
             else => c._exit(1),
         }
-        return;
-    }
-
-    if (std.mem.eql(u8, sub, "run")) {
-        var name: []const u8 = "";
-        var binary: []const u8 = "";
-        var root_size_mib: u32 = 256;
-        var root_mode: []const u8 = "dax";
-        var memory_mib: u32 = 128;
-        var cpus: u32 = 0;
-        var detach = false;
-        var home_override: ?[]const u8 = null;
-        var extra_disks: std.ArrayList([]const u8) = .empty;
-        var dax_disks: std.ArrayList([]const u8) = .empty;
-        var run_ports: std.ArrayList([]const u8) = .empty;
-        var no_net = false;
-        var allow_hosts: std.ArrayList([]const u8) = .empty;
-        var enable_wasm_exec = false;
-        var enable_arm64_exec = false;
-        var wasm_exec_cache: ?[]const u8 = null;
-        var wasm_exec_builder: ?[]const u8 = null;
-
-        var i: usize = 0;
-        while (i < rest.len) : (i += 1) {
-            const a = rest[i];
-            if (std.mem.eql(u8, a, "-d") or std.mem.eql(u8, a, "--detach")) {
-                detach = true;
-            } else if (std.mem.eql(u8, a, "--no-net")) {
-                no_net = true;
-            } else if (std.mem.eql(u8, a, "--allow-host") and i + 1 < rest.len) {
-                i += 1;
-                try allow_hosts.append(arena, rest[i]);
-            } else if (std.mem.eql(u8, a, "--enable-wasm-exec")) {
-                enable_wasm_exec = true;
-            } else if (std.mem.eql(u8, a, "--enable-arm64-exec")) {
-                enable_arm64_exec = true;
-            } else if (std.mem.eql(u8, a, "--wasm-exec-cache") and i + 1 < rest.len) {
-                i += 1;
-                wasm_exec_cache = rest[i];
-            } else if (std.mem.eql(u8, a, "--wasm-exec-builder") and i + 1 < rest.len) {
-                i += 1;
-                wasm_exec_builder = rest[i];
-            } else if (std.mem.eql(u8, a, "--cpus") and i + 1 < rest.len) {
-                i += 1;
-                cpus = try std.fmt.parseInt(u32, rest[i], 10);
-            } else if ((std.mem.eql(u8, a, "-p") or std.mem.eql(u8, a, "--port")) and i + 1 < rest.len) {
-                i += 1;
-                _ = try spec_mod.parsePortSpec(rest[i]);
-                try run_ports.append(arena, rest[i]);
-            } else if (std.mem.eql(u8, a, "--name") and i + 1 < rest.len) {
-                i += 1;
-                name = rest[i];
-            } else if (std.mem.eql(u8, a, "--root-size") and i + 1 < rest.len) {
-                i += 1;
-                root_size_mib = try std.fmt.parseInt(u32, rest[i], 10);
-            } else if (std.mem.eql(u8, a, "--root-mode") and i + 1 < rest.len) {
-                i += 1;
-                root_mode = rest[i];
-            } else if (std.mem.eql(u8, a, "--mem") and i + 1 < rest.len) {
-                i += 1;
-                memory_mib = try std.fmt.parseInt(u32, rest[i], 10);
-            } else if (std.mem.eql(u8, a, "--disk") and i + 1 < rest.len) {
-                i += 1;
-                try extra_disks.append(arena, rest[i]);
-            } else if (std.mem.eql(u8, a, "--dax") and i + 1 < rest.len) {
-                i += 1;
-                try dax_disks.append(arena, rest[i]);
-            } else if (std.mem.eql(u8, a, "--home") and i + 1 < rest.len) {
-                i += 1;
-                home_override = rest[i];
-            } else if (!std.mem.startsWith(u8, a, "-")) {
-                binary = a;
-            } else {
-                const msg = try std.fmt.allocPrint(arena, "rekernel run: unknown option {s}\n", .{a});
-                try std.Io.File.stderr().writeStreamingAll(io, msg);
-                c._exit(1);
-            }
-        }
-        if (name.len == 0 or binary.len == 0) {
-            try std.Io.File.stderr().writeStreamingAll(io, "usage: rekernel run [-d] --name <name> [--root-size MiB] [--disk PATH[:ro]] <binary>\n");
-            c._exit(1);
-        }
-        try container.runContainer(gpa, io, env_map, self_exe, .{
-            .name = name,
-            .binary = binary,
-            .root_size_mib = root_size_mib,
-            .root_mode = root_mode,
-            .extra_disks = extra_disks.items,
-            .dax_disks = dax_disks.items,
-            .ports = run_ports.items,
-            .no_net = no_net,
-            .allow_hosts = allow_hosts.items,
-            .enable_wasm_exec = enable_wasm_exec,
-            .enable_arm64_exec = enable_arm64_exec,
-            .wasm_exec_cache = wasm_exec_cache,
-            .wasm_exec_builder = wasm_exec_builder,
-            .cpus = cpus,
-            .detach = detach,
-            .memory_mib = memory_mib,
-            .home_override = home_override,
-        });
-        return;
-    }
-
-    if (std.mem.eql(u8, sub, "exec")) {
-        var name: []const u8 = "";
-        var cwd: ?[]const u8 = null;
-        var home_override: ?[]const u8 = null;
-        var envs: std.ArrayList([]const u8) = .empty;
-        var cmd_argv: std.ArrayList([]const u8) = .empty;
-
-        var i: usize = 0;
-        while (i < rest.len) : (i += 1) {
-            const a = rest[i];
-            if (name.len == 0) {
-                if ((std.mem.eql(u8, a, "-e") or std.mem.eql(u8, a, "--env")) and i + 1 < rest.len) {
-                    i += 1;
-                    try envs.append(arena, rest[i]);
-                } else if ((std.mem.eql(u8, a, "-w") or std.mem.eql(u8, a, "--workdir")) and i + 1 < rest.len) {
-                    i += 1;
-                    cwd = rest[i];
-                } else if (std.mem.eql(u8, a, "--home") and i + 1 < rest.len) {
-                    i += 1;
-                    home_override = rest[i];
-                } else if (std.mem.eql(u8, a, "--")) {
-                    continue;
-                } else {
-                    name = a;
-                }
-            } else {
-                if (cmd_argv.items.len == 0 and std.mem.eql(u8, a, "--")) continue;
-                try cmd_argv.append(arena, a);
-            }
-        }
-        if (name.len == 0 or cmd_argv.items.len == 0) {
-            try std.Io.File.stderr().writeStreamingAll(io, "usage: rekernel exec [-e K=V] [-w DIR] <name> <cmd> [args...]\n");
-            c._exit(1);
-        }
-        const code = try container.execContainer(gpa, io, env_map, .{
-            .name = name,
-            .argv = cmd_argv.items,
-            .env = envs.items,
-            .cwd = cwd,
-            .home_override = home_override,
-        });
-        if (code != 0) c._exit(code);
-        return;
-    }
-
-    if (std.mem.eql(u8, sub, "ps")) {
-        var home_override: ?[]const u8 = null;
-        if (rest.len >= 2 and std.mem.eql(u8, rest[0], "--home")) home_override = rest[1];
-        try container.listContainers(gpa, io, env_map, home_override);
-        return;
-    }
-
-    if (std.mem.eql(u8, sub, "stop")) {
-        var name: []const u8 = "";
-        var home_override: ?[]const u8 = null;
-        var i: usize = 0;
-        while (i < rest.len) : (i += 1) {
-            if (std.mem.eql(u8, rest[i], "--home") and i + 1 < rest.len) {
-                i += 1;
-                home_override = rest[i];
-            } else {
-                name = rest[i];
-            }
-        }
-        if (name.len == 0) {
-            try std.Io.File.stderr().writeStreamingAll(io, "usage: rekernel stop <name>\n");
-            c._exit(1);
-        }
-        try container.stopContainer(gpa, io, env_map, name, home_override);
-        return;
-    }
-
-    if (std.mem.eql(u8, sub, "start")) {
-        var name: []const u8 = "";
-        var home_override: ?[]const u8 = null;
-        var i: usize = 0;
-        while (i < rest.len) : (i += 1) {
-            if (std.mem.eql(u8, rest[i], "--home") and i + 1 < rest.len) {
-                i += 1;
-                home_override = rest[i];
-            } else {
-                name = rest[i];
-            }
-        }
-        if (name.len == 0) {
-            try std.Io.File.stderr().writeStreamingAll(io, "usage: rekernel start <name>\n");
-            c._exit(1);
-        }
-        try container.startContainer(gpa, io, env_map, self_exe, name, home_override);
-        return;
-    }
-
-    if (std.mem.eql(u8, sub, "rm")) {
-        var name: []const u8 = "";
-        var force = false;
-        var home_override: ?[]const u8 = null;
-        var i: usize = 0;
-        while (i < rest.len) : (i += 1) {
-            if (std.mem.eql(u8, rest[i], "-f") or std.mem.eql(u8, rest[i], "--force")) {
-                force = true;
-            } else if (std.mem.eql(u8, rest[i], "--home") and i + 1 < rest.len) {
-                i += 1;
-                home_override = rest[i];
-            } else {
-                name = rest[i];
-            }
-        }
-        if (name.len == 0) {
-            try std.Io.File.stderr().writeStreamingAll(io, "usage: rekernel rm [-f] <name>\n");
-            c._exit(1);
-        }
-        try container.removeContainer(gpa, io, env_map, name, force, home_override);
         return;
     }
 
@@ -889,7 +667,7 @@ pub fn main(init: std.process.Init) !void {
     else if (obj_cache_dir) |d|
         d
     else
-        try std.fmt.allocPrint(arena, "{s}/cache/obj", .{try container.resolveRekernelHome(arena, env_map, null)});
+        try std.fmt.allocPrint(arena, "{s}/cache/obj", .{try container.homeDirectory(arena, env_map)});
     const repo_root = try findRepoRoot(arena, io, env_map, self_exe);
     const res = try seal.sealUnikernel(gpa, io, .{
         .spec = spec,

@@ -11,7 +11,8 @@
 #
 #   programs           memory, fork(), signals, interrupts and CPUs of such programs, by the tests of
 #                      those that a browser's guest runs (unkernel/test/programs) and of `cow-fork`,
-#                      and their connections with this machine (test/sockets.sh)
+#                      their connections with this machine (test/sockets.sh), and the life of
+#                      containers that have them (test/containers.sh)
 #   selfhost-programs  as `selfhost`, by `selfHostProgramsImage`
 {
   pkgs,
@@ -51,7 +52,10 @@ let
 
   programs = lib.genAttrs [ "mmu" "forks" "interrupts" "cpus" "sockets" ] (name: "${testPrograms}/${name}.c") // {
     cow-fork-stress = "${../test/fixtures/cow-fork-stress.c}";
+    contained = containedSource;
+    other = containedSource;
   };
+  containedSource = "${../test/fixtures/contained.c}";
   linkedPrograms = programPkgs.runCommandCC "rekernel-test-programs" { } (
     ''
       mkdir -p "$out/bin"
@@ -69,6 +73,16 @@ let
     apps = map (name: { inherit name; path = "${linkedPrograms}/bin/${name}"; }) (lib.attrNames programs);
   };
 
+  # A container whose image has the program in the kernel.
+  fusedImage = mkUnikernel {
+    name = "contained";
+    kitDir = kernelKit;
+    opt = "O2";
+    inherit cmdline;
+    apps = [ { name = "contained"; path = containedSource; } ];
+    entrypoint = [ "/usr/bin/contained" ];
+  };
+
   # The other end of the image's connections.
   sockets = pkgs.runCommandCC "rekernel-sockets" { } ''
     $CC -Wall -O2 ${testPrograms}/sockets.c -lpthread -o "$out"
@@ -78,7 +92,7 @@ let
   # and nothing that a kernel in trouble does. `suite` is for the programs that print "ok TEST" or
   # "not ok TEST" for each of COUNT tests.
   mkCheck = name: script: pkgs.runCommand "rekernel-check-${name}" {
-    nativeBuildInputs = [ pkgs.e2fsprogs rekernel ] ++ lib.optional isLinux pkgs.util-linux; # unshare
+    nativeBuildInputs = [ pkgs.e2fsprogs pkgs.procps rekernel ] ++ lib.optional isLinux pkgs.util-linux; # unshare
   } ''
     export HOME="$TMPDIR"
     finish() { # NAME STATUS PASSED
@@ -212,6 +226,8 @@ in
     mkdir logs
     LOGS="$PWD/logs" bash ${../test/sockets.sh} "$image" ${sockets} 1 4 32
     echo "ok sockets" | tee -a "$out"
+    LOGS="$PWD/containers" bash ${../test/containers.sh} rekernel "$image" ${fusedImage}/bin/contained
+    echo "ok containers" | tee -a "$out"
 
     run cpus-8 "$image" --cpus 8 -- /usr/bin/cow-fork-stress
     run cpus-32 "$image" --cpus 32 -- /usr/bin/cow-fork-stress

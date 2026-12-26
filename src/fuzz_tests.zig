@@ -320,15 +320,15 @@ fn fuzzHostWireOne(_: void, smith: *std.testing.Smith) !void {
     const input = buf[0..smith.slice(&buf)];
 
     // A) Vsock 44-byte header decode/encode lossless round-trip + frame validation.
-    if (input.len >= vsock.VSOCK_HEADER_SIZE) {
-        const hdr = vsock.decodeHeader(input[0..vsock.VSOCK_HEADER_SIZE]);
-        var reenc: [vsock.VSOCK_HEADER_SIZE]u8 = undefined;
+    if (input.len >= vsock.header_size) {
+        const hdr = vsock.decodeHeader(input[0..vsock.header_size]);
+        var reenc: [vsock.header_size]u8 = undefined;
         vsock.encodeHeader(hdr, &reenc);
-        try std.testing.expectEqualSlices(u8, input[0..vsock.VSOCK_HEADER_SIZE], &reenc);
+        try std.testing.expectEqualSlices(u8, input[0..vsock.header_size], &reenc);
         if (host_wire.validateVsockFrame(input)) {
-            try std.testing.expectEqual(@as(usize, hdr.len), input.len - vsock.VSOCK_HEADER_SIZE);
+            try std.testing.expectEqual(@as(usize, hdr.len), input.len - vsock.header_size);
             try std.testing.expectEqual(@as(u16, 1), hdr.type);
-            try std.testing.expect(hdr.op >= 1 and hdr.op <= 7);
+            try std.testing.expect(std.enums.tagName(vsock.Operation, hdr.op) != null);
         }
     } else {
         try std.testing.expect(!host_wire.validateVsockFrame(input));

@@ -118,6 +118,7 @@
               cp -r "${wabt}/third_party/simde" "$out/share/rekernel/wabt/third_party/simde"
               cp -r "${unkernelDir "unikernel/include"}" "$out/share/rekernel/unkernel/unikernel/include"
               install -Dm644 "${unkernelDir "guest/src/kw_net_up.h"}" "$out/share/rekernel/unkernel/guest/src/kw_net_up.h"
+              install -Dm644 "${unkernelDir "guest/src/kw_exec_server.h"}" "$out/share/rekernel/unkernel/guest/src/kw_exec_server.h"
             '';
             meta = {
               description = "Nix-driven pure-Wasm64 SMP Linux 7.4 unikernel builder & real-disk container runtime";

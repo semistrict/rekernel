@@ -106,7 +106,7 @@ const seccomp = struct {
         "msync",           "mincore",         "madvise",     "brk",          "arch_prctl",      "clock_gettime", "nanosleep",
         "clock_nanosleep", "getrandom",       "futex",       "rt_sigaction", "rt_sigprocmask",  "rt_sigreturn",  "sched_yield",
         "sigaltstack",     "wait4",           "getpid",      "gettid",       "set_robust_list", "rseq",          "exit",
-        "exit_group",      "restart_syscall",
+        "exit_group",      "restart_syscall", "rt_sigtimedwait",
     };
 
     const no_child_of_these = linux.CLONE.PTRACE | linux.CLONE.NEWNS | linux.CLONE.NEWCGROUP | linux.CLONE.NEWUTS |

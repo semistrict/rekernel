@@ -361,11 +361,12 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
         });
     }
 
-    if (opts.has_init) {
-        const init_o = try std.fmt.allocPrint(a, "{s}/init.o", .{tmp});
-        const init_c = try std.fmt.allocPrint(a, "{s}/guest/init.c", .{opts.repo_root});
-        try compileWasmC(a, io, clang, sysroot_inc, init_c, init_o, opts.opt, is_smp, opts.lto, opts.pgo_use);
-        try app_local_objs.append(a, init_o);
+    const guest_sources: []const []const u8 = if (opts.has_init) &.{ "disks", "init" } else &.{"disks"};
+    for (guest_sources) |name| {
+        const source = try std.fmt.allocPrint(a, "{s}/guest/{s}.c", .{ opts.repo_root, name });
+        const object = try std.fmt.allocPrint(a, "{s}/{s}.o", .{ tmp, name });
+        try compileWasmC(a, io, clang, sysroot_inc, source, object, opts.opt, is_smp, opts.lto, opts.pgo_use);
+        try app_local_objs.append(a, object);
     }
 
     // Generate & compile multicall dispatcher (includes native wasm64 netd thread).

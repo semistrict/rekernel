@@ -192,32 +192,53 @@ tar -C my-project -cf source.tar .
 [PGO](#profile-guided-optimization-pgo) workload, and `scripts/bench-selfhost.sh` compares it with
 native toolchains.
 
-## Real-Disk & FS-DAX Persistent Containers (`run` / `exec` / `stop` / `start`)
+## Containers (`run` / `exec` / `stop` / `start`)
 
-By default, `rekernel run` and `rekernel mkdisk` back container storage with
-**host-file FS-DAX** (`/dev/kwdax0`, mounted with XFS `-o dax=always`) using a
-pure-Zig XFS v5 materializer (embedded sparse 64 MiB XFS v5 template stamped
-with a fresh random UUID + label + Castagnoli CRC32C and grown online inside the
-Linux 7.4 guest via `XFS_IOC_FSGROWFSDATA`) — zero `mkfs.xfs` / `xfsprogs`
-dependency on macOS or Linux — so guests bypass the Linux page cache and share
-physical host pages across concurrent processes with zero per-process RAM
-duplication. Pass `--fs ext4`/`--fs ext2` for ext images or `--root-mode blk` to
-use traditional `kwblk` (`/dev/wda`) block storage instead.
+`rekernel run` boots an image with a disk of its own, on which everything stays that its programs write anywhere in
+the root directory. The files of the image are below that, as the layers of a container are: they are the image's own
+again in the next container.
 
 ```sh
-# Create a sparse XFS v5 FS-DAX volume (pure Zig, zero xfsprogs needed)
-rekernel mkdisk vol.img --size 256 --label pgdata
+# In the background, with 4 CPUs and a port of this machine
+rekernel run -d --name web --cpus 4 -p 8080:80 ./result/bin/web-image
 
-# Start a detached container backed by persistent FS-DAX storage & exposed ports
-rekernel run -d --name pg --cpus 16 -p 5432:5432 --dax vol.img ./result/bin/postgres-unikernel
-
-# Inspect, exec, stop (flushes disk), restart, and remove
 rekernel ps
-rekernel exec pg /usr/bin/initdb -D /var/lib/postgresql/data
-rekernel stop pg
-rekernel start pg
-rekernel rm -f pg
+rekernel exec web ls -l /var/log        # beside the image's command
+rekernel exec -i web sh -c 'cat >/etc/motd' <motd
+rekernel stop web                       # SIGTERM to the command, which has 10 s to end
+rekernel start web                      # with the options, and the files, that it had
+rekernel rm -f web
 ```
+
+A container ends when its command does, and its exit code is that of `rekernel run`. `run -d` returns once programs
+can run in it. What follows the image is a command in place of its own. The command has the console of the image,
+which is a terminal: input from a file or a pipe gets to it, but not its end (`exec -i` is for that). All that there
+is of a container is in `~/.rekernel/containers/NAME` (or `$REKERNEL_HOME/containers/NAME`), among it `console.log`,
+which has the output of one in the background.
+
+`rekernel exec` needs an image whose
+[programs have address spaces of their own](#programs-with-address-spaces-of-their-own-in-a-native-image).
+There are only pipes for its programs, no terminal. Without `-i` they get no input.
+
+### Disks
+
+The disk for the root directory is XFS that the guest maps (FS-DAX) rather than copies: programs share the pages of
+the host's file, and none of them is in the guest's memory too. `--root-mode blk` is a block device with ext4 instead,
+`--root-size` sets its size (256 MiB; it is a sparse file). Further disks are for data that outlives a container, or
+that containers share. `rekernel mkdisk` makes one, without `mkfs`, and the environment says where it is mounted:
+
+```sh
+rekernel mkdisk vol.img --size 1024 --label pgdata
+rekernel run --name init -e REKERNEL_DAX_MOUNT=/var/lib/postgresql --dax vol.img ./result/bin/postgres-unikernel \
+  /usr/bin/initdb -D /var/lib/postgresql/data
+rekernel run -d --name pg -e REKERNEL_DAX_MOUNT=/var/lib/postgresql --dax vol.img ./result/bin/postgres-unikernel
+```
+
+(`REKERNEL_DISK_MOUNT` is the same for `--disk`.) A disk that one image can write to is no other image's at the same
+time: that is an error, unless both have it as `PATH:ro`.
+
+XFS maps files only if its blocks are as large as the guest's pages. Those of `mkdisk` have 4 KiB, so on Macs with
+Apple silicon, whose pages have 16 KiB, the guest's page cache holds copies: slower, but nothing else changes.
 
 ## Outbound Networking (`--no-net` / `--allow-host`)
 

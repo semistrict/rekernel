@@ -31,6 +31,7 @@ const cpu_threads = @import("cpu_threads.zig");
 const program_host = @import("program_host.zig");
 const host_tcp = @import("host_tcp.zig");
 const tcp_calls = @import("tcp_calls.zig");
+const power_button = @import("power_button.zig");
 const programs = @import("programs.zig");
 const sandbox = @import("sandbox.zig");
 
@@ -105,6 +106,7 @@ const KW_W2C_IRQ_NET: u32 = 2;
 const KW_W2C_IRQ_INPUT: u32 = 5;
 const KW_W2C_IRQ_VSOCK: u32 = 6;
 pub const KW_W2C_IRQ_TCP: u32 = 16;
+const KW_W2C_IRQ_POWER: u32 = 17;
 
 const KW_W2C_ERR_INVALID: c_int = -1;
 const KW_W2C_ERR_TRAP: c_int = -2;
@@ -4167,6 +4169,15 @@ fn hostTermSignalHandler(sig: c.SIG) callconv(.c) void {
     c._exit(128 + @as(c_int, @intCast(@intFromEnum(sig))));
 }
 
+// The first program of the guest gets SIGTERM, which it passes on to the command: guest/init.c.
+fn askToEnd(context: *anyopaque) void {
+    _ = raiseHostIrq(@ptrCast(@alignCast(context)), KW_W2C_IRQ_POWER);
+}
+fn endNow(_: *anyopaque, signal: c_int) void {
+    uk_meta_pgo_flush();
+    c._exit(128 + signal);
+}
+
 fn registerHostOnlyFd(fd: c_int) void {
     if (fd >= 0 and g_host_only_fd_count < g_host_only_fds.len) {
         g_host_only_fds[g_host_only_fd_count] = fd;
@@ -4289,6 +4300,8 @@ fn vsockFdRxLoop(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
         if (!wire.validateVsockFrame(pkt.?[0..total])) continue;
         if (kw_w2c_vsock_deliver(b.vm, pkt, total) != 0) break;
     }
+    // Who runs the machine is gone, and nobody could end it any more.
+    if (cfg.has_programs) askToEnd(b.vm.?);
     return null;
 }
 
@@ -6127,6 +6140,34 @@ fn fdFileSize(fd: c_int) ?u64 {
     return @intCast(end);
 }
 
+extern "c" fn flock(fd: c_int, operation: c_int) c_int;
+
+/// Of PATH[:ro], or says why not. A file that one machine writes to is no other machine's: each has its own idea of
+/// what the file system on it is like.
+fn openDiskFile(spec: []const u8) ?struct { fd: c_int, ro: bool } {
+    const read_only = std.mem.endsWith(u8, spec, ":ro");
+    var path_buf: [4096]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&path_buf, "{s}", .{spec[0 .. spec.len - @as(usize, if (read_only) 3 else 0)]}, 0) catch {
+        writeStderr("rekernel-host: the path of the disk is too long\n");
+        return null;
+    };
+    const fd = c.open(path, if (read_only) .{ .ACCMODE = .RDONLY } else .{ .ACCMODE = .RDWR });
+    if (fd < 0) {
+        perror(path);
+        return null;
+    }
+    // For as long as any process of the machine has it. Not every file system knows of locks.
+    const operation: c_int = if (read_only) c.LOCK.SH | c.LOCK.NB else c.LOCK.EX | c.LOCK.NB;
+    if (flock(fd, operation) != 0 and std.posix.errno(@as(c_int, -1)) == .AGAIN) {
+        writeStderr("rekernel-host: another machine uses the disk ");
+        writeStderr(path);
+        writeStderr("\n");
+        _ = c.close(fd);
+        return null;
+    }
+    return .{ .fd = fd, .ro = read_only };
+}
+
 fn addFdDisk(
     fd_disks: *[KW_W2C_MAX_DISKS]FdDisk,
     blk_ops: *[KW_W2C_MAX_DISKS]KwW2cBlkOps,
@@ -6242,6 +6283,11 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
             passthrough = true;
             continue;
         }
+        if (!passthrough and std.mem.eql(u8, arg, "--rekernel-describe")) {
+            // For `rekernel run`: whether other programs can run in it than its command.
+            const description = std.fmt.comptimePrint("{{\"programs\":{}}}\n", .{cfg.has_programs});
+            return if (writeAllFd(1, description, description.len)) 0 else 1;
+        }
         if (!passthrough and std.mem.eql(u8, arg, "--mem") and i + 1 < uargc) {
             i += 1;
             mem_mib = @intCast(strtoul(argv[i].?, null, 10));
@@ -6284,26 +6330,8 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         }
         if (!passthrough and std.mem.eql(u8, arg, "--disk") and i + 1 < uargc) {
             i += 1;
-            const spec = cSpan(argv[i].?);
-            var ro = false;
-            var path = spec;
-            if (std.mem.endsWith(u8, spec, ":ro")) {
-                ro = true;
-                path = spec[0 .. spec.len - 3];
-            }
-            var pbuf: [4096]u8 = undefined;
-            if (path.len >= pbuf.len) {
-                writeStderr("rekernel-host: disk path too long\n");
-                return 1;
-            }
-            @memcpy(pbuf[0..path.len], path);
-            pbuf[path.len] = 0;
-            const fd = c.open(@ptrCast(&pbuf), if (ro) .{ .ACCMODE = .RDONLY } else .{ .ACCMODE = .RDWR });
-            if (fd < 0) {
-                perror("rekernel-host: open disk");
-                return 1;
-            }
-            if (!addFdDisk(&fd_disks, &blk_ops, &num_disks, fd, ro, true)) return 1;
+            const file = openDiskFile(cSpan(argv[i].?)) orelse return 1;
+            if (!addFdDisk(&fd_disks, &blk_ops, &num_disks, file.fd, file.ro, true)) return 1;
             continue;
         }
         if (!passthrough and std.mem.eql(u8, arg, "--blk-fd") and i + 1 < uargc) {
@@ -6320,26 +6348,8 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
                 writeStderr("rekernel-host: too many --dax devices\n");
                 return 1;
             }
-            const spec = cSpan(argv[i].?);
-            var ro = false;
-            var path = spec;
-            if (std.mem.endsWith(u8, spec, ":ro")) {
-                ro = true;
-                path = spec[0 .. spec.len - 3];
-            }
-            var pbuf: [4096]u8 = undefined;
-            if (path.len >= pbuf.len) {
-                writeStderr("rekernel-host: dax path too long\n");
-                return 1;
-            }
-            @memcpy(pbuf[0..path.len], path);
-            pbuf[path.len] = 0;
-            const fd = c.open(@ptrCast(&pbuf), if (ro) .{ .ACCMODE = .RDONLY } else .{ .ACCMODE = .RDWR });
-            if (fd < 0) {
-                perror("rekernel-host: open dax");
-                return 1;
-            }
-            dax_specs[num_dax] = .{ .fd = fd, .ro = if (ro) 1 else 0 };
+            const file = openDiskFile(cSpan(argv[i].?)) orelse return 1;
+            dax_specs[num_dax] = .{ .fd = file.fd, .ro = if (file.ro) 1 else 0 };
             dax_close[num_dax] = true;
             num_dax += 1;
             continue;
@@ -6697,8 +6707,8 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         g_display_mu_init = true;
     }
 
-    // An external supervisor, which has --vsock-fd, forwards the ports itself.
-    const publishes = vsock_fd < 0 and !no_ports and num_ports > 0;
+    // The kernel without programs has its ports on AF_VSOCK too, which is not its own with --vsock-fd.
+    const publishes = (cfg.has_programs or vsock_fd < 0) and !no_ports and num_ports > 0;
     var listeners: [MAX_PORT_MAPPINGS]c_int = undefined;
     if (publishes and !bindTcpListeners(ports[0..num_ports], &listeners)) return 1;
 
@@ -6800,12 +6810,16 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         stopHelpers();
         kw_w2c_destroy(vm);
     }
-    g_signal_vm = vm;
-    var term_sa: c.Sigaction = std.mem.zeroes(c.Sigaction);
-    term_sa.handler = .{ .handler = hostTermSignalHandler };
-    _ = c.sigemptyset(&term_sa.mask);
-    _ = c.sigaction(c.SIG.TERM, &term_sa, null);
-    _ = c.sigaction(c.SIG.INT, &term_sa, null);
+    if (cfg.has_programs) {
+        power_button.reserveSignals();
+    } else {
+        g_signal_vm = vm;
+        var term_sa: c.Sigaction = std.mem.zeroes(c.Sigaction);
+        term_sa.handler = .{ .handler = hostTermSignalHandler };
+        _ = c.sigemptyset(&term_sa.mask);
+        _ = c.sigaction(c.SIG.TERM, &term_sa, null);
+        _ = c.sigaction(c.SIG.INT, &term_sa, null);
+    }
     if (req_cpus > 0) kw_w2c_set_cpus(vm, req_cpus);
     if (det_enabled) {
         kw_w2c_configure_det(
@@ -6839,11 +6853,6 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     if (vsock_fd >= 0) {
         vsock_bridge.vm = vm;
         vsock_bridge.smp_ctrl = vm.smp_ctrl;
-        if (!use_builtin_ports) {
-            if (pthread_create(&vsock_bridge.rx_thread, null, vsockFdRxLoop, &vsock_bridge) == 0) {
-                vsock_bridge.rx_started = true;
-            }
-        }
     }
     // Each of the guest's connections is a descriptor here. Those of hnet are fewer.
     raiseDescriptorLimit(if (cfg.has_programs) host_tcp.HostTcp.max_connections else 4096);
@@ -6923,6 +6932,18 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
                 perror("rekernel-host: spawn jit recorder");
                 return 255;
             }
+        }
+    }
+
+    var button: power_button.PowerButton = .{ .context = vm, .ask = askToEnd, .end = endNow };
+    if (cfg.has_programs) button.start() catch {
+        perror("rekernel-host: thread for signals");
+        return 255;
+    };
+
+    if (vsock_fd >= 0 and !use_builtin_ports) {
+        if (pthread_create(&vsock_bridge.rx_thread, null, vsockFdRxLoop, &vsock_bridge) == 0) {
+            vsock_bridge.rx_started = true;
         }
     }
 
