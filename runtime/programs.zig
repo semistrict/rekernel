@@ -307,8 +307,7 @@ pub const OnCpu = struct {
     /// The one that runs.
     task: Task = .{},
     stack_limit: usize = 0,
-    /// What a program was not let write to last. Its next fault there is for that write, whatever the host says: to an
-    /// arm64 CPU, an atomic instruction reads from a page that is not there.
+    /// What the program has just written to though its window does not let it, until the kernel hears of that.
     refused: usize = 0,
     /// It has no task to run.
     idle: std.atomic.Value(bool) = .init(true),
@@ -385,19 +384,6 @@ pub const OnCpu = struct {
         if (self.shared.in_program.load(.monotonic) == 0) return null;
         const window = (self.current() orelse return null).window;
         return .{ window, window.offsetOf(address) orelse return null };
-    }
-
-    /// The program writes to `address` of its window, which the kernel has not let it write to. Without the page it
-    /// faults again, for the kernel to see.
-    pub fn refuse(self: *OnCpu, window: *Window, address: usize) void {
-        self.programs.windows.takeAway(window, window.offsetOf(address).?);
-        self.refused = address;
-    }
-
-    /// Whether the fault at `address` is for a write, which `wrote` says for this host.
-    pub fn writes(self: *OnCpu, address: usize, wrote: bool) bool {
-        defer self.refused = 0;
-        return wrote or address == self.refused;
     }
 
     /// The current task's instance, as the first.
@@ -774,12 +760,6 @@ test "a task has its own instance of a program" {
     cpu.shared.in_program.raw = 0;
     try testing.expectEqual(null, cpu.touched(machine.windows.list[1].base.raw));
     try testing.expectEqual(.kernel, cpu.activity());
-
-    // Some hosts call a write that was refused a read.
-    cpu.refused = 0x1005;
-    try testing.expect(cpu.writes(0x1005, false));
-    try testing.expect(!cpu.writes(0x1005, false));
-    try testing.expect(cpu.writes(0x1005, true));
 
     // Another task, another instance.
     const task = cpu.task;

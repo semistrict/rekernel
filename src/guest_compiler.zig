@@ -116,8 +116,11 @@ pub const GuestCompiler = struct {
     pub fn compileApp(compiler: GuestCompiler, a: std.mem.Allocator, io: std.Io, path: []const u8, object: []const u8) !void {
         if (std.mem.endsWith(u8, path, ".c")) return compiler.compileC(a, io, path, object);
         if (std.mem.endsWith(u8, path, ".zig")) return compiler.compileZig(a, io, path, object);
-        if (!std.mem.endsWith(u8, path, ".o") and !std.mem.endsWith(u8, path, ".a") and !isObjectOrArchive(io, path))
-            return error.UnsupportedAppInput;
+        const cwd = std.Io.Dir.cwd();
+        // An object stays as it is. It is mostly one of `wasm-ld -r` already, which writes a bad name section if it gets
+        // those again: "function named more than once".
+        if (try startsWith(io, path, "\x00asm")) return cwd.copyFile(path, cwd, object, io, .{});
+        if (!try startsWith(io, path, "!<arch>\n")) return error.UnsupportedAppInput;
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.appendSlice(a, &.{ compiler.wasm_ld, "-mwasm64", "-r" });
         if (compiler.is_smp) try argv.append(a, "--no-check-features");
@@ -126,11 +129,10 @@ pub const GuestCompiler = struct {
     }
 };
 
-fn isObjectOrArchive(io: std.Io, path: []const u8) bool {
-    var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return false;
+fn startsWith(io: std.Io, path: []const u8, comptime magic: []const u8) !bool {
+    var file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
-    var magic: [8]u8 = undefined;
+    var start: [magic.len]u8 = undefined;
     var r = file.reader(io, &.{});
-    const n = r.interface.readSliceShort(&magic) catch return false;
-    return std.mem.startsWith(u8, magic[0..n], "\x00asm") or std.mem.eql(u8, magic[0..n], "!<arch>\n");
+    return std.mem.eql(u8, start[0..try r.interface.readSliceShort(&start)], magic);
 }

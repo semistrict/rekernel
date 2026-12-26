@@ -189,7 +189,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, sub, "mkdisk")) {
-        if (rest.len < 1) {
+        if (rest.len < 1 or std.mem.startsWith(u8, rest[0], "-")) {
             try std.Io.File.stderr().writeStreamingAll(io, "usage: rekernel mkdisk <out.img> [--size MiB] [--label NAME] [--fs xfs|ext4|ext2]\n");
             c._exit(1);
         }

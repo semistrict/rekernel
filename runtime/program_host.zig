@@ -259,6 +259,8 @@ fn handle(comptime signal: c.SIG, comptime handler: Handler, flags: c_uint) void
     action.handler = .{ .sigaction = @ptrCast(&Entry.run) };
     action.flags = @intCast(c.SA.SIGINFO | c.SA.RESTART | flags);
     _ = c.sigaddset(&action.mask, OnCpu.interrupt_signal);
+    // `onSegv` sends it, for when it is done.
+    if (signal == .SEGV) _ = c.sigaddset(&action.mask, .BUS);
     _ = c.sigaction(signal, &action, null);
 }
 
@@ -280,12 +282,16 @@ fn onCalled(cpu: *Cpu, _: *const Signal, context: *anyopaque) Handled {
     return .done;
 }
 
-/// The program touched a page that its window does not have, or, on macOS, does not let it write to.
+/// The program touched a page that its window does not have, or does not let it write to: macOS has the same signal for
+/// that, and elsewhere `onSegv` sends it.
 fn onBus(cpu: *Cpu, signal: *const Signal, context: *anyopaque) Handled {
     const on_cpu = &cpu.programs;
-    const touched = on_cpu.touched(signal.address) orelse return onSegv(cpu, signal, context);
+    const refused = on_cpu.refused;
+    on_cpu.refused = 0;
+    const address = if (refused != 0) refused else signal.address;
+    const touched = on_cpu.touched(address) orelse return onSegv(cpu, signal, context);
     if (signal.sp < on_cpu.stack_limit) return stackEnded(cpu, context);
-    callFrom(context, &allow, touched.@"1", on_cpu.writes(signal.address, signal.write != 0));
+    callFrom(context, &allow, touched.@"1", refused != 0 or signal.write != 0);
     return .done;
 }
 
@@ -295,10 +301,12 @@ fn allow(address: u64, write: u32) callconv(.c) void {
 
 fn onSegv(cpu: *Cpu, signal: *const Signal, context: *anyopaque) Handled {
     const on_cpu = &cpu.programs;
-    if (on_cpu.touched(signal.address)) |touched| if (signal.write != 0) {
-        on_cpu.refuse(touched.@"0", signal.address);
+    if (signal.write != 0 and on_cpu.touched(signal.address) != null) {
+        // Its window does not let the program write there. The kernel may, but that is not for this stack.
+        on_cpu.refused = signal.address;
+        _ = c.pthread_kill(c.pthread_self(), .BUS);
         return .done;
-    };
+    }
     // The host's kernel, too, may find no room there, for the frame of a signal.
     const is_low = on_cpu.shared.in_program.load(.monotonic) != 0 and signal.sp < on_cpu.stack_limit;
     if (is_low or cpu.tasks.overflows(signal.address)) return stackEnded(cpu, context);

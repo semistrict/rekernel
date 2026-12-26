@@ -40,6 +40,10 @@ pub const Window = struct {
     /// What `Windows.describe` made of it.
     memory: *anyopaque = undefined,
     used: std.atomic.Value(bool) = .init(false),
+    /// How often something was put there.
+    changes: std.atomic.Value(u64) = .init(0),
+    /// What `changes` was before all was last taken away: if it still is that, nothing is there.
+    cleared: std.atomic.Value(u64) = .init(0),
 
     /// What the program calls `address`. Null if its code cannot touch that.
     pub fn offsetOf(self: *const Window, address: usize) ?u64 {
@@ -96,7 +100,8 @@ pub const Windows = struct {
     /// The kernel has no program there any more.
     pub fn destroy(self: *Windows, id: u32) Error!void {
         const window = try self.get(id);
-        self.clear(window, 0, len);
+        // The kernel has mostly done so when it freed the program's pages.
+        if (window.cleared.load(.acquire) != window.changes.load(.acquire)) self.clear(window, 0, len);
         _ = c.pthread_mutex_lock(&self.lock);
         defer _ = c.pthread_mutex_unlock(&self.lock);
         window.used.store(false, .release);
@@ -118,6 +123,7 @@ pub const Windows = struct {
         const offset = address - region.start;
         if (range.len > region.len - offset or (write and !region.writable)) return error.BadRange;
         if (offset % std.heap.pageSize() != 0) return error.BadRange;
+        defer _ = window.changes.fetchAdd(1, .release);
         if (mapFile(window, range, region.fd, offset, write)) return;
         // The host lets a process have only so many mappings. Those of this window can go.
         self.clear(window, 0, len);
@@ -133,19 +139,19 @@ pub const Windows = struct {
         self.clear(window, range.start, range.len);
     }
 
-    /// Take away the page at `offset`.
-    pub fn takeAway(self: *Windows, window: *Window, offset: u64) void {
-        const host_page = std.heap.pageSize();
-        self.clear(window, std.mem.alignBackward(u64, offset, host_page), host_page);
-    }
-
     /// The program must not see any more what was there, so this cannot fail.
     fn clear(self: *Windows, window: *Window, start: u64, length: u64) void {
         const base = window.base.raw;
-        if (self.empty.map(base + start, length) != null) return;
-        // That can take one more mapping than before, but the whole window is a single one.
-        if (self.empty.map(base, len) != null) return;
-        std.debug.panic("rekernel-host: cannot take pages away from a program: {t}", .{c.errno(-1)});
+        const changes = window.changes.load(.acquire);
+        // To put other pages there takes the lock of all windows until the pages are gone from every CPU. So the pages
+        // go first, which leaves the lock to others. A thread of the program can get one of them back until then.
+        if (builtin.os.tag == .linux) _ = c.madvise(@ptrFromInt(base + start), length, c.MADV.DONTNEED);
+        if (self.empty.map(base + start, length) == null) {
+            // That can take one more mapping than before, but the whole window is a single one.
+            if (self.empty.map(base, len) == null)
+                std.debug.panic("rekernel-host: cannot take pages away from a program: {t}", .{c.errno(-1)});
+        } else if (length != len) return;
+        window.cleared.store(changes, .release);
     }
 
     fn clearAll(self: *Windows) void {
@@ -316,16 +322,18 @@ test "an address belongs to one window" {
     try testing.expectEqual(@as(*anyopaque, @ptrFromInt(a.base.raw)), a.memory);
 }
 
-test "one page is taken away" {
+test "a window that was empty once is not taken for an empty one" {
     var machine: TestMachine = undefined;
     try machine.init();
     defer machine.deinit();
     const windows = &machine.windows;
     const host_page: u64 = std.heap.pageSize();
     const id = try windows.create();
-    try windows.mapPages(id, 0, 2 * unit(), 0, false);
-    windows.takeAway(try windows.get(id), host_page + 7);
-    try testing.expect(machine.has(id, 0));
+    try windows.mapPages(id, 0, 2 * unit(), 0, true);
+    try windows.clearPages(id, 0, 0);
+    try windows.mapPages(id, unit(), unit(), 0, true);
+    try windows.destroy(id);
+    try testing.expectEqual(id, try windows.create());
     try testing.expect(!machine.has(id, host_page));
 }
 
