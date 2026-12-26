@@ -44,24 +44,14 @@ const Job = struct {
 /// Finish all programs of `rootfs` that are as the linker left them, and change their files to what the guest has of
 /// them. `a` is an arena.
 pub fn finishAll(a: std.mem.Allocator, rootfs: *cpio.RootfsOverlay, target: TargetKind) !Finished {
-    var paths: std.ArrayList([]const u8) = .empty;
-    var files = rootfs.map.iterator();
-    while (files.next()) |file| if (file.value_ptr.mode & 0o170000 == 0o100000) try paths.append(a, file.key_ptr.*);
-    // The map has no order, and an image is the same each time.
-    std.mem.sort([]const u8, paths.items, {}, struct {
-        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.lessThan(u8, x, y);
-        }
-    }.lessThan);
-
     var jobs: std.ArrayList(Job) = .empty;
     var by_content: std.StringHashMapUnmanaged(usize) = .empty;
     var uses: std.ArrayList(struct { path: []const u8, job: usize }) = .empty;
-    for (paths.items) |path| {
+    for (try rootfs.regularFiles(a)) |path| {
         const linked = rootfs.map.get(path).?.data;
         const info = try program.inspect(linked) orelse continue;
         if (!info.is_linked_only) {
-            if (target == .native) std.debug.print("rekernel: /{s} is a program for the browser, which this image cannot run: link it with REKERNEL_LINK_MODE=program\n", .{path});
+            if (target == .native) std.debug.print("rekernel: /{s} is a program for the browser, which this image cannot run: link it with REKERNEL_LINK_MODE=relocatable\n", .{path});
             continue;
         }
         const known = try by_content.getOrPutValue(a, linked, jobs.items.len);

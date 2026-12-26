@@ -84,6 +84,9 @@ in
   pgoProfile ? null,
   pgoWorkload ? null,
   pgoNativeBuildInputs ? [ ],
+  # Whether the programs are fused into the kernel: "always", "never" (each has an address space of its
+  # own), or "auto", which does if there is one, that starts no others.
+  fuse ? "auto",
   # Output target: "native" (wasm2c AOT executable/lib) or "web" (browser .wasm bundle, omits __uk_cow_start for browser SMP).
   target ? "native",
   emitWasmOnly ? false,
@@ -111,7 +114,7 @@ let
 
   specData =
     {
-      inherit name memoryMiB entrypoint cmd cmdline snapshot snapshotDaxMiB;
+      inherit name memoryMiB entrypoint cmd cmdline snapshot snapshotDaxMiB fuse;
       apps = normalizedApps;
       assets = assetList;
       env = envList;

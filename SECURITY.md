@@ -118,8 +118,8 @@ guest process** while keeping every Wasm SFI and CFI guarantee intact:
 
 ### Layer 2, Other Form — Programs in Address Spaces of the Host's MMU
 
-A native image whose programs were linked for address spaces of their own
-(`REKERNEL_LINK_MODE=program`) has no host process per guest process: the
+A native image whose programs are not fused into its kernel (the default for all
+but one that starts no others) has no host process per guest process: the
 guest's CPUs are threads of **one** host process, and nothing of it is
 `MAP_PRIVATE`.
 

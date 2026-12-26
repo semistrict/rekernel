@@ -137,6 +137,17 @@ const ImportInfo = struct {
     global_names: std.ArrayList([]const u8) = .empty,
     table_names: std.ArrayList([]const u8) = .empty,
     event_names: std.ArrayList([]const u8) = .empty,
+
+    /// Of a kind that has imports.
+    fn names(info: *const ImportInfo, kind: u8) []const []const u8 {
+        return switch (kind) {
+            SYMTAB_FUNCTION => info.func_names.items,
+            SYMTAB_GLOBAL => info.global_names.items,
+            SYMTAB_TABLE => info.table_names.items,
+            SYMTAB_EVENT => info.event_names.items,
+            else => &.{},
+        };
+    }
 };
 
 fn parseTypeSection(gpa: std.mem.Allocator, buf: []const u8, start: usize, end: usize) ![]u32 {
@@ -225,6 +236,98 @@ fn parseFunctionSection(gpa: std.mem.Allocator, buf: []const u8, start: usize, e
     return out;
 }
 
+/// An entry of the symbol table of the section "linking".
+const Symbol = struct {
+    kind: u8,
+    flags: u32,
+    /// Of a function, global, table or tag: among all of them, the imported ones first.
+    index: usize = 0,
+    /// Null for an import that is called what its import is called, and for a section.
+    name: ?[]const u8 = null,
+    /// It is an import. The flags may not say so (`wasm-ld -r`, of what a weak reference did not find in an archive).
+    is_undefined: bool,
+    /// What the table has of it, in which the flags are.
+    bytes: []const u8,
+    flags_start: usize,
+    flags_end: usize,
+
+    fn flag(symbol: Symbol, mask: u32) bool {
+        return symbol.flags & mask != 0;
+    }
+};
+
+const SymbolTable = struct {
+    /// The subsection.
+    buf: []const u8,
+    pos: usize,
+    count: usize,
+    left: usize,
+    imports: *const ImportInfo,
+
+    fn init(buf: []const u8, imports: *const ImportInfo) !SymbolTable {
+        var pos: usize = 0;
+        const count = try readUlebUsize(buf, &pos);
+        if (count > buf.len - pos) return error.TruncatedLinkingSubsection;
+        return .{ .buf = buf, .pos = pos, .count = count, .left = count, .imports = imports };
+    }
+
+    fn next(table: *SymbolTable) !?Symbol {
+        if (table.left == 0) return null;
+        table.left -= 1;
+        const start = table.pos;
+        if (start >= table.buf.len) return error.TruncatedLinkingSubsection;
+        const kind = table.buf[start];
+        table.pos += 1;
+        const flags_start = table.pos - start;
+        const flags = try readUlebU32(table.buf, &table.pos);
+        var symbol: Symbol = .{
+            .kind = kind,
+            .flags = flags,
+            .is_undefined = flags & WASM_SYM_UNDEFINED != 0,
+            .bytes = undefined,
+            .flags_start = flags_start,
+            .flags_end = table.pos - start,
+        };
+        switch (kind) {
+            SYMTAB_FUNCTION, SYMTAB_GLOBAL, SYMTAB_EVENT, SYMTAB_TABLE => {
+                symbol.index = try readUlebUsize(table.buf, &table.pos);
+                if (symbol.index < table.imports.names(kind).len) symbol.is_undefined = true;
+                if (!symbol.is_undefined or symbol.flag(WASM_SYM_EXPLICIT_NAME)) symbol.name = try readStr(table.buf, &table.pos);
+            },
+            SYMTAB_DATA => {
+                symbol.name = try readStr(table.buf, &table.pos);
+                // Its segment, and the offset and size there.
+                if (!symbol.is_undefined) for (0..3) |_| try skipLeb(table.buf, &table.pos);
+            },
+            SYMTAB_SECTION => try skipLeb(table.buf, &table.pos),
+            else => return error.UnknownWasmSymbolKind,
+        }
+        symbol.bytes = table.buf[start..table.pos];
+        return symbol;
+    }
+};
+
+/// What is known of a module's functions before its section "linking".
+const Functions = struct {
+    /// How many parameters each type has.
+    type_params: []const u32 = &.{},
+    /// The type of each function that the module defines.
+    types: []const u32 = &.{},
+
+    /// Null for an import, and where the module makes no sense.
+    fn arity(functions: Functions, imports: *const ImportInfo, index: usize) ?MainArity {
+        const defined = std.math.sub(usize, index, imports.func_count) catch return null;
+        if (defined >= functions.types.len) return null;
+        const of_type = functions.types[defined];
+        if (of_type >= functions.type_params.len) return null;
+        return switch (functions.type_params[of_type]) {
+            0 => .zero,
+            3 => .three,
+            else => .two,
+        };
+    }
+};
+
 fn findRename(renames: []const RenamePair, name: []const u8) ?[]const u8 {
     for (renames) |r| {
         if (std.mem.eql(u8, r.from, name)) return r.to;
@@ -275,9 +378,8 @@ pub fn localizeWasmObject(arena: std.mem.Allocator, input: []const u8, opts: Loc
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(arena, input[0..8]);
 
-    var type_params: []u32 = &.{};
+    var functions: Functions = .{};
     var imports: ImportInfo = .{};
-    var func_types: []u32 = &.{};
     var ctor_names: std.ArrayList([]u8) = .empty;
     var localized_count: usize = 0;
     var init_func_count: usize = 0;
@@ -296,11 +398,11 @@ pub fn localizeWasmObject(arena: std.mem.Allocator, input: []const u8, opts: Loc
         const sec_slice = input[0..body_end];
 
         if (id == SECTION_TYPE) {
-            type_params = try parseTypeSection(arena, input, body_start, body_end);
+            functions.type_params = try parseTypeSection(arena, input, body_start, body_end);
         } else if (id == SECTION_IMPORT) {
             imports = try parseImportSection(arena, input, body_start, body_end);
         } else if (id == SECTION_FUNCTION) {
-            func_types = try parseFunctionSection(arena, input, body_start, body_end);
+            functions.types = try parseFunctionSection(arena, input, body_start, body_end);
         } else if (id == 0) {
             var sp = body_start;
             const sec_name = try readStr(sec_slice, &sp);
@@ -413,109 +515,41 @@ pub fn localizeWasmObject(arena: std.mem.Allocator, input: []const u8, opts: Loc
                     }
 
                     if (sub.id == LINKING_SYMBOL_TABLE) {
-                        const sub_slice = input[0..sub.end];
-                        var r = sub.body;
-                        const count = try readUlebUsize(sub_slice, &r);
-                        if (count > sub.end - r) return error.TruncatedLinkingSubsection;
+                        var symbols: SymbolTable = try .init(input[sub.body..sub.end], &imports);
                         var sym_body: std.ArrayList(u8) = .empty;
-                        try appendUleb(arena, &sym_body, count);
+                        try appendUleb(arena, &sym_body, symbols.count);
                         var used_rename_targets = std.StringHashMapUnmanaged(void).empty;
 
-                        for (0..count) |i| {
-                            if (r >= sub.end) return error.TruncatedLinkingSubsection;
-                            const sym_start = r;
-                            const kind = sub_slice[r];
-                            r += 1;
-                            const flags_pos = r;
-                            const flags = try readUlebU32(sub_slice, &r);
-                            const flags_end = r;
-                            const is_undef = (flags & WASM_SYM_UNDEFINED) != 0;
-                            const is_explicit = (flags & WASM_SYM_EXPLICIT_NAME) != 0;
-
-                            var name_opt: ?[]const u8 = null;
-                            var sym_item_idx: u64 = 0;
-                            var effectively_undef = is_undef;
-
-                            if (kind == SYMTAB_FUNCTION or kind == SYMTAB_GLOBAL or kind == SYMTAB_EVENT or kind == SYMTAB_TABLE) {
-                                sym_item_idx = try readUleb(sub_slice, &r);
-                                const imp_count: usize = switch (kind) {
-                                    SYMTAB_FUNCTION => imports.func_names.items.len,
-                                    SYMTAB_GLOBAL => imports.global_names.items.len,
-                                    SYMTAB_TABLE => imports.table_names.items.len,
-                                    SYMTAB_EVENT => imports.event_names.items.len,
-                                    else => 0,
+                        var i: u32 = 0;
+                        while (try symbols.next()) |symbol| : (i += 1) {
+                            if (!symbol.is_undefined and symbol.kind == SYMTAB_FUNCTION) {
+                                const new_name: ?[]const u8 = sym_to_ctor.get(i) orelse renamed: {
+                                    const to = findRename(opts.renames, symbol.name.?) orelse break :renamed null;
+                                    if ((try used_rename_targets.getOrPut(arena, to)).found_existing) break :renamed null;
+                                    // Of the function that is renamed: clang can emit both `main` and `__main_void`
+                                    // for `int main(void)`.
+                                    if (functions.arity(&imports, symbol.index)) |arity| main_arity = arity;
+                                    break :renamed to;
                                 };
-                                if (sym_item_idx < imp_count) effectively_undef = true;
-                                if (!effectively_undef or is_explicit) {
-                                    name_opt = try readStr(sub_slice, &r);
-                                }
-                            } else if (kind == SYMTAB_DATA) {
-                                name_opt = try readStr(sub_slice, &r);
-                                if (!is_undef) {
-                                    _ = try readUleb(sub_slice, &r); // segment
-                                    _ = try readUleb(sub_slice, &r); // offset
-                                    _ = try readUleb(sub_slice, &r); // size
-                                }
-                            } else if (kind == SYMTAB_SECTION) {
-                                _ = try readUleb(sub_slice, &r); // section idx
-                            } else {
-                                return error.UnknownWasmSymbolKind;
-                            }
-
-                            if (!effectively_undef and kind == SYMTAB_FUNCTION) {
-                                if (sym_to_ctor.get(@intCast(i))) |ctor_name| {
-                                    try sym_body.append(arena, kind);
+                                if (new_name) |name| {
+                                    try sym_body.append(arena, symbol.kind);
                                     try appendUleb(arena, &sym_body, 0);
-                                    try appendUleb(arena, &sym_body, sym_item_idx);
-                                    try appendStr(arena, &sym_body, ctor_name);
+                                    try appendUleb(arena, &sym_body, symbol.index);
+                                    try appendStr(arena, &sym_body, name);
                                     continue;
                                 }
-                                if (name_opt) |nm| {
-                                    if (findRename(opts.renames, nm)) |renamed| {
-                                        if (!used_rename_targets.contains(renamed)) {
-                                            try used_rename_targets.put(arena, renamed, {});
-                                            // Match main_arity to the exact function actually renamed
-                                            // (Clang emits both `main` and `__main_void` for `int main(void)`).
-                                            if (sym_item_idx >= imports.func_count) {
-                                                const def_i: usize = @intCast(sym_item_idx - imports.func_count);
-                                                if (def_i < func_types.len) {
-                                                    const tidx = func_types[def_i];
-                                                    if (tidx < type_params.len) {
-                                                        main_arity = switch (type_params[tidx]) {
-                                                            0 => .zero,
-                                                            3 => .three,
-                                                            else => .two,
-                                                        };
-                                                    }
-                                                }
-                                            }
-                                            try sym_body.append(arena, kind);
-                                            try appendUleb(arena, &sym_body, 0);
-                                            try appendUleb(arena, &sym_body, sym_item_idx);
-                                            try appendStr(arena, &sym_body, renamed);
-                                            continue;
-                                        }
-                                    }
-                                }
                             }
 
-                            var new_flags = flags;
-                            if (effectively_undef and !is_undef) {
-                                // Repair LLD -r bug where a weak undefined import loses WASM_SYM_UNDEFINED
-                                // when merged against an unextracted archive member.
-                                new_flags |= WASM_SYM_UNDEFINED;
+                            var flags = symbol.flags;
+                            if (symbol.is_undefined) {
+                                flags |= WASM_SYM_UNDEFINED;
+                            } else if (symbol.kind != SYMTAB_SECTION and !isKept(opts.keep, symbol.name.?)) {
+                                flags = (flags & ~WASM_SYM_BINDING_WEAK) | WASM_SYM_BINDING_LOCAL | WASM_SYM_VISIBILITY_HIDDEN;
+                                localized_count += 1;
                             }
-                            if (!effectively_undef and kind != SYMTAB_SECTION) {
-                                const kept = if (name_opt) |nm| isKept(opts.keep, nm) else false;
-                                if (!kept) {
-                                    new_flags = (flags & ~WASM_SYM_BINDING_WEAK) |
-                                        WASM_SYM_BINDING_LOCAL | WASM_SYM_VISIBILITY_HIDDEN;
-                                    localized_count += 1;
-                                }
-                            }
-                            try sym_body.appendSlice(arena, input[sym_start..flags_pos]);
-                            try appendUleb(arena, &sym_body, new_flags);
-                            try sym_body.appendSlice(arena, input[flags_end..r]);
+                            try sym_body.appendSlice(arena, symbol.bytes[0..symbol.flags_start]);
+                            try appendUleb(arena, &sym_body, flags);
+                            try sym_body.appendSlice(arena, symbol.bytes[symbol.flags_end..]);
                         }
 
                         try new_sec.append(arena, sub.id);
@@ -557,6 +591,8 @@ pub const MAIN_SYMBOLS = [_][]const u8{ "main", "__main_argc_argv", "__main_void
 pub const RelocInspectResult = struct {
     strong_undefined: [][]const u8,
     has_main: bool,
+    /// Of a function that is called `main`, if there is none by one of the names that say it.
+    main_arity: ?MainArity = null,
     defined_functions: [][]const u8 = &.{},
 };
 
@@ -567,7 +603,10 @@ pub fn inspectRelocatableObject(arena: std.mem.Allocator, input: []const u8) !Re
     var imports: ImportInfo = .{};
     var strong_undefs: std.ArrayList([]const u8) = .empty;
     var defined_functions: std.ArrayList([]const u8) = .empty;
+    var functions: Functions = .{};
     var has_main = false;
+    var name_says_arity = false;
+    var main_arity: ?MainArity = null;
     var p: usize = 8;
 
     while (p < input.len) {
@@ -579,17 +618,15 @@ pub fn inspectRelocatableObject(arena: std.mem.Allocator, input: []const u8) !Re
         const body_end = body_start + size;
         const sec_slice = input[0..body_end];
 
-        if (id == SECTION_IMPORT) {
+        if (id == SECTION_TYPE) {
+            functions.type_params = try parseTypeSection(arena, input, body_start, body_end);
+        } else if (id == SECTION_IMPORT) {
             imports = try parseImportSection(arena, input, body_start, body_end);
+        } else if (id == SECTION_FUNCTION) {
+            functions.types = try parseFunctionSection(arena, input, body_start, body_end);
         } else if (id == 0) {
             var sp = body_start;
             const sec_name = try readStr(sec_slice, &sp);
-            if (std.mem.eql(u8, sec_name, "name")) {
-                // Drop optional debug `name` section: `wasm-ld -r` on C++ COMDATs can emit
-                // duplicate function indices here; linking names live in the `linking` section.
-                p = body_end;
-                continue;
-            }
             if (std.mem.eql(u8, sec_name, "linking")) {
                 const ver = try readUleb(sec_slice, &sp);
                 if (ver != 2) return error.UnsupportedLinkingVersion;
@@ -601,68 +638,24 @@ pub fn inspectRelocatableObject(arena: std.mem.Allocator, input: []const u8) !Re
                     const sub_body = q;
                     if (sub_size > body_end - sub_body) return error.TruncatedLinkingSubsection;
                     const sub_end = sub_body + sub_size;
-                    const sub_slice = input[0..sub_end];
 
                     if (sub_id == LINKING_SYMBOL_TABLE) {
-                        var r = sub_body;
-                        const count = try readUlebUsize(sub_slice, &r);
-                        if (count > sub_end - r) return error.TruncatedLinkingSubsection;
-                        for (0..count) |_| {
-                            if (r >= sub_end) return error.TruncatedLinkingSubsection;
-                            const kind = sub_slice[r];
-                            r += 1;
-                            const flags = try readUlebU32(sub_slice, &r);
-                            const is_undef = (flags & WASM_SYM_UNDEFINED) != 0;
-                            const is_weak = (flags & WASM_SYM_BINDING_WEAK) != 0;
-                            const is_explicit = (flags & WASM_SYM_EXPLICIT_NAME) != 0;
-
-                            var name_opt: ?[]const u8 = null;
-                            var effectively_undef = is_undef;
-                            if (kind == SYMTAB_FUNCTION or kind == SYMTAB_GLOBAL or kind == SYMTAB_EVENT or kind == SYMTAB_TABLE) {
-                                const idx = try readUlebUsize(sub_slice, &r);
-                                const imp_count: usize = switch (kind) {
-                                    SYMTAB_FUNCTION => imports.func_names.items.len,
-                                    SYMTAB_GLOBAL => imports.global_names.items.len,
-                                    SYMTAB_TABLE => imports.table_names.items.len,
-                                    SYMTAB_EVENT => imports.event_names.items.len,
-                                    else => 0,
-                                };
-                                if (idx < imp_count) effectively_undef = true;
-                                if (!effectively_undef or is_explicit) {
-                                    name_opt = try readStr(sub_slice, &r);
-                                } else {
-                                    name_opt = switch (kind) {
-                                        SYMTAB_FUNCTION => if (idx < imports.func_names.items.len) imports.func_names.items[idx] else null,
-                                        SYMTAB_GLOBAL => if (idx < imports.global_names.items.len) imports.global_names.items[idx] else null,
-                                        SYMTAB_TABLE => if (idx < imports.table_names.items.len) imports.table_names.items[idx] else null,
-                                        SYMTAB_EVENT => if (idx < imports.event_names.items.len) imports.event_names.items[idx] else null,
-                                        else => null,
-                                    };
-                                }
-                            } else if (kind == SYMTAB_DATA) {
-                                name_opt = try readStr(sub_slice, &r);
-                                if (!is_undef) {
-                                    _ = try readUleb(sub_slice, &r);
-                                    _ = try readUleb(sub_slice, &r);
-                                    _ = try readUleb(sub_slice, &r);
-                                }
-                            } else if (kind == SYMTAB_SECTION) {
-                                _ = try readUleb(sub_slice, &r);
-                            } else {
-                                return error.UnknownWasmSymbolKind;
-                            }
-
-                            if (!effectively_undef and kind == SYMTAB_FUNCTION) {
-                                if (name_opt) |nm| {
-                                    try defined_functions.append(arena, nm);
-                                    for (MAIN_SYMBOLS) |main_name| {
-                                        if (std.mem.eql(u8, nm, main_name)) has_main = true;
-                                    }
-                                }
-                            }
-                            if (effectively_undef and !is_weak) {
-                                if (name_opt) |nm| {
-                                    try strong_undefs.append(arena, nm);
+                        var symbols: SymbolTable = try .init(input[sub_body..sub_end], &imports);
+                        while (try symbols.next()) |symbol| {
+                            if (symbol.is_undefined) {
+                                if (symbol.flag(WASM_SYM_BINDING_WEAK)) continue;
+                                const known = imports.names(symbol.kind);
+                                const name = symbol.name orelse if (symbol.index < known.len) known[symbol.index] else continue;
+                                try strong_undefs.append(arena, name);
+                            } else if (symbol.kind == SYMTAB_FUNCTION) {
+                                const name = symbol.name.?;
+                                try defined_functions.append(arena, name);
+                                for (MAIN_SYMBOLS) |main_name| {
+                                    if (!std.mem.eql(u8, name, main_name)) continue;
+                                    has_main = true;
+                                    if (std.mem.eql(u8, name, "main")) {
+                                        main_arity = functions.arity(&imports, symbol.index);
+                                    } else name_says_arity = true;
                                 }
                             }
                         }
@@ -677,6 +670,7 @@ pub fn inspectRelocatableObject(arena: std.mem.Allocator, input: []const u8) !Re
     return .{
         .strong_undefined = try strong_undefs.toOwnedSlice(arena),
         .has_main = has_main,
+        .main_arity = if (name_says_arity) null else main_arity,
         .defined_functions = try defined_functions.toOwnedSlice(arena),
     };
 }
@@ -700,43 +694,42 @@ pub fn generateCtorsAsm(arena: std.mem.Allocator, runner_symbol: []const u8, cto
     return try out.toOwnedSlice(arena);
 }
 
+/// For tests: an object with a function of each of `symbols`, of the types () -> i32 and (i32, i64) -> i32.
+pub fn testObject(a: std.mem.Allocator, symbols: []const struct { []const u8, enum(u8) { none, two } }) ![]const u8 {
+    var obj: std.ArrayList(u8) = .empty;
+    try obj.appendSlice(a, "\x00asm\x01\x00\x00\x00");
+    try obj.appendSlice(a, &.{ SECTION_TYPE, 11, 2, 0x60, 0, 1, 0x7f, 0x60, 2, 0x7f, 0x7e, 1, 0x7f });
+    try obj.appendSlice(a, &.{ SECTION_FUNCTION, @intCast(1 + symbols.len), @intCast(symbols.len) });
+    for (symbols) |symbol| try obj.append(a, @backingInt(symbol[1]));
+
+    var symtab: std.ArrayList(u8) = .empty;
+    try appendUleb(a, &symtab, symbols.len);
+    for (symbols, 0..) |symbol, function| {
+        try symtab.append(a, SYMTAB_FUNCTION);
+        try appendUleb(a, &symtab, 0); // global
+        try appendUleb(a, &symtab, function);
+        try appendStr(a, &symtab, symbol[0]);
+    }
+    var linking: std.ArrayList(u8) = .empty;
+    try appendStr(a, &linking, "linking");
+    try appendUleb(a, &linking, 2); // version
+    try linking.append(a, LINKING_SYMBOL_TABLE);
+    try appendUleb(a, &linking, symtab.items.len);
+    try linking.appendSlice(a, symtab.items);
+
+    try obj.append(a, 0);
+    try appendUleb(a, &obj, linking.items.len);
+    try obj.appendSlice(a, linking.items);
+    return obj.items;
+}
+
 test "localizeWasmObject renames main and localizes symbols" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
 
-    // Build a minimal relocatable wasm object with Type + Function + linking(symtab).
-    var obj: std.ArrayList(u8) = .empty;
-    try obj.appendSlice(a, "\x00asm\x01\x00\x00\x00");
-    // Type section: 1 type () -> i32 (0 params)
-    try obj.appendSlice(a, &.{ 1, 5, 1, 0x60, 0, 1, 0x7f });
-    // Function section: 2 funcs of type 0
-    try obj.appendSlice(a, &.{ 3, 3, 2, 0, 0 });
-
-    // linking custom section: version=2, SYMTAB with `main` (func 0) and `helper` (func 1)
-    var symtab: std.ArrayList(u8) = .empty;
-    try appendUleb(a, &symtab, 2);
-    try symtab.append(a, SYMTAB_FUNCTION);
-    try appendUleb(a, &symtab, 0); // global
-    try appendUleb(a, &symtab, 0); // func 0
-    try appendStr(a, &symtab, "main");
-    try symtab.append(a, SYMTAB_FUNCTION);
-    try appendUleb(a, &symtab, 0); // global
-    try appendUleb(a, &symtab, 1); // func 1
-    try appendStr(a, &symtab, "helper");
-
-    var link_body: std.ArrayList(u8) = .empty;
-    try appendStr(a, &link_body, "linking");
-    try appendUleb(a, &link_body, 2);
-    try link_body.append(a, LINKING_SYMBOL_TABLE);
-    try appendUleb(a, &link_body, symtab.items.len);
-    try link_body.appendSlice(a, symtab.items);
-
-    try obj.append(a, 0);
-    try appendUleb(a, &obj, link_body.items.len);
-    try obj.appendSlice(a, link_body.items);
-
-    const res = try localizeWasmObject(a, obj.items, .{
+    const obj = try testObject(a, &.{ .{ "main", .none }, .{ "helper", .none } });
+    const res = try localizeWasmObject(a, obj, .{
         .keep = &.{},
         .renames = &.{.{ .from = "main", .to = "kw_prog_app_main" }},
     });
@@ -752,36 +745,8 @@ test "localizeWasmObject deduplicates main + __main_void renames" {
 
     // Simulate Clang compiling `int main(void)`: emits BOTH `__main_void` (0 args)
     // and `main` (2 args) in the same relocatable .o symbol table.
-    var obj: std.ArrayList(u8) = .empty;
-    try obj.appendSlice(a, "\x00asm\x01\x00\x00\x00");
-    // Type section: type 0 = () -> i32, type 1 = (i32, i64) -> i32
-    try obj.appendSlice(a, &.{ 1, 11, 2, 0x60, 0, 1, 0x7f, 0x60, 2, 0x7f, 0x7e, 1, 0x7f });
-    // Function section: func 0 = type 0 (__main_void), func 1 = type 1 (main)
-    try obj.appendSlice(a, &.{ 3, 3, 2, 0, 1 });
-
-    var symtab: std.ArrayList(u8) = .empty;
-    try appendUleb(a, &symtab, 2);
-    try symtab.append(a, SYMTAB_FUNCTION);
-    try appendUleb(a, &symtab, 0);
-    try appendUleb(a, &symtab, 0);
-    try appendStr(a, &symtab, "__main_void");
-    try symtab.append(a, SYMTAB_FUNCTION);
-    try appendUleb(a, &symtab, 0);
-    try appendUleb(a, &symtab, 1);
-    try appendStr(a, &symtab, "main");
-
-    var link_body: std.ArrayList(u8) = .empty;
-    try appendStr(a, &link_body, "linking");
-    try appendUleb(a, &link_body, 2);
-    try link_body.append(a, LINKING_SYMBOL_TABLE);
-    try appendUleb(a, &link_body, symtab.items.len);
-    try link_body.appendSlice(a, symtab.items);
-
-    try obj.append(a, 0);
-    try appendUleb(a, &obj, link_body.items.len);
-    try obj.appendSlice(a, link_body.items);
-
-    const res = try localizeWasmObject(a, obj.items, .{
+    const obj = try testObject(a, &.{ .{ "__main_void", .none }, .{ "main", .two } });
+    const res = try localizeWasmObject(a, obj, .{
         .keep = &.{},
         .renames = &.{
             .{ .from = "main", .to = "kw_prog_synth_main" },
@@ -793,6 +758,24 @@ test "localizeWasmObject deduplicates main + __main_void renames" {
     try std.testing.expectEqual(@as(usize, 1), res.localized_count);
     const first = std.mem.indexOf(u8, res.bytes, "kw_prog_synth_main").?;
     try std.testing.expect(std.mem.indexOfPos(u8, res.bytes, first + 1, "kw_prog_synth_main") == null);
+}
+
+test "what a function called main takes, unless its object has a better name for it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    for ([_]?MainArity{ .zero, .two, null, null, null }, [_][]const u8{
+        try testObject(a, &.{ .{ "helper", .two }, .{ "main", .none } }),
+        try testObject(a, &.{ .{ "helper", .none }, .{ "main", .two } }),
+        try testObject(a, &.{.{ "helper", .two }}),
+        try testObject(a, &.{.{ "__main_argc_argv", .two }}),
+        try testObject(a, &.{ .{ "main", .two }, .{ "__main_void", .none } }),
+    }, [_]bool{ true, true, false, true, true }) |arity, object, has_main| {
+        const info = try inspectRelocatableObject(a, object);
+        try std.testing.expectEqual(arity, info.main_arity);
+        try std.testing.expectEqual(has_main, info.has_main);
+    }
 }
 
 test "localizeWasmObject preserves TLS segments when tagging COW segments" {

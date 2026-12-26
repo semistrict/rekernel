@@ -526,9 +526,6 @@ PYEOF
       # and avoid xxhash.h picking Clang's <arm_neon.h> on wasm_simd128 via __has_include.
       sed -i 's/cd xxhash && $(MAKE) lib /cd xxhash \&\& $(MAKE) libxxhash.a /' deps/Makefile
       sed -i 's/defined(__wasm_simd128__) && XXH_HAS_INCLUDE(<arm_neon.h>)/0/' deps/xxhash/xxhash.h
-    '' + lib.optionalString ((final.rekernelLinkMode or "relocatable") == "relocatable") ''
-      # unkernel lld/wasm --script appends .<uid> to output sections, preventing .tdata TLS matching.
-      find src modules -name '*.c' -o -name '*.h' | xargs sed -i 's/\b__thread\b//g; s/\b_Thread_local\b//g'
     '';
     makeFlags = [
       "uname_S=Linux"

@@ -181,6 +181,8 @@ let
       mkUnikernel {
         name = "${name}-kernel";
         target = "web";
+        # The init is PID 1.
+        fuse = "always";
         kitDir = effectiveKitDir;
         apps = [ { name = "init"; path = init; } ] ++ initApps;
         assets = initAssets;

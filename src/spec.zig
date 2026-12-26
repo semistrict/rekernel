@@ -26,6 +26,15 @@ pub const AssetMapping = struct {
     dest: []const u8,
 };
 
+/// Whether the image's programs are fused into its kernel (`image_apps.zig`).
+pub const Fuse = enum {
+    /// If there is one, which starts no others.
+    auto,
+    always,
+    /// Each has an address space of its own.
+    never,
+};
+
 pub const UnikernelSpec = struct {
     name: ?[]const u8 = null,
     memory_mib: u32 = 128,
@@ -33,6 +42,7 @@ pub const UnikernelSpec = struct {
     kernel_wasm: ?[]const u8 = null,
     base_initrd: ?[]const u8 = null,
     apps: std.ArrayList(AppSpec) = .empty,
+    fuse: Fuse = .auto,
     assets: std.ArrayList(AssetMapping) = .empty,
     env: std.ArrayList(EnvPair) = .empty,
     ports: std.ArrayList(PortSpec) = .empty,
@@ -121,6 +131,7 @@ const JsonSpec = struct {
     kernelWasm: ?[]const u8 = null,
     baseInitrd: ?[]const u8 = null,
     apps: []const JsonApp = &.{},
+    fuse: Fuse = .auto,
     assets: []const JsonAsset = &.{},
     env: []const JsonEnv = &.{},
     ports: []const []const u8 = &.{},
@@ -146,6 +157,7 @@ pub fn parseSpecJson(arena: std.mem.Allocator, content: []const u8) !UnikernelSp
     spec.kit_dir = parsed.kitDir;
     spec.kernel_wasm = parsed.kernelWasm;
     spec.base_initrd = parsed.baseInitrd;
+    spec.fuse = parsed.fuse;
     spec.entrypoint = parsed.entrypoint;
     spec.cmd = parsed.cmd;
     if (parsed.cmdline) |cl| spec.cmdline = cl;
@@ -254,6 +266,7 @@ test "parseSpecJson parses Nix mkUnikernel manifest" {
         \\  "ports": ["5432", "18080:8080/tcp"],
         \\  "entrypoint": ["/usr/bin/postgres"],
         \\  "cmd": ["-D", "/var/lib/postgresql/data"],
+        \\  "fuse": "never",
         \\  "deterministicFuel": true
         \\}
     );
@@ -261,6 +274,7 @@ test "parseSpecJson parses Nix mkUnikernel manifest" {
     try std.testing.expectEqualStrings("postgres", spec.name.?);
     try std.testing.expectEqual(@as(u32, 256), spec.memory_mib);
     try std.testing.expect(spec.deterministic_fuel);
+    try std.testing.expectEqual(.never, spec.fuse);
     try std.testing.expectEqual(@as(usize, 2), spec.apps.items.len);
     try std.testing.expectEqualStrings("/usr/bin/postgres", spec.apps.items[0].guest_path);
     try std.testing.expectEqualStrings("jq", spec.apps.items[1].name);

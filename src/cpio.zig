@@ -417,6 +417,20 @@ pub const RootfsOverlay = struct {
         return self.map.get(norm);
     }
 
+    /// The regular files, in an order that is the same each time.
+    pub fn regularFiles(self: *const RootfsOverlay, a: std.mem.Allocator) ![][]const u8 {
+        var paths: std.ArrayList([]const u8) = .empty;
+        errdefer paths.deinit(a);
+        var entries = self.map.iterator();
+        while (entries.next()) |entry| if (entry.value_ptr.mode & 0o170000 == 0o100000) try paths.append(a, entry.key_ptr.*);
+        std.mem.sort([]const u8, paths.items, {}, struct {
+            fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.lessThan);
+        return paths.toOwnedSlice(a);
+    }
+
     pub fn deletePath(self: *RootfsOverlay, guest_path: []const u8) bool {
         var stack_buf: [1024]u8 = undefined;
         var fba = std.heap.FixedBufferAllocator.init(&stack_buf);

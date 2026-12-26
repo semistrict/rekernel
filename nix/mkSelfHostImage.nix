@@ -2,9 +2,8 @@
 # Copyright (C) 2026 rekernel contributors
 #
 # Declarative Nix builder for a native unikernel that builds software for itself: bash, the GNU
-# userland, CMake, Ninja, LLVM 22 and rekernel's own toolchain driver fused into one image, with
-# the sysroot and libc++ they compile against. What it builds are relocatable wasm64 objects, to
-# fuse into the next image:
+# userland, CMake, Ninja, LLVM 22 and rekernel's own toolchain driver in one image, with the sysroot
+# and libc++ they compile against. What it builds are relocatable wasm64 objects, for the next image:
 #
 #   selfHostImage --cpus 32 -- -c 'cmake -S /src -B /tmp/b -G Ninja && ninja -C /tmp/b -j16'
 {
@@ -28,7 +27,7 @@ in
   # Files and directories to add, as in `mkUnikernel`: { "/src/wabt" = ...; }
   assets ? { },
   memoryMiB ? 4096,
-  # The rest goes to `mkUnikernel` (`lto`, `pgoWorkload`, `opt`, ...).
+  # The rest goes to `mkUnikernel` (`fuse`, `lto`, `pgoWorkload`, `opt`, ...).
   ...
 }@args:
 let

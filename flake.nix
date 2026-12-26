@@ -63,6 +63,7 @@
                 ./src/toolchain_host_main.zig
                 ./src/toolchain_guest_main.zig
                 ./src/program.zig
+                ./src/program_link.zig
                 ./src/tc_os.zig
                 ./src/tc_guest_posix.c
                 ./src/wasm_codec.zig
@@ -293,20 +294,18 @@
 
           # The same tools, but in a native image with its kernel, which builds what goes into the
           # next one: LLVM runs at native speed, on as many CPUs as there are.
-          selfHostImage = mkSelfHost {
-            linkMode = "relocatable";
-            packageSet = self.lib.${system}.mkUnikernelPkgs { cxxSysroot = libcxx; };
-          };
+          selfHostImage = mkSelfHost "always";
           # The same of programs that each have an address space of their own.
-          selfHostProgramsImage = mkSelfHost rec {
-            linkMode = "program";
-            packageSet = self.lib.${system}.mkDistroPkgs { inherit linkMode; };
-          };
-          mkSelfHost = { linkMode, packageSet }:
+          selfHostProgramsImage = mkSelfHost "never";
+          mkSelfHost = fuse:
+            let
+              packageSet = self.lib.${system}.mkUnikernelPkgs { cxxSysroot = libcxx; };
+              linkMode = "relocatable";
+            in
             pkgs.lib.makeOverridable self.lib.${system}.mkSelfHostImage {
               name = "rekernel-selfhost";
               kitDir = kernelKit;
-              inherit sysroot libcxx;
+              inherit sysroot libcxx fuse;
               llvm = self.lib.${system}.mkLlvmWasm64 {
                 inherit sysroot libcxx linkMode;
                 buildDevLibs = false;
@@ -338,8 +337,9 @@
         pkgs = import nixpkgs { inherit system; };
         inherit (self.lib.${system}) mkUnikernel;
         inherit (self.packages.${system}) rekernel kernelKit selfHostImage selfHostProgramsImage;
-        programPkgs = self.lib.${system}.mkDistroPkgs { linkMode = "program"; };
+        guestPkgs = self.lib.${system}.mkUnikernelPkgs { };
         testPrograms = unkernelDir "test/programs";
+        browserHost = unkernelDir "js";
       });
 
       # Individual pure-wasm64 distro packages (every package from `mkDistroPkgs`, plus

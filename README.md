@@ -42,8 +42,10 @@ multi-process SMP, sandboxed native binary (an **unkernel unikernel**) — using
   running container after sealing. Include every required binary declaratively
   at build time (`apps = [ ... ]` in Nix or `--app` in `rekernel seal`), or run
   scripts through an included interpreter (`lua`, `python3`, SQL, etc.).
-- **Unikernel-level isolation boundary:** Processes inside one unikernel share
-  its Wasm64 linear memory (with COW userland globals per forked process); the
+- **Unikernel-level isolation boundary:** Programs that are
+  [fused into the kernel](#fused-programs-and-programs-with-address-spaces-of-their-own)
+  share its Wasm64 linear memory (with COW userland globals per forked process),
+  and others are kept apart by the checks of compiled code; the
   hard isolation boundary is around the unikernel itself (Wasm64 SFI + CFI +
   host Seatbelt/`seccomp-bpf`). Run mutually untrusted tenants in separate
   `rekernel` instances.
@@ -142,23 +144,40 @@ is available for plain NOMMU position-independent programs. In the flake:
 
 `unkernel/guest/src/rk_browser_init.c` is an init for such a guest.
 
-## Programs with Address Spaces of Their Own in a Native Image
+## Fused Programs, and Programs with Address Spaces of Their Own
 
-A native image can have such programs too, on Linux and on Macs with Apple silicon. `REKERNEL_LINK_MODE=program`
-(`mkDistroPkgs { linkMode = "program"; }`) links one as for a browser's guest, but without the software MMU: in the
-image, the host's own MMU gives each process its address space. The program is given to `rekernel seal --app` (or
-`mkUnikernel`'s `apps`) like any other, which finds out by itself what it is:
+An image has its programs in one of two ways. `rekernel seal` makes both of the same objects and the same command, for a
+native image and for one in a browser (`--target web`):
+
+| | Fused | Own address spaces |
+| --- | --- | --- |
+| The program | is a part of the kernel, and the compiler optimises both as one | is a module of its own, started from its file |
+| A system call | is a function call | is a function call |
+| Its memory | is a part of the kernel's | is an address space from the host's MMU, or from software in a browser |
+| `fork()` | in native images only, with a host process and a CPU for each process | everywhere, with as many processes as there is memory for |
+
+By default a program is fused if it is the only one and starts no others. `seal` finds that out from what the linker
+keeps of it: a program that can get to `fork()`, `posix_spawn()`, `system()` or the like has an address space of its own, as
+all have as soon as there is a second one. Options of `seal` that only a fused program can have, such as `--lib`,
+`--snapshot` and `--deterministic-fuel`, decide too. `--fuse always` or `--fuse never` (`mkUnikernel`'s `fuse`) is for who
+knows better:
 
 ```sh
-REKERNEL_LINK_MODE=program REKERNEL_KIT=/path/to/kernelKit rekernel _toolchain cc server.c -o server
-rekernel seal --kit /path/to/kernelKit --app server=server -o server.image
+rekernel seal --kit "$KIT" --app hello=hello.c -o hello.image               # fused
+rekernel seal --kit "$KIT" --app server=server.o --app tool=tool.o -o server.image    # each on its own
+rekernel seal --kit "$KIT" --app server=server.o --fuse always -o server.image
 ```
 
-The guest's pages are as large as those of the machine that seals the image: 4 KiB, or 16 KiB on a Mac. The kit has a
-kernel for each (`mkKernelKit { pageSizes = [ 4 16 ]; }`, the default where hosts can have either).
+Among the files of the image (`--asset`, `mkUnikernel`'s `assets`), those that can be executed and are what
+`mkUnikernelPkgs` or `rekernel _toolchain cc` makes of a program are programs too. An image that has some is one whose
+programs have address spaces of their own.
+
+Native images can have such programs on Linux and on Macs with Apple silicon. The guest's pages are as large as those of
+the machine that seals the image: 4 KiB, or 16 KiB on a Mac. The kit has a kernel for each
+(`mkKernelKit { pageSizes = [ 4 16 ]; }`, the default where hosts can have either).
 
 All of the guest's CPUs are threads of one host process then, and what the image starts with is an init of its own
-(`guest/init.c`). In comparison with programs that are fused into the kernel, where each process is a host process:
+(`guest/init.c`). In comparison with fused programs that `fork()`, where each process is a host process:
 
 - there can be more processes than CPUs, and `fork()` and `execve()` take a fraction of the time;
 - a trap ends the process by a signal, as an access outside of its memory does, and not the image;
@@ -171,14 +190,14 @@ All of the guest's CPUs are threads of one host process then, and what the image
 - one process is kept from another's memory by the bounds checks of compiled code and by the guest kernel, not by the
   host's process boundary. Around the image are the same sandbox and the same checks (see [SECURITY.md](SECURITY.md)).
 
-`selfHostProgramsImage` is the image below, made of such programs.
+`selfHostProgramsImage` is the image below with such programs.
 
 ## A Native Image That Builds Software (`selfHostImage`)
 
 `packages.<system>.selfHostImage` is bash, the GNU userland, CMake, Ninja, LLVM 22 and
 `rekernel-toolchain` fused into one native unikernel, with the sysroot and libc++ they compile
 against. Every compiler that Ninja starts is a `fork()` and an `execve()` on a guest CPU of its own,
-so give it more CPUs than jobs. It builds relocatable wasm64 programs, to fuse into the next image:
+so give it more CPUs than jobs. It builds relocatable wasm64 programs, for the next image:
 
 ```sh
 nix build .#selfHostImage
@@ -217,7 +236,7 @@ what is not text). With `-d` nobody types. All that there is of a container is i
 `$REKERNEL_HOME/containers/NAME`), among it `console.log`, which has the output of one in the background.
 
 `rekernel exec` needs an image whose
-[programs have address spaces of their own](#programs-with-address-spaces-of-their-own-in-a-native-image).
+[programs have address spaces of their own](#fused-programs-and-programs-with-address-spaces-of-their-own).
 There are only pipes for its programs, no terminal. Without `-i` they get no input.
 
 ### Disks
@@ -473,6 +492,8 @@ See [test/FUZZING.md](test/FUZZING.md):
 zig build test                                            # unit tests + fuzz corpus replay
 zig build fuzz --fuzz=50K                                 # coverage-guided Zig parser/codec/wire fuzzers
 nix build .#checks.x86_64-linux.cow-fork                  # fork, exec, threads, signals, sockets of a native image
+nix build .#checks.x86_64-linux.fuse                      # which programs are fused into the kernel, natively and in Node.js
+nix build .#checks.x86_64-linux.programs                  # programs with address spaces of their own, sockets, containers
 nix build .#checks.x86_64-linux.selfhost                  # selfHostImage builds a CMake project on 16 jobs
 python3 scripts/fuzz-toolchain.py --phase wasm-exec       # direct full-Wasm64 -> seal (O0/O3/LTO/PGO) -> execute
 python3 scripts/fuzz-toolchain.py --phase all --kit "$KIT" # full E2E including C synthesis & Linux 7.4 adversarial harness

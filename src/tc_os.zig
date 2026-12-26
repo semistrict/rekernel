@@ -303,44 +303,16 @@ fn buildGuestEnvSet(arena: std.mem.Allocator, overrides: []const EnvOverride) !?
     return out.ptr;
 }
 
-/// Spawn a child process, wait for it, and return its exit code.
-pub fn runPassthrough(
-    arena: std.mem.Allocator,
-    io: Io,
-    env_map: *const EnvMap,
-    argv: []const []const u8,
-    overrides: []const EnvOverride,
-) !u8 {
+/// Run a program, wait for it, and return its exit code.
+pub fn run(arena: std.mem.Allocator, io: Io, argv: []const []const u8) !u8 {
     if (is_guest) {
-        const c_argv = try buildGuestArgv(arena, argv);
-        const c_env = try buildGuestEnvSet(arena, overrides);
-        const rc = tc_spawn_wait(c_argv, c_env);
+        const rc = tc_spawn_wait(try buildGuestArgv(arena, argv), null);
         return if (rc < 0) 1 else @intCast(@min(rc, 255));
-    } else {
-        var child_env_opt: ?std.process.Environ.Map = null;
-        if (overrides.len > 0) {
-            var cloned = try env_map.clone(arena);
-            for (overrides) |ov| try cloned.put(ov.key, ov.value);
-            child_env_opt = cloned;
-        }
-        var child = try std.process.spawn(io, .{
-            .argv = argv,
-            .environ_map = if (child_env_opt) |*ce| ce else null,
-            .stdin = .inherit,
-            .stdout = .inherit,
-            .stderr = .inherit,
-        });
-        switch (try child.wait(io)) {
-            .exited => |code| return code,
-            .signal => |signal| std.debug.print("rekernel: {s} was ended by signal {d}\n", .{ argv[0], @intFromEnum(signal) }),
-            else => std.debug.print("rekernel: {s} did not exit\n", .{argv[0]}),
-        }
-        return 1;
-    }
+    } else return runOnHost(io, argv, null);
 }
 
 /// Tail-call `execvp` on guest (zero extra child process for `-c`/binutils!);
-/// on host uses `runPassthrough` so `rekernel` stays test-safe.
+/// on host it is `run` so `rekernel` stays test-safe.
 pub fn execOrRun(
     arena: std.mem.Allocator,
     io: Io,
@@ -354,8 +326,27 @@ pub fn execOrRun(
         const rc = tc_exec_replace(c_argv, c_env);
         return if (rc < 0) 1 else @intCast(@min(rc, 255));
     } else {
-        return runPassthrough(arena, io, env_map, argv, overrides);
+        if (overrides.len == 0) return runOnHost(io, argv, null);
+        var changed = try env_map.clone(arena);
+        for (overrides) |ov| try changed.put(ov.key, ov.value);
+        return runOnHost(io, argv, &changed);
     }
+}
+
+fn runOnHost(io: Io, argv: []const []const u8, environment: ?*const EnvMap) !u8 {
+    var child = try std.process.spawn(io, .{
+        .argv = argv,
+        .environ_map = environment,
+        .stdin = .inherit,
+        .stdout = .inherit,
+        .stderr = .inherit,
+    });
+    switch (try child.wait(io)) {
+        .exited => |code| return code,
+        .signal => |signal| std.debug.print("rekernel: {s} was ended by signal {d}\n", .{ argv[0], @intFromEnum(signal) }),
+        else => std.debug.print("rekernel: {s} did not exit\n", .{argv[0]}),
+    }
+    return 1;
 }
 
 pub fn runCaptureStdout(arena: std.mem.Allocator, io: Io, argv: []const []const u8) ?[]u8 {

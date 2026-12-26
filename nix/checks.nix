@@ -9,6 +9,8 @@
 #
 # and where programs can have address spaces of their own (Linux, and Macs with Apple silicon):
 #
+#   fuse               which programs `rekernel seal` makes a part of the kernel, and which not, in native
+#                      images and in those for a browser (test/fuse.sh)
 #   programs           memory, fork(), signals, interrupts and CPUs of such programs, by the tests of
 #                      those that a browser's guest runs (unkernel/test/programs) and of `cow-fork`,
 #                      their connections with this machine (test/sockets.sh), and the life of
@@ -21,10 +23,11 @@
   kernelKit,
   selfHostImage,
   selfHostProgramsImage,
-  # Nixpkgs for programs that each have an address space.
-  programPkgs,
-  # unkernel's `test/programs`.
+  # Nixpkgs for the guest.
+  guestPkgs,
+  # unkernel's `test/programs` and `js`.
   testPrograms,
+  browserHost,
 }:
 let
   inherit (pkgs) lib;
@@ -39,6 +42,7 @@ let
     opt = "O2";
     memoryMiB = 2048;
     inherit cmdline;
+    fuse = "always";
     apps = [ { name = "cow-fork-stress"; path = "${../test/fixtures/cow-fork-stress.c}"; } ];
     entrypoint = [ "/usr/bin/cow-fork-stress" ];
   };
@@ -56,7 +60,7 @@ let
     other = containedSource;
   };
   containedSource = "${../test/fixtures/contained.c}";
-  linkedPrograms = programPkgs.runCommandCC "rekernel-test-programs" { } (
+  linkedPrograms = guestPkgs.runCommandCC "rekernel-test-programs" { } (
     ''
       mkdir -p "$out/bin"
     ''
@@ -70,8 +74,12 @@ let
     opt = "O2";
     memoryMiB = 2048;
     inherit cmdline;
-    apps = map (name: { inherit name; path = "${linkedPrograms}/bin/${name}"; }) (lib.attrNames programs);
+    # Some are given as any other files.
+    apps = map (name: { inherit name; path = "${linkedPrograms}/bin/${name}"; })
+      (lib.subtractLists programFiles (lib.attrNames programs));
+    assets = lib.listToAttrs (map (name: lib.nameValuePair "/usr/bin/${name}" "${linkedPrograms}/bin/${name}") programFiles);
   };
+  programFiles = [ "cow-fork-stress" "other" "sockets" ];
 
   # Optimised as a whole, as `selfHostProgramsImage` is: the compiler looks from a program into the kernel, and back.
   programsLtoImage = programsImage.override { name = "rekernel-programs-lto"; lto = true; };
@@ -82,9 +90,31 @@ let
     kitDir = kernelKit;
     opt = "O2";
     inherit cmdline;
+    fuse = "always";
     apps = [ { name = "contained"; path = containedSource; } ];
     entrypoint = [ "/usr/bin/contained" ];
   };
+
+  # For test/fuse.sh, which has the names say what `seal` makes of the programs.
+  fuseImages = pkgs.linkFarm "rekernel-fuse-images" (lib.concatLists (lib.mapAttrsToList (name: { apps, fuse ? "auto" }:
+    map (target:
+      let
+        file = "${name}${lib.optionalString (target == "web") ".wasm"}";
+        image = mkUnikernel {
+          inherit name fuse target cmdline;
+          kitDir = kernelKit;
+          opt = "O1";
+          apps = map (app: { name = app; path = "${../test/fixtures/fuse}/${app}.c"; }) apps;
+        };
+      in
+      { name = file; path = "${image}/bin/${file}"; }) [ "native" "web" ]) {
+    alone-fused.apps = [ "alone" ];
+    forks-separate.apps = [ "forks" ];
+    spawns-separate.apps = [ "spawns" ];
+    both-separate.apps = [ "alone" "forks" ];
+    asked-separate = { apps = [ "alone" ]; fuse = "never"; };
+    asked-fused = { apps = [ "alone" "forks" ]; fuse = "always"; };
+  }));
 
   # The other end of the image's connections.
   sockets = pkgs.runCommandCC "rekernel-sockets" { } ''
@@ -206,6 +236,11 @@ in
   selfhost = mkCheck "selfhost" (buildAgain selfHostImage);
 }
 // lib.optionalAttrs (isLinux || pkgs.stdenv.hostPlatform.isAarch64) {
+  fuse = mkCheck "fuse" ''
+    PATH="$PATH:${lib.makeBinPath [ pkgs.nodejs_24 ]}" LOGS="$PWD/logs" \
+      bash ${../test}/fuse.sh ${fuseImages} ${browserHost} | tee -a "$out"
+  '';
+
   programs = mkCheck "programs" ''
     image=${programsImage}/bin/rekernel-programs
     # Boots that have little to do with each other, all at once.

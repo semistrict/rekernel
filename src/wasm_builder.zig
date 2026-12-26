@@ -748,6 +748,8 @@ pub fn buildWasmBuilder(gpa: std.mem.Allocator, io: std.Io, opts: BuildBuilderOp
     try native.runChecked(a, io, ld_argv.items);
 
         sspec.kit_dir = kit_dir;
+        // Its programs come from a broker outside of the guest, and need no address spaces in there.
+        sspec.fuse = .always;
         try sspec.apps.append(a, .{
             .name = "wasm2c-builder",
             .guest_path = "/usr/bin/wasm2c-builder",

@@ -276,7 +276,7 @@ EOF
       ${pkgs.lib.optionalString buildDevLibs "LLVMLibDriver LLVMDlltoolDriver LLVMLTO"}
 
     mkdir -p "$out/libexec/llvm" "$out/lib/clang/${llvmMajor}" "$out/bin"
-    ${if linkMode == "relocatable" || linkMode == "program" then ''
+    ${if linkMode == "relocatable" then ''
       # For `rekernel seal`, which needs the custom sections (do NOT strip-all). Its wasm-ld/lld are
       # those of llvm-driver.
       cp "$WORK/build/bin/llvm" "$out/libexec/llvm/llvm"

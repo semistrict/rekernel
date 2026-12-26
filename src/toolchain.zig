@@ -8,11 +8,9 @@
 
 const std = @import("std");
 const program = @import("program.zig");
+const program_link = @import("program_link.zig");
 const tc_os = @import("tc_os.zig");
 const wasm_obj = @import("wasm_obj.zig");
-const wasm_pic = @import("wasm_pic.zig");
-const wasm_fork = @import("wasm_fork.zig");
-const wasm_static = @import("wasm_static.zig");
 
 const TARGET_TRIPLE = "wasm64-unknown-linux-musl";
 const CLANG_TARGET = "wasm64-unknown-unknown";
@@ -32,60 +30,11 @@ const WASM_FEATURE_FLAGS = [_][]const u8{
 /// TLS block is at a fixed offset from the thread pointer (wasm_pic.zig).
 const PIC_FLAGS = [_][]const u8{ "-fPIE", "-ftls-model=local-exec" };
 
-/// A program imports the kernel's memory, whose maximum must not be above the one that the
-/// import declares. The program uses what the kernel gives it, so declare the most there can be.
-const PROGRAM_MAX_MEMORY = "17179869184"; // 16 GiB, the most that wasm-ld and the engines allow
-
-const ALLOWED_KERNEL_UNDEFS = [_][]const u8{
-    "kw_uk_syscall",
-    "kw_uk_clone",
-    "kw_uk_tls_set",
-    "kw_uk_tls_get",
-    "kw_uk_tls",
-    "kw_uk_current_tls",
-    "kw_uk_poll",
-    "kw_uk_exit_on_kstack",
-    "kw_uk_fork_stack",
-    "kw_uk_unmap_exit",
-    "asyncify_start_unwind",
-    "asyncify_stop_unwind",
-    "asyncify_start_rewind",
-    "asyncify_stop_rewind",
-    "asyncify_get_state",
-    wasm_pic.preempt_import,
-    "__stack_pointer",
-    "__indirect_function_table",
-    "__memory_base",
-    "__table_base",
-    "__tls_base",
-    "__tls_size",
-    "__tls_align",
-    "__wasm_init_tls",
-    "__wasm_call_ctors",
-    "__uk_run_user_ctors",
-    "__cp_begin",
-    "__cp_end",
-    "__cp_cancel",
-    "memory",
-};
-
-fn isAllowedKernelUndef(sym: []const u8) bool {
-    if (std.mem.startsWith(u8, sym, "kw_sys_")) return true;
-    // crt0_fork.o's, which Asyncify replaces (`ASYNCIFY_ARGS`).
-    if (std.mem.startsWith(u8, sym, "asyncify_")) return true;
-    for (ALLOWED_KERNEL_UNDEFS) |allowed| {
-        if (std.mem.eql(u8, sym, allowed)) return true;
-    }
-    return false;
-}
-
 /// What linking a program (no -r, no -nostdlib) produces.
 const LinkMode = enum {
-    /// An object with its libraries but not libc.a, for `rekernel seal` to fuse into a unikernel.
+    /// An object with its libraries but not libc.a, which `rekernel seal` links for an image: into the kernel, or as a
+    /// program with an address space of its own.
     relocatable,
-    /// A program, for `rekernel seal` to finish for the image's target (`program.zig`). It has an address space of
-    /// its own there, so it is linked for one address, of the same objects as `relocatable` (`wasm_static.zig`).
-    program,
     /// One that a guest in the browser runs from a file, in the kernel's memory (without `fork()`).
     pic,
     /// The same with `fork()`, whose child has the memory of its parent.
@@ -95,27 +44,18 @@ const LinkMode = enum {
     /// Alias for `pic-mmu` (kept for compatibility).
     @"pic-fork-mmu",
 
-    /// Whether it links programs, not objects.
-    fn linksPrograms(mode: LinkMode) bool {
-        return mode != .relocatable;
+    /// Where a program has its memory. Null for objects.
+    fn memory(mode: LinkMode) ?program.Memory {
+        return switch (mode) {
+            .relocatable => null,
+            .pic, .@"pic-fork" => .kernel,
+            .@"pic-mmu", .@"pic-fork-mmu" => .mmu,
+        };
     }
 
     /// Whether the kernel loads its programs at any address of its own memory.
     fn isPic(mode: LinkMode) bool {
         return mode.memory() == .kernel;
-    }
-
-    fn usesFork(mode: LinkMode) bool {
-        return mode.linksPrograms() and mode != .pic;
-    }
-
-    /// Where the program will have its memory, if it is finished for that.
-    fn memory(mode: LinkMode) ?program.Memory {
-        return switch (mode) {
-            .relocatable, .program => null,
-            .pic, .@"pic-fork" => .kernel,
-            .@"pic-mmu", .@"pic-fork-mmu" => .mmu,
-        };
     }
 };
 
@@ -197,7 +137,7 @@ fn resolveToolchainEnv(arena: std.mem.Allocator, io: tc_os.Io, env_map: *const t
         const bad = getEnvOpt(env_map, "REKERNEL_LINK_MODE") orelse "";
         const msg = try std.fmt.allocPrint(
             arena,
-            "wasm64-unknown-linux-musl-cc: error: invalid REKERNEL_LINK_MODE '{s}' (expected 'relocatable', 'program', 'pic', 'pic-fork', 'pic-mmu' or 'pic-fork-mmu')\n",
+            "wasm64-unknown-linux-musl-cc: error: invalid REKERNEL_LINK_MODE '{s}' (expected 'relocatable', 'pic', 'pic-fork', 'pic-mmu' or 'pic-fork-mmu')\n",
             .{bad},
         );
         try tc_os.writeStderr(io, msg);
@@ -489,7 +429,6 @@ fn appendFilteredUserLdArgs(
 fn linkRelocatableOutput(
     arena: std.mem.Allocator,
     io: tc_os.Io,
-    env_map: *const tc_os.EnvMap,
     tc: ToolchainEnv,
     ld_args: []const []const u8,
     out_path: []const u8,
@@ -506,121 +445,32 @@ fn linkRelocatableOutput(
     const libc_a = try std.fmt.allocPrint(arena, "{s}/lib/libc.a", .{tc.sysroot_dir});
     const rt_a = try std.fmt.allocPrint(arena, "{s}/lib/libcompiler_rt.a", .{tc.sysroot_dir});
 
-    const is_program = tc.link_mode.linksPrograms() and !relocatable and !nostdlib;
-    const crt0_plain = try std.fmt.allocPrint(arena, "{s}/lib/crt0_program.o", .{tc.sysroot_dir});
-    const crt0_fork = try std.fmt.allocPrint(arena, "{s}/lib/crt0_fork.o", .{tc.sysroot_dir});
-    const allow_fork = tc.link_mode.usesFork() and tc_os.fileExists(io, crt0_fork);
-    const crt0 = if (allow_fork) crt0_fork else crt0_plain;
-
     var rand_buf: [6]u8 = undefined;
     tc_os.randomBytes(io, &rand_buf);
     const hex = std.fmt.bytesToHex(rand_buf, .lower);
 
-    // Fast direct link path for programs: invoke `wasm-ld --gc-sections`, with `-pie` for
-    // the `pic*` modes, directly on the user objects/libraries +
-    // crt0 + libc.a + libcompiler_rt.a with `--allow-undefined-file` containing
-    // ALLOWED_KERNEL_UNDEFS. This avoids two redundant `wasm-ld -r` passes and
-    // full relocatable-object inspection on every link.
-    if (is_program) {
+    if (tc.link_mode.memory()) |memory| if (!relocatable and !nostdlib) {
         _ = nodefaultlibs;
-        const syms_path = try std.fmt.allocPrint(arena, "{s}/rk-syms-{d}-{s}.txt", .{ tc_os.tempBase(), tc_os.getPid(), hex });
-        defer tc_os.deleteFile(arena, io, syms_path);
-        if (!allow_undefined) {
-            var syms_buf: std.ArrayList(u8) = .empty;
-            for (ALLOWED_KERNEL_UNDEFS) |sym| {
-                try syms_buf.appendSlice(arena, sym);
-                try syms_buf.append(arena, '\n');
-            }
-            // Add every `kw_sys_<name>` defined by the sysroot's `bits/syscall.h`
-            // (`#define __NR_<name> ...`) so `wasm-ld` accepts all kernel syscall imports
-            // in a single direct link pass without a redundant `-r` probe.
-            const syscall_h = try std.fmt.allocPrint(arena, "{s}/include/bits/syscall.h", .{tc.sysroot_dir});
-            if (tc_os.readFileAlloc(arena, io, syscall_h)) |hdr| {
-                var lines = std.mem.splitScalar(u8, hdr, '\n');
-                while (lines.next()) |line| {
-                    const trimmed = std.mem.trimStart(u8, line, " \t");
-                    if (!std.mem.startsWith(u8, trimmed, "#define")) continue;
-                    var rest = std.mem.trimStart(u8, trimmed["#define".len..], " \t");
-                    if (!std.mem.startsWith(u8, rest, "__NR_")) continue;
-                    rest = rest["__NR_".len..];
-                    var end: usize = 0;
-                    while (end < rest.len and (std.ascii.isAlphanumeric(rest[end]) or rest[end] == '_')) : (end += 1) {}
-                    if (end == 0) continue;
-                    try syms_buf.appendSlice(arena, "kw_sys_");
-                    try syms_buf.appendSlice(arena, rest[0..end]);
-                    try syms_buf.append(arena, '\n');
-                }
-            } else |_| {}
-            try tc_os.writeFile(arena, io, syms_path, syms_buf.items);
-        }
-
-        var final_argv: std.ArrayList([]const u8) = .empty;
-        try final_argv.appendSlice(arena, &.{
-            tc.wasm_ld,
-            "-mwasm64",
-            "--gc-sections",
-            "--no-check-features",
-            "--no-entry",
-            "--import-memory",
-            "--shared-memory",
-            "--max-memory=" ++ PROGRAM_MAX_MEMORY,
-            // wasm_pic.zig drops the exports of the TLS globals again. Function names stay,
-            // for the engine's stack traces: a trap in the program has no other trace.
-            "--strip-debug",
-            "--import-table",
-            "--export=" ++ wasm_pic.tls_base_export,
-            "--export=" ++ wasm_pic.tls_size_export,
-            "--export=" ++ wasm_pic.tls_align_export,
-        });
-        try final_argv.appendSlice(arena, if (tc.link_mode.isPic()) &.{ "--experimental-pic", "-pie" } else &wasm_static.linker_args);
-        if (allow_undefined) {
-            try final_argv.append(arena, "--allow-undefined");
-        } else {
-            try final_argv.append(arena, try std.fmt.allocPrint(arena, "--allow-undefined-file={s}", .{syms_path}));
-        }
-        const crt0_arg_idx = final_argv.items.len;
-        try final_argv.append(arena, crt0);
-        try appendFilteredUserLdArgs(arena, tc, &final_argv, ld_args, sysroot_lib_flag, false, false);
-        if (tc_os.fileExists(io, libc_a)) try final_argv.append(arena, libc_a);
-        if (tc_os.fileExists(io, rt_a)) try final_argv.append(arena, rt_a);
-        try final_argv.appendSlice(arena, &.{ "-o", out_path });
-
-        const rc3 = try tc_os.runPassthrough(arena, io, env_map, final_argv.items, &.{});
-        if (rc3 != 0) {
-            tc_os.deleteFile(arena, io, out_path);
-            return rc3;
-        }
+        var program_args: std.ArrayList([]const u8) = .empty;
+        try appendFilteredUserLdArgs(arena, tc, &program_args, ld_args, sysroot_lib_flag, false, false);
         const gpa = tc_os.backing_allocator;
-        var program_bytes: []u8 = try tc_os.readFileAlloc(gpa, io, out_path);
-        // Automatic fork() detection: with `--gc-sections`, `crt0_fork.o`'s `__uk_fork`
-        // (and its `asyncify.start_unwind` import) survives ONLY if the program can
-        // actually reach `fork()` / `_Fork()`. If not, re-link with plain `crt0_program.o` so
-        // non-forking programs pay zero fork/asyncify overhead.
-        const uses_fork = wasm_fork.importsStartUnwind(program_bytes) catch |err| {
-            gpa.free(program_bytes);
-            return err;
+        const linker: program_link.Linker = .{ .wasm_ld = tc.wasm_ld, .sysroot = tc.sysroot_dir };
+        const linked = linker.link(gpa, arena, io, .{
+            .args = program_args.items,
+            .position = if (tc.link_mode.isPic()) .any else .own,
+            .allow_fork = tc.link_mode != .pic,
+            .allow_undefined = allow_undefined,
+            .path = out_path,
+        }) catch |err| switch (err) {
+            error.LinkFailed => return 1,
+            else => return err,
         };
-        if (allow_fork and !uses_fork) {
-            gpa.free(program_bytes);
-            final_argv.items[crt0_arg_idx] = crt0_plain;
-            const rc4 = try tc_os.runPassthrough(arena, io, env_map, final_argv.items, &.{});
-            if (rc4 != 0) {
-                tc_os.deleteFile(arena, io, out_path);
-                return rc4;
-            }
-            program_bytes = try tc_os.readFileAlloc(gpa, io, out_path);
-        }
-        if (!tc.link_mode.isPic()) {
-            const linked = program_bytes;
-            defer gpa.free(linked);
-            program_bytes = try wasm_static.frame(gpa, linked);
-        }
-        const finished = if (tc.link_mode.memory()) |memory| try program.finish(gpa, program_bytes, memory) else program_bytes;
+        const finished = try program.finish(gpa, linked, memory);
         defer gpa.free(finished);
         try tc_os.writeFile(arena, io, out_path, finished);
         tc_os.chmodExec(arena, io, out_path);
         return 0;
-    }
+    };
 
     // 1. Produce clean relocatable wasm64 .o containing app + its package static libs
     //    (e.g. -lz, -lssl, -lonig), WITHOUT baking libc.a into the executable so
@@ -630,7 +480,7 @@ fn linkRelocatableOutput(
     try appendFilteredUserLdArgs(arena, tc, &out_argv, ld_args, sysroot_lib_flag, relocatable, nostdlib);
     try out_argv.appendSlice(arena, &.{ "-o", out_path });
 
-    const rc1 = try tc_os.runPassthrough(arena, io, env_map, out_argv.items, &.{});
+    const rc1 = try tc_os.run(arena, io, out_argv.items);
     if (rc1 != 0) return rc1;
     const objects_argc = out_argv.items.len;
     if (relocatable or nostdlib or allow_undefined) return 0;
@@ -653,7 +503,7 @@ fn linkRelocatableOutput(
     try chk_argv.appendSlice(arena, &.{ "-o", check_path });
 
     const info = while (true) {
-        const rc2 = try tc_os.runPassthrough(arena, io, env_map, chk_argv.items, &.{});
+        const rc2 = try tc_os.run(arena, io, chk_argv.items);
         if (rc2 != 0) {
             tc_os.deleteFile(arena, io, out_path);
             return rc2;
@@ -669,13 +519,13 @@ fn linkRelocatableOutput(
         for (wasm_obj.MAIN_SYMBOLS) |name| {
             try out_argv.append(arena, try std.fmt.allocPrint(arena, "--export-if-defined={s}", .{name}));
         }
-        const rc = try tc_os.runPassthrough(arena, io, env_map, out_argv.items, &.{});
+        const rc = try tc_os.run(arena, io, out_argv.items);
         if (rc != 0) return rc;
     };
 
     var missing_count: usize = 0;
     for (info.strong_undefined) |sym| {
-        if (!isAllowedKernelUndef(sym)) {
+        if (!program_link.isOfKernel(sym)) {
             const msg = try std.fmt.allocPrint(arena, "wasm64-unknown-linux-musl-ld: error: undefined symbol: {s}\n", .{sym});
             try tc_os.writeStderr(io, msg);
             missing_count += 1;
@@ -1021,7 +871,7 @@ fn handleCc(
                 try c_argv.appendSlice(arena, base_flags.items);
                 try c_argv.appendSlice(arena, compile_flags.items);
                 try c_argv.appendSlice(arena, &.{ "-c", src_path, "-o", obj });
-                const rc = try tc_os.runPassthrough(arena, io, env_map, c_argv.items, &.{});
+                const rc = try tc_os.run(arena, io, c_argv.items);
                 if (rc != 0) return rc;
                 try ld_args.append(arena, obj);
             },
@@ -1052,7 +902,6 @@ fn handleCc(
     return linkRelocatableOutput(
         arena,
         io,
-        env_map,
         tc,
         ld_args.items,
         output_path orelse "a.out",
@@ -1098,7 +947,7 @@ fn handleLd(
         try raw_flags.append(arena, a);
     }
     const flt = try filterLinkerFlags(arena, raw_flags.items);
-    return linkRelocatableOutput(arena, io, env_map, tc, flt.flags, out_path, true, true, flt.allow_undefined, relocatable);
+    return linkRelocatableOutput(arena, io, tc, flt.flags, out_path, true, true, flt.allow_undefined, relocatable);
 }
 
 fn handleBinutil(
@@ -1238,6 +1087,5 @@ test "parseLinkMode accepts valid modes and rejects typos" {
     try std.testing.expectEqual(LinkMode.relocatable, try parseLinkMode("relocatable"));
     try std.testing.expectEqual(LinkMode.pic, try parseLinkMode("pic"));
     try std.testing.expectEqual(LinkMode.@"pic-fork", try parseLinkMode("pic-fork"));
-    try std.testing.expectEqual(LinkMode.program, try parseLinkMode("program"));
     try std.testing.expectError(error.InvalidLinkMode, parseLinkMode("standalne"));
 }
