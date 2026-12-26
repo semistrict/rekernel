@@ -1,6 +1,7 @@
 # Prototype: guest programs in host-MMU windows
 
-A throwaway prototype. Nothing in rekernel uses it.
+The measurements that led to the design of `runtime/windows.zig`, `programs.zig`, `program_host.zig` and
+`cpu_threads.zig`, which is what rekernel uses. The code here is that of the measurements.
 
 **Question.** Can a native image give each guest program its own address space through the host's MMU, inside one
 host process, at close to today's speed? Today every guest process is a host process.

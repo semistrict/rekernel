@@ -16,7 +16,7 @@ Wasm sandbox. There is no unsandboxed native execution mode.
 | --- | --- |
 | **Container → Host** *(primary boundary)* | Untrusted guest userland **and** a compromised guest Linux 7.3 kernel (e.g., an ext4/XFS/syscall 0-day) cannot read or write host memory, execute host code, open host files, or open host network sockets outside explicitly attached capabilities (`kwblk` disk FDs and `kwvsock` socket FDs). |
 | **Container A ↔ Container B** | Separate host process trees, separate `mmap` arenas (zero shared memory), separate persistent disk images (`~/.rekernel/containers/<name>/root.img`), and separate OS sandboxes. |
-| **Guest Process A ↔ Guest Process B (same container)** | Private userland memory is hardware-isolated by host `MAP_PRIVATE` COW page tables. Shared Linux 7.3 kernel state lives in `MAP_SHARED` linear memory (identical to a standard Linux kernel/VM: a guest kernel compromise affects processes within that same container, but still cannot escape to the host or other containers). |
+| **Guest Process A ↔ Guest Process B (same container)** | Private userland memory is hardware-isolated by host `MAP_PRIVATE` COW page tables, or, for programs with address spaces of their own, isolated by the bounds checks of compiled code and the mappings of the host's MMU. Shared Linux 7.3 kernel state lives in `MAP_SHARED` linear memory (identical to a standard Linux kernel/VM: a guest kernel compromise affects processes within that same container, but still cannot escape to the host or other containers). |
 
 ---
 
@@ -115,6 +115,32 @@ guest process** while keeping every Wasm SFI and CFI guarantee intact:
      host-private memory and reaps/terminates its own children on shutdown or
      fatal trap (using `PR_SET_PDEATHSIG` on Linux and a pipe-EOF watchdog on
      macOS so no orphaned child processes survive).
+
+### Layer 2, Other Form — Programs in Address Spaces of the Host's MMU
+
+A native image whose programs were linked for address spaces of their own
+(`REKERNEL_LINK_MODE=program`) has no host process per guest process: the
+guest's CPUs are threads of **one** host process, and nothing of it is
+`MAP_PRIVATE`.
+
+- **Each guest address space is a range of the host's (its *window*,
+  `runtime/windows.zig`):** the program's memory accesses are compiled as the
+  kernel's are, with the window's base instead. They are compared with the
+  window's size (16 GiB), behind which inaccessible pages catch the rest. A page
+  is in the window only once the guest kernel gave it one of the guest's RAM or
+  DAX disks, with the protection it asked for, and is never executable.
+- **Programs run as Wasm of their own:** a program's module imports the guest
+  kernel's system calls and nothing of the host's, and calls through its own
+  typed function table.
+- **The guest kernel is as untrusted as in the other form:** what it can call for
+  this (mapping pages, switching tasks, starting programs) takes page numbers and
+  handles that the host checks each time, also against other CPUs that call at the
+  same time.
+- **What is weaker:** one process of a container is kept from another one's
+  memory by these checks alone, not by the host's process boundary. A
+  transient-execution attack (Spectre) of one program on another in the same
+  container, or on the memory of its host process, meets no address space switch.
+  The boundary around the container is the same.
 
 ### Layer 3 — Unconditional Host OS Sandbox
 
@@ -309,13 +335,13 @@ Dynamic AOT Child (`libdynhost.a` + compiled `.wasm` / lifted `aarch64` ELF)
   within one container can observe cache/timing side channels against one
   another. Cross-container isolation uses separate host processes with no shared
   memory.
-- **Programs run from files (`--target web` only):** In a browser or Node.js,
-  the kernel runs position-independent `wasm64` programs from its disks on its
-  own linear memory, as a NOMMU system does. Nothing separates such programs
+- **Programs of `REKERNEL_LINK_MODE=pic` (`--target web` only):** In a browser
+  or Node.js, the kernel runs such position-independent `wasm64` programs from
+  its disks on its own linear memory, as a NOMMU system does. Nothing separates such programs
   from each other, or the kernel from them: any of them can read and change the
   whole guest, whatever its user ID. The boundary is around the guest: the
   WebAssembly sandbox and the host interfaces the page gives the kernel.
-  Native binaries have no loader for such programs.
+  Those of `pic-mmu`, the default, each have an address space in software.
 - **Build-time inputs:** `rekernel build` reads local files referenced by `COPY`
   from the build context and executes `RUN` layers inside a sandboxed Linux 7.3
   builder binary.

@@ -275,9 +275,9 @@ EOF
       ${pkgs.lib.optionalString buildDevLibs "LLVMLibDriver LLVMDlltoolDriver LLVMLTO"}
 
     mkdir -p "$out/libexec/llvm" "$out/lib/clang/${llvmMajor}" "$out/bin"
-    ${if linkMode == "relocatable" || linkMode == "pic-fork-window" then ''
-      # Relocatable `.o` for `rekernel seal` wasm2c fusion: preserve Wasm linking
-      # custom section (do NOT strip-all) and expose wasm-ld/lld via llvm-driver.
+    ${if linkMode == "relocatable" || linkMode == "program" then ''
+      # For `rekernel seal`, which needs the custom sections (do NOT strip-all). Its wasm-ld/lld are
+      # those of llvm-driver.
       cp "$WORK/build/bin/llvm" "$out/libexec/llvm/llvm"
       chmod 0755 "$out/libexec/llvm/llvm"
       for t in clang clang++ wasm-ld lld llvm-ar llvm-ranlib llvm-nm llvm-strip llvm-objcopy llvm-objdump llvm-readobj llvm-readelf llvm-size; do

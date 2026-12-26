@@ -62,8 +62,10 @@
                 ./src/toolchain.zig
                 ./src/toolchain_host_main.zig
                 ./src/toolchain_guest_main.zig
+                ./src/program.zig
                 ./src/tc_os.zig
                 ./src/tc_guest_posix.c
+                ./src/wasm_codec.zig
                 ./src/wasm_obj.zig
                 ./src/wasm_pic.zig
                 ./src/wasm_fork.zig
@@ -96,6 +98,7 @@
                 || rel == "build.zig"
                 || rel == "build.zig.zon"
                 || pkgs.lib.hasPrefix "src" rel
+                || pkgs.lib.hasPrefix "guest" rel
                 || pkgs.lib.hasPrefix "runtime" rel;
             };
             nativeBuildInputs = [ pkgs.zig ];
@@ -107,9 +110,10 @@
               zig build -Doptimize=ReleaseSafe -Dcpu=baseline --prefix "$out"
             '';
             installPhase = ''
-              mkdir -p "$out/share/rekernel/runtime" "$out/share/rekernel/wabt/wasm2c" "$out/share/rekernel/wabt/third_party" "$out/share/rekernel/unkernel/unikernel" "$out/share/licenses/rekernel"
+              mkdir -p "$out/share/rekernel/runtime" "$out/share/rekernel/guest" "$out/share/rekernel/wabt/wasm2c" "$out/share/rekernel/wabt/third_party" "$out/share/rekernel/unkernel/unikernel" "$out/share/licenses/rekernel"
               cp LICENSE "$out/share/licenses/rekernel/LICENSE"
               cp -r runtime/* "$out/share/rekernel/runtime/"
+              cp -r guest/* "$out/share/rekernel/guest/"
               cp -r "${wabt}/wasm2c/"* "$out/share/rekernel/wabt/wasm2c/"
               cp -r "${wabt}/third_party/simde" "$out/share/rekernel/wabt/third_party/simde"
               cp -r "${unkernelDir "unikernel/include"}" "$out/share/rekernel/unkernel/unikernel/include"
@@ -281,72 +285,59 @@
           # The same tools, but fused into a native image with a kernel, which builds what goes into
           # the next one: LLVM runs at native speed, on as many CPUs as there are.
           fusedLibcxx = self.lib.${system}.mkLibcxx { inherit sysroot; pic = false; };
-          fusedPkgs = self.lib.${system}.mkUnikernelPkgs { cxxSysroot = fusedLibcxx; };
-          # Comparison for prototype/host-mmu: the image without LTO and PGO, and its programs for windows.
-          selfHostImagePlain = self.lib.${system}.mkSelfHostImage (selfHostImageArgs // { lto = false; pgoWorkload = null; });
-          selfHostRootfs = selfHostImagePlain.rootfs;
-          windowPkgs = self.lib.${system}.mkDistroPkgs { linkMode = "pic-fork-window"; };
-          windowLlvm = self.lib.${system}.mkLlvmWasm64 {
-            sysroot = programSysroot;
-            inherit libcxx;
-            linkMode = "pic-fork-window";
-            buildDevLibs = false;
-          };
-          windowToolchain = self.lib.${system}.mkGuestToolchain { sysroot = programSysroot; linkMode = "pic-fork-window"; };
-          windowPrograms = pkgs.linkFarm "rekernel-window-programs" (map (p: { name = p.name; path = p.path; }) ([
-            { name = "llvm"; path = "${windowLlvm}/libexec/llvm/llvm"; }
-            { name = "rekernel-toolchain"; path = "${windowToolchain}/bin/rekernel-toolchain"; }
-          ] ++ nixpkgs.lib.concatMap (p: map (bin: { name = bin; path = "${nixpkgs.lib.getBin windowPkgs.${p.attr}}/bin/${bin}"; }) p.bins) [
-            { attr = "gnuBash"; bins = [ "bash" ]; }
-            { attr = "coreutils"; bins = [ "coreutils" ]; }
-            { attr = "gnumake"; bins = [ "make" ]; }
-            { attr = "ninja"; bins = [ "ninja" ]; }
-            { attr = "cmake"; bins = [ "cmake" ]; }
-            { attr = "gnused"; bins = [ "sed" ]; }
-            { attr = "gnugrep"; bins = [ "grep" ]; }
-            { attr = "gawk"; bins = [ "gawk" ]; }
-            { attr = "findutils"; bins = [ "find" "xargs" ]; }
-            { attr = "diffutils"; bins = [ "diff" "cmp" ]; }
-          ]));
-          selfHostImage = self.lib.${system}.mkSelfHostImage selfHostImageArgs;
-          selfHostImageArgs = {
-            name = "rekernel-selfhost";
-            kitDir = kernelKit;
+          selfHostImage = mkSelfHost {
+            linkMode = "relocatable";
             inherit sysroot;
             libcxx = fusedLibcxx;
-            llvm = self.lib.${system}.mkLlvmWasm64 {
+          };
+          # The same of programs that each have an address space of their own.
+          selfHostProgramsImage = mkSelfHost {
+            linkMode = "program";
+            sysroot = programSysroot;
+            inherit libcxx;
+          };
+          mkSelfHost = { linkMode, ... }@built:
+            let
+              set =
+                if linkMode == "relocatable" then self.lib.${system}.mkUnikernelPkgs { cxxSysroot = built.libcxx; }
+                else self.lib.${system}.mkDistroPkgs { inherit linkMode; };
+            in
+            pkgs.lib.makeOverridable self.lib.${system}.mkSelfHostImage {
+              name = "rekernel-selfhost";
+              kitDir = kernelKit;
+              # What it builds is to be fused, whatever it is itself.
               inherit sysroot;
               libcxx = fusedLibcxx;
-              linkMode = "relocatable";
-              buildDevLibs = false;
+              llvm = self.lib.${system}.mkLlvmWasm64 (built // { buildDevLibs = false; });
+              guestToolchain = self.lib.${system}.mkGuestToolchain { inherit (built) sysroot linkMode; };
+              programs = [
+                { pkg = set.gnuBash; bins = [ "bash" ]; }
+                { pkg = set.coreutils; bins = [ "coreutils" ]; }
+                { pkg = set.gnumake; bins = [ "make" ]; }
+                { pkg = set.ninja; bins = [ "ninja" ]; }
+                { pkg = set.cmake; bins = [ "cmake" ]; }
+                { pkg = set.gnused; bins = [ "sed" ]; }
+                { pkg = set.gnugrep; bins = [ "grep" ]; }
+                { pkg = set.gawk; bins = [ "gawk" ]; }
+                { pkg = set.findutils; bins = [ "find" "xargs" ]; }
+                { pkg = set.diffutils; bins = [ "diff" "cmp" ]; }
+              ];
+              pgoWorkload = ''
+                "$REKERNEL_PGO_BIN" --cpus 32 -- -c "$(cat ${./test/fixtures/selfhost-build.sh})" < /dev/null
+              '';
             };
-            guestToolchain = self.lib.${system}.mkGuestToolchain { inherit sysroot; linkMode = "relocatable"; };
-            programs = [
-              { pkg = fusedPkgs.gnuBash; bins = [ "bash" ]; }
-              { pkg = fusedPkgs.coreutils; bins = [ "coreutils" ]; }
-              { pkg = fusedPkgs.gnumake; bins = [ "make" ]; }
-              { pkg = fusedPkgs.ninja; bins = [ "ninja" ]; }
-              { pkg = fusedPkgs.cmake; bins = [ "cmake" ]; }
-              { pkg = fusedPkgs.gnused; bins = [ "sed" ]; }
-              { pkg = fusedPkgs.gnugrep; bins = [ "grep" ]; }
-              { pkg = fusedPkgs.gawk; bins = [ "gawk" ]; }
-              { pkg = fusedPkgs.findutils; bins = [ "find" "xargs" ]; }
-              { pkg = fusedPkgs.diffutils; bins = [ "diff" "cmp" ]; }
-            ];
-            pgoWorkload = ''
-              "$REKERNEL_PGO_BIN" --cpus 32 -- -c "$(cat ${./test/fixtures/selfhost-build.sh})" < /dev/null
-            '';
-          };
         in
         {
-          inherit rekernel toolchain compilerDriver wasm2c kernelLld kernelKit sysroot programSysroot libcxx llvmWasm64 guestToolchain zigWasm64 python gnuUserland codex guestTools postgresql_17 redis distroDisk selfHostDisk selfHostImage selfHostImagePlain selfHostRootfs windowPrograms windowLlvm;
+          inherit rekernel toolchain compilerDriver wasm2c kernelLld kernelKit sysroot programSysroot libcxx llvmWasm64 guestToolchain zigWasm64 python gnuUserland codex guestTools postgresql_17 redis distroDisk selfHostDisk selfHostImage selfHostProgramsImage;
           default = rekernel;
         });
 
       checks = forAllSystems (system: import ./nix/checks.nix {
         pkgs = import nixpkgs { inherit system; };
         inherit (self.lib.${system}) mkUnikernel;
-        inherit (self.packages.${system}) rekernel kernelKit selfHostImage;
+        inherit (self.packages.${system}) rekernel kernelKit selfHostImage selfHostProgramsImage;
+        programPkgs = self.lib.${system}.mkDistroPkgs { linkMode = "program"; };
+        testPrograms = unkernelDir "test/programs";
       });
 
       # Individual pure-wasm64 distro packages (every package from `mkDistroPkgs`, plus

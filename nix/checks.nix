@@ -6,12 +6,23 @@
 #   cow-fork   fork(), exec, threads, signals and sockets of processes that are host processes
 #              (test/fixtures/cow-fork-stress.c)
 #   selfhost   `selfHostImage` builds a CMake project of C++ programs on 16 jobs, again and again
+#
+# and where programs can have address spaces of their own (Linux, and Macs with Apple silicon):
+#
+#   programs           memory, fork(), signals and interrupts of such programs, by the tests of those
+#                      that a browser's guest runs (unkernel/test/programs) and those of `cow-fork`
+#   selfhost-programs  as `selfhost`, by `selfHostProgramsImage`
 {
   pkgs,
   mkUnikernel,
   rekernel,
   kernelKit,
   selfHostImage,
+  selfHostProgramsImage,
+  # Nixpkgs for programs that each have an address space.
+  programPkgs,
+  # unkernel's `test/programs`.
+  testPrograms,
 }:
 let
   inherit (pkgs) lib;
@@ -37,29 +48,71 @@ let
       ${cowForkLib}/lib/libcow-fork-stress.a -lm -lpthread -o "$out"
   '';
 
+  programs = {
+    mmu = "${testPrograms}/mmu.c";
+    forks = "${testPrograms}/forks.c";
+    interrupts = "${testPrograms}/interrupts.c";
+    cow-fork-stress = "${../test/fixtures/cow-fork-stress.c}";
+  };
+  linkedPrograms = programPkgs.runCommandCC "rekernel-test-programs" { } (
+    ''
+      mkdir -p "$out/bin"
+    ''
+    + lib.concatStrings (lib.mapAttrsToList (name: source: ''
+      $CC -Wall -O2 -DOWN_ADDRESSES ${source} -o "$out/bin/${name}"
+    '') programs)
+  );
+  programsImage = mkUnikernel {
+    name = "rekernel-programs";
+    kitDir = kernelKit;
+    opt = "O2";
+    memoryMiB = 2048;
+    inherit cmdline;
+    apps = map (name: { inherit name; path = "${linkedPrograms}/bin/${name}"; }) (lib.attrNames programs);
+  };
+
   # A test script, with `run NAME IMAGE ARGUMENT...`: the image has to end well and print PASS,
-  # and nothing that a kernel in trouble does.
+  # and nothing that a kernel in trouble does. `suite` is for the programs that print "ok TEST" or
+  # "not ok TEST" for each of COUNT tests.
   mkCheck = name: script: pkgs.runCommand "rekernel-check-${name}" {
     nativeBuildInputs = [ pkgs.e2fsprogs rekernel ] ++ lib.optional isLinux pkgs.util-linux; # unshare
   } ''
     export HOME="$TMPDIR"
-    finish() { # NAME STATUS
+    finish() { # NAME STATUS PASSED
       cat "$1.log"
-      if [ "$2" -ne 0 ] || ! grep -q '^PASS' "$1.log" ||
+      if [ "$2" -ne 0 ] || [ "$3" -eq 0 ] ||
         grep -E 'wasm trap|BUG:|WARNING:|Oops|Kernel panic|no free SMP|does not go down' "$1.log"; then
         echo "not ok $1 (status $2)" >&2
         exit 1
       fi
       echo "ok $1" | tee -a "$out"
     }
-    run() { # NAME IMAGE ARGUMENT...
+    boot() { # NAME IMAGE ARGUMENT...
       local name="$1" status=0
       shift
       # A process that waits for ever fails the check, not the builder.
       timeout -s KILL 600 "$@" > "$name.log" 2>&1 < /dev/null || status=$?
-      finish "$name" "$status"
+      return "$status"
+    }
+    run() { # NAME IMAGE ARGUMENT...
+      local status=0
+      boot "$@" || status=$?
+      finish "$1" "$status" "$(grep -c '^PASS' "$1.log")"
+    }
+    suite() { # NAME COUNT IMAGE ARGUMENT...
+      local name="$1" count="$2" status=0
+      shift 2
+      boot "$name" "$@" || status=$?
+      finish "$name" "$status" $(($(grep -c '^ok ' "$name.log") >= count && ! $(grep -c '^not ok ' "$name.log")))
     }
     ${script}
+  '';
+
+  buildAgain = image: ''
+    for round in 1 2 3; do
+      run "round-$round" ${image}/bin/rekernel-selfhost --cmdline '${cmdline}' --cpus 32 -- \
+        -c "$(cat ${../test/fixtures/selfhost-build.sh})"
+    done
   '';
 in
 {
@@ -127,13 +180,39 @@ in
     done
     status=0
     wait "$server" || status=$?
-    finish sockets "$status"
+    finish sockets "$status" "$(grep -c '^PASS' sockets.log)"
   '';
 
-  selfhost = mkCheck "selfhost" ''
-    for round in 1 2 3; do
-      run "round-$round" ${selfHostImage}/bin/rekernel-selfhost --cmdline '${cmdline}' --cpus 32 -- \
-        -c "$(cat ${../test/fixtures/selfhost-build.sh})"
+  selfhost = mkCheck "selfhost" (buildAgain selfHostImage);
+}
+// lib.optionalAttrs (isLinux || pkgs.stdenv.hostPlatform.isAarch64) {
+  programs = mkCheck "programs" ''
+    image=${programsImage}/bin/rekernel-programs
+    # Boots that have little to do with each other, all at once.
+    boots=()
+    for cpus in 1 4 32; do
+      # Programs are stopped as often as usual, and far more often.
+      for tick in "" 50; do
+        for test in "mmu 15 suite $cpus" "forks 14 suite" "interrupts 6 suite"; do
+          read -r program count arguments <<< "$test"
+          REKERNEL_TICK_US="$tick" suite "$program-$cpus-''${tick:-usual}" "$count" \
+            "$image" --cpus "$cpus" -- "$program" $arguments &
+          boots+=($!)
+        done
+      done
     done
+    for boot in "''${boots[@]}"; do wait "$boot"; done
+
+    # All of the memory is for programs, but for the little that the kernel needs.
+    suite small 15 "$image" --cpus 4 --mem 48 -- mmu suite 4
+
+    run cpus-8 "$image" --cpus 8 -- /usr/bin/cow-fork-stress
+    run cpus-32 "$image" --cpus 32 -- /usr/bin/cow-fork-stress
+    rekernel mkdisk disk.img --size 64 --fs ext4
+    run calls "$image" --cpus 8 --disk "$PWD/disk.img" -- /usr/bin/cow-fork-stress calls /dev/wda
+    rekernel mkdisk xfs.img --size 512 --fs xfs
+    run files "$image" --cpus 16 --disk "$PWD/xfs.img" -- /usr/bin/cow-fork-stress files /dev/wda
   '';
+
+  selfhost-programs = mkCheck "selfhost-programs" (buildAgain selfHostProgramsImage);
 }

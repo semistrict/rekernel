@@ -142,6 +142,33 @@ is available for plain NOMMU position-independent programs. In the flake:
 
 `unkernel/guest/src/rk_browser_init.c` is an init for such a guest.
 
+## Programs with Address Spaces of Their Own in a Native Image
+
+A native image can have such programs too, on Linux and on Macs with Apple silicon. `REKERNEL_LINK_MODE=program`
+(`mkDistroPkgs { linkMode = "program"; }`) links one as for a browser's guest, but without the software MMU: in the
+image, the host's own MMU gives each process its address space. The program is given to `rekernel seal --app` (or
+`mkUnikernel`'s `apps`) like any other, which finds out by itself what it is:
+
+```sh
+REKERNEL_LINK_MODE=program REKERNEL_KIT=/path/to/programSysroot rekernel _toolchain cc server.c -o server
+rekernel seal --kit /path/to/kernelKit --app server=server -o server.image
+```
+
+The guest's pages are as large as those of the machine that seals the image: 4 KiB, or 16 KiB on a Mac. The kit has a
+kernel for each (`mkKernelKit { pageSizes = [ 4 16 ]; }`, the default where hosts can have either).
+
+All of the guest's CPUs are threads of one host process then, and what the image starts with is an init of its own
+(`guest/init.c`). In comparison with programs that are fused into the kernel, where each process is a host process:
+
+- there can be more processes than CPUs, and `fork()` and `execve()` take a fraction of the time;
+- a trap ends the process by a signal, as an access outside of its memory does, and not the image;
+- `fork()` fails in a signal handler (`ENOSYS`), as in a browser's guest;
+- memory costs more when it is touched for the first time;
+- one process is kept from another's memory by the bounds checks of compiled code and by the guest kernel, not by the
+  host's process boundary. Around the image are the same sandbox and the same checks (see [SECURITY.md](SECURITY.md)).
+
+`selfHostProgramsImage` is the image below, made of such programs.
+
 ## A Native Image That Builds Software (`selfHostImage`)
 
 `packages.<system>.selfHostImage` is bash, the GNU userland, CMake, Ninja, LLVM 22 and
