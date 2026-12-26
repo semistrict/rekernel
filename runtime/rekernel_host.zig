@@ -26,7 +26,6 @@ const disp = @import("display_wire.zig");
 const kwnet = @import("kwnet_broker.zig");
 const jit_canon = @import("jit_canon.zig");
 const fibers = @import("fibers.zig");
-const Fibers = fibers.Fibers;
 const futex = @import("futex.zig");
 const cpu_threads = @import("cpu_threads.zig");
 const program_host = @import("program_host.zig");
@@ -174,6 +173,7 @@ extern "c" fn prctl(option: c_int, ...) c_int;
 extern "c" fn wasm_rt_init() void;
 pub extern "c" fn wasm_rt_init_thread() void;
 pub extern "c" fn wasm_rt_trap(code: c_int) noreturn;
+pub extern "c" fn wasm_rt_throw() noreturn;
 
 // Generated embedded_meta.c C-ABI bridge (hides w2c_uk layout, sigsetjmp, and
 // C11 _Atomic volatile wasm_rt_shared_memory_t)
@@ -467,27 +467,33 @@ const DaxDev = struct {
 };
 
 /// What a task of the guest has on this host besides its stack.
-const TaskState = struct {
-    /// The innermost `try` of the code that it runs.
+const TaskState = if (cfg.has_programs) struct {
+    programs: programs.Task = .{},
+
+    pub fn leave(self: *TaskState) void {
+        const cpu = currentCpu();
+        self.programs = cpu.vm.program_host.leaveTask(cpu);
+    }
+    pub fn enter(self: *TaskState) void {
+        const cpu = currentCpu();
+        cpu.vm.program_host.enterTask(cpu, self.programs);
+    }
+    pub fn deinit(self: *TaskState) void {
+        programs.Instance.destroyAll(self.programs.instances);
+    }
+} else struct {
+    /// The innermost `try` of the code that it runs. With programs, each stack has its own (WASM_RT_STACK_ALIGN_LOG2).
     unwind: ?*anyopaque = null,
-    /// Of the programs that it runs.
-    instances: ?*programs.Instance = null,
 
     pub fn leave(self: *TaskState) void {
         self.unwind = uk_meta_get_unwind_target();
-        if (cfg.has_programs) self.instances = tls_cpu.?.programs.instances;
     }
     pub fn enter(self: *TaskState) void {
         uk_meta_set_unwind_target(self.unwind);
-        if (cfg.has_programs) {
-            const cpu = tls_cpu.?;
-            cpu.vm.program_host.enterTask(cpu, self.instances);
-        }
     }
-    pub fn deinit(self: *TaskState) void {
-        if (cfg.has_programs) programs.Instance.destroyAll(self.instances);
-    }
+    pub fn deinit(_: *TaskState) void {}
 };
+pub const Tasks = fibers.Fibers(TaskState);
 
 /// One of the guest's CPUs: the kernel's instance that runs there, and the tasks. It is also what
 /// that instance gets as its `env`, `unkernel` and `wasi_snapshot_preview1`.
@@ -495,7 +501,7 @@ pub const Cpu = struct {
     vm: *KwW2cVm = undefined,
     id: u32 = 0,
     inst: ?*anyopaque = null,
-    tasks: Fibers(TaskState) = .{},
+    tasks: Tasks = .{},
     programs: if (cfg.has_programs) programs.OnCpu else void = undefined,
 
     /// The first CPU starts the others, and returns from kw_w2c_run().
@@ -603,6 +609,15 @@ pub const KwW2cVm = struct {
 
 /// The CPU that this thread runs.
 pub threadlocal var tls_cpu: ?*Cpu = null;
+
+/// The CPU that this thread runs. Never inlined: a task may go on in another thread between two of these, where the
+/// compiler would use the address of the first thread's variable again.
+pub noinline fn currentCpu() *Cpu {
+    return tls_cpu.?;
+}
+pub noinline fn isCpu() bool {
+    return tls_cpu != null;
+}
 var g_wasm_rt_inited: u32 = 0;
 
 fn ensureWasmRtInit() void {
@@ -876,7 +891,7 @@ export fn rekernel_a64_enter_main(uk_inst: ?*anyopaque, orig_argc: u32, orig_arg
 // ---- Tasks ----
 
 fn startTask() callconv(.c) void {
-    const cpu = tls_cpu.?;
+    const cpu = currentCpu();
     cpu.tasks.arrived();
     uk_meta_ret_from_fork(cpu.inst.?, cpu.tasks.from, cpu.tasks.to);
     wasm_rt_trap(WASM_RT_TRAP_UNREACHABLE);
@@ -2250,9 +2265,8 @@ export fn w2c_unkernel_wasm_dump_stacktrace(cpu: *Cpu, buf_ptr: u64, max_size: u
     if (buf_ptr == 0 or max_size == 0) return;
     const cap: usize = @intCast(@min(max_size, 65536));
     const dst = memPtr(vm, buf_ptr, cap);
-    const stack: []const u8 = cpu.tasks.stack() orelse &.{};
-    const stack_lo = @intFromPtr(stack.ptr);
-    _ = uk_meta_format_backtrace(dst, cap, stack_lo, stack_lo + stack.len);
+    const stack = cpu.tasks.stack();
+    _ = uk_meta_format_backtrace(dst, cap, if (stack) |s| s.bottom() else 0, if (stack) |s| s.top() else 0);
 }
 
 fn snapWriteAll(fd: c_int, data: []const u8) bool {

@@ -9,9 +9,9 @@
 #
 # and where programs can have address spaces of their own (Linux, and Macs with Apple silicon):
 #
-#   programs           memory, fork(), signals and interrupts of such programs, by the tests of those
-#                      that a browser's guest runs (unkernel/test/programs) and of `cow-fork`, and
-#                      their connections with this machine (test/sockets.sh)
+#   programs           memory, fork(), signals, interrupts and CPUs of such programs, by the tests of
+#                      those that a browser's guest runs (unkernel/test/programs) and of `cow-fork`,
+#                      and their connections with this machine (test/sockets.sh)
 #   selfhost-programs  as `selfhost`, by `selfHostProgramsImage`
 {
   pkgs,
@@ -49,7 +49,7 @@ let
       ${cowForkLib}/lib/libcow-fork-stress.a -lm -lpthread -o "$out"
   '';
 
-  programs = lib.genAttrs [ "mmu" "forks" "interrupts" "sockets" ] (name: "${testPrograms}/${name}.c") // {
+  programs = lib.genAttrs [ "mmu" "forks" "interrupts" "cpus" "sockets" ] (name: "${testPrograms}/${name}.c") // {
     cow-fork-stress = "${../test/fixtures/cow-fork-stress.c}";
   };
   linkedPrograms = programPkgs.runCommandCC "rekernel-test-programs" { } (
@@ -196,7 +196,7 @@ in
     for cpus in 1 4 32; do
       # Programs are stopped as often as usual, and far more often.
       for tick in "" 50; do
-        for test in "mmu 15 suite $cpus" "forks 14 suite" "interrupts 6 suite"; do
+        for test in "mmu 15 suite $cpus" "forks 14 suite" "interrupts 6 suite" "cpus 8 suite $cpus"; do
           read -r program count arguments <<< "$test"
           REKERNEL_TICK_US="$tick" suite "$program-$cpus-''${tick:-usual}" "$count" \
             "$image" --cpus "$cpus" -- "$program" $arguments &

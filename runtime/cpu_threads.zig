@@ -9,13 +9,10 @@
 const std = @import("std");
 const c = std.c;
 const futex = @import("futex.zig");
+const Stack = @import("fibers.zig").Stack;
 const host = @import("rekernel_host.zig");
 const Cpu = host.Cpu;
 const KwW2cVm = host.KwW2cVm;
-
-/// Of the task that idles on a CPU, and boots the kernel on the first one.
-const stack_size = 16 << 20;
-const guard_size = 64 << 10;
 
 pub const Error = error{ OutOfMemory, NoThread, Started };
 
@@ -60,8 +57,12 @@ pub const CpuThreads = struct {
         var attributes: c.pthread_attr_t = undefined;
         if (c.pthread_attr_init(&attributes) != .SUCCESS) return error.OutOfMemory;
         defer _ = c.pthread_attr_destroy(&attributes);
-        _ = c.pthread_attr_setstacksize(&attributes, stack_size);
-        _ = c.pthread_attr_setguardsize(&attributes, guard_size);
+        // Of the task that idles on a CPU, and boots the kernel on the first one.
+        const stack: Stack = try .map();
+        errdefer stack.unmap();
+        const bottom = stack.bottom();
+        const top = std.mem.alignBackward(usize, stack.top(), std.heap.pageSize());
+        _ = c.pthread_attr_setstack(&attributes, @ptrFromInt(bottom), top - bottom);
         var thread: c.pthread_t = undefined;
         // It leaves the signals for the process to other threads.
         var all: c.sigset_t = undefined;

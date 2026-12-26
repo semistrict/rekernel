@@ -66,7 +66,8 @@ extern uint8_t *wasm_rt_global_memory_base;
 void uk_program_returns(void) { uk_set_segment((uintptr_t)wasm_rt_global_memory_base); }
 
 /* What the thread has of the program that a signal stopped, while the kernel runs: that may run other
- * programs in the meantime. */
+ * programs in the meantime, and go on with this one in another thread. So these two are never part of
+ * their caller, where the compiler could keep the address of a thread-local variable for both. */
 struct uk_stopped {
   uintptr_t segment;
   wasm_rt_tag_t exception_tag; /* one that is on its way to where it is caught */
@@ -74,33 +75,58 @@ struct uk_stopped {
   int error;
   uint8_t exception[256]; /* as much as wasm-rt-exceptions-impl.c takes */
 };
-static void uk_stop(struct uk_stopped *s) {
+__attribute__((noinline)) static void uk_stop(struct uk_stopped *s) {
   s->segment = uk_segment();
   s->error = errno;
   s->exception_tag = wasm_rt_exception_tag();
   s->exception_size = wasm_rt_exception_size();
   memcpy(s->exception, wasm_rt_exception(), s->exception_size);
 }
-static void uk_continue(const struct uk_stopped *s) {
+__attribute__((noinline)) static void uk_continue(const struct uk_stopped *s) {
   wasm_rt_load_exception(s->exception_tag, s->exception_size, s->exception);
   errno = s->error;
   uk_set_segment(s->segment);
 }
 
 /* The program touched @address, which the kernel has to allow first, or ends it for. */
-void uk_program_fault(w2c_uk *kernel, u64 address, int write) {
+void uk_program_fault(struct w2c_kernel *k, u64 address, int write) {
   struct uk_stopped s;
   uk_stop(&s);
-  (void)w2c_uk_kw_uk_mmu_fault_pfn(kernel, address, (u32)write);
+  uk_to_kernel(k);
+  (void)w2c_uk_kw_uk_mmu_fault_pfn(k->cpu->kernel, address, (u32)write);
+  uk_to_program(k);
   uk_continue(&s);
 }
 /* The kernel looks for interrupts, and at the time. */
-void uk_program_preempt(w2c_uk *kernel) {
+void uk_program_preempt(struct w2c_kernel *k) {
   struct uk_stopped s;
   uk_stop(&s);
-  (void)w2c_uk_kw_uk_preempt(kernel);
+  uk_to_kernel(k);
+  (void)w2c_uk_kw_uk_preempt(k->cpu->kernel);
+  uk_to_program(k);
   uk_continue(&s);
 }
+/* The kernel lets other tasks run. If @movable, that may be the last of this call: another CPU goes on with the task. */
+void uk_kernel_yield(w2c_uk *kernel, int movable) { (void)w2c_uk_kw_uk_yield(kernel, (u64)movable); }
+/* The program's first function, or that of a thread, returned @code. */
+void uk_kernel_program_ended(w2c_uk *kernel, u64 code) { (void)w2c_uk_kw_uk_program_ended(kernel, code); }
+/* For the kernel's instance: where the program that runs has its stack pointer and its thread pointer. */
+u64 *uk_kernel_stack_pointer(w2c_uk *kernel) { return w2c_uk_kw_uk_usp(kernel); }
+u64 *uk_kernel_thread_pointer(w2c_uk *kernel) { return w2c_uk_kw_uk_tls(kernel); }
+
+/* Call @function, and return 1, or 0 if it left with an exception. That is on its way still, for wasm_rt_throw(). */
+int uk_program_try(void (*function)(void *), void *arg) {
+  WASM_RT_UNWIND_TARGET *const outer = wasm_rt_get_unwind_target();
+  WASM_RT_UNWIND_TARGET here;
+  const int threw = wasm_rt_try(here);
+  if (!threw) {
+    wasm_rt_set_unwind_target(&here);
+    function(arg);
+  }
+  wasm_rt_set_unwind_target(outer);
+  return !threw;
+}
+
 /* The program did what ends it, with a signal of the guest. Returns if the kernel did it. */
 void uk_program_trap(w2c_uk *kernel, uint32_t signal) { w2c_uk_kw_uk_trap(kernel, signal); }
 
@@ -174,7 +200,9 @@ _Noreturn static void uk_call(struct uk_call *call) {
   call->function(call->address, call->write);
   uk_call_ended(call);
 }
-void uk_signal_call(void *context, void (*function)(uint64_t address, uint32_t write), uint64_t address, uint32_t write) {
+/* @signal waits until uk_signal_called(). */
+void uk_signal_call(void *context, void (*function)(uint64_t address, uint32_t write), uint64_t address, uint32_t write,
+                    int signal) {
   ucontext_t *uc = context;
   const uintptr_t red_zone = 128;
   struct uk_call *call = (void *)((UK_SP(uc) - red_zone - sizeof(*call)) & ~(uintptr_t)15);
@@ -182,12 +210,17 @@ void uk_signal_call(void *context, void (*function)(uint64_t address, uint32_t w
   uc->uc_mcontext->__ss.__x[0] = (uintptr_t)call;
   UK_PC(uc) = (uintptr_t)uk_call;
   UK_SP(uc) = (uintptr_t)call;
+  sigaddset(&uc->uc_sigmask, signal);
 }
 /* Whether the signal is that of uk_call_ended(). The thread goes on with what uk_signal_call() had stopped. */
-int uk_signal_called(void *context) {
+int uk_signal_called(void *context, int signal) {
   ucontext_t *uc = context;
   if (UK_PC(uc) != (uintptr_t)uk_call_ended) return 0;
   *uc->uc_mcontext = ((const struct uk_call *)uc->uc_mcontext->__ss.__x[0])->registers;
+  sigdelset(&uc->uc_sigmask, signal);
   return 1;
 }
+#else
+/* The handler returns in another thread than it started in, which keeps its own stack for signals. */
+void uk_signal_moved(void *context) { (void)sigaltstack(NULL, &((ucontext_t *)context)->uc_stack); }
 #endif

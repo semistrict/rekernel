@@ -14,6 +14,9 @@ const program = @import("program.zig");
 const program_glue = @import("program_glue.zig");
 const wasm = @import("wasm.zig");
 
+/// `span_log2` in `runtime/fibers.zig`: a stack of a guest's task starts at a multiple of 1 << this.
+const stack_align_log2 = 24;
+
 /// A program of the guest that is compiled with the image, and which runs in a window of the host's MMU.
 pub const Program = struct {
     /// As the guest's file for it says (`writeProgramFile` in `host_wire.zig`).
@@ -1008,6 +1011,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
         // of the guest's tasks. The page below each task's stack ends one that overflows.
         try base_flags.append(a, "-DWASM_RT_NONCONFORMING_UNCHECKED_STACK_EXHAUSTION=1");
     }
+    if (has_programs) try base_flags.append(a, std.fmt.comptimePrint("-DWASM_RT_STACK_ALIGN_LOG2={d}", .{stack_align_log2}));
     if (is_smp) {
         try base_flags.append(a, "-DWASM_SMP=1");
         try base_flags.append(a, "-DWASM_RT_FAST_SHARED_MEM=1");
@@ -1132,8 +1136,9 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
             \\pub const is_snapshot: bool = {};
             \\pub const has_programs: bool = {};
             \\pub const page_size: usize = {d};
+            \\pub const stack_align_log2 = {d};
             \\
-        , .{ is_smp, opts.lib, opts.snapshot_blob != null, has_programs, opts.page_size });
+        , .{ is_smp, opts.lib, opts.snapshot_blob != null, has_programs, opts.page_size, stack_align_log2 });
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = uk_cfg_path, .data = cfg_src });
         const host_obj = try std.fmt.allocPrint(a, "{s}/host.o", .{tmp});
         const mroot = try std.fmt.allocPrint(a, "-Mroot={s}", .{opts.host_src});

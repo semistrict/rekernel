@@ -59,7 +59,7 @@ pub const LinkUnikernelOptions = struct {
 };
 
 /// Kernel symbols that a position-independent program imports besides `kw_sys_*`
-/// (`toolchain.zig`, link mode `pic`), and `kw_uk_trap`, which the host calls.
+/// (`toolchain.zig`, link mode `pic`), and those that only the host calls.
 const PROGRAM_ABI = [_][]const u8{
     "__stack_pointer",
     "kw_uk_tls",
@@ -72,6 +72,8 @@ const PROGRAM_ABI = [_][]const u8{
     "kw_uk_preempt",
     "kw_uk_fork_stack",
     "kw_uk_trap",
+    "kw_uk_yield",
+    "kw_uk_program_ended",
 };
 
 const PROGRAM_ABI_OPTIONAL = [_][]const u8{

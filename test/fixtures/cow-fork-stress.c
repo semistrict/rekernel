@@ -407,12 +407,14 @@ static long mem_available_kb(void)
 static void test_exec(void)
 {
 	enum { ROUNDS = 200 };
+	/* Each CPU that these processes may run on has caches of its own to fill. */
+	const int warm = 20 * (int)sysconf(_SC_NPROCESSORS_ONLN);
 	long before = 0, lost;
 
-	for (int i = 0; i < ROUNDS + 20; i++) {
+	for (int i = 0; i < ROUNDS + warm; i++) {
 		pid_t pid;
 
-		if (i == 20) /* caches are warm */
+		if (i == warm)
 			before = mem_available_kb();
 		pid = xfork();
 		if (pid == 0)

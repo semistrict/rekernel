@@ -2,18 +2,30 @@
 // Copyright (C) 2026 rekernel contributors
 //
 // The guest's tasks on one of its CPUs, each with a native stack of its own. The guest's scheduler
-// says which of them runs next (wasm_switch_to), and a task stays on the CPU where it started.
+// says which of them runs next (wasm_switch_to).
+//
+// What the kernel has on a stack belongs to the CPU whose instance of the kernel it is, so a task stays
+// on the CPU where it started. But what a program has below that belongs to the task, and the kernel's
+// part can start over: `leaveProgram` is where a task can go on on another CPU, which is another thread.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const c = std.c;
 
+/// What a stack takes of addresses, which start at a multiple of it: an address on a stack says where the stack is.
+/// Thread-local variables cannot say that to code that goes on in another thread, which may be at any instruction.
+pub const span_log2 = 24;
+const span = 1 << span_log2;
+
+/// The last bytes of a stack are what wasm2c's runtime knows of its exceptions (WASM_RT_STACK_STATE_SIZE).
+const runtime_size = 512;
+
 /// Below a stack are pages that nobody can touch, which stop a task that overflows it, and below
 /// those is room for what has to run then: the frames above may still be needed.
-pub const stack_size = 16 << 20;
+const reserve_size = kernel_room;
 /// More than a frame has where compilers do not touch each page of one (-fstack-clash-protection).
 const guard_size = if (builtin.os.tag == .linux) 64 << 10 else 1 << 20;
-const reserve_size = kernel_room;
+pub const stack_size = span - reserve_size - guard_size;
 
 /// Enough of a stack for whatever the guest's kernel does in one go.
 pub const kernel_room = 256 << 10;
@@ -22,6 +34,53 @@ pub const kernel_room = 256 << 10;
 const max_spare = 32;
 
 pub const Error = error{ OutOfMemory, UnknownTask };
+
+pub const Stack = struct {
+    /// Of the reserve, which the guard and the stack follow.
+    base: usize,
+
+    /// The one that `address` is on. Only for those that `map` made.
+    pub fn at(address: usize) Stack {
+        return .{ .base = std.mem.alignBackward(usize, address, span) };
+    }
+
+    pub fn map() error{OutOfMemory}!Stack {
+        const any = std.heap.page_size_min;
+        const memory = c.mmap(null, 2 * span, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .NORESERVE = true }, -1, 0);
+        if (memory == c.MAP_FAILED) return error.OutOfMemory;
+        const start = @intFromPtr(memory);
+        const self: Stack = .{ .base = std.mem.alignForward(usize, start, span) };
+        const end = self.base + span;
+        if (self.base != start) _ = c.munmap(@ptrFromInt(start), self.base - start);
+        if (end != start + 2 * span) _ = c.munmap(@as(*align(any) anyopaque, @ptrFromInt(end)), start + 2 * span - end);
+        errdefer self.unmap();
+        if (c.mprotect(@ptrFromInt(self.guard()), guard_size, .{}) != 0) return error.OutOfMemory;
+        return self;
+    }
+
+    pub fn unmap(self: Stack) void {
+        _ = c.munmap(@ptrFromInt(self.base), span);
+    }
+
+    /// The lowest address that a task may touch.
+    pub fn bottom(self: Stack) usize {
+        return self.guard() + guard_size;
+    }
+
+    /// Where a task starts, at the highest.
+    pub fn top(self: Stack) usize {
+        return self.base + span - runtime_size;
+    }
+
+    /// Of the pages that nobody can touch, and the end of the room for a task that did.
+    pub fn guard(self: Stack) usize {
+        return self.base + reserve_size;
+    }
+
+    fn reset(self: Stack) void {
+        @memset(@as([*]u8, @ptrFromInt(self.top()))[0..runtime_size], 0);
+    }
+};
 
 /// Where a task starts. It has to call `arrived` first, and never returns.
 pub const Start = *const fn () callconv(.c) void;
@@ -34,26 +93,77 @@ pub fn Fibers(comptime State: type) type {
 
         const Fiber = struct {
             task: u64,
+            /// The one that ran it last. Only that has any use for what the kernel has on the stack.
+            cpu: *Self,
             state: State = .{},
             context: Context = .{},
-            /// The reserve, the guard and the stack. Null for the stack of the thread itself.
-            memory: ?[]align(std.heap.page_size_min) u8 = null,
-            next: ?*Fiber = null, // in its bucket, or among the spare ones
-
-            fn stack(self: *const Fiber) ?[]u8 {
-                return (self.memory orelse return null)[reserve_size + guard_size ..];
-            }
+            /// Where its program goes on, while nothing that the kernel has on the stack above that is needed again.
+            program: ?Context = null,
+            /// Null for the stack of the thread itself.
+            stack: ?Stack = null,
+            next: ?*Fiber = null, // in its table, or among the spare ones
 
             fn free(self: *Fiber) void {
-                if (self.memory) |memory| _ = c.munmap(memory.ptr, memory.len);
+                if (self.stack) |own| own.unmap();
                 std.heap.c_allocator.destroy(self);
+            }
+        };
+
+        const Table = struct {
+            buckets: [256]?*Fiber = @splat(null),
+
+            fn bucketOf(self: *Table, task: u64) *?*Fiber {
+                return &self.buckets[(task >> 8 ^ task >> 16) & 255];
+            }
+
+            fn insert(self: *Table, fiber: *Fiber) void {
+                const bucket = self.bucketOf(fiber.task);
+                fiber.next = bucket.*;
+                bucket.* = fiber;
+            }
+
+            fn find(self: *Table, task: u64) ?*Fiber {
+                var fiber = self.bucketOf(task).*;
+                while (fiber) |f| : (fiber = f.next) if (f.task == task) return f;
+                return null;
+            }
+
+            fn take(self: *Table, task: u64) ?*Fiber {
+                var link = self.bucketOf(task);
+                while (link.*) |f| : (link = &f.next) if (f.task == task) {
+                    link.* = f.next;
+                    return f;
+                };
+                return null;
+            }
+        };
+
+        /// The tasks that wait where any CPU can go on with them, for all CPUs of a machine.
+        pub const Movable = struct {
+            lock: c.pthread_mutex_t = c.PTHREAD_MUTEX_INITIALIZER,
+            tasks: Table = .{},
+
+            fn insert(self: *Movable, fiber: *Fiber) void {
+                _ = c.pthread_mutex_lock(&self.lock);
+                defer _ = c.pthread_mutex_unlock(&self.lock);
+                self.tasks.insert(fiber);
+            }
+
+            fn take(self: *Movable, task: u64) ?*Fiber {
+                _ = c.pthread_mutex_lock(&self.lock);
+                defer _ = c.pthread_mutex_unlock(&self.lock);
+                return self.tasks.take(task);
             }
         };
 
         current: ?*Fiber = null,
         /// The task that ran last, if it never runs again: its stack was still in use then.
         ended: ?*Fiber = null,
-        buckets: [256]?*Fiber = @splat(null),
+        /// The same for one that any CPU can go on with now.
+        left: ?*Fiber = null,
+        tasks: Table = .{},
+        /// Null if tasks cannot change CPUs.
+        movable: ?*Movable = null,
         spare: ?*Fiber = null,
         spare_count: usize = 0,
         /// The last switch.
@@ -62,26 +172,43 @@ pub fn Fibers(comptime State: type) type {
 
         /// Run `next` in place of `prev`, the current task, until something switches back to that,
         /// and return the task that ran right before. `start` is for a task that starts now, or
-        /// starts over, as in execve().
+        /// starts over, as in execve(). For one that waits in its program, the kernel's part starts over.
         pub fn switchTo(self: *Self, prev: u64, next: u64, start: ?Start, prev_ends: bool) Error!u64 {
             const from = self.current orelse blk: {
                 // The thread itself becomes the first task.
                 const first = try self.create(prev, .thread);
-                self.insert(first);
+                self.tasks.insert(first);
                 self.current = first;
                 break :blk first;
             };
             if (from.task != prev) return error.UnknownTask;
 
             const to = if (start) |entry| blk: {
-                const to = try self.create(next, .new);
-                to.context = .init(entry, to.stack().?);
-                // What had the address of this task before is gone.
+                // What had the address of this task here before is gone.
                 if (next != prev) self.drop(next);
+                if (self.takeMovable(next)) |to| {
+                    to.context = .init(entry, to.program.?.stackPointer());
+                    break :blk to;
+                }
+                const to = try self.create(next, .new);
+                to.context = .init(entry, to.stack.?.top());
                 break :blk to;
-            } else self.find(next) orelse return error.UnknownTask;
-            if (prev_ends or (start != null and next == prev)) self.ended = self.take(prev);
-            if (start != null) self.insert(to);
+            } else self.tasks.find(next) orelse blk: {
+                const to = self.takeMovable(next) orelse return error.UnknownTask;
+                // What the kernel has on this stack is another CPU's.
+                if (to.cpu != self) return error.UnknownTask;
+                self.tasks.insert(to);
+                break :blk to;
+            };
+            if (prev_ends or (start != null and next == prev)) {
+                self.ended = self.tasks.take(prev);
+            } else if (from.program != null and self.movable != null) {
+                self.left = self.tasks.take(prev);
+            }
+            if (start != null) {
+                to.cpu = self;
+                self.tasks.insert(to);
+            }
 
             from.state.leave();
             self.from = prev;
@@ -97,17 +224,47 @@ pub fn Fibers(comptime State: type) type {
             self.current.?.state.enter();
             if (self.ended) |fiber| self.discard(fiber);
             self.ended = null;
+            if (self.left) |fiber| self.movable.?.insert(fiber);
+            self.left = null;
+        }
+
+        /// The current task is in its program, with nothing of the kernel below, and calls `part`, which never returns.
+        /// This returns once something calls `enterProgram` for the task: on any CPU, so in any thread.
+        pub fn leaveProgram(self: *Self, part: Start) void {
+            const fiber = self.current.?;
+            fiber.program = @as(Context, .{});
+            rekernel_fiber_call(&fiber.program.?, part);
+        }
+
+        /// Go on where the current task called `leaveProgram`, and forget what is above that in the stack.
+        pub fn enterProgram(self: *Self) error{NotInProgram}!noreturn {
+            const fiber = self.current.?;
+            const program = fiber.program orelse return error.NotInProgram;
+            fiber.program = null;
+            var gone: Context = undefined;
+            rekernel_fiber_swap(&gone, &program);
+            unreachable;
+        }
+
+        /// Forget where the current task left its program, until `giveProgram`.
+        pub fn takeProgram(self: *Self) ?Context {
+            const fiber = self.current.?;
+            defer fiber.program = null;
+            return fiber.program;
+        }
+        pub fn giveProgram(self: *Self, program: ?Context) void {
+            self.current.?.program = program;
         }
 
         /// A task ended without running again.
         pub fn drop(self: *Self, task: u64) void {
             if (self.current) |current| if (current.task == task) return;
-            if (self.take(task)) |fiber| self.discard(fiber);
+            if (self.tasks.take(task)) |fiber| self.discard(fiber);
         }
 
         /// All of them, from the stack of the thread.
         pub fn deinit(self: *Self) void {
-            for (&self.buckets) |*bucket| while (bucket.*) |fiber| {
+            for (&self.tasks.buckets) |*bucket| while (bucket.*) |fiber| {
                 bucket.* = fiber.next;
                 fiber.state.deinit();
                 fiber.free();
@@ -116,85 +273,46 @@ pub fn Fibers(comptime State: type) type {
                 self.spare = fiber.next;
                 fiber.free();
             }
-            self.* = .{};
+            self.* = .{ .movable = self.movable };
         }
 
         /// The stack in use, unless that is the thread's.
-        pub fn stack(self: *const Self) ?[]u8 {
-            return (self.current orelse return null).stack();
+        pub fn stack(self: *const Self) ?Stack {
+            return (self.current orelse return null).stack;
         }
 
         /// Whether the current task overflowed its stack at `address`.
         pub fn overflows(self: *const Self, address: usize) bool {
-            const guard = self.reserve() orelse return false;
-            return address >= guard and address < guard + guard_size;
+            const in_use = self.stack() orelse return false;
+            return address >= in_use.guard() and address < in_use.bottom();
         }
 
-        /// The end of the room for a task that overflowed its stack. The thread's own stack has none.
-        pub fn reserve(self: *const Self) ?usize {
-            const memory = (self.current orelse return null).memory orelse return null;
-            return @intFromPtr(memory.ptr) + reserve_size;
+        fn takeMovable(self: *Self, task: u64) ?*Fiber {
+            return (self.movable orelse return null).take(task);
         }
 
         fn create(self: *Self, task: u64, kind: enum { thread, new }) Error!*Fiber {
             if (kind == .new) if (self.spare) |fiber| {
                 self.spare = fiber.next;
                 self.spare_count -= 1;
-                fiber.* = .{ .task = task, .memory = fiber.memory };
+                fiber.* = .{ .task = task, .cpu = self, .stack = fiber.stack };
+                fiber.stack.?.reset();
                 return fiber;
             };
             const fiber = try std.heap.c_allocator.create(Fiber);
             errdefer std.heap.c_allocator.destroy(fiber);
-            fiber.* = .{ .task = task };
-            if (kind == .new) fiber.memory = try mapStack();
+            fiber.* = .{ .task = task, .cpu = self, .stack = if (kind == .new) try .map() else null };
             return fiber;
         }
 
         fn discard(self: *Self, fiber: *Fiber) void {
             fiber.state.deinit();
-            if (fiber.memory == null or self.spare_count == max_spare) return fiber.free();
+            if (fiber.stack == null or self.spare_count == max_spare) return fiber.free();
             fiber.next = self.spare;
             self.spare = fiber;
             self.spare_count += 1;
         }
-
-        fn bucketOf(self: *Self, task: u64) *?*Fiber {
-            return &self.buckets[(task >> 8 ^ task >> 16) & 255];
-        }
-
-        fn insert(self: *Self, fiber: *Fiber) void {
-            const bucket = self.bucketOf(fiber.task);
-            fiber.next = bucket.*;
-            bucket.* = fiber;
-        }
-
-        fn find(self: *Self, task: u64) ?*Fiber {
-            var fiber = self.bucketOf(task).*;
-            while (fiber) |f| : (fiber = f.next) if (f.task == task) return f;
-            return null;
-        }
-
-        fn take(self: *Self, task: u64) ?*Fiber {
-            var link = self.bucketOf(task);
-            while (link.*) |f| : (link = &f.next) if (f.task == task) {
-                link.* = f.next;
-                return f;
-            };
-            return null;
-        }
     };
-}
-
-fn mapStack() error{OutOfMemory}![]align(std.heap.page_size_min) u8 {
-    const len = reserve_size + guard_size + stack_size;
-    const memory = c.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .NORESERVE = true }, -1, 0);
-    if (memory == c.MAP_FAILED) return error.OutOfMemory;
-    const bytes: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(memory));
-    if (c.mprotect(@ptrCast(@alignCast(bytes + reserve_size)), guard_size, .{}) != 0) {
-        _ = c.munmap(bytes, len);
-        return error.OutOfMemory;
-    }
-    return bytes[0..len];
 }
 
 /// What a call preserves, and where it returns to.
@@ -206,8 +324,12 @@ const Context = switch (builtin.cpu.arch) {
         sp: u64 = 0,
         d8_d15: [8]u64 = @splat(0),
 
-        fn init(entry: Start, stack: []u8) Context {
-            return .{ .lr = @intFromPtr(entry), .sp = @intFromPtr(stack.ptr) + stack.len };
+        /// `entry` starts below `top`.
+        fn init(entry: Start, top: usize) Context {
+            return .{ .lr = @intFromPtr(entry), .sp = std.mem.alignBackward(usize, top, 16) };
+        }
+        fn stackPointer(self: *const Context) usize {
+            return self.sp;
         }
     },
     .x86_64 => extern struct {
@@ -217,10 +339,15 @@ const Context = switch (builtin.cpu.arch) {
         rsp: u64 = 0,
         rip: u64 = 0,
 
-        fn init(entry: Start, stack: []u8) Context {
+        /// `entry` starts below `top`.
+        fn init(entry: Start, top: usize) Context {
             // As after a call, from nowhere.
-            std.mem.writeInt(u64, stack[stack.len - 8 ..][0..8], 0, .native);
-            return .{ .rip = @intFromPtr(entry), .rsp = @intFromPtr(stack.ptr) + stack.len - 8 };
+            const sp = std.mem.alignBackward(usize, top, 16) - 8;
+            @as(*u64, @ptrFromInt(sp)).* = 0;
+            return .{ .rip = @intFromPtr(entry), .rsp = sp };
+        }
+        fn stackPointer(self: *const Context) usize {
+            return self.rsp;
         }
     },
     else => @compileError("no context switch for this architecture"),
@@ -228,59 +355,85 @@ const Context = switch (builtin.cpu.arch) {
 
 /// Keep the context of the caller in `from`, and go on with the one in `to`.
 extern fn rekernel_fiber_swap(from: *Context, to: *const Context) callconv(.c) void;
+/// Keep the context of the caller in `from`, and call `function`, which never returns.
+extern fn rekernel_fiber_call(from: *Context, function: Start) callconv(.c) void;
 
 comptime {
     @export(&swap, .{ .name = "rekernel_fiber_swap" });
+    @export(&call, .{ .name = "rekernel_fiber_call" });
 }
+
+const keep = switch (builtin.cpu.arch) {
+    .aarch64 =>
+    \\stp x19, x20, [x0, #0]
+    \\stp x21, x22, [x0, #16]
+    \\stp x23, x24, [x0, #32]
+    \\stp x25, x26, [x0, #48]
+    \\stp x27, x28, [x0, #64]
+    \\stp x29, x30, [x0, #80]
+    \\mov x9, sp
+    \\str x9, [x0, #96]
+    \\stp d8,  d9,  [x0, #104]
+    \\stp d10, d11, [x0, #120]
+    \\stp d12, d13, [x0, #136]
+    \\stp d14, d15, [x0, #152]
+    \\
+    ,
+    .x86_64 =>
+    \\movq %%rbx,  0(%%rdi)
+    \\movq %%rbp,  8(%%rdi)
+    \\movq %%r12, 16(%%rdi)
+    \\movq %%r13, 24(%%rdi)
+    \\movq %%r14, 32(%%rdi)
+    \\movq %%r15, 40(%%rdi)
+    \\leaq 8(%%rsp), %%rax
+    \\movq %%rax, 48(%%rdi)
+    \\movq (%%rsp), %%rax
+    \\movq %%rax, 56(%%rdi)
+    \\
+    ,
+    else => unreachable,
+};
 
 fn swap() callconv(.naked) void {
     switch (builtin.cpu.arch) {
-        .aarch64 => asm volatile (
-            \\stp x19, x20, [x0, #0]
-            \\stp x21, x22, [x0, #16]
-            \\stp x23, x24, [x0, #32]
-            \\stp x25, x26, [x0, #48]
-            \\stp x27, x28, [x0, #64]
-            \\stp x29, x30, [x0, #80]
-            \\mov x9, sp
-            \\str x9, [x0, #96]
-            \\stp d8,  d9,  [x0, #104]
-            \\stp d10, d11, [x0, #120]
-            \\stp d12, d13, [x0, #136]
-            \\stp d14, d15, [x0, #152]
-            \\ldp x19, x20, [x1, #0]
-            \\ldp x21, x22, [x1, #16]
-            \\ldp x23, x24, [x1, #32]
-            \\ldp x25, x26, [x1, #48]
-            \\ldp x27, x28, [x1, #64]
-            \\ldp x29, x30, [x1, #80]
-            \\ldr x9, [x1, #96]
-            \\mov sp, x9
-            \\ldp d8,  d9,  [x1, #104]
-            \\ldp d10, d11, [x1, #120]
-            \\ldp d12, d13, [x1, #136]
-            \\ldp d14, d15, [x1, #152]
-            \\ret
+        .aarch64 => asm volatile (keep ++
+                \\ldp x19, x20, [x1, #0]
+                \\ldp x21, x22, [x1, #16]
+                \\ldp x23, x24, [x1, #32]
+                \\ldp x25, x26, [x1, #48]
+                \\ldp x27, x28, [x1, #64]
+                \\ldp x29, x30, [x1, #80]
+                \\ldr x9, [x1, #96]
+                \\mov sp, x9
+                \\ldp d8,  d9,  [x1, #104]
+                \\ldp d10, d11, [x1, #120]
+                \\ldp d12, d13, [x1, #136]
+                \\ldp d14, d15, [x1, #152]
+                \\ret
         ),
-        .x86_64 => asm volatile (
-            \\movq %%rbx,  0(%%rdi)
-            \\movq %%rbp,  8(%%rdi)
-            \\movq %%r12, 16(%%rdi)
-            \\movq %%r13, 24(%%rdi)
-            \\movq %%r14, 32(%%rdi)
-            \\movq %%r15, 40(%%rdi)
-            \\leaq 8(%%rsp), %%rax
-            \\movq %%rax, 48(%%rdi)
-            \\movq (%%rsp), %%rax
-            \\movq %%rax, 56(%%rdi)
-            \\movq  0(%%rsi), %%rbx
-            \\movq  8(%%rsi), %%rbp
-            \\movq 16(%%rsi), %%r12
-            \\movq 24(%%rsi), %%r13
-            \\movq 32(%%rsi), %%r14
-            \\movq 40(%%rsi), %%r15
-            \\movq 48(%%rsi), %%rsp
-            \\jmpq *56(%%rsi)
+        .x86_64 => asm volatile (keep ++
+                \\movq  0(%%rsi), %%rbx
+                \\movq  8(%%rsi), %%rbp
+                \\movq 16(%%rsi), %%r12
+                \\movq 24(%%rsi), %%r13
+                \\movq 32(%%rsi), %%r14
+                \\movq 40(%%rsi), %%r15
+                \\movq 48(%%rsi), %%rsp
+                \\jmpq *56(%%rsi)
+        ),
+        else => comptime unreachable,
+    }
+}
+
+/// The function has the stack pointer of this one, below which nothing is in use.
+fn call() callconv(.naked) void {
+    switch (builtin.cpu.arch) {
+        .aarch64 => asm volatile (keep ++
+                \\br x1
+        ),
+        .x86_64 => asm volatile (keep ++
+                \\jmpq *%%rsi
         ),
         else => comptime unreachable,
     }
@@ -392,16 +545,99 @@ test "the stacks of many tasks are not kept" {
 test "an address below the stack is an overflow" {
     var tasks: Fibers(TestState) = .{};
     const fiber = try tasks.create(1, .new);
-    tasks.insert(fiber);
+    tasks.tasks.insert(fiber);
     tasks.current = fiber;
     defer tasks.deinit();
     const stack = tasks.stack().?;
-    try testing.expectEqual(stack_size, stack.len);
-    stack[0] = 1;
-    const bottom = @intFromPtr(stack.ptr);
-    try testing.expectEqual(bottom - guard_size, tasks.reserve());
-    try testing.expect(!tasks.overflows(bottom));
-    try testing.expect(tasks.overflows(bottom - 1));
-    try testing.expect(tasks.overflows(bottom - guard_size));
-    try testing.expect(!tasks.overflows(bottom - guard_size - 1));
+    try testing.expectEqual(stack_size, stack.top() + runtime_size - stack.bottom());
+    @as(*volatile u8, @ptrFromInt(stack.bottom())).* = 1;
+    try testing.expectEqual(stack, Stack.at(stack.bottom()));
+    try testing.expectEqual(stack, Stack.at(stack.top()));
+    try testing.expect(!tasks.overflows(stack.bottom()));
+    try testing.expect(tasks.overflows(stack.bottom() - 1));
+    try testing.expect(tasks.overflows(stack.guard()));
+    try testing.expect(!tasks.overflows(stack.guard() - 1));
+}
+
+/// Two CPUs, which hand a task to each other.
+const TestMachine = struct {
+    const Tasks = Fibers(TestState);
+    const task = 500;
+    const rounds = 1000;
+
+    var movable: Tasks.Movable = .{};
+    var cpus: [2]Tasks = .{ .{ .movable = &movable }, .{ .movable = &movable } };
+    threadlocal var this: *Tasks = undefined;
+    /// The turn of cpus[turn % 2].
+    var turn: std.atomic.Value(u32) = .init(0);
+    var visits: [2]u32 = .{ 0, 0 };
+    var ended: bool = false;
+
+    /// Not inlined, as code that goes on in another thread cannot keep the address of a thread-local variable.
+    noinline fn current() *Tasks {
+        return this;
+    }
+
+    fn start() callconv(.c) void {
+        current().arrived();
+        var sum: u32 = 0;
+        for (0..rounds) |i| {
+            const before = current();
+            before.leaveProgram(&kernelPart);
+            std.debug.assert(current() != before);
+            visits[if (current() == &cpus[0]) 0 else 1] += 1;
+            sum += @intCast(i);
+        }
+        std.debug.assert(sum == rounds * (rounds - 1) / 2);
+        ended = true;
+        _ = current().switchTo(task, 1, null, true) catch unreachable;
+        unreachable;
+    }
+
+    /// Lets the other CPU go on. Nothing of this is needed again.
+    fn kernelPart() callconv(.c) void {
+        _ = current().switchTo(task, 1, null, false) catch unreachable;
+        unreachable;
+    }
+
+    /// What the kernel does with a task from another CPU.
+    fn goOn() callconv(.c) void {
+        current().arrived();
+        current().enterProgram() catch unreachable;
+    }
+
+    fn run(number: u32) void {
+        this = &cpus[number];
+        // Of this thread itself, on each CPU.
+        while (true) {
+            const now = turn.load(.acquire);
+            if (now % 2 != number) {
+                std.atomic.spinLoopHint();
+                continue;
+            }
+            if (!ended) _ = this.switchTo(1, task, if (now == 0) &start else &goOn, false) catch unreachable;
+            _ = turn.fetchAdd(1, .release);
+            if (ended) return;
+        }
+    }
+};
+
+test "a program goes on on another CPU" {
+    const other = try std.Thread.spawn(.{}, TestMachine.run, .{1});
+    TestMachine.run(0);
+    other.join();
+    try testing.expectEqualSlices(u32, &.{ TestMachine.rounds / 2, TestMachine.rounds / 2 }, &TestMachine.visits);
+    for (&TestMachine.cpus) |*cpu| cpu.deinit();
+}
+
+test "only the CPU that has the kernel's part of a task goes on with that" {
+    const Tasks = Fibers(TestState);
+    var movable: Tasks.Movable = .{};
+    var cpus: [2]Tasks = .{ .{ .movable = &movable }, .{ .movable = &movable } };
+    defer for (&cpus) |*cpu| cpu.deinit();
+    const fiber = try cpus[0].create(5, .new);
+    fiber.program = @as(Context, .{});
+    movable.insert(fiber);
+    try testing.expectError(error.UnknownTask, cpus[1].switchTo(1, 5, null, false));
+    fiber.free();
 }

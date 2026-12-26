@@ -25,10 +25,29 @@ const max_file = 4096;
 
 pub const Error = error{ OutOfMemory, BadHandle, BadFile, NoSuchProgram };
 
+/// What a program knows of the CPU that runs it: `struct uk_cpu` in uk_programs.h.
+pub const Shared = extern struct {
+    /// The CPU's instance of the kernel.
+    kernel: *anyopaque,
+    /// In that, those of the program that runs.
+    stack_pointer: *u64,
+    thread_pointer: *u64,
+    /// 1 while the CPU runs a program's own code, and 0 in the kernel and the host. A signal handler of this thread
+    /// may run the kernel then, and other threads look at it to see whether to send that signal.
+    in_program: std.atomic.Value(u32) = .init(0),
+    /// Not 0 if the kernel wants other tasks to run before the program goes on, for which it need not stay on this CPU.
+    yield: u32 = 0,
+};
+
 /// What the C code of a program imports from: `struct w2c_kernel` in uk_programs.h.
 pub const Imports = extern struct {
-    /// The instance of the kernel on the task's CPU.
-    kernel: *anyopaque,
+    /// Another one after the task went to another CPU.
+    cpu: *Shared,
+    /// Not 0 unless the program runs its own code, and may be stopped there. `Shared.in_program` is for all but the
+    /// few instructions between the two, in which the program looks at `cpu`.
+    in_kernel: std.atomic.Value(u32) = .init(1),
+    stack_pointer: u64 = 0,
+    thread_pointer: u64 = 0,
     /// The window, as wasm2c's runtime has memories.
     memory: *anyopaque,
     memory_base: u64 = memory_base,
@@ -37,8 +56,23 @@ pub const Imports = extern struct {
     none: u64 = 0,
     /// Below this, the stack is the kernel's.
     stack_limit: usize,
-    /// `OnCpu.in_program`, for what the program calls.
-    in_program: *std.atomic.Value(u32),
+
+    /// As `uk_to_program`, but at once.
+    pub fn toProgram(self: *Imports) void {
+        const cpu = self.cpu;
+        self.stack_pointer = cpu.stack_pointer.*;
+        self.thread_pointer = cpu.thread_pointer.*;
+        cpu.in_program.store(1, .release);
+        self.in_kernel.store(0, .release);
+    }
+
+    /// As `uk_to_kernel`.
+    fn toKernel(self: *Imports) void {
+        self.in_kernel.store(1, .seq_cst);
+        const cpu = self.cpu;
+        cpu.stack_pointer.* = self.stack_pointer;
+        cpu.in_program.store(0, .release);
+    }
 };
 
 /// The kernel's UK_MMU_DATA_BASE, for which src/wasm_window.zig makes the programs.
@@ -69,6 +103,9 @@ pub const Instance = struct {
     window: *Window,
     /// Of the handle that it was made for.
     id: u64,
+    /// How often the kernel called it and waits for the end of that, on the task's stack. A CPU's kernel cannot leave
+    /// that to another one.
+    kernel_waits: u32 = 0,
     /// Others of the same task.
     next: ?*Instance,
 
@@ -101,6 +138,7 @@ pub const Instance = struct {
 
     /// Whether the kernel may run other code of the program between any two instructions of it.
     fn interruptible(self: *Instance) bool {
+        if (self.imports.in_kernel.load(.monotonic) != 0) return false;
         const forkState = self.program.fork_state orelse return true;
         return forkState(self.wasm()).* == 0;
     }
@@ -254,19 +292,23 @@ pub const Programs = struct {
     }
 };
 
+/// What a task has of programs.
+pub const Task = struct {
+    /// The first is the one whose code it is in, or was last.
+    instances: ?*Instance = null,
+    /// A signal stopped the program, and the kernel looks after it. `OnCpu.interrupt_signal` waits meanwhile, for the
+    /// handler to be done with this thread, but not while other tasks run.
+    stopped: bool = false,
+};
+
 /// The programs on one of the guest's CPUs, which is a thread of this process.
 pub const OnCpu = struct {
     programs: *Programs,
-    /// Of this CPU.
-    kernel: *anyopaque,
+    shared: Shared,
     hooks: Hooks,
-    /// Of the task that runs. The first is the one whose code it is in, or was last.
-    instances: ?*Instance = null,
-    /// Of the task that runs.
+    /// The one that runs.
+    task: Task = .{},
     stack_limit: usize = 0,
-    /// 1 while the CPU runs a program's own code, and 0 in the kernel and the host. A signal handler of this thread
-    /// may run the kernel then, and other threads look at it to see whether to send that signal.
-    in_program: std.atomic.Value(u32) = .init(0),
     /// What a program was not let write to last. Its next fault there is for that write, whatever the host says: to an
     /// arm64 CPU, an atomic instruction reads from a page that is not there.
     refused: usize = 0,
@@ -284,22 +326,43 @@ pub const OnCpu = struct {
         fail: *const fn (Error) noreturn,
         /// A program returned to the kernel.
         returned: *const fn () callconv(.c) void,
+        /// The first function of a program, or of a thread of one, returned `code` on the CPU of `kernel`.
+        ended: *const fn (kernel: *anyopaque, code: u64) noreturn,
+        /// Call `function`. False if it left with an exception, which is on its way until `throw`.
+        call: *const fn (function: *const fn (*anyopaque) callconv(.c) void, arg: *anyopaque) bool,
+        throw: *const fn () callconv(.c) noreturn,
     };
 
     /// What the entries of the kernel's function table for one handle are called with.
     pub const Entry = struct { cpu: *OnCpu, handle: u32 };
 
     /// It stays where it is from now on.
-    pub fn init(self: *OnCpu, programs: *Programs, kernel: *anyopaque, hooks: Hooks) void {
-        self.* = .{ .programs = programs, .kernel = kernel, .hooks = hooks };
+    pub fn init(self: *OnCpu, programs: *Programs, shared: Shared, hooks: Hooks) void {
+        self.* = .{ .programs = programs, .shared = shared, .hooks = hooks };
         for (&self.entries, 0..) |*it, handle| it.* = .{ .cpu = self, .handle = @intCast(handle) };
+    }
+
+    /// `task` runs from now on, which may have been another CPU's.
+    pub fn enterTask(self: *OnCpu, task: Task, stack_limit: usize) void {
+        self.task = task;
+        self.stack_limit = stack_limit;
+        var next = task.instances;
+        while (next) |it| : (next = it.next) {
+            if (it.imports.cpu == &self.shared) return;
+            it.imports.cpu = &self.shared;
+        }
+    }
+
+    /// The program whose code runs.
+    pub fn current(self: *OnCpu) ?*Instance {
+        return self.task.instances;
     }
 
     /// Whether the handler of `interrupt_signal`, which has stopped the thread, may call the kernel as if the program
     /// had. `sp` is where its stack was.
     pub fn interruptible(self: *OnCpu, sp: usize) bool {
-        if (self.in_program.load(.monotonic) == 0) return false;
-        const can = sp >= self.stack_limit and (self.instances orelse return false).interruptible();
+        if (self.shared.in_program.load(.monotonic) == 0) return false;
+        const can = sp >= self.stack_limit and (self.current() orelse return false).interruptible();
         self.missed.store(!can, .monotonic);
         return can;
     }
@@ -307,7 +370,7 @@ pub const OnCpu = struct {
     /// What the CPU does, for other threads.
     pub fn activity(self: *OnCpu) Activity {
         if (self.idle.load(.seq_cst)) return .idle;
-        if (self.in_program.load(.acquire) == 0) return .kernel;
+        if (self.shared.in_program.load(.acquire) == 0) return .kernel;
         return if (self.missed.load(.monotonic)) .missed else .program;
     }
 
@@ -321,8 +384,8 @@ pub const OnCpu = struct {
 
     /// The window of the program whose code runs, and what that calls `address`. Null if it cannot have touched it.
     pub fn touched(self: *OnCpu, address: usize) ?struct { *Window, u64 } {
-        if (self.in_program.load(.monotonic) == 0) return null;
-        const window = (self.instances orelse return null).window;
+        if (self.shared.in_program.load(.monotonic) == 0) return null;
+        const window = (self.current() orelse return null).window;
         return .{ window, window.offsetOf(address) orelse return null };
     }
 
@@ -342,27 +405,27 @@ pub const OnCpu = struct {
     /// The current task's instance, as the first.
     fn instance(self: *OnCpu, handle: u32) Error!*Instance {
         const id = self.programs.handles[handle].id.load(.acquire);
-        var link = &self.instances;
+        const instances = &self.task.instances;
+        var link = instances;
         while (link.*) |found| : (link = &found.next) if (found.id == id) {
             link.* = found.next;
-            found.next = self.instances;
-            self.instances = found;
+            found.next = instances.*;
+            instances.* = found;
             return found;
         };
         const what = try self.programs.describe(handle);
-        self.instances = try .create(.{
+        instances.* = try .create(.{
             .imports = .{
-                .kernel = self.kernel,
+                .cpu = &self.shared,
                 .memory = what.window.memory,
                 .stack_limit = self.stack_limit,
-                .in_program = &self.in_program,
             },
             .program = what.program,
             .window = what.window,
             .id = what.id,
-            .next = self.instances,
+            .next = instances.*,
         });
-        return self.instances.?;
+        return instances.*.?;
     }
 };
 
@@ -378,42 +441,72 @@ pub const Functions = extern struct {
     pub const count = @typeInfo(Functions).@"struct".field_names.len;
 };
 
-/// The task's instance, for the CPU to run its code until `leave`. It may do so on another stack by then, or never
-/// come back.
+/// The task's instance, for the CPU to run its code. It may do so on another stack by then, or never come back.
 fn enter(to: *OnCpu.Entry) *Instance {
     const instance = to.cpu.instance(to.handle) catch |err| to.cpu.hooks.fail(err);
-    to.cpu.in_program.store(1, .release);
+    instance.imports.toProgram();
     return instance;
 }
-fn leave(to: *OnCpu.Entry) void {
-    to.cpu.in_program.store(0, .release);
+
+/// What the task started for has returned. Other CPUs may have run it since, so it does not return to the kernel here.
+fn end(instance: *Instance, to: *OnCpu.Entry, code: u64) noreturn {
+    instance.imports.toKernel();
     to.cpu.hooks.returned();
+    to.cpu.hooks.ended(instance.imports.cpu.kernel, code);
 }
 
 fn entry(to: *OnCpu.Entry, sp: u64) callconv(.c) u64 {
     const instance = enter(to);
-    defer leave(to);
-    return instance.program.entry(instance.wasm(), sp);
-}
-fn initData(to: *OnCpu.Entry) callconv(.c) void {
-    const instance = enter(to);
-    defer leave(to);
-    instance.program.init_data(instance.wasm());
+    end(instance, to, instance.program.entry(instance.wasm(), sp));
 }
 fn callClone(to: *OnCpu.Entry, function: u64, arg: u64) callconv(.c) u32 {
     const instance = enter(to);
-    defer leave(to);
-    return instance.program.call_clone(instance.wasm(), function, arg);
+    end(instance, to, instance.program.call_clone(instance.wasm(), function, arg));
+}
+
+/// A call that the kernel waits for: `run` with the program and its instance.
+fn callAndReturn(to: *OnCpu.Entry, args: anytype, comptime run: fn (*const Program, *anyopaque, @TypeOf(args)) void) void {
+    const Call = struct {
+        instance: *Instance,
+        args: @TypeOf(args),
+
+        fn do(context: *anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            run(self.instance.program, self.instance.wasm(), self.args);
+        }
+    };
+    const hooks = &to.cpu.hooks;
+    var it: Call = .{ .instance = undefined, .args = args };
+    it.instance = to.cpu.instance(to.handle) catch |err| hooks.fail(err);
+    it.instance.kernel_waits += 1;
+    it.instance.imports.toProgram();
+    const returned = hooks.call(&Call.do, &it);
+    it.instance.imports.toKernel();
+    it.instance.kernel_waits -= 1;
+    hooks.returned();
+    if (!returned) hooks.throw();
+}
+
+fn initData(to: *OnCpu.Entry) callconv(.c) void {
+    callAndReturn(to, {}, struct {
+        fn run(program: *const Program, wasm: *anyopaque, _: void) void {
+            program.init_data(wasm);
+        }
+    }.run);
 }
 fn callSighandler(to: *OnCpu.Entry, function: u64, signal: u32) callconv(.c) void {
-    const instance = enter(to);
-    defer leave(to);
-    instance.program.call_sighandler(instance.wasm(), function, signal);
+    callAndReturn(to, .{ function, signal }, struct {
+        fn run(program: *const Program, wasm: *anyopaque, args: struct { u64, u32 }) void {
+            program.call_sighandler(wasm, args[0], args[1]);
+        }
+    }.run);
 }
 fn callSigaction(to: *OnCpu.Entry, function: u64, signal: u32, info: u64, context: u64) callconv(.c) void {
-    const instance = enter(to);
-    defer leave(to);
-    instance.program.call_sigaction(instance.wasm(), function, signal, info, context);
+    callAndReturn(to, .{ function, signal, info, context }, struct {
+        fn run(program: *const Program, wasm: *anyopaque, args: struct { u64, u32, u64, u64 }) void {
+            program.call_sigaction(wasm, args[0], args[1], args[2], args[3]);
+        }
+    }.run);
 }
 
 // ---- Tests ----
@@ -423,7 +516,8 @@ const testing = std.testing;
 /// A program that keeps what it was called with.
 const TestProgram = extern struct {
     imports: *Imports,
-    started: u64,
+    calls: u64,
+    sum: u64,
     fork_state: u32,
 
     var live: u32 = 0;
@@ -432,27 +526,30 @@ const TestProgram = extern struct {
         return @ptrCast(@alignCast(raw));
     }
     fn instantiate(raw: *anyopaque, imports: *Imports) callconv(.c) void {
-        std.debug.assert(of(raw).started == 0);
+        std.debug.assert(of(raw).calls == 0);
         of(raw).imports = imports;
         live += 1;
     }
     fn deinit(_: *anyopaque) callconv(.c) void {
         live -= 1;
     }
-    fn start(raw: *anyopaque, sp: u64) callconv(.c) u64 {
-        std.debug.assert(of(raw).imports.in_program.raw == 1);
-        of(raw).started += 1;
-        return sp + of(raw).started;
+    fn start(_: *anyopaque, _: u64) callconv(.c) u64 {
+        unreachable;
     }
     fn nothing(_: *anyopaque) callconv(.c) void {}
     fn cloned(_: *anyopaque, function: u64, arg: u64) callconv(.c) u32 {
         return @intCast(function * arg);
     }
     fn handled(raw: *anyopaque, function: u64, signal: u32) callconv(.c) void {
-        of(raw).started = function + signal;
+        const self = of(raw);
+        std.debug.assert(self.imports.cpu.in_program.raw == 1 and self.imports.in_kernel.raw == 0);
+        std.debug.assert(self.imports.stack_pointer == self.imports.cpu.stack_pointer.*);
+        self.imports.stack_pointer += 16;
+        self.calls += 1;
+        self.sum = function + signal;
     }
     fn acted(raw: *anyopaque, function: u64, signal: u32, info: u64, context: u64) callconv(.c) void {
-        of(raw).started = function + signal + info + context;
+        of(raw).sum = function + signal + info + context;
     }
     fn forkState(raw: *anyopaque) callconv(.c) *const u32 {
         return &of(raw).fork_state;
@@ -482,18 +579,31 @@ const TestMachine = struct {
     programs: Programs,
     cpu: OnCpu,
     memory: u64 = 0,
-    kernel: u64 = 0,
+    kernel: TestKernel = .{},
+
+    /// The instances of two CPUs.
+    const TestKernel = struct {
+        stack_pointer: [2]u64 = .{ 1000, 2000 },
+        thread_pointer: [2]u64 = .{ 1, 2 },
+    };
 
     fn create() !*TestMachine {
         const self = try testing.allocator.create(TestMachine);
         self.* = .{ .windows = try .init(&.{}, undefined), .programs = undefined, .cpu = undefined };
         self.programs = .init(&self.table, &self.windows);
-        self.cpu.init(&self.programs, &self.kernel, .{ .fail = &failed, .returned = &returned });
+        self.initCpu(&self.cpu, 0);
         self.cpu.stack_limit = 77;
         return self;
     }
+    fn initCpu(self: *TestMachine, cpu: *OnCpu, number: usize) void {
+        cpu.init(&self.programs, .{
+            .kernel = &self.kernel,
+            .stack_pointer = &self.kernel.stack_pointer[number],
+            .thread_pointer = &self.kernel.thread_pointer[number],
+        }, .{ .fail = &failed, .returned = &returned, .ended = &ended, .call = &call, .throw = &throw });
+    }
     fn destroy(self: *TestMachine) void {
-        Instance.destroyAll(self.cpu.instances);
+        Instance.destroyAll(self.cpu.task.instances);
         self.programs.deinit();
         for (&self.windows.list) |*it| it.base.raw = 0;
         self.windows.deinit();
@@ -505,6 +615,17 @@ const TestMachine = struct {
     var returns: u32 = 0;
     fn returned() callconv(.c) void {
         returns += 1;
+    }
+
+    fn ended(_: *anyopaque, _: u64) noreturn {
+        unreachable;
+    }
+    fn throw() callconv(.c) noreturn {
+        unreachable;
+    }
+    fn call(function: *const fn (*anyopaque) callconv(.c) void, arg: *anyopaque) bool {
+        function(arg);
+        return true;
     }
 
     fn openFile(self: *TestMachine, name: []const u8) Error!u32 {
@@ -612,29 +733,38 @@ test "a task has its own instance of a program" {
     const cpu = &machine.cpu;
     const sh = try machine.openFile("sh");
     try programs.attach(sh, machine.window(1));
-    const start = (Functions{}).entry;
+    const handle = (Functions{}).call_sighandler;
 
     TestMachine.returns = 0;
-    try testing.expectEqual(101, start(&cpu.entries[sh], 100));
-    try testing.expectEqual(102, start(&cpu.entries[sh], 100));
+    handle(&cpu.entries[sh], 100, 2);
+    handle(&cpu.entries[sh], 100, 3);
     try testing.expectEqual(2, TestMachine.returns);
-    const mine = cpu.instances.?;
+    const mine = cpu.current().?;
     try testing.expectEqual(1, TestProgram.live);
-    const imports = TestProgram.of(mine.wasm()).imports;
+    const program = TestProgram.of(mine.wasm());
+    try testing.expectEqual(2, program.calls);
+    try testing.expectEqual(103, program.sum);
+    // The kernel has the program's stack pointer, and the program its thread pointer.
+    const imports = program.imports;
+    try testing.expectEqual(1032, machine.kernel.stack_pointer[0]);
+    try testing.expectEqual(1, imports.thread_pointer);
     try testing.expectEqual(@as(*anyopaque, &machine.memory), imports.memory);
-    try testing.expectEqual(@as(*anyopaque, &machine.kernel), imports.kernel);
+    try testing.expectEqual(@as(*anyopaque, &machine.kernel), imports.cpu.kernel);
     try testing.expectEqual(77, imports.stack_limit);
 
     // The kernel may only come between a program's own instructions, and needs some of the stack.
     try testing.expect(!cpu.interruptible(100));
-    cpu.in_program.raw = 1;
+    cpu.shared.in_program.raw = 1;
+    // Not while it is on its way there.
+    try testing.expect(!cpu.interruptible(77));
+    imports.in_kernel.raw = 0;
     try testing.expect(cpu.interruptible(77));
     try testing.expect(!cpu.interruptible(76));
-    TestProgram.of(mine.wasm()).fork_state = 1;
+    program.fork_state = 1;
     try testing.expect(!cpu.interruptible(100));
     cpu.idle.raw = false;
     try testing.expectEqual(.missed, cpu.activity());
-    TestProgram.of(mine.wasm()).fork_state = 0;
+    program.fork_state = 0;
     try testing.expect(cpu.interruptible(100));
     try testing.expectEqual(.program, cpu.activity());
 
@@ -643,7 +773,7 @@ test "a task has its own instance of a program" {
     try testing.expectEqual(&machine.windows.list[1], window);
     try testing.expectEqual(5, offset);
     try testing.expectEqual(null, cpu.touched(machine.windows.list[2].base.raw));
-    cpu.in_program.raw = 0;
+    cpu.shared.in_program.raw = 0;
     try testing.expectEqual(null, cpu.touched(machine.windows.list[1].base.raw));
     try testing.expectEqual(.kernel, cpu.activity());
 
@@ -654,31 +784,57 @@ test "a task has its own instance of a program" {
     try testing.expect(cpu.writes(0x1005, true));
 
     // Another task, another instance.
-    cpu.instances = null;
-    try testing.expectEqual(101, start(&cpu.entries[sh], 100));
+    const task = cpu.task;
+    cpu.task = .{};
+    handle(&cpu.entries[sh], 100, 1);
     try testing.expectEqual(2, TestProgram.live);
-    Instance.destroyAll(cpu.instances);
-    cpu.instances = mine;
+    Instance.destroyAll(cpu.current());
+    cpu.task = task;
 
     // A handle with the same number is not the same program. What the task ran before stays as long as the task.
     try programs.close(sh);
     const ls = try machine.openFile("ls");
     try testing.expectEqual(sh, ls);
     try programs.attach(ls, machine.window(2));
-    try testing.expectEqual(101, start(&cpu.entries[ls], 100));
-    try testing.expectEqual(&machine.table[1], cpu.instances.?.program);
-    try testing.expectEqual(mine, cpu.instances.?.next.?);
+    handle(&cpu.entries[ls], 100, 1);
+    try testing.expectEqual(&machine.table[1], cpu.current().?.program);
+    try testing.expectEqual(mine, cpu.current().?.next.?);
     try testing.expectEqual(2, TestProgram.live);
 
     // The first is the one that runs.
     const cp = try machine.programs.clone(ls);
     try programs.attach(cp, machine.window(3));
-    try testing.expectEqual(101, start(&cpu.entries[cp], 100));
+    handle(&cpu.entries[cp], 100, 1);
     try testing.expectEqual(3, TestProgram.live);
-    try testing.expectEqual(102, start(&cpu.entries[ls], 100));
+    handle(&cpu.entries[ls], 100, 1);
     try testing.expectEqual(3, TestProgram.live);
-    try testing.expectEqual(&machine.windows.list[2], cpu.instances.?.window);
-    Instance.destroyAll(cpu.instances);
-    cpu.instances = null;
+    try testing.expectEqual(&machine.windows.list[2], cpu.current().?.window);
+    Instance.destroyAll(cpu.current());
+    cpu.task = .{};
     try testing.expectEqual(0, TestProgram.live);
+}
+
+test "a task takes its programs to another CPU" {
+    const machine = try TestMachine.create();
+    defer machine.destroy();
+    const sh = try machine.openFile("sh");
+    try machine.programs.attach(sh, machine.window(1));
+    const other = try testing.allocator.create(OnCpu);
+    defer testing.allocator.destroy(other);
+    machine.initCpu(other, 1);
+    const handle = (Functions{}).call_sighandler;
+
+    handle(&machine.cpu.entries[sh], 100, 1);
+    const task = machine.cpu.task;
+    machine.cpu.enterTask(.{}, 0);
+    other.enterTask(task, 77);
+    handle(&other.entries[sh], 100, 1);
+    try testing.expectEqual(1, TestProgram.live);
+    const program = TestProgram.of(other.current().?.wasm());
+    try testing.expectEqual(2, program.calls);
+    try testing.expectEqual(&other.shared, program.imports.cpu);
+    try testing.expectEqual(2016, machine.kernel.stack_pointer[1]);
+    try testing.expectEqual(2, program.imports.thread_pointer);
+    try testing.expectEqual(1016, machine.kernel.stack_pointer[0]);
+    Instance.destroyAll(other.current());
 }

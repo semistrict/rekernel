@@ -9,14 +9,23 @@
 #include <stddef.h>
 #include "uk.h"
 
+/* What a program has to know of the CPU that runs it: `Cpu` in programs.zig. */
+struct uk_cpu {
+  w2c_uk *kernel; /* its instance */
+  u64 *stack_pointer, *thread_pointer; /* in that, for the program that runs */
+  _Atomic uint32_t in_program;
+  uint32_t yield; /* the kernel asks for uk_program_yield() */
+};
+
 /* What a program imports from: `Imports` in programs.zig, which says more. */
 struct w2c_kernel {
-  w2c_uk *instance;
+  struct uk_cpu *cpu;
+  _Atomic uint32_t in_kernel;
+  u64 stack_pointer, thread_pointer; /* the program's */
   wasm_rt_shared_memory_t *memory;
   u64 memory_base, table_base;
   u64 none;
   uintptr_t stack_limit;
-  _Atomic uint32_t *in_program;
 };
 
 /* `Program` in programs.zig. */
@@ -36,8 +45,12 @@ struct uk_program {
 extern const struct uk_program uk_programs[];
 extern const size_t uk_program_count;
 
-/* The running task has no more stack: it ends as if it had touched the end. (program_host.zig) */
+/* program_host.zig: */
+
+/* The running task has no more stack: it ends as if it had touched the end. */
 _Noreturn void uk_program_stack_ended(void);
+/* The kernel lets other tasks run, before the program goes on: maybe on another CPU, and so in another thread. */
+void uk_program_yield(struct w2c_kernel *k);
 
 #if WASM_RT_USE_SEGUE && WASM_RT_SEGUE_FREE_SEGMENT
 /* The register that has the address of a memory. What a module exports sets it to that of the module, and
@@ -54,15 +67,34 @@ static inline uintptr_t uk_segment(void) { return 0; }
 static inline void uk_set_segment(uintptr_t base) { (void)base; }
 #endif
 
-/* Around whatever a program calls of the kernel, which needs room on the stack, and must not be
- * interrupted as a program is. The fences are for the signal handlers of this thread. */
-static inline void uk_enter_kernel(struct w2c_kernel *k) {
-  if (__builtin_expect((uintptr_t)__builtin_frame_address(0) < k->stack_limit, 0)) uk_program_stack_ended();
-  atomic_store_explicit(k->in_program, 0, memory_order_relaxed);
+/* From the program's code to the kernel's, on the same stack, and back. The code of a program may be stopped at any
+ * instruction, and go on on another CPU: `in_kernel` says that it cannot, from before anything here looks at the CPU
+ * until after that. The fences are for the signal handlers of this thread. */
+static inline void uk_to_kernel(struct w2c_kernel *k) {
+  atomic_store_explicit(&k->in_kernel, 1, memory_order_relaxed);
+  atomic_signal_fence(memory_order_seq_cst);
+  struct uk_cpu *cpu = k->cpu;
+  *cpu->stack_pointer = k->stack_pointer;
+  atomic_store_explicit(&cpu->in_program, 0, memory_order_relaxed);
   atomic_signal_fence(memory_order_seq_cst);
 }
-static inline void uk_leave_kernel(struct w2c_kernel *k) {
-  uk_set_segment((uintptr_t)k->memory->data);
+static inline void uk_to_program(struct w2c_kernel *k) {
+  if (__builtin_expect(k->cpu->yield, 0)) uk_program_yield(k);
+  struct uk_cpu *cpu = k->cpu;
+  k->stack_pointer = *cpu->stack_pointer;
+  k->thread_pointer = *cpu->thread_pointer;
   atomic_signal_fence(memory_order_seq_cst);
-  atomic_store_explicit(k->in_program, 1, memory_order_relaxed);
+  atomic_store_explicit(&cpu->in_program, 1, memory_order_relaxed);
+  atomic_signal_fence(memory_order_seq_cst);
+  atomic_store_explicit(&k->in_kernel, 0, memory_order_relaxed);
+}
+
+/* Around whatever a program calls of the kernel, which needs room on the stack. */
+static inline void uk_enter_kernel(struct w2c_kernel *k) {
+  if (__builtin_expect((uintptr_t)__builtin_frame_address(0) < k->stack_limit, 0)) uk_program_stack_ended();
+  uk_to_kernel(k);
+}
+static inline void uk_leave_kernel(struct w2c_kernel *k) {
+  uk_to_program(k);
+  uk_set_segment((uintptr_t)k->memory->data);
 }

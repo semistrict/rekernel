@@ -38,8 +38,8 @@ const special = [_]struct { name: []const u8, type: []const u8, value: []const u
     .{ .name = "memory", .type = "wasm_rt_shared_memory_t*", .value = "k->memory" },
     .{ .name = "0x5F_memory_base", .type = "u64*", .value = "&k->memory_base" },
     .{ .name = "0x5F_table_base", .type = "u64*", .value = "&k->table_base" },
-    .{ .name = "0x5F_stack_pointer", .type = "u64*", .value = "w2c_uk_kw_uk_usp(k->instance)" },
-    .{ .name = "kw_uk_tls", .type = "u64*", .value = "w2c_uk_kw_uk_tls(k->instance)" },
+    .{ .name = "0x5F_stack_pointer", .type = "u64*", .value = "&k->stack_pointer" },
+    .{ .name = "kw_uk_tls", .type = "u64*", .value = "&k->thread_pointer" },
 };
 /// Addresses of weak symbols that nothing defines.
 const got_prefix = "GOT0x2E";
@@ -139,7 +139,7 @@ const Glue = struct {
         }
         try w.writeAll("\n  uk_enter_kernel(k);\n  ");
         if (returns) try w.print("{s} r = ", .{import.result});
-        try w.print("w2c_" ++ kernel_module ++ "_{s}(k->instance", .{import.name});
+        try w.print("w2c_" ++ kernel_module ++ "_{s}(k->cpu->kernel", .{import.name});
         for (0..import.params.len) |i| try w.print(", a{d}", .{i});
         try w.writeAll(");\n  uk_leave_kernel(k);\n");
         if (returns) try w.writeAll("  return r;\n");
@@ -234,17 +234,17 @@ test "a program calls the kernel's exports" {
         \\const size_t uk_program_count = 1;
         \\
         \\wasm_rt_shared_memory_t* w2c_kernel_memory(struct w2c_kernel *k) { return k->memory; }
-        \\u64* w2c_kernel_kw_uk_tls(struct w2c_kernel *k) { return w2c_uk_kw_uk_tls(k->instance); }
+        \\u64* w2c_kernel_kw_uk_tls(struct w2c_kernel *k) { return &k->thread_pointer; }
         \\u64* w2c_kernel_GOT0x2Emem0x2Eweak(struct w2c_kernel *k) { return &k->none; }
         \\u64 w2c_kernel_kw_sys_read(struct w2c_kernel *k, u64 a0, u64 a1, u64 a2) {
         \\  uk_enter_kernel(k);
-        \\  u64 r = w2c_uk_kw_sys_read(k->instance, a0, a1, a2);
+        \\  u64 r = w2c_uk_kw_sys_read(k->cpu->kernel, a0, a1, a2);
         \\  uk_leave_kernel(k);
         \\  return r;
         \\}
         \\void w2c_kernel_kw_uk_tls_set(struct w2c_kernel *k, u64 a0) {
         \\  uk_enter_kernel(k);
-        \\  w2c_uk_kw_uk_tls_set(k->instance, a0);
+        \\  w2c_uk_kw_uk_tls_set(k->cpu->kernel, a0);
         \\  uk_leave_kernel(k);
         \\}
         \\u32 w2c_kernel_weak(struct w2c_kernel *k) { (void)k; wasm_rt_trap(WASM_RT_TRAP_UNREACHABLE); }
