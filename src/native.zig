@@ -1789,6 +1789,9 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
     var jobs: std.ArrayList(CompileJob) = .empty;
     var objs: std.ArrayList([]const u8) = .empty;
 
+    // A source in `dir` is compiled there, by its name, where the caller gives `dir`: its path is in
+    // the names that profiles have for its static functions, and in the keys of ThinLTO's cache,
+    // where one such file on another path makes every module miss.
     const addJob = struct {
         fn add(
             alloc: std.mem.Allocator,
@@ -1797,6 +1800,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
             compiler: []const u8,
             bflags: []const []const u8,
             extra: []const []const u8,
+            dir: ?[]const u8,
             src: []const u8,
             obj: []const u8,
             cacheable: bool,
@@ -1805,8 +1809,8 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
             try argv.append(alloc, compiler);
             try argv.appendSlice(alloc, bflags);
             try argv.appendSlice(alloc, extra);
-            try argv.appendSlice(alloc, &.{ "-c", src, "-o", obj });
-            try jlist.append(alloc, .{ .argv = try argv.toOwnedSlice(alloc), .cacheable = cacheable });
+            try argv.appendSlice(alloc, &.{ "-c", if (dir != null) std.fs.path.basename(src) else src, "-o", obj });
+            try jlist.append(alloc, .{ .argv = try argv.toOwnedSlice(alloc), .cwd = dir, .cacheable = cacheable });
             try olist.append(alloc, obj);
         }
     }.add;
@@ -1824,7 +1828,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         try extra.appendSlice(a, host_harden_flags.items);
         try extra.appendSlice(a, &wasm_rt_defines);
         try extra.appendSlice(a, darwin_warn);
-        try addJob(a, &jobs, &objs, cc, base_flags.items, extra.items, src, try std.fmt.allocPrint(a, "{s}/rt_{d}.o", .{ tmp, i }), true);
+        try addJob(a, &jobs, &objs, cc, base_flags.items, extra.items, null, src, try std.fmt.allocPrint(a, "{s}/rt_{d}.o", .{ tmp, i }), true);
     }
     if (is_zig_host) {
         const zig_bin = try findZig(a, io);
@@ -1879,7 +1883,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         try extra.appendSlice(a, c_only_flags.items);
         try extra.appendSlice(a, host_harden_flags.items);
         try extra.appendSlice(a, darwin_warn);
-        try addJob(a, &jobs, &objs, cc, base_flags.items, extra.items, opts.host_src, try std.fmt.allocPrint(a, "{s}/host.o", .{tmp}), false);
+        try addJob(a, &jobs, &objs, cc, base_flags.items, extra.items, null, opts.host_src, try std.fmt.allocPrint(a, "{s}/host.o", .{tmp}), false);
     }
     for (extra_sources.items, 0..) |src, i| {
         var extra: std.ArrayList([]const u8) = .empty;
@@ -1887,7 +1891,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
             try extra.appendSlice(a, c_only_flags.items);
             try extra.appendSlice(a, host_harden_flags.items);
         }
-        try addJob(a, &jobs, &objs, cc, base_flags.items, extra.items, src, try std.fmt.allocPrint(a, "{s}/emb_{d}.o", .{ tmp, i }), false);
+        try addJob(a, &jobs, &objs, cc, base_flags.items, extra.items, tmp, src, try std.fmt.allocPrint(a, "{s}/emb_{d}.o", .{ tmp, i }), false);
     }
     for (shard_files.items, 0..) |src, i| {
         var extra: std.ArrayList([]const u8) = .empty;
@@ -1902,17 +1906,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
             }
         }
         try extra.append(a, "-w");
-        // Compile shards from `cwd = tmp` with relative basename (`uk_0.c`) so Clang IR PGO
-        // encodes deterministic static symbol keys (`uk_0.c;wrap_w2c_uk_f*`) across temp dirs!
-        const rel_src = std.fs.path.basename(src);
-        const obj = try std.fmt.allocPrint(a, "{s}/shard_{d}.o", .{ tmp, i });
-        var argv: std.ArrayList([]const u8) = .empty;
-        try argv.append(a, cc);
-        try argv.appendSlice(a, base_flags.items);
-        try argv.appendSlice(a, extra.items);
-        try argv.appendSlice(a, &.{ "-c", rel_src, "-o", obj });
-        try jobs.append(a, .{ .argv = try argv.toOwnedSlice(a), .cwd = tmp, .cacheable = true });
-        try objs.append(a, obj);
+        try addJob(a, &jobs, &objs, cc, base_flags.items, extra.items, tmp, src, try std.fmt.allocPrint(a, "{s}/shard_{d}.o", .{ tmp, i }), true);
     }
 
     // Schedule compilation of any uncached kw_host_jit AOT modules into the
