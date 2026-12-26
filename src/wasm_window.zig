@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
 //! Post-link pass over a wasm64 program that runs in a window: an address space of its own that the host's
-//! MMU gives it, inside the kernel's host process (prototype/host-mmu). Its loads and stores stay as they are.
+//! MMU gives it, inside the kernel's host process (`runtime/windows.zig`). Its loads and stores stay as they are.
 //!
 //! It keeps the ABI of programs under the software MMU (`wasm_mmu.zig`), so the kernel is the same for both:
 //!
@@ -9,6 +9,9 @@
 //!     program runs. So the start function becomes the export `__rk_init_data`, which also relocates the data.
 //!   - Its function table is its own, not the kernel's. The kernel calls a thread's or a signal handler's
 //!     function through exports (`_rk_call_*`) that look it up there.
+//!
+//! All that it imports is from one module, `kernel`, for which `program_glue.zig` writes the functions that
+//! `wasm2c`'s code calls. An address that the linker left open (module `GOT.mem`) is `kernel`'s `GOT.mem.NAME`.
 //!
 //! Every program has the same address in its window, `memory_base`, so the table's contents are constant and
 //! `wasm2c` needs no copy of it for each instance. (`wasm_pic.zig` makes the addresses in the code constants.)
@@ -39,6 +42,7 @@ pub const pic_options: wasm_pic.Options = .{
 /// fork(). None of its functions may be called then, so no signal handler either.
 const fork_state_export = "__rk_fork_state";
 
+pub const import_module = "kernel";
 const table_import = "__indirect_function_table";
 const apply_relocs = "__wasm_apply_data_relocs";
 
@@ -185,15 +189,27 @@ const Import = struct {
         return .{ .module = module, .field = field, .kind = kind, .desc = r.buf[start..r.pos] };
     }
 
+    /// As an import from the kernel.
+    fn write(import: Import, w: *Writer) !void {
+        try w.name(import_module);
+        if (std.mem.startsWith(u8, import.module, "GOT.")) {
+            try w.uleb(import.module.len + 1 + import.field.len);
+            try w.bytes(import.module);
+            try w.bytes(".");
+            try w.bytes(import.field);
+        } else try w.name(import.field);
+        try w.byte(@backingInt(import.kind));
+        try w.bytes(import.desc);
+    }
+
     fn isTable(import: Import) bool {
         return import.kind == .table and std.mem.eql(u8, import.module, "env") and std.mem.eql(u8, import.field, table_import);
     }
 };
 
 fn writeExport(w: *Writer, name: []const u8, kind: ExternalKind, index: u32) !void {
-    try w.uleb(name.len);
-    try w.bytes(name);
-    try w.bytes(&.{@backingInt(kind)});
+    try w.name(name);
+    try w.byte(@backingInt(kind));
     try w.uleb(index);
 }
 
@@ -253,8 +269,8 @@ pub fn finalizeProgram(gpa: std.mem.Allocator, wasm: []const u8, fork_state: ?u3
                 const count = try r.uleb(usize);
                 try w.uleb(count - @intFromBool(m.table_type != null));
                 for (0..count) |_| {
-                    const start = r.pos;
-                    if (!(try Import.read(&r)).isTable()) try w.bytes(payload[start..r.pos]);
+                    const import = try Import.read(&r);
+                    if (!import.isTable()) try import.write(&w);
                 }
             },
             .function => {
@@ -337,9 +353,9 @@ fn testModule(gpa: std.mem.Allocator, data: []const u8) ![]u8 {
     // 16 bytes of memory, 2 table entries
     try w.section(.custom, "\x08dylink.0" ++ "\x01\x04\x10\x02\x02\x00");
     try w.section(.type, "\x01\x60\x00\x00");
-    try w.section(.import, "\x03" ++
+    try w.section(.import, "\x04" ++
         "\x03env\x0d__memory_base\x03\x7e\x00" ++ "\x03env\x0c__table_base\x03\x7e\x00" ++
-        "\x03env\x19__indirect_function_table\x01\x70\x04\x02");
+        "\x03env\x19__indirect_function_table\x01\x70\x04\x02" ++ "\x07GOT.mem\x04weak\x03\x7e\x01");
     try w.section(.function, "\x02\x00\x00");
     try w.section(.global, &.{ 1, i64_t, 0, op.global_get, 0, op.i64_const, 8, op.i64_add, op.end });
     try w.section(.@"export", "\x01" ++ "\x18" ++ apply_relocs ++ "\x00\x01");
@@ -374,7 +390,8 @@ test "a program's data, table and start wait for the kernel" {
 
     try testing.expectEqual(null, try sectionOf(res, .start));
     try testing.expectEqualSlices(u8, &.{ 1, 0x70, 0x05, 3, 3 }, (try sectionOf(res, .table)).?);
-    try testing.expectEqualSlices(u8, "\x02" ++ "\x03env\x0d__memory_base\x03\x7e\x00" ++ "\x03env\x0c__table_base\x03\x7e\x00", (try sectionOf(res, .import)).?);
+    try testing.expectEqualSlices(u8, "\x03" ++ "\x06kernel\x0d__memory_base\x03\x7e\x00" ++ "\x06kernel\x0c__table_base\x03\x7e\x00" ++
+        "\x06kernel\x0cGOT.mem.weak\x03\x7e\x01", (try sectionOf(res, .import)).?);
     try testing.expectEqualSlices(u8, &.{ 1, i64_t, 0, op.i64_const, 0x80, 0x80, 0xc0, 0x00, op.i64_const, 8, op.i64_add, op.end }, (try sectionOf(res, .global)).?);
     try testing.expectEqualSlices(u8, &.{ 1, 0, op.i64_const, 1, op.end, 2, 0, 1 }, (try sectionOf(res, .element)).?);
     try testing.expect(std.mem.endsWith(u8, (try sectionOf(res, .@"export")).?, "\x0f" ++ fork_state_export ++ "\x03\x02"));

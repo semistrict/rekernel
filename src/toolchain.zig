@@ -7,12 +7,11 @@
 // the unikernel runs from files (`LinkMode`).
 
 const std = @import("std");
+const program = @import("program.zig");
 const tc_os = @import("tc_os.zig");
 const wasm_obj = @import("wasm_obj.zig");
 const wasm_pic = @import("wasm_pic.zig");
 const wasm_fork = @import("wasm_fork.zig");
-const wasm_mmu = @import("wasm_mmu.zig");
-const wasm_window = @import("wasm_window.zig");
 
 const TARGET_TRIPLE = "wasm64-unknown-linux-musl";
 const CLANG_TARGET = "wasm64-unknown-unknown";
@@ -83,40 +82,38 @@ fn isAllowedKernelUndef(sym: []const u8) bool {
 const LinkMode = enum {
     /// An object with its libraries but not libc.a, for `rekernel seal` to fuse into a unikernel.
     relocatable,
-    /// A position-independent program, which the kernel runs from a file, in the kernel's memory
-    /// (without `fork()` instrumentation).
+    /// A position-independent program, for `rekernel seal` to finish for the image's target (`program.zig`).
+    program,
+    /// One that a guest in the browser runs from a file, in the kernel's memory (without `fork()`).
     pic,
-    /// Position-independent program with automatic `fork()` instrumentation.
+    /// The same with `fork()`, whose child has the memory of its parent.
     @"pic-fork",
-    /// Position-independent program with software MMU isolation (4 GiB virtual address space)
-    /// and automatic copy-on-write `fork()` instrumentation.
+    /// One with an address space of its own from software (4 GiB) and copy-on-write `fork()`.
     @"pic-mmu",
     /// Alias for `pic-mmu` (kept for compatibility).
     @"pic-fork-mmu",
-    /// Program with an address space of its own from the host's MMU, for prototype/host-mmu:
-    /// `rekernel` itself cannot run it yet.
-    @"pic-fork-window",
 
     fn isPic(mode: LinkMode) bool {
         return mode != .relocatable;
     }
 
     fn usesFork(mode: LinkMode) bool {
-        return mode == .@"pic-fork" or mode == .@"pic-mmu" or mode == .@"pic-fork-mmu" or mode == .@"pic-fork-window";
+        return mode.isPic() and mode != .pic;
     }
 
-    fn usesMmu(mode: LinkMode) bool {
-        return mode == .@"pic-mmu" or mode == .@"pic-fork-mmu";
-    }
-
-    /// Standard modern Wasm exception handling (`try_table`) across all modes:
-    /// our pure-Zig `wasm_fork` pass handles `try_table` natively, so every `.o`
-    /// file and library shares one uniform compilation ABI.
-    fn ehFlag(mode: LinkMode) []const u8 {
-        _ = mode;
-        return "-wasm-use-legacy-eh=false";
+    /// Where the program will have its memory, if it is finished for that.
+    fn memory(mode: LinkMode) ?program.Memory {
+        return switch (mode) {
+            .relocatable, .program => null,
+            .pic, .@"pic-fork" => .kernel,
+            .@"pic-mmu", .@"pic-fork-mmu" => .mmu,
+        };
     }
 };
+
+/// Standard modern Wasm exception handling (`try_table`) in all modes: `wasm_fork` handles
+/// it natively, so every object and library has the same ABI.
+const EH_FLAG = "-wasm-use-legacy-eh=false";
 
 const ToolchainEnv = struct {
     kit_dir: []const u8,
@@ -192,7 +189,7 @@ fn resolveToolchainEnv(arena: std.mem.Allocator, io: tc_os.Io, env_map: *const t
         const bad = getEnvOpt(env_map, "REKERNEL_LINK_MODE") orelse "";
         const msg = try std.fmt.allocPrint(
             arena,
-            "wasm64-unknown-linux-musl-cc: error: invalid REKERNEL_LINK_MODE '{s}' (expected 'relocatable', 'pic', 'pic-fork', 'pic-mmu', 'pic-fork-mmu' or 'pic-fork-window')\n",
+            "wasm64-unknown-linux-musl-cc: error: invalid REKERNEL_LINK_MODE '{s}' (expected 'relocatable', 'program', 'pic', 'pic-fork', 'pic-mmu' or 'pic-fork-mmu')\n",
             .{bad},
         );
         try tc_os.writeStderr(io, msg);
@@ -587,53 +584,28 @@ fn linkRelocatableOutput(
             return rc3;
         }
         const gpa = tc_os.backing_allocator;
-        var cur: []u8 = try tc_os.readFileAlloc(gpa, io, out_path);
-        defer gpa.free(cur);
+        var program_bytes: []u8 = try tc_os.readFileAlloc(gpa, io, out_path);
         // Automatic fork() detection: with `--gc-sections`, `crt0_fork.o`'s `__uk_fork`
         // (and its `asyncify.start_unwind` import) survives ONLY if the program can
         // actually reach `fork()` / `_Fork()`. If not, re-link with plain `crt0.o` so
-        // non-forking programs pay zero fork/asyncify overhead. Plain `pic` mode
-        // (`allow_fork == false`) never runs `wasm_fork`.
-        const uses_fork = allow_fork and try wasm_fork.importsStartUnwind(cur);
-        if (!uses_fork and allow_fork) {
+        // non-forking programs pay zero fork/asyncify overhead.
+        const uses_fork = wasm_fork.importsStartUnwind(program_bytes) catch |err| {
+            gpa.free(program_bytes);
+            return err;
+        };
+        if (allow_fork and !uses_fork) {
+            gpa.free(program_bytes);
             final_argv.items[crt0_arg_idx] = crt0_plain;
             const rc4 = try tc_os.runPassthrough(arena, io, env_map, final_argv.items, &.{});
             if (rc4 != 0) {
                 tc_os.deleteFile(arena, io, out_path);
                 return rc4;
             }
-            gpa.free(cur);
-            cur = &.{};
-            cur = try tc_os.readFileAlloc(gpa, io, out_path);
+            program_bytes = try tc_os.readFileAlloc(gpa, io, out_path);
         }
-        const mmu = tc.link_mode.usesMmu();
-        const window = tc.link_mode == .@"pic-fork-window";
-        // Fork unwind/rewind comes after wasm_pic (a poll must not switch tasks while unwound)
-        // and before wasm_mmu (so wasm_mmu translates the 10 push/pop helpers once instead of
-        // per call site). Free each pass's input buffer immediately to keep peak RSS low.
-        {
-            const program = try wasm_pic.finalizeProgram(gpa, cur, if (window) wasm_window.pic_options else .{});
-            gpa.free(cur);
-            cur = program.bytes;
-        }
-        var fork_state: ?u32 = null;
-        if (uses_fork) {
-            const fork_res = try wasm_fork.instrumentProgram(gpa, cur);
-            gpa.free(cur);
-            cur = fork_res.bytes;
-            fork_state = fork_res.state_global;
-        }
-        if (mmu) {
-            const mmu_res = try wasm_mmu.instrumentProgram(gpa, cur);
-            gpa.free(cur);
-            cur = mmu_res.bytes;
-        }
-        if (window) {
-            const program = try wasm_window.finalizeProgram(gpa, cur, fork_state);
-            gpa.free(cur);
-            cur = program;
-        }
-        try tc_os.writeFile(arena, io, out_path, cur);
+        if (tc.link_mode.memory()) |memory| program_bytes = try program.finish(gpa, program_bytes, memory);
+        defer gpa.free(program_bytes);
+        try tc_os.writeFile(arena, io, out_path, program_bytes);
         tc_os.chmodExec(arena, io, out_path);
         return 0;
     }
@@ -940,7 +912,7 @@ fn handleCc(
     var base_flags: std.ArrayList([]const u8) = .empty;
     try base_flags.append(arena, "--target=" ++ CLANG_TARGET);
     try base_flags.appendSlice(arena, &WASM_FEATURE_FLAGS);
-    try base_flags.appendSlice(arena, &.{ "-mllvm", tc.link_mode.ehFlag() });
+    try base_flags.appendSlice(arena, &.{ "-mllvm", EH_FLAG });
     if (tc.link_mode.isPic()) try base_flags.appendSlice(arena, &PIC_FLAGS);
     try base_flags.appendSlice(arena, &.{
         "-D__unkernel__=1",
@@ -1254,5 +1226,6 @@ test "parseLinkMode accepts valid modes and rejects typos" {
     try std.testing.expectEqual(LinkMode.relocatable, try parseLinkMode("relocatable"));
     try std.testing.expectEqual(LinkMode.pic, try parseLinkMode("pic"));
     try std.testing.expectEqual(LinkMode.@"pic-fork", try parseLinkMode("pic-fork"));
+    try std.testing.expectEqual(LinkMode.program, try parseLinkMode("program"));
     try std.testing.expectError(error.InvalidLinkMode, parseLinkMode("standalne"));
 }

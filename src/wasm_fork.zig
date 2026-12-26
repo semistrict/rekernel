@@ -454,7 +454,7 @@ fn parseOps(arena: std.mem.Allocator, code: []const u8) ![]ParsedOp {
     return ops.items;
 }
 
-const AsyncifyKind = enum { none, start_unwind, stop_unwind, start_rewind, stop_rewind };
+const AsyncifyKind = enum { none, start_unwind, stop_unwind, start_rewind, stop_rewind, get_state };
 
 fn matchAsyncifyImport(mod: []const u8, field: []const u8) AsyncifyKind {
     if (!std.mem.eql(u8, mod, "asyncify")) return .none;
@@ -462,6 +462,7 @@ fn matchAsyncifyImport(mod: []const u8, field: []const u8) AsyncifyKind {
     if (std.mem.eql(u8, field, "stop_unwind")) return .stop_unwind;
     if (std.mem.eql(u8, field, "start_rewind")) return .start_rewind;
     if (std.mem.eql(u8, field, "stop_rewind")) return .stop_rewind;
+    if (std.mem.eql(u8, field, "get_state")) return .get_state;
     return .none;
 }
 
@@ -531,6 +532,7 @@ const Helpers = struct {
     f_pop_f32: u32,
     f_pop_f64: u32,
     f_pop_v128: u32,
+    f_get_state: u32,
 
     fn pushFor(self: *const Helpers, vt: u8) !u32 {
         return switch (vt) {
@@ -2160,11 +2162,13 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
         .f_pop_f32 = hbase + 11,
         .f_pop_f64 = hbase + 12,
         .f_pop_v128 = hbase + 13,
+        .f_get_state = hbase + 14,
     };
     const helper_types = [_]u32{
         t_ptr_void, t_void,     t_ptr_void, t_void,
         t_push_i32, t_push_i64, t_push_f32, t_push_f64, t_push_v128,
         t_pop_i32,  t_pop_i64,  t_pop_f32,  t_pop_f64,  t_pop_v128,
+        t_pop_i32,
     };
 
     const func_map = try arena.alloc(u32, total_orig_funcs);
@@ -2180,6 +2184,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
             .stop_unwind => h.f_stop_unwind,
             .start_rewind => h.f_start_rewind,
             .stop_rewind => h.f_stop_rewind,
+            .get_state => h.f_get_state,
         };
     }
     for (0..n_orig_defs) |fi| {
@@ -2244,7 +2249,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
         }
     }
 
-    // 7. Build the 14 helper function bodies!
+    // 7. Build the 15 helper function bodies!
     // f_start_unwind(ptr): g_data = ptr; g_pos = *(i64*)ptr; g_end = *(i64*)(ptr+8); g_state = 1;
     var su: Writer = .{ .gpa = arena };
     try su.bytes(&.{ op.local_get, 0, op.global_set });
@@ -2283,6 +2288,12 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
     try str.uleb(h.g_state);
     const b_stop_rewind = try buildHelperBody(arena, &.{0}, str.out.items);
 
+    // f_get_state(): g_state
+    var gs: Writer = .{ .gpa = arena };
+    try gs.byte(op.global_get);
+    try gs.uleb(h.g_state);
+    const b_get_state = try buildHelperBody(arena, &.{0}, gs.out.items);
+
     const helper_bodies = [_][]const u8{
         b_start_unwind,
         b_stop_unwind,
@@ -2298,6 +2309,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
         try buildPopHelper(arena, h.g_pos, op.f32_load, null, 4),
         try buildPopHelper(arena, h.g_pos, op.f64_load, null, 8),
         try buildPopHelper(arena, h.g_pos, 0, 0, 16), // v128.load
+        b_get_state,
     };
     for (helper_bodies) |hb| {
         try code_sec_w.uleb(hb.len);
