@@ -1,0 +1,168 @@
+diff --git a/flake.nix b/flake.nix
+index 536e91b..a9f2c16 100644
+--- a/flake.nix
++++ b/flake.nix
+@@ -68,6 +68,7 @@
+                 ./src/wasm_pic.zig
+                 ./src/wasm_fork.zig
+                 ./src/wasm_mmu.zig
++                ./src/wasm_window.zig
+               ];
+             };
+             nativeBuildInputs = [ pkgs.zig ];
+@@ -280,7 +281,34 @@
+           # the next one: LLVM runs at native speed, on as many CPUs as there are.
+           fusedLibcxx = self.lib.${system}.mkLibcxx { inherit sysroot; pic = false; };
+           fusedPkgs = self.lib.${system}.mkUnikernelPkgs { cxxSysroot = fusedLibcxx; };
+-          selfHostImage = self.lib.${system}.mkSelfHostImage {
++          # Comparison for prototype/host-mmu: the image without LTO and PGO, and its programs for windows.
++          selfHostImagePlain = self.lib.${system}.mkSelfHostImage (selfHostImageArgs // { lto = false; pgoWorkload = null; });
++          selfHostRootfs = selfHostImagePlain.rootfs;
++          windowPkgs = self.lib.${system}.mkDistroPkgs { linkMode = "pic-fork-window"; };
++          windowLlvm = self.lib.${system}.mkLlvmWasm64 {
++            sysroot = programSysroot;
++            inherit libcxx;
++            linkMode = "pic-fork-window";
++            buildDevLibs = false;
++          };
++          windowToolchain = self.lib.${system}.mkGuestToolchain { sysroot = programSysroot; linkMode = "pic-fork-window"; };
++          windowPrograms = pkgs.linkFarm "rekernel-window-programs" (map (p: { name = p.name; path = p.path; }) ([
++            { name = "llvm"; path = "${windowLlvm}/libexec/llvm/llvm"; }
++            { name = "rekernel-toolchain"; path = "${windowToolchain}/bin/rekernel-toolchain"; }
++          ] ++ nixpkgs.lib.concatMap (p: map (bin: { name = bin; path = "${nixpkgs.lib.getBin windowPkgs.${p.attr}}/bin/${bin}"; }) p.bins) [
++            { attr = "gnuBash"; bins = [ "bash" ]; }
++            { attr = "coreutils"; bins = [ "coreutils" ]; }
++            { attr = "gnumake"; bins = [ "make" ]; }
++            { attr = "ninja"; bins = [ "ninja" ]; }
++            { attr = "cmake"; bins = [ "cmake" ]; }
++            { attr = "gnused"; bins = [ "sed" ]; }
++            { attr = "gnugrep"; bins = [ "grep" ]; }
++            { attr = "gawk"; bins = [ "gawk" ]; }
++            { attr = "findutils"; bins = [ "find" "xargs" ]; }
++            { attr = "diffutils"; bins = [ "diff" "cmp" ]; }
++          ]));
++          selfHostImage = self.lib.${system}.mkSelfHostImage selfHostImageArgs;
++          selfHostImageArgs = {
+             name = "rekernel-selfhost";
+             kitDir = kernelKit;
+             inherit sysroot;
+@@ -310,7 +338,7 @@
+           };
+         in
+         {
+-          inherit rekernel toolchain compilerDriver wasm2c kernelLld kernelKit sysroot programSysroot libcxx llvmWasm64 guestToolchain zigWasm64 python gnuUserland codex guestTools postgresql_17 redis distroDisk selfHostDisk selfHostImage;
++          inherit rekernel toolchain compilerDriver wasm2c kernelLld kernelKit sysroot programSysroot libcxx llvmWasm64 guestToolchain zigWasm64 python gnuUserland codex guestTools postgresql_17 redis distroDisk selfHostDisk selfHostImage selfHostImagePlain selfHostRootfs windowPrograms windowLlvm;
+           default = rekernel;
+         });
+ 
+diff --git a/nix/mkLlvmWasm64.nix b/nix/mkLlvmWasm64.nix
+index a0bf2f7..e85970c 100644
+--- a/nix/mkLlvmWasm64.nix
++++ b/nix/mkLlvmWasm64.nix
+@@ -275,7 +275,7 @@ EOF
+       ${pkgs.lib.optionalString buildDevLibs "LLVMLibDriver LLVMDlltoolDriver LLVMLTO"}
+ 
+     mkdir -p "$out/libexec/llvm" "$out/lib/clang/${llvmMajor}" "$out/bin"
+-    ${if linkMode == "relocatable" then ''
++    ${if linkMode == "relocatable" || linkMode == "pic-fork-window" then ''
+       # Relocatable `.o` for `rekernel seal` wasm2c fusion: preserve Wasm linking
+       # custom section (do NOT strip-all) and expose wasm-ld/lld via llvm-driver.
+       cp "$WORK/build/bin/llvm" "$out/libexec/llvm/llvm"
+diff --git a/nix/mkSelfHostImage.nix b/nix/mkSelfHostImage.nix
+index f635083..7326d19 100644
+--- a/nix/mkSelfHostImage.nix
++++ b/nix/mkSelfHostImage.nix
+@@ -69,7 +69,7 @@ let
+     rm -rf "$out"/usr/share/{doc,info,man,locale,bash-completion,emacs,vim} "$out"/usr/share/cmake-*/Help
+   '';
+ in
+-mkUnikernel (
++{ inherit rootfs; } // mkUnikernel (
+   {
+     lto = true;
+     env = {
+diff --git a/src/main.zig b/src/main.zig
+index e2bf674..e7283ae 100644
+--- a/src/main.zig
++++ b/src/main.zig
+@@ -16,6 +16,7 @@ pub const wasm_obj = @import("wasm_obj.zig");
+ pub const wasm_pic = @import("wasm_pic.zig");
+ pub const wasm_fork = @import("wasm_fork.zig");
+ pub const wasm_mmu = @import("wasm_mmu.zig");
++pub const wasm_window = @import("wasm_window.zig");
+ pub const multicall = @import("multicall.zig");
+ pub const unikernel = @import("unikernel.zig");
+ pub const toolchain = @import("toolchain.zig");
+diff --git a/src/toolchain.zig b/src/toolchain.zig
+index 4a78f0e..6b4cbd7 100644
+--- a/src/toolchain.zig
++++ b/src/toolchain.zig
+@@ -12,6 +12,7 @@ const wasm_obj = @import("wasm_obj.zig");
+ const wasm_pic = @import("wasm_pic.zig");
+ const wasm_fork = @import("wasm_fork.zig");
+ const wasm_mmu = @import("wasm_mmu.zig");
++const wasm_window = @import("wasm_window.zig");
+ 
+ const TARGET_TRIPLE = "wasm64-unknown-linux-musl";
+ const CLANG_TARGET = "wasm64-unknown-unknown";
+@@ -92,13 +93,16 @@ const LinkMode = enum {
+     @"pic-mmu",
+     /// Alias for `pic-mmu` (kept for compatibility).
+     @"pic-fork-mmu",
++    /// Program with an address space of its own from the host's MMU, for prototype/host-mmu:
++    /// `rekernel` itself cannot run it yet.
++    @"pic-fork-window",
+ 
+     fn isPic(mode: LinkMode) bool {
+         return mode != .relocatable;
+     }
+ 
+     fn usesFork(mode: LinkMode) bool {
+-        return mode == .@"pic-fork" or mode == .@"pic-mmu" or mode == .@"pic-fork-mmu";
++        return mode == .@"pic-fork" or mode == .@"pic-mmu" or mode == .@"pic-fork-mmu" or mode == .@"pic-fork-window";
+     }
+ 
+     fn usesMmu(mode: LinkMode) bool {
+@@ -188,7 +192,7 @@ fn resolveToolchainEnv(arena: std.mem.Allocator, io: tc_os.Io, env_map: *const t
+         const bad = getEnvOpt(env_map, "REKERNEL_LINK_MODE") orelse "";
+         const msg = try std.fmt.allocPrint(
+             arena,
+-            "wasm64-unknown-linux-musl-cc: error: invalid REKERNEL_LINK_MODE '{s}' (expected 'relocatable', 'pic', 'pic-fork', 'pic-mmu' or 'pic-fork-mmu')\n",
++            "wasm64-unknown-linux-musl-cc: error: invalid REKERNEL_LINK_MODE '{s}' (expected 'relocatable', 'pic', 'pic-fork', 'pic-mmu', 'pic-fork-mmu' or 'pic-fork-window')\n",
+             .{bad},
+         );
+         try tc_os.writeStderr(io, msg);
+@@ -603,24 +607,32 @@ fn linkRelocatableOutput(
+             cur = try tc_os.readFileAlloc(gpa, io, out_path);
+         }
+         const mmu = tc.link_mode.usesMmu();
++        const window = tc.link_mode == .@"pic-fork-window";
+         // Fork unwind/rewind comes after wasm_pic (a poll must not switch tasks while unwound)
+         // and before wasm_mmu (so wasm_mmu translates the 10 push/pop helpers once instead of
+         // per call site). Free each pass's input buffer immediately to keep peak RSS low.
+         {
+-            const program = try wasm_pic.finalizeProgram(gpa, cur);
++            const program = try wasm_pic.finalizeProgram(gpa, cur, if (window) wasm_window.pic_options else .{});
+             gpa.free(cur);
+             cur = program.bytes;
+         }
++        var fork_state: ?u32 = null;
+         if (uses_fork) {
+             const fork_res = try wasm_fork.instrumentProgram(gpa, cur);
+             gpa.free(cur);
+             cur = fork_res.bytes;
++            fork_state = fork_res.state_global;
+         }
+         if (mmu) {
+             const mmu_res = try wasm_mmu.instrumentProgram(gpa, cur);
+             gpa.free(cur);
+             cur = mmu_res.bytes;
+         }
++        if (window) {
++            const program = try wasm_window.finalizeProgram(gpa, cur, fork_state);
++            gpa.free(cur);
++            cur = program;
++        }
+         try tc_os.writeFile(arena, io, out_path, cur);
+         tc_os.chmodExec(arena, io, out_path);
+         return 0;
