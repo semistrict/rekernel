@@ -4,8 +4,7 @@
 # Hermetic Nix builder for the pure-Wasm64 SMP musl sysroot + compiler-rt +
 # Linux 7.4 UAPI headers (the recipe is unkernel/unikernel/musl/build-sysroot.sh).
 # Produces a self-contained Nix store kit directory (`$out/sysroot`, `$out/uapi-headers`)
-# usable directly by `mkDistroPkgs` (with `pic`) and `mkUnikernelPkgs` (without it),
-# with zero impure host paths.
+# usable directly by `mkUnikernelPkgs` and `mkDistroPkgs`, with zero impure host paths.
 {
   pkgs,
   # unkernel's `unikernel/`.
@@ -23,8 +22,9 @@ let
   };
 in
 {
-  # Position-independent, for programs that the kernel runs from files, instead of
-  # for programs that `rekernel seal` fuses into the kernel.
+  # Position-independent, for programs that a browser's guest runs in the kernel's memory (link modes
+  # `pic` and `pic-fork`), instead of for those that `rekernel seal` fuses into the kernel or that have
+  # an address space of their own.
   pic ? false,
   name ? "rekernel-wasm64-sysroot" + pkgs.lib.optionalString pic "-pic",
   uapiHeaders ? null,

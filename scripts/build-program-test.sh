@@ -9,14 +9,14 @@
 #   cd unkernel && UNKERNEL_TEST_PROGRAMS_KERNEL=OUT.wasm pnpm test:programs
 #
 #   REKERNEL_KIT          kernel kit (default: ~/.rekernel/kits/unikernel-smp)
-#   REKERNEL_PROGRAM_KIT  sysroot of programs (default: nix build .#programSysroot)
+#   REKERNEL_PROGRAM_KIT  sysroot of programs (default: nix build .#picSysroot)
 set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 out="${1:-$repo/unkernel/vendor/build/programs.wasm}"
 [ $# -eq 0 ] || shift
 kit="${REKERNEL_KIT:-$HOME/.rekernel/kits/unikernel-smp}"
-program_kit="${REKERNEL_PROGRAM_KIT:-$(nix build --no-link --print-out-paths "$repo#programSysroot")}"
+program_kit="${REKERNEL_PROGRAM_KIT:-$(nix build --no-link --print-out-paths "$repo#picSysroot")}"
 rekernel="$repo/zig-out/bin/rekernel"
 [ -x "$rekernel" ] || (cd "$repo" && zig build)
 

@@ -17,8 +17,7 @@ in
 {
   name ? "rekernel-selfhost",
   kitDir,
-  # All built to be fused: the sysroot and libc++ without `pic`, the rest with
-  # `linkMode = "relocatable"`.
+  # What it builds is compiled with these.
   sysroot,
   libcxx,
   llvm,

@@ -27,9 +27,10 @@ let
   llvmMajor = pkgs.lib.versions.major llvmVersion;
 in
 {
+  # Their `pic` must be that of the link mode.
   sysroot,
   libcxx,
-  linkMode ? "pic",
+  linkMode,
   optFlag ? "-O2",
   buildDevLibs ? true,
   name ? "rekernel-wasm64-llvm",

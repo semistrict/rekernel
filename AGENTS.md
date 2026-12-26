@@ -44,9 +44,9 @@ emulation, and zero Node.js dependency.
 
 ## Layout
 
-- `flake.nix` — Nix flake (`packages.{rekernel,toolchain,compilerDriver,wasm2c,sysroot,programSysroot,libcxx,llvmWasm64,guestToolchain,zigWasm64,gnuUserland,postgresql_17,redis,codex,guestTools,distroDisk,selfHostDisk,selfHostImage,selfHostProgramsImage}`, `checks`, `overlays.wasm64`, `lib.{mkUnikernelPkgs,mkDistroPkgs,mkUnikernel,mkSelfHostImage,mkKernelKit,mkSysroot,mkLibcxx,mkLlvmWasm64,mkGuestToolchain,mkZigWasm64,mkRustWasm64,mkBrowserToolsDisk,mkWasiGoPackage,mkGuestTools}`, `devShells.default`)
+- `flake.nix` — Nix flake (`packages.{rekernel,toolchain,compilerDriver,wasm2c,sysroot,libcxx,picSysroot,picLibcxx,llvmWasm64,guestToolchain,zigWasm64,gnuUserland,postgresql_17,redis,codex,guestTools,distroDisk,selfHostDisk,selfHostImage,selfHostProgramsImage}`, `checks`, `overlays.wasm64`, `lib.{mkUnikernelPkgs,mkDistroPkgs,mkUnikernel,mkSelfHostImage,mkKernelKit,mkSysroot,mkLibcxx,mkLlvmWasm64,mkGuestToolchain,mkZigWasm64,mkRustWasm64,mkBrowserToolsDisk,mkWasiGoPackage,mkGuestTools}`, `devShells.default`)
 - `nix/pkgs.nix` — SMP `wasm64-unknown-linux-musl` Nixpkgs `crossSystem` powered by `rekernel _toolchain`
-- `nix/mkSysroot.nix` — musl + `compiler_rt` + `crt0` sysroot (`pic` for programs run from files)
+- `nix/mkSysroot.nix` — musl + `compiler_rt` + `crt0` sysroot (`pic` only for link modes `pic` and `pic-fork`)
 - `nix/mkLibcxx.nix` — LLVM 22 `libc++.a` + `libc++abi.a` with native Wasm EH + pthreads + `<filesystem>`
 - `nix/mkLlvmWasm64.nix` — WebAssembly-only multicall LLVM 22 (`clang`/`clang++`/`wasm-ld`/`llvm-ar`/...) + `$dev` libs for Zig
 - `nix/mkGuestToolchain.nix` — standalone guest `rekernel-toolchain` multicall driver (`cc`/`c++`/`ld`/`ar`/`pkg-config`)
@@ -77,6 +77,7 @@ emulation, and zero Node.js dependency.
 - `src/wasm_pic.zig` — post-link pass over programs run from files (preemption polls in loops)
 - `src/wasm_fork.zig` — pure-Zig streaming unwind/rewind pass with native `try_table` EH for `fork()` in `pic-fork` / `pic-mmu`
 - `src/wasm_mmu.zig` — pure-Zig 4 GiB software-MMU pass with CoW `fork()` and branch-hinting for `pic-mmu`
+- `src/wasm_static.zig` — programs linked for the one address that they have in an address space of their own
 - `src/wasm_window.zig` — pass over programs of native images, whose address spaces are the host MMU's
 - `src/image_programs.zig` — finds and finishes the programs of an image; the guest's file for one only names it
 - `src/program_glue.zig` — C code between the compiled programs and the compiled kernel

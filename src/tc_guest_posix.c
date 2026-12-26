@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
 // Minimal zero-fork POSIX OS bridge for the self-hosted wasm64-unknown-linux-musl
-// `rekernel-toolchain` driver. Compiled against programSysroot's musl headers so
+// `rekernel-toolchain` driver. Compiled against the sysroot's musl headers so
 // struct layouts (`dirent`, `posix_spawn_file_actions_t`, `stat`) are ABI-exact.
 
 #define _GNU_SOURCE

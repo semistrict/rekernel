@@ -323,7 +323,7 @@ pub fn skipImmediates(r: *Reader, opcode: u8) !void {
     }
 }
 
-/// What a position-independent program needs, from its first section, "dylink.0".
+/// How much memory and table a program needs, from its first section, "dylink.0".
 pub const DylinkInfo = struct {
     mem_size: u64 = 0,
     mem_align: u64 = 1,

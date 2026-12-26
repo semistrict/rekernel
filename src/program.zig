@@ -2,9 +2,9 @@
 // Copyright (C) 2026 rekernel contributors
 //! Programs that the guest's kernel runs from files, from what the linker makes to what a host runs.
 //!
-//! `wasm-ld -pie` links a program the same for all hosts, and link mode `program` of the toolchain leaves it at
-//! that. `rekernel seal` finishes the programs of an image for its target, so that one build of a package serves
-//! the browser and native images. Modes `pic*` finish one at once, for a disk of a guest in the browser.
+//! The linker makes the same of a program for all hosts, and link mode `program` of the toolchain leaves it at that.
+//! `rekernel seal` finishes the programs of an image for its target, so that one build of a package serves the browser
+//! and native images. Modes `pic*` finish one at once, for a disk of a guest in the browser.
 
 const std = @import("std");
 const wasm_codec = @import("wasm_codec.zig");

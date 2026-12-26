@@ -25,10 +25,10 @@ const Writer = wasm_codec.Writer;
 const op = wasm_codec.op;
 const skipImmediates = wasm_codec.skipImmediates;
 const wasm_pic = @import("wasm_pic.zig");
+const wasm_static = @import("wasm_static.zig");
 
-/// The kernel's UK_MMU_DATA_BASE (asm/processor.h).
-pub const memory_base: i64 = 0x0010_0000;
-pub const table_base: i64 = wasm_pic.first_function;
+pub const memory_base: i64 = wasm_static.memory_base;
+pub const table_base: i64 = wasm_static.table_base;
 pub const pic_options: wasm_pic.Options = .{
     .memory_base = memory_base,
     .table_base = table_base,

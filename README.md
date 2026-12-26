@@ -150,7 +150,7 @@ image, the host's own MMU gives each process its address space. The program is g
 `mkUnikernel`'s `apps`) like any other, which finds out by itself what it is:
 
 ```sh
-REKERNEL_LINK_MODE=program REKERNEL_KIT=/path/to/programSysroot rekernel _toolchain cc server.c -o server
+REKERNEL_LINK_MODE=program REKERNEL_KIT=/path/to/kernelKit rekernel _toolchain cc server.c -o server
 rekernel seal --kit /path/to/kernelKit --app server=server -o server.image
 ```
 

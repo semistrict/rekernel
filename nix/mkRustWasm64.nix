@@ -4,13 +4,15 @@
 # Hermetic Nix builder for pure-Wasm64 Linux (wasm64-unknown-linux-musl) Rust
 # binaries using the pinned Rust release of rustToolchain.nix + its std, patched + vendored
 # Cargo dependencies (`fetchCargoVendor`) + the `rekernel _toolchain` linker. The result
-# is a program that the kernel runs from a file; `sysroot` is a `pic` one.
+# is a program that the kernel runs from a file.
 # Zero network access, zero rustup, zero ~/.cargo leakage inside the Nix sandbox.
 {
   pkgs,
   # `rekernel-toolchain`, the compiler driver.
   driver,
+  # `mkSysroot`'s, and the one with `pic`.
   sysroot,
+  picSysroot,
   targetSpec,
   patchesDir,
 }:
@@ -41,6 +43,7 @@ in
   env ? { },
 }:
 let
+  kit = if linkMode == "pic" || linkMode == "pic-fork" then picSysroot else sysroot;
   cargoVendor = rust.rustPlatform.fetchCargoVendor {
     inherit pname version src patches cargoRoot;
     hash = cargoHash;
@@ -73,7 +76,7 @@ pkgs.stdenv.mkDerivation {
     # 1. Create wasm64-unknown-linux-musl cc/ar shims backed by rekernel _toolchain.
     cat > "$WORK/bin/wasm64-cc" <<EOF
 #!${pkgs.runtimeShell}
-export REKERNEL_KIT="${sysroot}"
+export REKERNEL_KIT="${kit}"
 export REKERNEL_WASM_LD="${wasmLdBin}"
 export REKERNEL_WASM_CLANG="${clangBin}"
 export REKERNEL_LLVM_BIN="${llvmBin}"
@@ -82,7 +85,7 @@ exec "${driver}/bin/rekernel-toolchain" cc "\$@"
 EOF
     cat > "$WORK/bin/wasm64-ar" <<EOF
 #!${pkgs.runtimeShell}
-export REKERNEL_KIT="${sysroot}"
+export REKERNEL_KIT="${kit}"
 export REKERNEL_LLVM_BIN="${llvmBin}"
 exec "${driver}/bin/rekernel-toolchain" ar "\$@"
 EOF

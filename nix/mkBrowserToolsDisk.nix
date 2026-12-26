@@ -34,7 +34,7 @@ in
   # sqlite, curl) whose `dev`, `lib`/`out`, and `static` outputs' `include/`, `lib/`, `share/`
   # are staged on the disk for self-hosted builds inside the guest.
   devPackages ? [ ],
-  # Optional wasm64 sysroot kit directory (from `mkSysroot { pic = true; }`) staged at
+  # Optional wasm64 sysroot kit directory (from `mkSysroot`) staged at
   # `$STAGE/sysroot` and `$STAGE/uapi-headers` preserving relative symlinks.
   sysrootDir ? null,
   # Optional wasm64 libc++ directory (from `mkLibcxx { ... }`) staged at `$STAGE/include/c++/v1`

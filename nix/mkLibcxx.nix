@@ -17,8 +17,10 @@ let
   llvmVersion = llvmPkgs.llvm.version;
 in
 {
+  # With the same `pic`.
   sysroot,
-  pic ? true,
+  # Position-independent, for programs that a browser's guest runs in the kernel's memory.
+  pic ? false,
   name ? "rekernel-wasm64-libcxx" + pkgs.lib.optionalString pic "-pic",
 }:
 pkgs.stdenv.mkDerivation {
@@ -89,8 +91,8 @@ pkgs.stdenv.mkDerivation {
     ninja -C "$TMPDIR/build" -j"$NIX_BUILD_CORES" install
 
     # Provide hidden __dso_handle (normally from crtbegin.o), LLVM's Wasm EH
-    # unwinder (Unwind-wasm.c), and the Wasm64 __cpp_exception tag so static
-    # -pie / pic-mmu C++ links resolve all exception symbols self-contained.
+    # unwinder (Unwind-wasm.c), and the Wasm64 __cpp_exception tag so that
+    # programs resolve all exception symbols self-contained.
     cat > "$TMPDIR/dso_handle.c" <<'EOF'
 __attribute__((visibility("hidden"))) void *__dso_handle = (void *)&__dso_handle;
 EOF

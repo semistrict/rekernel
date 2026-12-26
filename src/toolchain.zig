@@ -12,6 +12,7 @@ const tc_os = @import("tc_os.zig");
 const wasm_obj = @import("wasm_obj.zig");
 const wasm_pic = @import("wasm_pic.zig");
 const wasm_fork = @import("wasm_fork.zig");
+const wasm_static = @import("wasm_static.zig");
 
 const TARGET_TRIPLE = "wasm64-unknown-linux-musl";
 const CLANG_TARGET = "wasm64-unknown-unknown";
@@ -82,7 +83,8 @@ fn isAllowedKernelUndef(sym: []const u8) bool {
 const LinkMode = enum {
     /// An object with its libraries but not libc.a, for `rekernel seal` to fuse into a unikernel.
     relocatable,
-    /// A position-independent program, for `rekernel seal` to finish for the image's target (`program.zig`).
+    /// A program, for `rekernel seal` to finish for the image's target (`program.zig`). It has an address space of
+    /// its own there, so it is linked for one address, of the same objects as `relocatable` (`wasm_static.zig`).
     program,
     /// One that a guest in the browser runs from a file, in the kernel's memory (without `fork()`).
     pic,
@@ -93,12 +95,18 @@ const LinkMode = enum {
     /// Alias for `pic-mmu` (kept for compatibility).
     @"pic-fork-mmu",
 
-    fn isPic(mode: LinkMode) bool {
+    /// Whether it links programs, not objects.
+    fn linksPrograms(mode: LinkMode) bool {
         return mode != .relocatable;
     }
 
+    /// Whether the kernel loads its programs at any address of its own memory.
+    fn isPic(mode: LinkMode) bool {
+        return mode.memory() == .kernel;
+    }
+
     fn usesFork(mode: LinkMode) bool {
-        return mode.isPic() and mode != .pic;
+        return mode.linksPrograms() and mode != .pic;
     }
 
     /// Where the program will have its memory, if it is finished for that.
@@ -498,8 +506,8 @@ fn linkRelocatableOutput(
     const libc_a = try std.fmt.allocPrint(arena, "{s}/lib/libc.a", .{tc.sysroot_dir});
     const rt_a = try std.fmt.allocPrint(arena, "{s}/lib/libcompiler_rt.a", .{tc.sysroot_dir});
 
-    const is_program = tc.link_mode.isPic() and !relocatable and !nostdlib;
-    const crt0_plain = try std.fmt.allocPrint(arena, "{s}/lib/crt0.o", .{tc.sysroot_dir});
+    const is_program = tc.link_mode.linksPrograms() and !relocatable and !nostdlib;
+    const crt0_plain = try std.fmt.allocPrint(arena, "{s}/lib/crt0_program.o", .{tc.sysroot_dir});
     const crt0_fork = try std.fmt.allocPrint(arena, "{s}/lib/crt0_fork.o", .{tc.sysroot_dir});
     const allow_fork = tc.link_mode.usesFork() and tc_os.fileExists(io, crt0_fork);
     const crt0 = if (allow_fork) crt0_fork else crt0_plain;
@@ -508,8 +516,8 @@ fn linkRelocatableOutput(
     tc_os.randomBytes(io, &rand_buf);
     const hex = std.fmt.bytesToHex(rand_buf, .lower);
 
-    // Fast direct link path for PIC programs (`pic`, `pic-fork`, `pic-mmu`):
-    // invoke `wasm-ld -pie --gc-sections` directly on the user objects/libraries +
+    // Fast direct link path for programs: invoke `wasm-ld --gc-sections`, with `-pie` for
+    // the `pic*` modes, directly on the user objects/libraries +
     // crt0 + libc.a + libcompiler_rt.a with `--allow-undefined-file` containing
     // ALLOWED_KERNEL_UNDEFS. This avoids two redundant `wasm-ld -r` passes and
     // full relocatable-object inspection on every link.
@@ -558,14 +566,13 @@ fn linkRelocatableOutput(
             "--max-memory=" ++ PROGRAM_MAX_MEMORY,
             // wasm_pic.zig drops the exports of the TLS globals again. Function names stay,
             // for the engine's stack traces: a trap in the program has no other trace.
-            "--experimental-pic",
-            "-pie",
             "--strip-debug",
             "--import-table",
             "--export=" ++ wasm_pic.tls_base_export,
             "--export=" ++ wasm_pic.tls_size_export,
             "--export=" ++ wasm_pic.tls_align_export,
         });
+        try final_argv.appendSlice(arena, if (tc.link_mode.isPic()) &.{ "--experimental-pic", "-pie" } else &wasm_static.linker_args);
         if (allow_undefined) {
             try final_argv.append(arena, "--allow-undefined");
         } else {
@@ -587,7 +594,7 @@ fn linkRelocatableOutput(
         var program_bytes: []u8 = try tc_os.readFileAlloc(gpa, io, out_path);
         // Automatic fork() detection: with `--gc-sections`, `crt0_fork.o`'s `__uk_fork`
         // (and its `asyncify.start_unwind` import) survives ONLY if the program can
-        // actually reach `fork()` / `_Fork()`. If not, re-link with plain `crt0.o` so
+        // actually reach `fork()` / `_Fork()`. If not, re-link with plain `crt0_program.o` so
         // non-forking programs pay zero fork/asyncify overhead.
         const uses_fork = wasm_fork.importsStartUnwind(program_bytes) catch |err| {
             gpa.free(program_bytes);
@@ -603,9 +610,14 @@ fn linkRelocatableOutput(
             }
             program_bytes = try tc_os.readFileAlloc(gpa, io, out_path);
         }
-        if (tc.link_mode.memory()) |memory| program_bytes = try program.finish(gpa, program_bytes, memory);
-        defer gpa.free(program_bytes);
-        try tc_os.writeFile(arena, io, out_path, program_bytes);
+        if (!tc.link_mode.isPic()) {
+            const linked = program_bytes;
+            defer gpa.free(linked);
+            program_bytes = try wasm_static.frame(gpa, linked);
+        }
+        const finished = if (tc.link_mode.memory()) |memory| try program.finish(gpa, program_bytes, memory) else program_bytes;
+        defer gpa.free(finished);
+        try tc_os.writeFile(arena, io, out_path, finished);
         tc_os.chmodExec(arena, io, out_path);
         return 0;
     }

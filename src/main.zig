@@ -17,6 +17,7 @@ pub const wasm_pic = @import("wasm_pic.zig");
 pub const wasm_fork = @import("wasm_fork.zig");
 pub const wasm_mmu = @import("wasm_mmu.zig");
 pub const wasm_window = @import("wasm_window.zig");
+pub const wasm_static = @import("wasm_static.zig");
 pub const program = @import("program.zig");
 pub const program_glue = @import("program_glue.zig");
 pub const multicall = @import("multicall.zig");

@@ -70,6 +70,7 @@
                 ./src/wasm_pic.zig
                 ./src/wasm_fork.zig
                 ./src/wasm_mmu.zig
+                ./src/wasm_static.zig
                 ./src/wasm_window.zig
               ];
             };
@@ -150,19 +151,25 @@
           # Standard Linux 7.4 SMP pure-wasm64 kernel kit (vmlinux.o + sysroot + patched wasm-ld).
           kernelKit = self.lib.${system}.mkKernelKit { };
 
-          # For programs that are fused into the kernel, and for those that it runs from files.
+          # What the guest's programs are compiled with: those that are fused into the kernel, and
+          # those that have an address space of their own.
           sysroot = self.lib.${system}.mkSysroot { };
-          programSysroot = self.lib.${system}.mkSysroot { pic = true; };
-          libcxx = self.lib.${system}.mkLibcxx { sysroot = programSysroot; };
+          libcxx = self.lib.${system}.mkLibcxx { inherit sysroot; };
+          # The same for programs that a browser's guest runs in the kernel's memory, wherever there
+          # is room: link modes `pic` and `pic-fork`.
+          picSysroot = self.lib.${system}.mkSysroot { pic = true; };
+          picLibcxx = self.lib.${system}.mkLibcxx { sysroot = picSysroot; pic = true; };
+
           llvmWasm64 = self.lib.${system}.mkLlvmWasm64 {
-            sysroot = programSysroot;
-            inherit libcxx;
+            sysroot = picSysroot;
+            libcxx = picLibcxx;
+            linkMode = "pic";
           };
-          guestToolchain = self.lib.${system}.mkGuestToolchain { sysroot = programSysroot; };
-          zigWasm64 = self.lib.${system}.mkZigWasm64 {
-            sysroot = programSysroot;
-            inherit libcxx llvmWasm64;
+          guestToolchain = self.lib.${system}.mkGuestToolchain {
+            sysroot = picSysroot;
+            linkMode = "pic";
           };
+          zigWasm64 = self.lib.${system}.mkZigWasm64 { inherit sysroot libcxx llvmWasm64; };
 
           distroPkgs = self.lib.${system}.mkDistroPkgs { };
 
@@ -277,52 +284,45 @@
               distroPkgs.sqlite
               distroPkgs.curl
             ];
-            sysrootDir = programSysroot;
+            sysrootDir = sysroot;
             libcxxDir = libcxx;
             extraFiles = {
               "/etc/ssl/certs/ca-certificates.crt" = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
             };
           };
 
-          # The same tools, but fused into a native image with a kernel, which builds what goes into
-          # the next one: LLVM runs at native speed, on as many CPUs as there are.
-          fusedLibcxx = self.lib.${system}.mkLibcxx { inherit sysroot; pic = false; };
+          # The same tools, but in a native image with its kernel, which builds what goes into the
+          # next one: LLVM runs at native speed, on as many CPUs as there are.
           selfHostImage = mkSelfHost {
             linkMode = "relocatable";
-            inherit sysroot;
-            libcxx = fusedLibcxx;
+            packageSet = self.lib.${system}.mkUnikernelPkgs { cxxSysroot = libcxx; };
           };
           # The same of programs that each have an address space of their own.
-          selfHostProgramsImage = mkSelfHost {
+          selfHostProgramsImage = mkSelfHost rec {
             linkMode = "program";
-            sysroot = programSysroot;
-            inherit libcxx;
+            packageSet = self.lib.${system}.mkDistroPkgs { inherit linkMode; };
           };
-          mkSelfHost = { linkMode, ... }@built:
-            let
-              set =
-                if linkMode == "relocatable" then self.lib.${system}.mkUnikernelPkgs { cxxSysroot = built.libcxx; }
-                else self.lib.${system}.mkDistroPkgs { inherit linkMode; };
-            in
+          mkSelfHost = { linkMode, packageSet }:
             pkgs.lib.makeOverridable self.lib.${system}.mkSelfHostImage {
               name = "rekernel-selfhost";
               kitDir = kernelKit;
-              # What it builds is to be fused, whatever it is itself.
-              inherit sysroot;
-              libcxx = fusedLibcxx;
-              llvm = self.lib.${system}.mkLlvmWasm64 (built // { buildDevLibs = false; });
-              guestToolchain = self.lib.${system}.mkGuestToolchain { inherit (built) sysroot linkMode; };
+              inherit sysroot libcxx;
+              llvm = self.lib.${system}.mkLlvmWasm64 {
+                inherit sysroot libcxx linkMode;
+                buildDevLibs = false;
+              };
+              guestToolchain = self.lib.${system}.mkGuestToolchain { inherit sysroot linkMode; };
               programs = [
-                { pkg = set.gnuBash; bins = [ "bash" ]; }
-                { pkg = set.coreutils; bins = [ "coreutils" ]; }
-                { pkg = set.gnumake; bins = [ "make" ]; }
-                { pkg = set.ninja; bins = [ "ninja" ]; }
-                { pkg = set.cmake; bins = [ "cmake" ]; }
-                { pkg = set.gnused; bins = [ "sed" ]; }
-                { pkg = set.gnugrep; bins = [ "grep" ]; }
-                { pkg = set.gawk; bins = [ "gawk" ]; }
-                { pkg = set.findutils; bins = [ "find" "xargs" ]; }
-                { pkg = set.diffutils; bins = [ "diff" "cmp" ]; }
+                { pkg = packageSet.gnuBash; bins = [ "bash" ]; }
+                { pkg = packageSet.coreutils; bins = [ "coreutils" ]; }
+                { pkg = packageSet.gnumake; bins = [ "make" ]; }
+                { pkg = packageSet.ninja; bins = [ "ninja" ]; }
+                { pkg = packageSet.cmake; bins = [ "cmake" ]; }
+                { pkg = packageSet.gnused; bins = [ "sed" ]; }
+                { pkg = packageSet.gnugrep; bins = [ "grep" ]; }
+                { pkg = packageSet.gawk; bins = [ "gawk" ]; }
+                { pkg = packageSet.findutils; bins = [ "find" "xargs" ]; }
+                { pkg = packageSet.diffutils; bins = [ "diff" "cmp" ]; }
               ];
               pgoWorkload = ''
                 "$REKERNEL_PGO_BIN" --cpus 32 -- -c "$(cat ${./test/fixtures/selfhost-build.sh})" < /dev/null
@@ -330,7 +330,7 @@
             };
         in
         {
-          inherit rekernel toolchain compilerDriver wasm2c kernelLld kernelKit sysroot programSysroot libcxx llvmWasm64 guestToolchain zigWasm64 python gnuUserland codex guestTools postgresql_17 redis distroDisk selfHostDisk selfHostImage selfHostProgramsImage;
+          inherit rekernel toolchain compilerDriver wasm2c kernelLld kernelKit sysroot libcxx picSysroot picLibcxx llvmWasm64 guestToolchain zigWasm64 python gnuUserland codex guestTools postgresql_17 redis distroDisk selfHostDisk selfHostImage selfHostProgramsImage;
           default = rekernel;
         });
 
@@ -424,7 +424,7 @@
               inherit nixpkgs;
               driver = pkgSet.compilerDriver;
               localSystem = system;
-              kitDir = pkgSet.programSysroot;
+              kitDir = pkgSet.sysroot;
               cxxSysroot = pkgSet.libcxx;
               linkMode = "pic-mmu";
             } // args);
@@ -473,7 +473,7 @@
           mkRustWasm64 = import ./nix/mkRustWasm64.nix {
             inherit pkgs;
             driver = pkgSet.compilerDriver;
-            sysroot = pkgSet.programSysroot;
+            inherit (pkgSet) sysroot picSysroot;
             targetSpec = ./examples/codex-wasm64/wasm64-unknown-linux-musl.json;
             patchesDir = ./examples/codex-wasm64/patches;
           };

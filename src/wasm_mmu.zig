@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
-// Post-link software MMU pass over a position-independent wasm64 program
-// (`wasm-ld -pie`, after `wasm_pic.zig` and optional Asyncify).
+// Post-link software MMU pass over a wasm64 program (`wasm_static.zig`'s, or
+// one of `wasm-ld -pie`; after `wasm_pic.zig` and `wasm_fork.zig`).
 //
 // Each MMU-protected process runs in its own isolated 4 GiB virtual address
 // space (4 KiB pages, matching Linux PAGE_SHIFT=12) backed by a host-allocated
@@ -67,6 +67,8 @@ const compact_locals_threshold: u32 = 256;
 /// Pad cold helpers past V8's default `--wasm-inlining-max-size=500` so TurboFan
 /// never inlines cold fault/cross-page loops into hot functions.
 const noinline_pad_nops: usize = 520;
+/// The base of what is at a constant offset from `__memory_base`, or from 0 in a program that is linked for the address
+/// that it has (`wasm_static.zig`) and so does not import that.
 const mem_base_sentinel: u32 = std.math.maxInt(u32) - 1;
 const const_sentinel: u32 = std.math.maxInt(u32);
 /// Upper bound on constant offset K from page-aligned `__memory_base` (<= 256 MiB)
@@ -678,7 +680,7 @@ fn scalarLoadResultType(opcode: u8) u8 {
 /// Emit a complete single scalar load/store using a single combined fast-path
 /// branch (combining `pfn == 0`, `va >= 4 GiB`, and cross-page checks into one
 /// `if (unlikely)` with a compact non-inlineable cold helper call).
-/// When `static_page_off` is non-null, `va = __memory_base + K` is statically
+/// When `static_page_off` is non-null, `va` (`mem_base_sentinel` + K) is statically
 /// proven `< 4 GiB` and single-page at offset `K & 0xfff`, eliding both the
 /// upper-32-bit check and the cross-page check!
 fn emitSingleScalarOp(
@@ -1106,6 +1108,17 @@ const BaseExpr = struct {
     from_sp: bool = false,
 };
 
+/// The address of an access: what is known of its operand, and the offset that the instruction adds. A constant is one
+/// only in a program that is `linked_for_address`; elsewhere it is no address of the program's.
+fn addressOf(operand: ?BaseExpr, offset: u64, linked_for_address: bool) ?BaseExpr {
+    const base = operand orelse return null;
+    if (!base.ok or (base.offset < 0 and offset != 0)) return null;
+    const address = std.math.add(i64, base.offset, std.math.cast(i64, offset) orelse return null) catch return null;
+    if (base.local != const_sentinel) return .{ .local = base.local, .offset = address };
+    if (!linked_for_address or address < 0 or address >= max_static_fast_offset) return null;
+    return .{ .local = mem_base_sentinel, .offset = address };
+}
+
 const Group = struct {
     base_local: u32,
     write: bool,
@@ -1332,60 +1345,28 @@ fn planFunction(
             },
             0x28...0x35 => { // scalar load
                 const top = if (vstk.items.len > 0) vstk.pop().? else null;
-                if (top) |be| {
-                    if (be.local != const_sentinel and be.ok and (be.offset >= 0 or item.mem.offset == 0)) {
-                        if (item.mem.offset <= @as(u64, std.math.maxInt(i64))) {
-                            const sum = @addWithOverflow(be.offset, @as(i64, @intCast(item.mem.offset)));
-                            if (sum[1] == 0) exprs[idx] = .{ .local = be.local, .offset = sum[0], .ok = true };
-                        }
-                    }
-                }
+                exprs[idx] = addressOf(top, item.mem.offset, g_memory_base == null);
                 try vstk.append(arena, null);
             },
             0x36...0x3e => { // scalar store: stack is [addr, val]
                 if (vstk.items.len >= 2) {
                     _ = vstk.pop();
                     const addr_e = vstk.pop().?;
-                    if (addr_e) |be| {
-                        if (be.local != const_sentinel) {
-                            if (sp_locals.contains(be.local)) try sp_has_write.put(arena, be.local, {});
-                            if (be.ok and (be.offset >= 0 or item.mem.offset == 0)) {
-                                if (item.mem.offset <= @as(u64, std.math.maxInt(i64))) {
-                                    const sum = @addWithOverflow(be.offset, @as(i64, @intCast(item.mem.offset)));
-                                    if (sum[1] == 0) exprs[idx] = .{ .local = be.local, .offset = sum[0], .ok = true };
-                                }
-                            }
-                        }
-                    }
+                    if (addr_e) |be| if (sp_locals.contains(be.local)) try sp_has_write.put(arena, be.local, {});
+                    exprs[idx] = addressOf(addr_e, item.mem.offset, g_memory_base == null);
                 } else vstk.clearRetainingCapacity();
             },
             0xfd => {
                 if (item.subop == 0) { // v128.load
                     const top = if (vstk.items.len > 0) vstk.pop().? else null;
-                    if (top) |be| {
-                        if (be.local != const_sentinel and be.ok and (be.offset >= 0 or item.mem.offset == 0)) {
-                            if (item.mem.offset <= @as(u64, std.math.maxInt(i64))) {
-                                const sum = @addWithOverflow(be.offset, @as(i64, @intCast(item.mem.offset)));
-                                if (sum[1] == 0) exprs[idx] = .{ .local = be.local, .offset = sum[0], .ok = true };
-                            }
-                        }
-                    }
+                    exprs[idx] = addressOf(top, item.mem.offset, g_memory_base == null);
                     try vstk.append(arena, null);
                 } else if (item.subop == 11) { // v128.store
                     if (vstk.items.len >= 2) {
                         _ = vstk.pop();
                         const addr_e = vstk.pop().?;
-                        if (addr_e) |be| {
-                            if (be.local != const_sentinel) {
-                                if (sp_locals.contains(be.local)) try sp_has_write.put(arena, be.local, {});
-                                if (be.ok and (be.offset >= 0 or item.mem.offset == 0)) {
-                                    if (item.mem.offset <= @as(u64, std.math.maxInt(i64))) {
-                                        const sum = @addWithOverflow(be.offset, @as(i64, @intCast(item.mem.offset)));
-                                        if (sum[1] == 0) exprs[idx] = .{ .local = be.local, .offset = sum[0], .ok = true };
-                                    }
-                                }
-                            }
-                        }
+                        if (addr_e) |be| if (sp_locals.contains(be.local)) try sp_has_write.put(arena, be.local, {});
+                        exprs[idx] = addressOf(addr_e, item.mem.offset, g_memory_base == null);
                     } else vstk.clearRetainingCapacity();
                 } else {
                     vstk.clearRetainingCapacity();
@@ -1579,7 +1560,7 @@ fn planFunction(
             const sz: u32 = opSize(item);
             inval_at[idx] = try collectLiveCaches(arena, &avail, fstk.items);
 
-            // Check if statically provable `__memory_base + K` single-page offset
+            // Check if statically provable `mem_base_sentinel + K` single-page offset
             var static_off: ?u32 = null;
             if (exprs[idx]) |be| {
                 if (be.local == mem_base_sentinel and be.offset >= 0 and
@@ -1812,6 +1793,18 @@ fn planFunction(
     };
 }
 
+/// Push the address of what is `offset` bytes from `mem_base_sentinel`.
+fn emitStaticAddress(code: *Writer, h: *const Helpers, offset: i64) !void {
+    if (h.g_memory_base) |memory_base| {
+        try code.byte(op.global_get);
+        try code.uleb(memory_base);
+        if (offset == 0) return;
+    }
+    try code.byte(op.i64_const);
+    try code.sleb(offset);
+    if (h.g_memory_base != null) try code.byte(op.i64_add);
+}
+
 /// Emit speculative, non-faulting group initialization: sets `g.pb_local` (i64)
 /// to `(i64(pfn) << 12) | (va32 & 0xfff)` if the entire `[base + lo, base + hi)`
 /// span is already mapped in `pt` within a single 4 KiB page and `< 4 GiB`, or
@@ -1835,13 +1828,7 @@ fn emitGroupInit(
         // Sound static group fast-path: __memory_base is page-aligned <= 256 MiB,
         // so [__memory_base + g.lo, __memory_base + g.hi) is provably < 4 GiB and single-page!
         const page_off: u32 = @intCast(@as(u64, @intCast(g.lo)) & page_mask);
-        try code.byte(op.global_get);
-        try code.uleb(h.g_memory_base.?);
-        if (g.lo != 0) {
-            try code.byte(op.i64_const);
-            try code.sleb(g.lo);
-            try code.byte(op.i64_add);
-        }
+        try emitStaticAddress(code, h, g.lo);
         try code.bytes(&.{ op.i32_wrap_i64, op.i32_const });
         try code.sleb(page_shift);
         try code.bytes(&.{ op.i32_shr_u, op.i32_const, 2, op.i32_shl, op.i32_load });
@@ -1869,21 +1856,20 @@ fn emitGroupInit(
     }
 
     if (g.base_local == mem_base_sentinel) {
-        try code.byte(op.global_get);
-        try code.uleb(h.g_memory_base.?);
+        try emitStaticAddress(code, h, g.lo);
     } else {
         try code.byte(op.local_get);
         try code.uleb(g.base_local);
     }
-    if (g.lo > 0) {
+    if (g.base_local == mem_base_sentinel or g.lo == 0) {
+        try code.byte(op.local_set);
+        try code.uleb(loc_a);
+    } else if (g.lo > 0) {
         try emitVaAddOffset(code, loc_a, @intCast(g.lo));
     } else if (g.lo < 0) {
         try code.byte(op.i64_const);
         try code.sleb(g.lo);
         try code.bytes(&.{ op.i64_add, op.local_set });
-        try code.uleb(loc_a);
-    } else {
-        try code.byte(op.local_set);
         try code.uleb(loc_a);
     }
 
@@ -4206,6 +4192,33 @@ test "instrumentProgram uses static fast path for single __memory_base + K acces
     try testing.expectEqual(@as(usize, 1), res.stats.static_fast_accesses);
     // Static single-page access elides cross-page guard completely!
     try testing.expectEqual(@as(usize, 0), res.stats.cross_page_guarded);
+}
+
+test "instrumentProgram uses static fast path for constant addresses of a program linked for its address" {
+    const gpa = testing.allocator;
+    // i64.const 0x100000; i32.load offset=16 (as LLVM writes &table[4]), twice: one group, then in the last bytes of a page
+    const body = [_]u8{
+        op.i64_const, 0x80, 0x80, 0xc0, 0x00, op.i32_load, 2, 16,
+        op.i64_const, 0,    op.i32_load, 2, 0xfe, 0xff, 0x40, // 0x103ffe: crosses into the next page
+        op.i32_add,
+        op.end,
+    };
+    // The same module, without env.__memory_base (and with nothing else that has a global's index).
+    var mod: Writer = .{ .gpa = gpa };
+    defer mod.out.deinit(gpa);
+    try mod.bytes(wasm_codec.header);
+    try mod.customSection("dylink.0", &.{ 1, 4, 64, 4, 1, 0 });
+    try mod.section(.type, "\x02\x60\x01\x7e\x01\x7f\x60\x00\x00");
+    try mod.section(.import, "\x03" ++ "\x03env\x06memory\x02\x07\x01\x10" ++
+        "\x03env\x19__indirect_function_table\x01\x70\x04\x11" ++ "\x03env\x0dkw_uk_preempt\x00\x01");
+    try mod.section(.function, "\x01\x00");
+    try mod.section(.@"export", "\x01\x09_rk_start\x00\x01");
+    try mod.section(.element, "\x01\x00\x42\x10\x0b\x01\x01");
+    try mod.section(.code, &([_]u8{ 1, body.len + 1, 0 } ++ body));
+    const res = try instrumentProgram(gpa, mod.out.items);
+    defer gpa.free(res.bytes);
+    try testing.expectEqual(@as(usize, 1), res.stats.static_fast_accesses);
+    try testing.expectEqual(@as(usize, 1), res.stats.cross_page_guarded);
 }
 
 test "instrumentProgram skips static fast path for const + __memory_base and __memory_base - const" {

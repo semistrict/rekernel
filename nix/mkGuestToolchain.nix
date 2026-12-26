@@ -18,8 +18,9 @@ let
   wasmLdBin = "${llvmPkgs.lld}/bin/wasm-ld";
 in
 {
+  # Its `pic` must be that of the link mode.
   sysroot,
-  linkMode ? "pic",
+  linkMode,
   name ? "rekernel-wasm64-guest-toolchain",
 }:
 pkgs.stdenv.mkDerivation {
@@ -48,7 +49,7 @@ pkgs.stdenv.mkDerivation {
     zig build-obj \
       -target wasm64-freestanding \
       -mcpu mvp+atomics+bulk_memory+sign_ext+nontrapping_fptoint+mutable_globals+simd128+extended_const+exception_handling \
-      ${pkgs.lib.optionalString (linkMode != "relocatable") "-fPIC"} -OReleaseFast \
+      ${pkgs.lib.optionalString (linkMode == "pic" || linkMode == "pic-fork") "-fPIC"} -OReleaseFast \
       -femit-bin="$TMPDIR/toolchain_zig.o" \
       src/toolchain_guest_main.zig
 

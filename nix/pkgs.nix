@@ -17,7 +17,8 @@
   clang ? null,
   llvmBin ? null,
   # "relocatable": objects to fuse into a unikernel.
-  # "pic": plain position-independent programs without fork() instrumentation (`kitDir` needs `pic` sysroot).
+  # "pic": plain position-independent programs without fork() instrumentation (`kitDir` and
+  # `cxxSysroot` have to be `pic` ones then, as for "pic-fork").
   # "pic-fork" / "pic-mmu" / "pic-fork-mmu": auto-detect and instrument `fork()` at link time;
   # "pic-mmu" / "pic-fork-mmu" also add software-MMU isolation + CoW fork().
   linkMode ? "relocatable",
