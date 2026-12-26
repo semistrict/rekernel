@@ -85,19 +85,21 @@ in
     ''}
 
     # A process that traps ends the image, and whoever ran that gets to know it, once.
-    traps() { # NAME STATUS COMMAND...
-      local name="$1" want="$2" status=0
-      shift 2
+    traps() { # NAME STATUS MESSAGE COMMAND...
+      local name="$1" want="$2" message="$3" status=0
+      shift 3
       timeout -s KILL 60 "$@" > "$name.log" 2>&1 < /dev/null || status=$?
       cat "$name.log"
-      if [ "$status" -ne "$want" ] || [ "$(grep -c 'wasm trap' "$name.log")" -ne 1 ]; then
+      if [ "$status" -ne "$want" ] || [ "$(grep -c 'wasm trap' "$name.log")" -ne 1 ] ||
+        ! grep "$message" "$name.log"; then
         echo "not ok $name (status $status)" >&2
         exit 1
       fi
       echo "ok $name" | tee -a "$out"
     }
-    traps trap 254 "$image" --cpus 4 -- trap
-    traps trap-library 1 ${embedded} trap
+    traps trap 254 'cpu [0-9]* wasm trap 5' "$image" --cpus 4 -- trap
+    traps trap-network 254 'cpu [0-9]* wasm trap 5' "$image" --cpus 4 -p 17070:7070 -- trap 7070
+    traps trap-library 1 'boot 1 ended with -2, trap 5' ${embedded} trap
 
     run args "$image" -- args 1000 $(seq -f argument-%g 1000)
     refuses() { # NAME MESSAGE COUNT: neither the host nor the guest takes COUNT arguments

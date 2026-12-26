@@ -51,10 +51,11 @@
 // removes files of an XFS just before their process ends: the kernel gives
 // their space back later, on the CPU that goes down then.
 //
-//        cow-fork-stress trap
+//        cow-fork-stress trap [PORT]
 //
-// traps in a process that the first one did not fork itself. The image has to
-// end by that, with status 254: a CPU went away with all that it held.
+// traps in a process that the first one did not fork itself, while that waits
+// for a process or, with PORT, for a connection from the host. The image has
+// to end by that, with status 254: a CPU went away with all that it held.
 
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -71,6 +72,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
@@ -734,7 +736,7 @@ static int exec_socket(int fd)
 	return 0;
 }
 
-static int inetd(int port, int count)
+static int listen_on(int port)
 {
 	struct sockaddr_in addr = {
 		.sin_family = AF_INET,
@@ -747,6 +749,45 @@ static int inetd(int port, int count)
 	CHECK(setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0);
 	CHECK(bind(listener, (struct sockaddr *)&addr, sizeof(addr)) == 0);
 	CHECK(listen(listener, 16) == 0);
+	return listener;
+}
+
+/* A process that waits for the host's sockets gets to know what another one does, too. */
+static void woken_from_sockets(int listener)
+{
+	struct epoll_event event = { .events = EPOLLIN, .data.fd = listener };
+	int epoll = epoll_create1(EPOLL_CLOEXEC), p[2];
+	pid_t pid;
+
+	CHECK(pipe(p) == 0);
+	CHECK(epoll_ctl(epoll, EPOLL_CTL_ADD, listener, &event) == 0);
+	event.data.fd = p[0];
+	CHECK(epoll_ctl(epoll, EPOLL_CTL_ADD, p[0], &event) == 0);
+	pid = xfork();
+	if (pid == 0) {
+		for (int i = 0; i < 20; i++) {
+			usleep(10000);
+			CHECK(write(p[1], "", 1) == 1);
+		}
+		_exit(0);
+	}
+	for (int i = 0; i < 20; i++) {
+		char byte;
+
+		CHECK(epoll_wait(epoll, &event, 1, -1) == 1 && event.data.fd == p[0]);
+		CHECK(read(p[0], &byte, 1) == 1);
+	}
+	CHECK(reap(pid) == 0);
+	close(epoll);
+	close(p[0]);
+	close(p[1]);
+}
+
+static int inetd(int port, int count)
+{
+	int listener = listen_on(port);
+
+	woken_from_sockets(listener);
 	puts("listening");
 	for (int i = 0; i < count; i++) {
 		int conn = accept(listener, NULL, NULL);
@@ -1163,16 +1204,26 @@ static int files(const char *disk)
 
 /* ---- trap */
 
-static int trap(void)
+static int trap(int port)
 {
-	pid_t pid = xfork();
+	struct epoll_event event = { .events = EPOLLIN };
+	int epoll = epoll_create1(EPOLL_CLOEXEC);
+	pid_t pid;
 
+	if (port)
+		CHECK(epoll_ctl(epoll, EPOLL_CTL_ADD, listen_on(port), &event) == 0);
+	pid = xfork();
 	if (pid == 0) {
 		pid = xfork();
-		if (pid == 0)
+		if (pid == 0) {
+			if (port)
+				usleep(200000); /* The first process waits by then. */
 			__builtin_trap();
+		}
 		_exit(reap(pid));
 	}
+	if (port)
+		epoll_wait(epoll, &event, 1, -1);
 	printf("FAIL the image goes on: %d\n", reap(pid));
 	return 1;
 }
@@ -1218,8 +1269,8 @@ int main(int argc, char **argv)
 		return calls(argv[2]);
 	if (argc == 3 && strcmp(argv[1], "files") == 0)
 		return files(argv[2]);
-	if (argc == 2 && strcmp(argv[1], "trap") == 0)
-		return trap();
+	if ((argc == 2 || argc == 3) && strcmp(argv[1], "trap") == 0)
+		return trap(argc == 3 ? atoi(argv[2]) : 0);
 	for (int k = 1; k < argc; k++) {
 		if (!is_test(argv[k])) {
 			fprintf(stderr, "no test %s\n", argv[k]);

@@ -517,12 +517,20 @@ var g_cluster_local_socks: u64 = 0;
 
 /// Host-private SMP control plane allocated via MAP_SHARED completely OUTSIDE
 /// Wasm linear memory (see SECURITY.md). Wasm code cannot read or forge PIDs.
+// What uk_meta_run_guarded() returns, but for 0 (the guest came back) and -1 (this process trapped):
+// how uk_meta_exit_longjmp() ended it.
+const RUN_EXITED: c_int = 1; // with an exit code
+const RUN_STOPPED: c_int = 2; // kw_w2c_request_stop()
+const RUN_TRAPPED: c_int = 3; // another CPU's process did, with a trap code
+
 const SmpCtrl = extern struct {
     cpu_pids: [KW_MAX_CPUS]c.pid_t = @splat(0),
     cpu_dead: [KW_MAX_CPUS]i32 = @splat(0),
     shutdown: i32 = 0,
+    // The machine ends: by a trap if there is a trap_code, else with exit_code.
     exit_requested: i32 = 0,
     exit_code: i32 = 0,
+    trap_code: i32 = 0,
     vsock_tx_lock: i32 = 0,
     egress_lock: i32 = 0,
     exec_lock: i32 = 0,
@@ -627,6 +635,7 @@ pub const KwW2cVm = struct {
 
     exit_code: c_int = 0,
     trap_code: c_int = 0,
+    trap_reported: bool = false, // by the process that trapped
     stop_requested: i32 = 0,
     instantiated: bool = false,
 };
@@ -1303,7 +1312,7 @@ fn clusterSync(
     if (!writeAllFd(g_cluster_fd, @ptrCast(&req), @sizeOf(wire.ClusterSyncReq))) {
         if (!exiting) {
             vm.exit_code = 253;
-            uk_meta_exit_longjmp(1, 253);
+            uk_meta_exit_longjmp(RUN_EXITED, 253);
         }
         return;
     }
@@ -1320,7 +1329,7 @@ fn clusterSync(
     if (!readAllFd(g_cluster_fd, @ptrCast(&resp), @sizeOf(wire.ClusterSyncResp))) {
         if (!exiting) {
             vm.exit_code = 253;
-            uk_meta_exit_longjmp(1, 253);
+            uk_meta_exit_longjmp(RUN_EXITED, 253);
         }
         return;
     }
@@ -1341,7 +1350,7 @@ fn clusterSync(
     }
     if ((resp.flags & wire.CLUSTER_RESP_FLAG_SHUTDOWN) != 0) {
         vm.exit_code = 253;
-        uk_meta_exit_longjmp(1, 253);
+        uk_meta_exit_longjmp(RUN_EXITED, 253);
     }
     if (resp.jump_vtime_ns > det.vtime_ns) {
         det.vtime_ns = resp.jump_vtime_ns;
@@ -1684,7 +1693,7 @@ fn detScheduleNext(vm: *KwW2cVm, det: *DetState, handoff_on_death: bool) void {
         _ = uk_meta_futex_wake32(@ptrCast(&det.turn_cpu), KW_MAX_CPUS);
         if (vm.is_secondary) c._exit(253);
         vm.exit_code = 253;
-        uk_meta_exit_longjmp(1, 253);
+        uk_meta_exit_longjmp(RUN_EXITED, 253);
     }
 
     const next_cpu = detPickNextCpu(det, self_cpu, runnable_buf[0..n_runnable]);
@@ -1899,12 +1908,13 @@ fn guestMonoNs(vm: *const KwW2cVm) u64 {
 
 fn checkExitRequested(vm: *KwW2cVm) void {
     if (@atomicLoad(i32, &vm.stop_requested, .acquire) != 0) {
-        uk_meta_exit_longjmp(2, 0);
+        uk_meta_exit_longjmp(RUN_STOPPED, 0);
     }
     if (cfg.is_smp) {
         if (vm.smp_ctrl) |sc| {
             if (@atomicLoad(i32, &sc.exit_requested, .acquire) != 0) {
-                uk_meta_exit_longjmp(1, sc.exit_code);
+                if (sc.trap_code != 0) uk_meta_exit_longjmp(RUN_TRAPPED, sc.trap_code);
+                uk_meta_exit_longjmp(RUN_EXITED, sc.exit_code);
             }
         }
     }
@@ -1915,6 +1925,20 @@ fn wakeVm(vm: *KwW2cVm) void {
         var b: [1]u8 = .{1};
         _ = c.write(vm.wake_pipe[1], &b, 1);
     }
+}
+
+/// Have the first process look at checkExitRequested(), wherever it waits.
+fn wakeToExit(vm: *KwW2cVm) void {
+    if (cfg.is_smp) {
+        if (vm.env.mem) |mem| {
+            if (vm.irq_word_addr != 0 and vm.irq_word_addr + 4 <= uk_meta_mem_size(mem)) {
+                const irq_p: *u32 = @ptrCast(@alignCast(uk_meta_mem_data(mem) + @as(usize, @intCast(vm.irq_word_addr))));
+                _ = @atomicRmw(u32, irq_p, .Or, 1 << 7, .release);
+                _ = uk_meta_atomic_notify(mem, vm.irq_word_addr, 1);
+            }
+        }
+    }
+    wakeVm(vm);
 }
 
 fn drainWakePipe(vm: *KwW2cVm) void {
@@ -2336,7 +2360,7 @@ export fn w2c_wasi__snapshot__preview1_proc_exit(w: *W2cWasi, code: u32) callcon
     const vm = w.vm.?;
     if (cfg.is_smp and vm.is_secondary) exitMachineFromCpuProcess(vm, @intCast(code));
     vm.exit_code = @intCast(code);
-    uk_meta_exit_longjmp(1, @intCast(code));
+    uk_meta_exit_longjmp(RUN_EXITED, @intCast(code));
 }
 
 // ---- unkernel host imports ----
@@ -2425,12 +2449,12 @@ export fn w2c_unkernel_wasm_snapshot_point(
         }
         writeStderr(")\n");
         vm.exit_code = 1;
-        uk_meta_exit_longjmp(1, 1);
+        uk_meta_exit_longjmp(RUN_EXITED, 1);
     }
 
     const base = vm.mem_data orelse {
         vm.exit_code = 1;
-        uk_meta_exit_longjmp(1, 1);
+        uk_meta_exit_longjmp(RUN_EXITED, 1);
     };
     // Strictly capture guest RAM [0, mem_mib*1MiB), never >= 4 GiB DAX windows.
     const ram_bytes: u64 = @min(@as(u64, vm.mem_mib) * 1024 * 1024, vm.mem_size);
@@ -2455,7 +2479,7 @@ export fn w2c_unkernel_wasm_snapshot_point(
     std.mem.writeInt(u64, hdr[24..32], free_pages * 4096, .little);
     if (!snapWriteAll(vm.snapshot_out_fd, &hdr)) {
         vm.exit_code = 1;
-        uk_meta_exit_longjmp(1, 1);
+        uk_meta_exit_longjmp(RUN_EXITED, 1);
     }
 
     const zero_page: [4096]u8 = @splat(0);
@@ -2469,7 +2493,7 @@ export fn w2c_unkernel_wasm_snapshot_point(
         if (is_free) {
             if (!snapWriteAll(vm.snapshot_out_fd, &zero_page)) {
                 vm.exit_code = 1;
-                uk_meta_exit_longjmp(1, 1);
+                uk_meta_exit_longjmp(RUN_EXITED, 1);
             }
             pfn += 1;
         } else {
@@ -2487,7 +2511,7 @@ export fn w2c_unkernel_wasm_snapshot_point(
             const len: usize = @intCast((pfn - start_pfn) * 4096);
             if (!snapWriteAll(vm.snapshot_out_fd, base[off .. off + len])) {
                 vm.exit_code = 1;
-                uk_meta_exit_longjmp(1, 1);
+                uk_meta_exit_longjmp(RUN_EXITED, 1);
             }
         }
     }
@@ -2496,7 +2520,7 @@ export fn w2c_unkernel_wasm_snapshot_point(
     _ = c.close(vm.snapshot_out_fd);
     vm.snapshot_out_fd = -1;
     vm.exit_code = 0;
-    uk_meta_exit_longjmp(1, 0);
+    uk_meta_exit_longjmp(RUN_EXITED, 0);
 }
 
 // ---- kwblk: host-backed block devices (/dev/wda .. /dev/wdp) ----
@@ -2800,15 +2824,17 @@ fn endCpuProcess(vm: *KwW2cVm, status: c_int, trap_code: c_int, exit_code: c_int
             var buf: [96]u8 = undefined;
             const msg = std.fmt.bufPrint(&buf, "rekernel-host: cpu {d} wasm trap {d}\n", .{ vm.cpu_id, trap_code }) catch "rekernel-host: cpu wasm trap\n";
             writeStderr(msg);
+            if (vm.smp_ctrl) |sc| sc.trap_code = trap_code;
             exitMachineFromCpuProcess(vm, 254);
         },
-        1 => c._exit(exit_code),
+        RUN_EXITED => c._exit(exit_code),
+        RUN_TRAPPED => c._exit(254),
         else => c._exit(0),
     }
 }
 
-/// End the machine with `code`, from the host process of another CPU than the first: the first
-/// process returns it from kw_w2c_run().
+/// End the machine with `code`, from the host process of another CPU than the first, which returns
+/// that from kw_w2c_run() where it waits next.
 fn exitMachineFromCpuProcess(vm: *KwW2cVm, code: c_int) noreturn {
     if (vm.smp_ctrl) |sc| {
         sc.exit_code = code;
@@ -2818,14 +2844,7 @@ fn exitMachineFromCpuProcess(vm: *KwW2cVm, code: c_int) noreturn {
         @atomicStore(u32, &det.turn_cpu, 0, .release);
         _ = uk_meta_futex_wake32(@ptrCast(&det.turn_cpu), KW_MAX_CPUS);
     }
-    if (vm.env.mem) |mem| {
-        if (vm.irq_word_addr != 0 and vm.irq_word_addr + 4 <= uk_meta_mem_size(mem)) {
-            const irq_p: *u32 = @ptrCast(@alignCast(uk_meta_mem_data(mem) + @as(usize, @intCast(vm.irq_word_addr))));
-            _ = @atomicRmw(u32, irq_p, .Or, 1 << 7, .release);
-            _ = uk_meta_atomic_notify(mem, vm.irq_word_addr, 1);
-        }
-    }
-    wakeVm(vm);
+    wakeToExit(vm);
     c._exit(code);
 }
 
@@ -3953,16 +3972,7 @@ export fn kw_w2c_vsock_notify(vm_opt: ?*KwW2cVm) callconv(.c) void {
 export fn kw_w2c_request_stop(vm_opt: ?*KwW2cVm) callconv(.c) void {
     const vm = vm_opt orelse return;
     @atomicStore(i32, &vm.stop_requested, 1, .release);
-    if (cfg.is_smp) {
-        if (vm.env.mem) |mem| {
-            if (vm.irq_word_addr != 0 and vm.irq_word_addr + 4 <= uk_meta_mem_size(mem)) {
-                const irq_p: *u32 = @ptrCast(@alignCast(uk_meta_mem_data(mem) + @as(usize, @intCast(vm.irq_word_addr))));
-                _ = @atomicRmw(u32, irq_p, .Or, 1 << 7, .release);
-                _ = uk_meta_atomic_notify(mem, vm.irq_word_addr, 1);
-            }
-        }
-    }
-    wakeVm(vm);
+    wakeToExit(vm);
 }
 
 export fn kw_w2c_last_trap(vm_opt: ?*const KwW2cVm) callconv(.c) c_int {
@@ -4318,8 +4328,13 @@ export fn kw_w2c_run(vm_opt: ?*KwW2cVm) callconv(.c) c_int {
     if (cfg.is_smp and vm.is_secondary) endCpuProcess(vm, status, trap_code, exit_code);
     const ret: c_int = switch (status) {
         0 => 0,
-        1 => exit_code,
-        2 => KW_W2C_ERR_STOPPED,
+        RUN_EXITED => exit_code,
+        RUN_STOPPED => KW_W2C_ERR_STOPPED,
+        RUN_TRAPPED => blk: {
+            vm.trap_code = exit_code;
+            vm.trap_reported = true;
+            break :blk KW_W2C_ERR_TRAP;
+        },
         else => blk: {
             vm.trap_code = trap_code;
             break :blk KW_W2C_ERR_TRAP;
@@ -4811,7 +4826,7 @@ const PortForwardMux = struct {
 
 const HNET_MAX_FDS: usize = 1024;
 var g_hnet_fds: [HNET_MAX_FDS]c_int = @splat(-1);
-var g_hnet_wake_pipes: [KW_MAX_CPUS][2]c_int = @splat(.{ -1, -1 });
+var g_hnet_wake_pipes: [KW_MAX_CPUS][2]c_int = @splat(.{ -1, -1 }); // but for CPU 0's: hnetWakePipe()
 var g_hnet_port_mux: ?*PortForwardMux = null;
 
 // Per-process persistent multi-FD kqueue (macOS) / epoll (Linux) cache (reset across fork()).
@@ -4828,6 +4843,13 @@ var g_hnet_ep_req_idx: [HNET_MAX_FDS]u16 = @splat(0);
 var g_hnet_ep_active: [HNET_MAX_FDS]u16 = undefined;
 var g_hnet_ep_active_len: usize = 0;
 var g_hnet_ep_gen: u64 = 0;
+
+/// What ends the wait of `cpu` for host sockets. The first CPU's is the VM's own, so that an
+/// interrupt from the host, or the end of the machine, does too.
+fn hnetWakePipe(vm: *const KwW2cVm, cpu: u32) [2]c_int {
+    if (cpu == 0) return vm.wake_pipe;
+    return if (cpu < KW_MAX_CPUS) g_hnet_wake_pipes[cpu] else .{ -1, -1 };
+}
 
 fn hnetResetKqueueAfterFork() void {
     if (comptime is_linux) {
@@ -5045,6 +5067,13 @@ export fn w2c_unkernel_wasm_hnet_poll(
     timeout_ms: i32,
 ) callconv(.c) i32 {
     const vm = uk.vm.?;
+    checkExitRequested(vm);
+    const ready = hnetPoll(vm, hfds_ptr, events_ptr, revents_ptr, nfds, timeout_ms);
+    checkExitRequested(vm);
+    return ready;
+}
+
+fn hnetPoll(vm: *KwW2cVm, hfds_ptr: u64, events_ptr: u64, revents_ptr: u64, nfds: u32, timeout_ms: i32) i32 {
     if (nfds > HNET_MAX_FDS) return -KW_EINVAL;
     const count: usize = @intCast(nfds);
 
@@ -5090,7 +5119,7 @@ export fn w2c_unkernel_wasm_hnet_poll(
         }
     }
 
-    const wake_rfd: c_int = if (vm.cpu_id < KW_MAX_CPUS) g_hnet_wake_pipes[vm.cpu_id][0] else -1;
+    const wake_rfd = hnetWakePipe(vm, vm.cpu_id)[0];
 
     // Fast persistent multi-FD kqueue (macOS) / epoll (Linux) path.
     // Handles 1..HNET_MAX_FDS sockets simultaneously with zero per-tick
@@ -5496,12 +5525,12 @@ export fn w2c_unkernel_wasm_hnet_poll(
 }
 
 export fn w2c_unkernel_wasm_hnet_wake(uk: *W2cUnkernel, cpu: u32) callconv(.c) void {
-    if (uk.vm) |vm| {
-        if (clusterEnabled(vm) != null) return;
-    }
-    if (cpu < KW_MAX_CPUS and g_hnet_wake_pipes[cpu][1] >= 0) {
+    const vm = uk.vm.?;
+    if (clusterEnabled(vm) != null) return;
+    const wake_wfd = hnetWakePipe(vm, cpu)[1];
+    if (wake_wfd >= 0) {
         const b: [1]u8 = .{1};
-        _ = c.write(g_hnet_wake_pipes[cpu][1], &b, 1);
+        _ = c.write(wake_wfd, &b, 1);
     }
 }
 
@@ -7227,10 +7256,10 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         }
     }
 
-    // Pre-create per-CPU hnet wake pipes BEFORE entering Seatbelt/seccomp so forked
+    // Pre-create the other CPUs' hnet wake pipes BEFORE entering Seatbelt/seccomp so forked
     // vCPU host processes inherit them and can wake each other out of host poll().
     const wake_cpu_count: usize = if (cfg.is_smp) @min(if (req_cpus > 0) req_cpus else KW_MAX_CPUS, KW_MAX_CPUS) else 1;
-    for (0..wake_cpu_count) |ci| {
+    for (1..wake_cpu_count) |ci| {
         var pfd: [2]c_int = .{ -1, -1 };
         if (c.pipe(&pfd) == 0) {
             setNonBlockCloexec(pfd[0]);
@@ -7347,9 +7376,11 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     uk_meta_pgo_flush();
     var exit_code: c_int = 0;
     if (rc == KW_W2C_ERR_TRAP) {
-        var buf: [96]u8 = undefined;
-        const msg = std.fmt.bufPrint(&buf, "rekernel-host: wasm trap {d}\n", .{kw_w2c_last_trap(vm)}) catch "rekernel-host: wasm trap\n";
-        writeStderr(msg);
+        if (!vm.trap_reported) {
+            var buf: [96]u8 = undefined;
+            const msg = std.fmt.bufPrint(&buf, "rekernel-host: wasm trap {d}\n", .{kw_w2c_last_trap(vm)}) catch "rekernel-host: wasm trap\n";
+            writeStderr(msg);
+        }
         exit_code = 254;
     } else if (rc < 0) {
         exit_code = 255;

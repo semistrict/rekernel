@@ -33,11 +33,12 @@ int main(int argc, char **argv)
 			return 1;
 		}
 		status = kw_w2c_run(vm);
-		kw_w2c_destroy(vm);
 		if (status != 0) {
-			fprintf(stderr, "boot %d ended with %d\n", boot, status);
+			fprintf(stderr, "boot %d ended with %d, trap %d\n", boot, status,
+				kw_w2c_last_trap(vm));
 			return 1;
 		}
+		kw_w2c_destroy(vm);
 	}
 	puts("PASS");
 	return 0;
