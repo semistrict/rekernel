@@ -336,6 +336,41 @@ fn buildIncbinAsm(gpa: std.mem.Allocator, sym: []const u8, bin_path: []const u8)
 /// which glibc otherwise keeps at 8 KiB: too little where the kernel saves AVX-512 state there too.
 pub const wasm_rt_defines = if (builtin.os.tag == .linux) [_][]const u8{"-D_DYNAMIC_STACK_SIZE_SOURCE=1"} else [_][]const u8{};
 
+/// The host CPUs that an image is for, as the C compiler and Zig are told.
+const CpuFlags = struct {
+    /// Null for the compiler's own default, which is portable.
+    cc: ?[]const u8,
+    /// Never left out: Zig's own default is the CPU that it runs on.
+    zig: []const u8,
+
+    const For = enum {
+        /// The one that builds it.
+        this,
+        /// Any of its architecture: what Nix builds is copied to other machines.
+        any,
+    };
+
+    fn of(arch: std.Target.Cpu.Arch, cpus: For) CpuFlags {
+        return switch (cpus) {
+            .this => .{ .cc = if (arch == .x86_64) "-march=native" else "-mcpu=native", .zig = "-mcpu=native" },
+            // The atomic instructions of ARMv8.1 are much faster than the loops that they replace.
+            .any => if (arch == .aarch64)
+                .{ .cc = "-march=armv8.2-a+lse", .zig = "-mcpu=baseline+lse" }
+            else
+                .{ .cc = null, .zig = "-mcpu=baseline" },
+        };
+    }
+
+    test of {
+        for ([_]std.Target.Cpu.Arch{ .x86_64, .aarch64 }) |arch| {
+            const portable: CpuFlags = .of(arch, .any);
+            try std.testing.expect(std.mem.startsWith(u8, portable.zig, "-mcpu=baseline"));
+            if (portable.cc) |flag| try std.testing.expect(std.mem.indexOf(u8, flag, "native") == null);
+            try std.testing.expect(std.mem.endsWith(u8, CpuFlags.of(arch, .this).cc.?, "=native"));
+        }
+    }
+};
+
 const CompileJob = struct {
     argv: []const []const u8,
     cwd: ?[]const u8 = null,
@@ -922,20 +957,8 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
     // For all but the programs, whose memory is not the only one of its kind.
     var kernel_flags: std.ArrayList([]const u8) = .empty;
     try base_flags.append(a, try std.fmt.allocPrint(a, "-{s}", .{opts.opt}));
-    if (!std.mem.eql(u8, opts.opt, "O0")) {
-        // Unlock ARMv8.1+ LSE atomics (casal/ldaddal) and host microarch tuning.
-        // Inside Nix sandbox builds (`NIX_BUILD_TOP`), stay portable instead of `-mcpu=native`.
-        const in_nix = c.getenv("NIX_BUILD_TOP") != null;
-        if (!in_nix) {
-            if (builtin.cpu.arch == .aarch64) {
-                try base_flags.append(a, "-mcpu=native");
-            } else if (builtin.cpu.arch == .x86_64) {
-                try base_flags.append(a, "-march=native");
-            }
-        } else if (builtin.cpu.arch == .aarch64) {
-            try base_flags.append(a, "-march=armv8.2-a+lse");
-        }
-    }
+    const cpu_flags: CpuFlags = .of(builtin.cpu.arch, if (c.getenv("NIX_BUILD_TOP") != null) .any else .this);
+    if (cpu_flags.cc) |flag| try base_flags.append(a, flag);
     var host_harden_flags: std.ArrayList([]const u8) = .empty;
     try host_harden_flags.append(a, "-fstack-protector-strong");
     try host_harden_flags.append(a, "-ftrivial-auto-var-init=zero");
@@ -1095,9 +1118,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
         var zargv: std.ArrayList([]const u8) = .empty;
         // Note: in Zig 0.17.1, `-O*` applies per-module to the *following* `-M...` flag!
         try zargv.appendSlice(a, &.{ zig_bin, "build-obj", "-fllvm", "-fno-stack-check", "-fstack-protector" });
-        if (!std.mem.eql(u8, opts.opt, "O0") and c.getenv("NIX_BUILD_TOP") == null) {
-            try zargv.append(a, "-mcpu=native");
-        }
+        try zargv.append(a, cpu_flags.zig);
         try zargv.appendSlice(a, &.{ zopt, "--dep", "uk_cfg", mroot, zopt, mcfg, "-lc", femit });
         try jobs.append(a, .{ .argv = try zargv.toOwnedSlice(a) });
         try objs.append(a, host_obj);
@@ -1108,9 +1129,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
             const step_femit = try std.fmt.allocPrint(a, "-femit-bin={s}", .{step_obj});
             var sargv: std.ArrayList([]const u8) = .empty;
             try sargv.appendSlice(a, &.{ zig_bin, "build-obj", "-fllvm", "-fno-stack-check", "-fstack-protector" });
-            if (!std.mem.eql(u8, opts.opt, "O0") and c.getenv("NIX_BUILD_TOP") == null) {
-                try sargv.append(a, "-mcpu=native");
-            }
+            try sargv.append(a, cpu_flags.zig);
             try sargv.appendSlice(a, &.{ zopt, step_mroot, "-lc", step_femit });
             try jobs.append(a, .{ .argv = try sargv.toOwnedSlice(a) });
             try objs.append(a, step_obj);

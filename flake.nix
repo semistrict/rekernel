@@ -77,7 +77,8 @@
               export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-cache"
               export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local"
               mkdir -p "$out/bin"
-              zig build-exe -OReleaseSafe -lc -femit-bin="$out/bin/rekernel-toolchain" src/toolchain_host_main.zig
+              # Zig's own default is the CPU that it runs on, and this runs on others too.
+              zig build-exe -OReleaseSafe -mcpu=baseline -lc -femit-bin="$out/bin/rekernel-toolchain" src/toolchain_host_main.zig
             '';
             installPhase = "true";
             meta.mainProgram = "rekernel-toolchain";
@@ -103,7 +104,7 @@
               export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-cache"
               export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local"
               mkdir -p "$ZIG_GLOBAL_CACHE_DIR" "$ZIG_LOCAL_CACHE_DIR"
-              zig build -Doptimize=ReleaseSafe --prefix "$out"
+              zig build -Doptimize=ReleaseSafe -Dcpu=baseline --prefix "$out"
             '';
             installPhase = ''
               mkdir -p "$out/share/rekernel/runtime" "$out/share/rekernel/wabt/wasm2c" "$out/share/rekernel/wabt/third_party" "$out/share/rekernel/unkernel/unikernel" "$out/share/licenses/rekernel"
