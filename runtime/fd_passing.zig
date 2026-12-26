@@ -7,6 +7,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const c = std.c;
+const descriptors = @import("descriptors.zig");
 
 /// Whether the giver has to keep its own descriptor until the other side has got the message. macOS looks for sockets
 /// that only messages have which nobody can receive any more, to end them (unp_gc() in XNU), whenever some process
@@ -24,11 +25,7 @@ pub fn pair() ?Pair {
         for (sockets) |fd| _ = c.close(fd);
         return null;
     }
-    for (sockets ++ arrivals) |fd| {
-        _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
-        const flags = c.fcntl(fd, c.F.GETFL);
-        _ = c.fcntl(fd, c.F.SETFL, flags | @as(c_int, @bitCast(c.O{ .NONBLOCK = true })));
-    }
+    for (sockets ++ arrivals) |fd| descriptors.setNonBlocking(fd);
     return .{
         .giver = .{ .socket = sockets[0], .arrivals = arrivals[0] },
         .taker = .{ .socket = sockets[1], .arrivals = arrivals[1] },

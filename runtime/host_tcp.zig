@@ -19,6 +19,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const c = std.c;
 const linux = std.os.linux;
+const descriptors = @import("descriptors.zig");
 const fd_passing = @import("fd_passing.zig");
 const is_linux = builtin.os.tag == .linux;
 
@@ -254,7 +255,7 @@ pub const HostTcp = struct {
                 else => |err| return .{ .failed = err },
             }
         };
-        if (!is_linux) setNonBlocking(socket);
+        if (!is_linux) descriptors.setNonBlocking(socket);
         const handle = self.create(id) orelse {
             _ = c.close(socket);
             return .{ .failed = .MFILE };
@@ -482,12 +483,6 @@ fn lock(mutex: *std.atomic.Mutex) void {
     while (!mutex.tryLock()) std.atomic.spinLoopHint();
 }
 
-pub fn setNonBlocking(fd: c_int) void {
-    const flags = c.fcntl(fd, c.F.GETFL, @as(c_int, 0));
-    _ = c.fcntl(fd, c.F.SETFL, flags | @as(c_int, @bitCast(c.O{ .NONBLOCK = true })));
-    _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
-}
-
 const tcp_nodelay = 1;
 const tcp_keepidle = if (is_linux) linux.TCP.KEEPIDLE else 0x10; // TCP_KEEPALIVE
 const tcp_keepintvl = if (is_linux) linux.TCP.KEEPINTVL else 0x101;
@@ -674,7 +669,7 @@ const Outside = struct {
         try testing.expectEqual(0, c.listen(listener, 16));
         var len: c.socklen_t = @sizeOf(c.sockaddr.in);
         try testing.expectEqual(0, c.getsockname(listener, @ptrCast(&self.address), &len));
-        setNonBlocking(listener);
+        descriptors.setNonBlocking(listener);
         self.listeners = .{listener};
         self.broker = fd_passing.pair().?;
         self.interrupts = 0;

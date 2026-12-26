@@ -102,7 +102,7 @@ emulation, and zero Node.js dependency.
 - `runtime/sandbox.zig` — the host's sandbox (Seatbelt, seccomp-bpf)
 - `runtime/fibers.zig` — a native stack for each of the guest's tasks
 - `runtime/power_button.zig` — SIGTERM and SIGINT, by which the image's command ends in good order
-- `runtime/kwnet_broker.zig` — the other end of the guest's Ethernet device, outside of the sandbox
+- `runtime/kwnet_broker.zig` & `runtime/udp_flows.zig` — the other end of the guest's Ethernet device, outside of the sandbox
 - `runtime/{host_tcp,tcp_calls,fd_passing}.zig` — TCP connections of the guest that are sockets of the host
 - `runtime/{program_host,programs,windows,cpu_threads,ticker}.zig` & `runtime/uk_programs.{c,h}` — programs with address
   spaces of their own: what the kernel asks for them, their instances, the address spaces, CPUs as threads, interrupts

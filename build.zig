@@ -111,7 +111,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_jit_canon_tests.step);
     test_step.dependOn(&run_fuzz_tests.step);
     // What the host is made of.
-    for ([_][]const u8{ "cmdline", "fd_passing", "fibers", "futex", "host_tcp", "host_wire", "kwnet_broker", "power_button", "programs", "sandbox", "ticker", "windows" }) |name| {
+    for ([_][]const u8{ "cmdline", "fd_passing", "fibers", "futex", "host_tcp", "host_wire", "kwnet_broker", "power_button", "programs", "sandbox", "ticker", "udp_flows", "windows" }) |name| {
         const tests = b.addTest(.{
             .name = name,
             .root_module = b.createModule(.{

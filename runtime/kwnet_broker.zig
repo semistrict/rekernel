@@ -18,8 +18,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const c = std.c;
+const descriptors = @import("descriptors.zig");
 const fd_passing = @import("fd_passing.zig");
 const host_tcp = @import("host_tcp.zig");
+const UdpFlows = @import("udp_flows.zig").UdpFlows;
 pub const wire = @import("host_wire.zig");
 
 const is_macos = builtin.os.tag == .macos;
@@ -38,8 +40,8 @@ pub fn addressText(comptime ip: [4]u8) []const u8 {
 
 pub const MAX_FRAME_LEN: usize = 65600;
 const TCP_MSS: usize = 1460;
+const MAX_UDP_PAYLOAD: usize = 1472;
 const MAX_TCP_CONNS: usize = 128;
-const MAX_UDP_FLOWS: usize = 32;
 const TCP_UNACKED_CAP: usize = 65536;
 const TCP_TX_CAP: usize = 65536;
 const LOCAL_WSCALE: u4 = 2; // Advertise window * 4 (up to 256 KiB)
@@ -130,15 +132,6 @@ fn monotonicMs() u64 {
     var ts: c.timespec = undefined;
     _ = c.clock_gettime(c.CLOCK.MONOTONIC, &ts);
     return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(@divTrunc(ts.nsec, 1_000_000)));
-}
-
-fn setNonBlockCloexec(fd: c_int) void {
-    const fl = c.fcntl(fd, c.F.GETFL, @as(c_int, 0));
-    if (fl >= 0) {
-        const nb: c_int = if (is_macos) 0x0004 else 0o4000;
-        _ = c.fcntl(fd, c.F.SETFL, fl | nb);
-    }
-    _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
 }
 
 fn writeAllFd(fd: c_int, buf: []const u8) bool {
@@ -409,8 +402,8 @@ fn sendUdpFrame(
     dst_port: u16,
     payload: []const u8,
 ) void {
-    if (payload.len > 1472) return;
-    var buf: [1518]u8 = undefined;
+    if (payload.len > MAX_UDP_PAYLOAD) return;
+    var buf: [14 + 20 + 8 + MAX_UDP_PAYLOAD]u8 = undefined;
     const udp_len = 8 + payload.len;
     buildIpv4EthHeader(&buf, dst_mac, src_ip, dst_ip, IP_PROTO_UDP, udp_len);
     const udp = buf[34 .. 34 + udp_len];
@@ -700,7 +693,7 @@ fn connectTcp(policy: *const PolicyCtx, ip: [4]u8, port: u16) error{ NotAllowed,
     const destination = policy.destination(ip, port) orelse return error.NotAllowed;
     const fd = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
     if (fd < 0) return error.Failed;
-    setNonBlockCloexec(fd);
+    descriptors.setNonBlocking(fd);
     const address = makeSockAddrIn(destination, port);
     if (c.connect(fd, @ptrCast(&address), @sizeOf(SockAddrIn)) == 0) return fd;
     const err = c._errno().*;
@@ -854,27 +847,6 @@ fn parseSynWscale(tcp_hdr: []const u8) u4 {
     }
     return 0;
 }
-
-const UdpFlow = struct {
-    active: bool = false,
-    host_fd: c_int = -1,
-    gen: u64 = 0,
-    guest_mac: [6]u8 = GUEST_MAC,
-    guest_ip: [4]u8 = GUEST_IP,
-    guest_port: u16 = 0,
-    remote_ip: [4]u8 = @splat(0),
-    remote_port: u16 = 0,
-    last_act_ms: u64 = 0,
-
-    fn close(self: *UdpFlow) void {
-        if (self.host_fd >= 0) {
-            _ = c.close(self.host_fd);
-            self.host_fd = -1;
-        }
-        self.active = false;
-        self.gen +%= 1;
-    }
-};
 
 fn flushTcpTx(conn: *TcpConn) bool {
     if (conn.host_fd < 0 or conn.tx_len == 0) return true;
@@ -1077,64 +1049,12 @@ fn handleTcp(
     }
 }
 
-fn handleUdpFlow(
-    policy: *const PolicyCtx,
-    flows: *[MAX_UDP_FLOWS]UdpFlow,
-    src_mac: [6]u8,
-    src_ip: [4]u8,
-    sport: u16,
-    dst_ip: [4]u8,
-    dport: u16,
-    payload: []const u8,
-    now: u64,
-) void {
-    const destination = policy.destination(dst_ip, dport) orelse return;
-    const flow = for (flows) |*flow| {
-        if (flow.active and flow.guest_port == sport and flow.remote_port == dport and
-            std.mem.eql(u8, &flow.remote_ip, &dst_ip)) break flow;
-    } else start: {
-        const fd = c.socket(c.AF.INET, c.SOCK.DGRAM, 0);
-        if (fd < 0) return;
-        setNonBlockCloexec(fd);
-        var sa = makeSockAddrIn(destination, dport);
-        if (c.connect(fd, @ptrCast(&sa), @sizeOf(SockAddrIn)) != 0) {
-            _ = c.close(fd);
-            return;
-        }
-        const flow = leastUsed(flows);
-        flow.close();
-        flow.* = .{
-            .active = true,
-            .host_fd = fd,
-            .gen = flow.gen,
-            .guest_mac = src_mac,
-            .guest_ip = src_ip,
-            .guest_port = sport,
-            .remote_ip = dst_ip,
-            .remote_port = dport,
-        };
-        break :start flow;
-    };
-    flow.last_act_ms = now;
-    _ = c.send(flow.host_fd, payload.ptr, payload.len, 0);
-}
-
-/// One that is free, or else the one that has been idle for longest: nothing says when a flow ends.
-fn leastUsed(flows: *[MAX_UDP_FLOWS]UdpFlow) *UdpFlow {
-    var least = &flows[0];
-    for (flows) |*flow| {
-        if (!flow.active) return flow;
-        if (flow.last_act_ms < least.last_act_ms) least = flow;
-    }
-    return least;
-}
-
 fn handleGuestFrame(
     vm_fd: c_int,
     policy: *PolicyCtx,
     dns: *Dns,
     conns: *[MAX_TCP_CONNS]TcpConn,
-    flows: *[MAX_UDP_FLOWS]UdpFlow,
+    flows: *UdpFlows,
     frame: []const u8,
     now: u64,
 ) void {
@@ -1180,7 +1100,8 @@ fn handleGuestFrame(
             } else if (dport == 53 and std.mem.eql(u8, &dst_ip, &DNS_IP)) {
                 dns.ask(vm_fd, policy, src_mac, src_ip, sport, udata);
             } else {
-                handleUdpFlow(policy, flows, src_mac, src_ip, sport, dst_ip, dport, udata, now);
+                const destination = policy.destination(dst_ip, dport) orelse return;
+                flows.send(.{ .ip = src_ip, .port = sport }, src_mac, .{ .ip = dst_ip, .port = dport }, destination, udata, now);
             }
         },
         IP_PROTO_TCP => handleTcp(vm_fd, policy, conns, src_mac, src_ip, dst_ip, payload, now),
@@ -1195,20 +1116,19 @@ const Source = union(enum) {
     requests,
     arrivals,
     dns,
-    tcp: Slot,
-    udp: Slot,
-
-    const Slot = struct { index: usize, gen: u64 };
+    tcp: struct { index: usize, gen: u64 },
+    /// The index of a flow.
+    udp: usize,
 };
 
-const max_sources = 4 + MAX_TCP_CONNS + MAX_UDP_FLOWS;
+const max_sources = 4 + MAX_TCP_CONNS + UdpFlows.max;
 
 /// `requests` is for those of `host_tcp`, if the guest has that.
 pub fn brokerLoop(vm_fd: c_int, requests: ?*fd_passing.Giver, allow_specs: []const [*:0]const u8) noreturn {
     var policy = PolicyCtx.init(allow_specs);
     var dns: Dns = .init();
     var conns: [MAX_TCP_CONNS]TcpConn = @splat(.{});
-    var flows: [MAX_UDP_FLOWS]UdpFlow = @splat(.{});
+    var flows: UdpFlows = .{};
 
     const frame_raw = malloc(MAX_FRAME_LEN) orelse c._exit(1);
     const frame_buf: [*]u8 = @ptrCast(frame_raw);
@@ -1244,10 +1164,9 @@ pub fn brokerLoop(vm_fd: c_int, requests: ?*fd_passing.Giver, allow_specs: []con
                 nfds += 1;
             }
         }
-        for (&flows, 0..) |*fl, idx| {
-            if (!fl.active or fl.host_fd < 0) continue;
-            pfds[nfds] = .{ .fd = fl.host_fd, .events = c.POLL.IN, .revents = 0 };
-            sources[nfds] = .{ .udp = .{ .index = idx, .gen = fl.gen } };
+        for (flows.flows[0..flows.len], 0..) |flow, index| {
+            pfds[nfds] = .{ .fd = flow.socket, .events = c.POLL.IN, .revents = 0 };
+            sources[nfds] = .{ .udp = index };
             nfds += 1;
         }
 
@@ -1355,15 +1274,11 @@ pub fn brokerLoop(vm_fd: c_int, requests: ?*fd_passing.Giver, allow_specs: []con
                             cn.snd_nxt +%= 1;
                         }
                     },
-                    .udp => |slot| {
-                        const fl = &flows[slot.index];
-                        if (!fl.active or fl.gen != slot.gen) continue;
-                        var ubuf: [1473]u8 = undefined;
-                        const n = c.recv(fl.host_fd, &ubuf, ubuf.len, 0);
-                        if (n > 0 and n <= 1472) {
-                            fl.last_act_ms = now;
-                            sendUdpFrame(vm_fd, fl.guest_mac, fl.remote_ip, fl.guest_ip, fl.remote_port, fl.guest_port, ubuf[0..@intCast(n)]);
-                        }
+                    .udp => |index| {
+                        var buffer: [MAX_UDP_PAYLOAD + 1]u8 = undefined;
+                        const datagram = flows.receive(index, &buffer, now) orelse continue;
+                        const flow = datagram.flow;
+                        sendUdpFrame(vm_fd, flow.guest_mac, flow.remote.ip, flow.guest.ip, flow.remote.port, flow.guest.port, datagram.bytes);
                     },
                 }
             }
@@ -1390,15 +1305,11 @@ pub fn brokerLoop(vm_fd: c_int, requests: ?*fd_passing.Giver, allow_specs: []con
                 }
             }
         }
-        for (&flows) |*fl| {
-            if (fl.active and now > fl.last_act_ms + 60_000) {
-                fl.close();
-            }
-        }
+        flows.closeIdle(now);
     }
 
     for (&conns) |*cn| cn.close();
-    for (&flows) |*fl| fl.close();
+    flows.closeAll();
     free(frame_raw);
     _ = c.close(vm_fd);
     c._exit(0);

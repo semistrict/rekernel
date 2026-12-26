@@ -23,6 +23,7 @@ const Cmdline = @import("cmdline.zig").Cmdline;
 const exec_broker = @import("exec_broker.zig");
 const fd_passing = @import("fd_passing.zig");
 const disp = @import("display_wire.zig");
+const descriptors = @import("descriptors.zig");
 const kwnet = @import("kwnet_broker.zig");
 const jit_canon = @import("jit_canon.zig");
 const fibers = @import("fibers.zig");
@@ -3799,7 +3800,7 @@ fn createVm(config: *const KwW2cConfig) error{Failed}!*KwW2cVm {
     vm.page_size = if (ps > 0) @intCast(ps) else 4096;
     vm.stdin_fd = config.stdin_fd;
     if (c.pipe(&vm.wake_pipe) != 0) return error.Failed;
-    for (vm.wake_pipe) |fd| setNonBlockCloexec(fd);
+    for (vm.wake_pipe) |fd| descriptors.setNonBlocking(fd);
 
     const embedded_mib = uk_meta_embedded_mem_mib();
     vm.mem_mib = if (config.mem_mib != 0) config.mem_mib else if (embedded_mib != 0) embedded_mib else 128;
@@ -4603,7 +4604,7 @@ export fn w2c_unkernel_wasm_hnet_accept(cpu: *Cpu, listen_hfd: i32, peer_out_ptr
     const cfd = c.accept(lfd, @ptrCast(&sin), &slen);
     if (cfd < 0) return -hostErrnoToLinux(c._errno().*);
 
-    setNonBlockCloexec(cfd);
+    descriptors.setNonBlocking(cfd);
     const one: c_int = 1;
     _ = c.setsockopt(cfd, c.IPPROTO.TCP, c.TCP.NODELAY, &one, @sizeOf(c_int));
 
@@ -5695,15 +5696,6 @@ export fn w2c_unkernel_wasm_hnet_so_error(cpu: *Cpu, hfd: i32) callconv(.c) i32 
     return uk_meta_get_so_error(fd);
 }
 
-fn setNonBlockCloexec(fd: c_int) void {
-    const fl = c.fcntl(fd, c.F.GETFL, @as(c_int, 0));
-    if (fl >= 0) {
-        const nb: c_int = @bitCast(c.O{ .NONBLOCK = true });
-        _ = c.fcntl(fd, c.F.SETFL, fl | nb);
-    }
-    _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
-}
-
 const parsePortSpec = wire.parsePortSpec;
 const addOrUpdatePort = wire.addOrUpdatePort;
 const parseEmbeddedPorts = wire.parseEmbeddedPorts;
@@ -5726,7 +5718,7 @@ fn bindTcpListener(host_port: u16) c_int {
         _ = c.close(fd);
         return -1;
     }
-    setNonBlockCloexec(fd);
+    descriptors.setNonBlocking(fd);
     return fd;
 }
 
@@ -6033,7 +6025,7 @@ fn portForwardLoop(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
             while (true) {
                 const cfd = c.accept(mux.listeners[li].fd, null, null);
                 if (cfd < 0) break;
-                setNonBlockCloexec(cfd);
+                descriptors.setNonBlocking(cfd);
                 const one: c_int = 1;
                 _ = c.setsockopt(cfd, c.IPPROTO.TCP, c.TCP.NODELAY, &one, @sizeOf(c_int));
 
@@ -6740,7 +6732,7 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         _ = c.setsockopt(internal_vsock_pair[0], c.SOL.SOCKET, c.SO.RCVBUF, &sock_buf_sz, @sizeOf(c_int));
         _ = c.setsockopt(internal_vsock_pair[1], c.SOL.SOCKET, c.SO.SNDBUF, &sock_buf_sz, @sizeOf(c_int));
         _ = c.setsockopt(internal_vsock_pair[1], c.SOL.SOCKET, c.SO.RCVBUF, &sock_buf_sz, @sizeOf(c_int));
-        setNonBlockCloexec(internal_vsock_pair[0]);
+        descriptors.setNonBlocking(internal_vsock_pair[0]);
         _ = c.fcntl(internal_vsock_pair[1], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
 
         port_mux.vsock_fd = internal_vsock_pair[0];
@@ -6878,16 +6870,16 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     if (!cfg.has_programs) for (1..wake_cpu_count) |ci| {
         var pfd: [2]c_int = .{ -1, -1 };
         if (c.pipe(&pfd) == 0) {
-            setNonBlockCloexec(pfd[0]);
-            setNonBlockCloexec(pfd[1]);
+            descriptors.setNonBlocking(pfd[0]);
+            descriptors.setNonBlocking(pfd[1]);
             g_hnet_wake_pipes[ci] = pfd;
         }
     };
 
     if (use_builtin_ports) {
         if (c.pipe(&port_mux.ctrl_pipe) == 0) {
-            setNonBlockCloexec(port_mux.ctrl_pipe[0]);
-            setNonBlockCloexec(port_mux.ctrl_pipe[1]);
+            descriptors.setNonBlocking(port_mux.ctrl_pipe[0]);
+            descriptors.setNonBlocking(port_mux.ctrl_pipe[1]);
             registerHostOnlyFd(port_mux.ctrl_pipe[0]);
             registerHostOnlyFd(port_mux.ctrl_pipe[1]);
         }
