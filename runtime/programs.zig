@@ -1,0 +1,610 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 rekernel contributors
+//
+// The guest's programs that run in windows (windows.zig). They were compiled ahead of time, with the image: a file
+// that the guest executes only names one (host_wire.zig). The kernel has a handle for each address space that a
+// program runs in, and calls the program through entries of its own function table, a few for every handle.
+//
+// A program has an instance in each task that runs it, not just in each address space: while fork() copies the
+// call stack of a task, the program's globals say how far it is.
+//
+// The kernel is not trusted to use any of this as it should: what it says is checked, and what a task may still
+// be running stays until the task ends.
+
+const std = @import("std");
+const c = std.c;
+const wire = @import("host_wire.zig");
+const windows_zig = @import("windows.zig");
+const Window = windows_zig.Window;
+const Windows = windows_zig.Windows;
+
+pub const max_handles = 4096;
+/// A file that names a program is shorter than this.
+const max_file = 4096;
+
+pub const Error = error{ OutOfMemory, BadHandle, BadFile, NoSuchProgram };
+
+/// What the C code of a program imports from: `struct w2c_kernel` in uk_programs.h.
+pub const Imports = extern struct {
+    /// The instance of the kernel on the task's CPU.
+    kernel: *anyopaque,
+    /// The window, as wasm2c's runtime has memories.
+    memory: *anyopaque,
+    memory_base: u64 = memory_base,
+    table_base: u64 = 1,
+    /// The address of what is not there.
+    none: u64 = 0,
+    /// Below this, the stack is the kernel's.
+    stack_limit: usize,
+    /// `OnCpu.in_program`, for what the program calls.
+    in_program: *std.atomic.Value(u32),
+};
+
+/// The kernel's UK_MMU_DATA_BASE, for which src/wasm_window.zig makes the programs.
+pub const memory_base = 0x100000;
+
+/// `struct uk_program` in uk_programs.h.
+pub const Program = extern struct {
+    name: [*:0]const u8,
+    instance_size: usize,
+    /// Of its data, from `memory_base` on.
+    mem_size: u64,
+    mem_align: u64,
+    instantiate: *const fn (*anyopaque, *Imports) callconv(.c) void,
+    deinit: *const fn (*anyopaque) callconv(.c) void,
+    entry: *const fn (*anyopaque, u64) callconv(.c) u64,
+    init_data: *const fn (*anyopaque) callconv(.c) void,
+    call_clone: *const fn (*anyopaque, u64, u64) callconv(.c) u32,
+    call_sighandler: *const fn (*anyopaque, u64, u32) callconv(.c) void,
+    call_sigaction: *const fn (*anyopaque, u64, u32, u64, u64) callconv(.c) void,
+    /// Not 0 while fork() copies the call stack: nothing else of the program may run then. Null if it has no fork().
+    fork_state: ?*const fn (*anyopaque) callconv(.c) *const u32,
+};
+
+/// Of one task.
+pub const Instance = struct {
+    imports: Imports,
+    program: *const Program,
+    window: *Window,
+    /// Of the handle that it was made for.
+    id: u64,
+    /// Others of the same task.
+    next: ?*Instance,
+
+    const alignment = 64;
+    const header = std.mem.alignForward(usize, @sizeOf(Instance), alignment);
+
+    fn create(given: Instance) error{OutOfMemory}!*Instance {
+        const bytes = try std.heap.c_allocator.alignedAlloc(u8, .fromByteUnits(alignment), header + given.program.instance_size);
+        @memset(bytes, 0);
+        const self: *Instance = @ptrCast(bytes.ptr);
+        self.* = given;
+        self.program.instantiate(self.wasm(), &self.imports);
+        return self;
+    }
+
+    /// With the others of the task, none of which can run any more.
+    pub fn destroyAll(first: ?*Instance) void {
+        var instance = first;
+        while (instance) |self| {
+            instance = self.next;
+            const size = header + self.program.instance_size;
+            self.program.deinit(self.wasm());
+            std.heap.c_allocator.free(@as([*]align(alignment) u8, @ptrCast(@alignCast(self)))[0..size]);
+        }
+    }
+
+    fn wasm(self: *Instance) *anyopaque {
+        return @as([*]u8, @ptrCast(self)) + header;
+    }
+
+    /// Whether the kernel may run other code of the program between any two instructions of it.
+    fn interruptible(self: *Instance) bool {
+        const forkState = self.program.fork_state orelse return true;
+        return forkState(self.wasm()).* == 0;
+    }
+};
+
+const Handle = struct {
+    /// Never the same again. 0: not in use.
+    id: std.atomic.Value(u64) = .init(0),
+    program: ?*const Program = null,
+    /// Of `Windows`. 0: none yet.
+    window: u32 = 0,
+    /// What the kernel has written of the file, until that is known to name a program.
+    file: ?[]u8 = null,
+    next_free: u32 = 0,
+};
+
+pub const Programs = struct {
+    table: []const Program,
+    windows: *Windows,
+    lock: c.pthread_mutex_t = c.PTHREAD_MUTEX_INITIALIZER,
+    handles: [max_handles]Handle = @splat(.{}),
+    /// The first is none, for the kernel takes 0 for no program.
+    first_free: u32 = 0,
+    end: u32 = 1,
+    last_id: u64 = 0,
+    published: std.AutoHashMapUnmanaged(u64, *const Program) = .empty,
+
+    pub fn init(table: []const Program, windows: *Windows) Programs {
+        return .{ .table = table, .windows = windows };
+    }
+
+    pub fn deinit(self: *Programs) void {
+        for (&self.handles) |*handle| if (handle.file) |file| std.heap.c_allocator.free(file);
+        self.published.deinit(std.heap.c_allocator);
+    }
+
+    fn acquire(self: *Programs) void {
+        _ = c.pthread_mutex_lock(&self.lock);
+    }
+    fn release(self: *Programs) void {
+        _ = c.pthread_mutex_unlock(&self.lock);
+    }
+
+    /// A handle for the file that `write` gives the contents of.
+    pub fn open(self: *Programs, size: u64) Error!u32 {
+        if (size > max_file) return error.BadFile;
+        const file = try std.heap.c_allocator.alloc(u8, @intCast(size));
+        errdefer std.heap.c_allocator.free(file);
+        @memset(file, 0);
+        self.acquire();
+        defer self.release();
+        return self.add(.{ .file = file });
+    }
+
+    pub fn write(self: *Programs, id: u32, offset: u64, bytes: []const u8) Error!void {
+        self.acquire();
+        defer self.release();
+        const file = (try self.get(id)).file orelse return error.BadHandle;
+        if (offset > file.len or bytes.len > file.len - offset) return error.BadFile;
+        @memcpy(file[@intCast(offset)..][0..bytes.len], bytes);
+    }
+
+    /// The program that the file names.
+    pub fn identify(self: *Programs, id: u32) Error!*const Program {
+        self.acquire();
+        defer self.release();
+        const handle = try self.get(id);
+        const file = handle.file orelse return handle.program orelse error.BadHandle;
+        const name = wire.programFileName(file) orelse return error.BadFile;
+        handle.program = for (self.table) |*program| {
+            if (std.mem.eql(u8, std.mem.span(program.name), name)) break program;
+        } else return error.NoSuchProgram;
+        std.heap.c_allocator.free(file);
+        handle.file = null;
+        return handle.program.?;
+    }
+
+    /// Another handle for the program, with an address space of its own.
+    pub fn clone(self: *Programs, id: u32) Error!u32 {
+        self.acquire();
+        defer self.release();
+        return self.add(.{ .program = (try self.get(id)).program orelse return error.BadHandle });
+    }
+
+    pub fn close(self: *Programs, id: u32) Error!void {
+        self.acquire();
+        defer self.release();
+        const handle = try self.get(id);
+        if (handle.file) |file| std.heap.c_allocator.free(file);
+        handle.* = .{ .next_free = self.first_free };
+        self.first_free = id;
+    }
+
+    /// Have `import` find the program by a number of the kernel's.
+    pub fn publish(self: *Programs, id: u32, number: u64) Error!void {
+        self.acquire();
+        defer self.release();
+        const program = (try self.get(id)).program orelse return error.BadHandle;
+        try self.published.put(std.heap.c_allocator, number, program);
+    }
+
+    pub fn import(self: *Programs, number: u64) Error!u32 {
+        self.acquire();
+        defer self.release();
+        return self.add(.{ .program = self.published.get(number) orelse return error.NoSuchProgram });
+    }
+
+    pub fn unpublish(self: *Programs, number: u64) void {
+        self.acquire();
+        defer self.release();
+        _ = self.published.remove(number);
+    }
+
+    /// The address space for the handle's program, once and for all.
+    pub fn attach(self: *Programs, id: u32, window: u32) Error!void {
+        _ = self.windows.get(window) catch return error.BadHandle;
+        self.acquire();
+        defer self.release();
+        const handle = try self.get(id);
+        if (handle.program == null or handle.window != 0) return error.BadHandle;
+        handle.window = window;
+    }
+
+    fn get(self: *Programs, id: u32) Error!*Handle {
+        if (id >= max_handles or self.handles[id].id.raw == 0) return error.BadHandle;
+        return &self.handles[id];
+    }
+
+    fn add(self: *Programs, handle: Handle) Error!u32 {
+        const id = if (self.first_free != 0) self.first_free else self.end;
+        if (id == max_handles) return error.OutOfMemory;
+        if (id == self.end) self.end += 1 else self.first_free = self.handles[id].next_free;
+        self.last_id += 1;
+        self.handles[id] = handle;
+        self.handles[id].id.store(self.last_id, .release);
+        return id;
+    }
+
+    /// What an instance of the handle's program is made of.
+    fn describe(self: *Programs, id: u32) Error!struct { id: u64, program: *const Program, window: *Window } {
+        self.acquire();
+        defer self.release();
+        const handle = try self.get(id);
+        return .{
+            .id = handle.id.raw,
+            .program = handle.program orelse return error.BadHandle,
+            .window = self.windows.get(handle.window) catch return error.BadHandle,
+        };
+    }
+};
+
+/// The programs on one of the guest's CPUs.
+pub const OnCpu = struct {
+    programs: *Programs,
+    /// Of this CPU.
+    kernel: *anyopaque,
+    /// The kernel cannot go on: it called what is not a program, or there is no memory for an instance.
+    fail: *const fn (Error) noreturn,
+    /// Of the task that runs. The first is the one whose code it is in, or was last.
+    instances: ?*Instance = null,
+    /// Of the task that runs.
+    stack_limit: usize = 0,
+    /// 1 while the CPU runs a program's own code, and 0 in the kernel and the host. A signal handler of this thread
+    /// may run the kernel then, and other threads look at it to see whether to send that signal.
+    in_program: std.atomic.Value(u32) = .init(0),
+    entries: [max_handles]Entry = undefined,
+
+    /// What the entries of the kernel's function table for one handle are called with.
+    pub const Entry = struct { cpu: *OnCpu, handle: u32 };
+
+    /// It stays where it is from now on.
+    pub fn init(self: *OnCpu, programs: *Programs, kernel: *anyopaque, fail: *const fn (Error) noreturn) void {
+        self.* = .{ .programs = programs, .kernel = kernel, .fail = fail };
+        for (&self.entries, 0..) |*it, handle| it.* = .{ .cpu = self, .handle = @intCast(handle) };
+    }
+
+    /// Whether a signal handler, which has stopped the thread, may call the kernel as if the program had. `sp` is
+    /// where its stack was.
+    pub fn interruptible(self: *OnCpu, sp: usize) bool {
+        if (self.in_program.load(.monotonic) == 0 or sp < self.stack_limit) return false;
+        return (self.instances orelse return false).interruptible();
+    }
+
+    /// The window of the program whose code runs, and what that calls `address`. Null if it cannot have touched it.
+    pub fn touched(self: *OnCpu, address: usize) ?struct { *Window, u64 } {
+        if (self.in_program.load(.monotonic) == 0) return null;
+        const window = (self.instances orelse return null).window;
+        return .{ window, window.offsetOf(address) orelse return null };
+    }
+
+    /// The current task's instance, as the first.
+    fn instance(self: *OnCpu, handle: u32) Error!*Instance {
+        const id = self.programs.handles[handle].id.load(.acquire);
+        var link = &self.instances;
+        while (link.*) |found| : (link = &found.next) if (found.id == id) {
+            link.* = found.next;
+            found.next = self.instances;
+            self.instances = found;
+            return found;
+        };
+        const what = try self.programs.describe(handle);
+        self.instances = try .create(.{
+            .imports = .{
+                .kernel = self.kernel,
+                .memory = what.window.memory,
+                .stack_limit = self.stack_limit,
+                .in_program = &self.in_program,
+            },
+            .program = what.program,
+            .window = what.window,
+            .id = what.id,
+            .next = self.instances,
+        });
+        return self.instances.?;
+    }
+};
+
+/// What the kernel's function table has for each handle, in the order of `struct wasm_mmu_exports` in the
+/// kernel's asm/wasm.h.
+pub const Functions = extern struct {
+    entry: *const fn (*OnCpu.Entry, u64) callconv(.c) u64 = &entry,
+    init_data: *const fn (*OnCpu.Entry) callconv(.c) void = &initData,
+    call_clone: *const fn (*OnCpu.Entry, u64, u64) callconv(.c) u32 = &callClone,
+    call_sighandler: *const fn (*OnCpu.Entry, u64, u32) callconv(.c) void = &callSighandler,
+    call_sigaction: *const fn (*OnCpu.Entry, u64, u32, u64, u64) callconv(.c) void = &callSigaction,
+
+    pub const count = @typeInfo(Functions).@"struct".field_names.len;
+};
+
+/// The task's instance, for the CPU to run its code until `leave`. It may do so on another stack by then, or never
+/// come back.
+fn enter(to: *OnCpu.Entry) *Instance {
+    const instance = to.cpu.instance(to.handle) catch |err| to.cpu.fail(err);
+    to.cpu.in_program.store(1, .release);
+    return instance;
+}
+fn leave(to: *OnCpu.Entry) void {
+    to.cpu.in_program.store(0, .release);
+}
+
+fn entry(to: *OnCpu.Entry, sp: u64) callconv(.c) u64 {
+    const instance = enter(to);
+    defer leave(to);
+    return instance.program.entry(instance.wasm(), sp);
+}
+fn initData(to: *OnCpu.Entry) callconv(.c) void {
+    const instance = enter(to);
+    defer leave(to);
+    instance.program.init_data(instance.wasm());
+}
+fn callClone(to: *OnCpu.Entry, function: u64, arg: u64) callconv(.c) u32 {
+    const instance = enter(to);
+    defer leave(to);
+    return instance.program.call_clone(instance.wasm(), function, arg);
+}
+fn callSighandler(to: *OnCpu.Entry, function: u64, signal: u32) callconv(.c) void {
+    const instance = enter(to);
+    defer leave(to);
+    instance.program.call_sighandler(instance.wasm(), function, signal);
+}
+fn callSigaction(to: *OnCpu.Entry, function: u64, signal: u32, info: u64, context: u64) callconv(.c) void {
+    const instance = enter(to);
+    defer leave(to);
+    instance.program.call_sigaction(instance.wasm(), function, signal, info, context);
+}
+
+// ---- Tests ----
+
+const testing = std.testing;
+
+/// A program that keeps what it was called with.
+const TestProgram = extern struct {
+    imports: *Imports,
+    started: u64,
+    fork_state: u32,
+
+    var live: u32 = 0;
+
+    fn of(raw: *anyopaque) *TestProgram {
+        return @ptrCast(@alignCast(raw));
+    }
+    fn instantiate(raw: *anyopaque, imports: *Imports) callconv(.c) void {
+        std.debug.assert(of(raw).started == 0);
+        of(raw).imports = imports;
+        live += 1;
+    }
+    fn deinit(_: *anyopaque) callconv(.c) void {
+        live -= 1;
+    }
+    fn start(raw: *anyopaque, sp: u64) callconv(.c) u64 {
+        std.debug.assert(of(raw).imports.in_program.raw == 1);
+        of(raw).started += 1;
+        return sp + of(raw).started;
+    }
+    fn nothing(_: *anyopaque) callconv(.c) void {}
+    fn cloned(_: *anyopaque, function: u64, arg: u64) callconv(.c) u32 {
+        return @intCast(function * arg);
+    }
+    fn handled(raw: *anyopaque, function: u64, signal: u32) callconv(.c) void {
+        of(raw).started = function + signal;
+    }
+    fn acted(raw: *anyopaque, function: u64, signal: u32, info: u64, context: u64) callconv(.c) void {
+        of(raw).started = function + signal + info + context;
+    }
+    fn forkState(raw: *anyopaque) callconv(.c) *const u32 {
+        return &of(raw).fork_state;
+    }
+
+    fn named(name: [*:0]const u8) Program {
+        return .{
+            .name = name,
+            .instance_size = @sizeOf(TestProgram),
+            .mem_size = 4096,
+            .mem_align = 16,
+            .instantiate = &instantiate,
+            .deinit = &deinit,
+            .entry = &start,
+            .init_data = &nothing,
+            .call_clone = &cloned,
+            .call_sighandler = &handled,
+            .call_sigaction = &acted,
+            .fork_state = &forkState,
+        };
+    }
+};
+
+const TestMachine = struct {
+    table: [2]Program = .{ TestProgram.named("sh"), TestProgram.named("ls") },
+    windows: Windows,
+    programs: Programs,
+    cpu: OnCpu,
+    memory: u64 = 0,
+    kernel: u64 = 0,
+
+    fn create() !*TestMachine {
+        const self = try testing.allocator.create(TestMachine);
+        const nothing = c.open("/dev/null", .{ .ACCMODE = .RDWR });
+        self.* = .{ .windows = .init(&.{}, nothing, undefined), .programs = undefined, .cpu = undefined };
+        self.programs = .init(&self.table, &self.windows);
+        self.cpu.init(&self.programs, &self.kernel, &failed);
+        self.cpu.stack_limit = 77;
+        return self;
+    }
+    fn destroy(self: *TestMachine) void {
+        Instance.destroyAll(self.cpu.instances);
+        self.programs.deinit();
+        for (&self.windows.list) |*it| it.base.raw = 0;
+        self.windows.deinit();
+        testing.allocator.destroy(self);
+    }
+    fn failed(err: Error) noreturn {
+        std.debug.panic("{t}", .{err});
+    }
+
+    fn openFile(self: *TestMachine, name: []const u8) Error!u32 {
+        var file: [128]u8 = undefined;
+        const bytes = wire.writeProgramFile(&file, name, 4096, 16) catch unreachable;
+        const id = try self.programs.open(bytes.len);
+        errdefer self.programs.close(id) catch unreachable;
+        // In pieces, as the kernel reads it.
+        try self.programs.write(id, 0, bytes[0..5]);
+        try self.programs.write(id, 5, bytes[5..]);
+        _ = try self.programs.identify(id);
+        return id;
+    }
+
+    /// Windows without the host's addresses, which no program here looks at.
+    fn window(self: *TestMachine, id: u32) u32 {
+        self.windows.list[id].used.raw = true;
+        self.windows.list[id].base.raw = @as(usize, id) << 40;
+        self.windows.list[id].memory = &self.memory;
+        self.windows.end.store(@max(self.windows.end.raw, id + 1), .release);
+        return id;
+    }
+};
+
+test "a file names a program, and handles are for one address space each" {
+    const machine = try TestMachine.create();
+    defer machine.destroy();
+    const programs = &machine.programs;
+    const sh = try machine.openFile("sh");
+    const ls = try machine.openFile("ls");
+    try testing.expect(sh != 0 and ls != 0 and sh != ls);
+    try testing.expectEqual(&machine.table[0], try programs.identify(sh));
+    try testing.expectEqual(&machine.table[1], try programs.identify(ls));
+    try testing.expectError(error.NoSuchProgram, machine.openFile("cp"));
+
+    const child = try programs.clone(sh);
+    try testing.expectEqual(&machine.table[0], try programs.identify(child));
+    try programs.attach(sh, machine.window(1));
+    try programs.attach(child, machine.window(2));
+    try testing.expectError(error.BadHandle, programs.attach(child, 1));
+    try testing.expectError(error.BadHandle, programs.attach(ls, 3));
+
+    // For another CPU.
+    try programs.publish(ls, 1 << 40);
+    try programs.close(ls);
+    const imported = try programs.import(1 << 40);
+    try testing.expectEqual(ls, imported);
+    try testing.expectEqual(&machine.table[1], try programs.identify(imported));
+    programs.unpublish(1 << 40);
+    programs.unpublish(1 << 40);
+    try testing.expectError(error.NoSuchProgram, programs.import(1 << 40));
+}
+
+test "what is wrong with a file or a handle is an error" {
+    const machine = try TestMachine.create();
+    defer machine.destroy();
+    const programs = &machine.programs;
+    try testing.expectError(error.BadFile, programs.open(max_file + 1));
+    const id = try programs.open(20);
+    try testing.expectError(error.BadFile, programs.write(id, 0, &@as([21]u8, @splat(0))));
+    try testing.expectError(error.BadFile, programs.write(id, 20, "x"));
+    try testing.expectError(error.BadFile, programs.write(id, std.math.maxInt(u64), "x"));
+    try programs.write(id, 20, "");
+    try testing.expectError(error.BadFile, programs.identify(id));
+    // No program yet.
+    try testing.expectError(error.BadHandle, programs.clone(id));
+    try testing.expectError(error.BadHandle, programs.publish(id, 1));
+    try testing.expectError(error.BadHandle, programs.attach(id, machine.window(1)));
+    try testing.expectError(error.BadHandle, machine.cpu.instance(id));
+    try programs.close(id);
+    for ([_]u32{ 0, id, id + 1, max_handles, std.math.maxInt(u32) }) |none| {
+        try testing.expectError(error.BadHandle, programs.identify(none));
+        try testing.expectError(error.BadHandle, programs.write(none, 0, ""));
+        try testing.expectError(error.BadHandle, programs.close(none));
+    }
+}
+
+test "there are only so many handles, each of which is used again" {
+    const machine = try TestMachine.create();
+    defer machine.destroy();
+    const programs = &machine.programs;
+    const first = try machine.openFile("sh");
+    for (first + 1..max_handles) |_| _ = try programs.clone(first);
+    try testing.expectError(error.OutOfMemory, programs.clone(first));
+    const id = programs.handles[7].id.raw;
+    try programs.close(7);
+    try programs.close(9);
+    try testing.expectEqual(9, try programs.clone(first));
+    try testing.expectEqual(7, try programs.clone(first));
+    try testing.expect(programs.handles[7].id.raw != id);
+    try testing.expectError(error.OutOfMemory, programs.clone(first));
+}
+
+test "a task has its own instance of a program" {
+    const machine = try TestMachine.create();
+    defer machine.destroy();
+    const programs = &machine.programs;
+    const cpu = &machine.cpu;
+    const sh = try machine.openFile("sh");
+    try programs.attach(sh, machine.window(1));
+    const start = (Functions{}).entry;
+
+    try testing.expectEqual(101, start(&cpu.entries[sh], 100));
+    try testing.expectEqual(102, start(&cpu.entries[sh], 100));
+    const mine = cpu.instances.?;
+    try testing.expectEqual(1, TestProgram.live);
+    const imports = TestProgram.of(mine.wasm()).imports;
+    try testing.expectEqual(@as(*anyopaque, &machine.memory), imports.memory);
+    try testing.expectEqual(@as(*anyopaque, &machine.kernel), imports.kernel);
+    try testing.expectEqual(77, imports.stack_limit);
+
+    // The kernel may only come between a program's own instructions, and needs some of the stack.
+    try testing.expect(!cpu.interruptible(100));
+    cpu.in_program.raw = 1;
+    try testing.expect(cpu.interruptible(77));
+    try testing.expect(!cpu.interruptible(76));
+    TestProgram.of(mine.wasm()).fork_state = 1;
+    try testing.expect(!cpu.interruptible(100));
+
+    // Only that program can have touched its window.
+    const window, const offset = cpu.touched(machine.windows.list[1].base.raw + 5).?;
+    try testing.expectEqual(&machine.windows.list[1], window);
+    try testing.expectEqual(5, offset);
+    try testing.expectEqual(null, cpu.touched(machine.windows.list[2].base.raw));
+    cpu.in_program.raw = 0;
+    try testing.expectEqual(null, cpu.touched(machine.windows.list[1].base.raw));
+
+    // Another task, another instance.
+    cpu.instances = null;
+    try testing.expectEqual(101, start(&cpu.entries[sh], 100));
+    try testing.expectEqual(2, TestProgram.live);
+    Instance.destroyAll(cpu.instances);
+    cpu.instances = mine;
+
+    // A handle with the same number is not the same program. What the task ran before stays as long as the task.
+    try programs.close(sh);
+    const ls = try machine.openFile("ls");
+    try testing.expectEqual(sh, ls);
+    try programs.attach(ls, machine.window(2));
+    try testing.expectEqual(101, start(&cpu.entries[ls], 100));
+    try testing.expectEqual(&machine.table[1], cpu.instances.?.program);
+    try testing.expectEqual(mine, cpu.instances.?.next.?);
+    try testing.expectEqual(2, TestProgram.live);
+
+    // The first is the one that runs.
+    const cp = try machine.programs.clone(ls);
+    try programs.attach(cp, machine.window(3));
+    try testing.expectEqual(101, start(&cpu.entries[cp], 100));
+    try testing.expectEqual(3, TestProgram.live);
+    try testing.expectEqual(102, start(&cpu.entries[ls], 100));
+    try testing.expectEqual(3, TestProgram.live);
+    try testing.expectEqual(&machine.windows.list[2], cpu.instances.?.window);
+    Instance.destroyAll(cpu.instances);
+    cpu.instances = null;
+    try testing.expectEqual(0, TestProgram.live);
+}

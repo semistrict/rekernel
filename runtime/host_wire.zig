@@ -299,6 +299,72 @@ pub fn validateVsockFrame(pkt: []const u8) bool {
     return true;
 }
 
+// ---- Programs that were compiled with the image ----
+//
+// A file of the guest that stands for one is a Wasm module with nothing in it but two custom sections:
+// "dylink.0", which every program starts with and the kernel looks for, and the name that the host knows it by.
+
+const program_file_header = "\x00asm\x01\x00\x00\x00";
+const program_file_section = "rekernel.program";
+
+/// The file for the program `name`, whose data takes `mem_size` bytes, in `buf`.
+pub fn writeProgramFile(buf: []u8, name: []const u8, mem_size: u64, mem_align: u64) error{NoSpaceLeft}![]const u8 {
+    var info_buf: [32]u8 = undefined;
+    var info: std.Io.Writer = .fixed(&info_buf);
+    info.writeUleb128(mem_size) catch return error.NoSpaceLeft;
+    info.writeUleb128(std.math.log2_int(u64, @max(mem_align, 1))) catch return error.NoSpaceLeft;
+    info.writeAll("\x00\x00") catch return error.NoSpaceLeft; // no table
+    var out: std.Io.Writer = .fixed(buf);
+    writeProgramFileTo(&out, name, info.buffered()) catch return error.NoSpaceLeft;
+    return out.buffered();
+}
+
+fn writeProgramFileTo(out: *std.Io.Writer, name: []const u8, info: []const u8) std.Io.Writer.Error!void {
+    try out.writeAll(program_file_header);
+    // WASM_DYLINK_MEM_INFO
+    const dylink = "\x08dylink.0\x01";
+    try out.writeByte(0);
+    try out.writeUleb128(dylink.len + 1 + info.len);
+    try out.writeAll(dylink);
+    try out.writeUleb128(info.len);
+    try out.writeAll(info);
+    try out.writeByte(0);
+    try out.writeUleb128(1 + program_file_section.len + name.len);
+    try out.writeUleb128(program_file_section.len);
+    try out.writeAll(program_file_section);
+    try out.writeAll(name);
+}
+
+/// The name in such a file. Null if it is something else.
+pub fn programFileName(file: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, file, program_file_header)) return null;
+    var in: std.Io.Reader = .fixed(file[program_file_header.len..]);
+    var name: ?[]const u8 = null;
+    while (in.bufferedLen() != 0) {
+        const id = in.takeByte() catch return null;
+        const len = in.takeLeb128(u32) catch return null;
+        const section = in.take(len) catch return null;
+        if (id != 0) return null;
+        const prefix = std.fmt.comptimePrint("{c}{s}", .{ program_file_section.len, program_file_section });
+        if (std.mem.startsWith(u8, section, prefix)) name = section[prefix.len..];
+    }
+    return name;
+}
+
+test "a program's file has its name" {
+    var buf: [128]u8 = undefined;
+    const file = try writeProgramFile(&buf, "clang", 5 << 20, 64);
+    try std.testing.expectEqualStrings("clang", programFileName(file).?);
+    try std.testing.expectEqualStrings("\x00asm\x01\x00\x00\x00\x00\x12\x08dylink.0\x01\x07\x80\x80\xc0\x02\x06\x00\x00", file[0..28]);
+    for (0..file.len) |len| {
+        const name = programFileName(file[0..len]) orelse continue;
+        try std.testing.expect(name.len < 5);
+    }
+    try std.testing.expectError(error.NoSpaceLeft, writeProgramFile(buf[0..40], "clang", 0, 1));
+    // A program that is there itself.
+    try std.testing.expectEqual(null, programFileName(program_file_header ++ "\x00\x0a\x08dylink.0\x00\x01\x04\x01\x60\x00\x00"));
+}
+
 // ---- Opt-in Dynamic Wasm Exec Broker & Shared-Memory Syscall RPC Protocol ----
 // Disabled by default (--enable-wasm-exec). Mirrors the pre-sandbox egress
 // broker: guest container processes NEVER gain PROT_EXEC, MAP_JIT, execve,

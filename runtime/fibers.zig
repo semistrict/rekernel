@@ -12,7 +12,10 @@ const c = std.c;
 /// those is room for what has to run then: the frames above may still be needed.
 pub const stack_size = 16 << 20;
 const guard_size = 64 << 10;
-const reserve_size = 64 << 10;
+const reserve_size = kernel_room;
+
+/// Enough of a stack for whatever the guest's kernel does in one go.
+pub const kernel_room = 256 << 10;
 
 /// Stacks to keep for the next tasks. They keep the memory that was used of them, too.
 const max_spare = 32;

@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 rekernel contributors
+//
+// The address spaces of the guest's programs. Each is a window: a range of the host's addresses whose
+// pages are pages of the guest's RAM, or of a DAX disk, so that the host's MMU translates a program's
+// addresses and protects the programs from each other. The guest's kernel has the page tables, and a
+// window is a cache of them: a page that is missing raises a signal, for which the kernel maps it
+// (wasm_mmu_map_range), so anything may be taken out of a window at any time.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const c = std.c;
+
+/// The kernel counts in these, whatever the host's pages are.
+pub const page_size = 4096;
+/// A program's addresses.
+pub const len = 4 << 30;
+/// What its code can touch: wasm2c compares addresses with WASM_RT_MEM64_VIRTUAL_SIZE and leaves the
+/// rest to the pages behind that.
+const reach = (16 << 30) + (64 << 20);
+
+pub const max = 4096;
+
+pub const Error = error{ OutOfMemory, BadRange, NoSuchWindow };
+
+/// Memory of the guest that a window can show: the RAM, and each DAX disk.
+pub const Region = struct {
+    fd: c.fd_t,
+    /// Where the guest has it.
+    start: u64,
+    len: u64,
+    writable: bool = true,
+};
+
+pub const Window = struct {
+    /// Both are kept for the next program once they are there.
+    base: std.atomic.Value(usize) = .init(0),
+    /// What `Windows.describe` made of it.
+    memory: *anyopaque = undefined,
+    used: std.atomic.Value(bool) = .init(false),
+
+    /// What the program calls `address`. Null if its code cannot touch that.
+    pub fn offsetOf(self: *const Window, address: usize) ?u64 {
+        const offset = address -% self.base.load(.monotonic);
+        return if (offset < reach) offset else null;
+    }
+};
+
+pub const Windows = struct {
+    regions: []const Region,
+    /// Every page of a mapping of an empty file raises SIGBUS.
+    empty: c.fd_t,
+    /// Make what the program's code knows a window by, from its address: a memory of wasm2c's runtime.
+    describe: *const fn (usize) callconv(.c) ?*anyopaque,
+    lock: c.pthread_mutex_t = c.PTHREAD_MUTEX_INITIALIZER,
+    list: [max]Window = @splat(.{}),
+    /// Behind the last that was ever used. The first is none, as the kernel takes 0 for no window.
+    end: std.atomic.Value(u32) = .init(1),
+
+    /// `regions` stay the caller's, `empty` does not.
+    pub fn init(regions: []const Region, empty: c.fd_t, describe: *const fn (usize) callconv(.c) ?*anyopaque) Windows {
+        return .{ .regions = regions, .empty = empty, .describe = describe };
+    }
+
+    pub fn deinit(self: *Windows) void {
+        for (self.list[1..self.end.load(.acquire)]) |*window| {
+            const base = window.base.load(.acquire);
+            if (base != 0) _ = c.munmap(@ptrFromInt(base), reach);
+        }
+        _ = c.close(self.empty);
+    }
+
+    /// A window with nothing in it.
+    pub fn create(self: *Windows) Error!u32 {
+        _ = c.pthread_mutex_lock(&self.lock);
+        defer _ = c.pthread_mutex_unlock(&self.lock);
+        const id = for (self.list[1..], 1..) |*window, id| {
+            if (!window.used.raw) break id;
+        } else return error.OutOfMemory;
+        const window = &self.list[id];
+        if (window.base.load(.monotonic) == 0) {
+            const base = c.mmap(null, reach, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .NORESERVE = true }, self.empty, 0);
+            if (base == c.MAP_FAILED) return error.OutOfMemory;
+            window.memory = self.describe(@intFromPtr(base)) orelse {
+                _ = c.munmap(@alignCast(base), reach);
+                return error.OutOfMemory;
+            };
+            window.base.store(@intFromPtr(base), .release);
+        }
+        window.used.store(true, .release);
+        if (id >= self.end.raw) self.end.store(@intCast(id + 1), .release);
+        return @intCast(id);
+    }
+
+    /// The kernel has no program there any more.
+    pub fn destroy(self: *Windows, id: u32) Error!void {
+        const window = try self.get(id);
+        self.clear(window, 0, len);
+        _ = c.pthread_mutex_lock(&self.lock);
+        defer _ = c.pthread_mutex_unlock(&self.lock);
+        window.used.store(false, .release);
+    }
+
+    pub fn get(self: *Windows, id: u32) Error!*Window {
+        if (id == 0 or id >= self.end.load(.acquire) or !self.list[id].used.load(.acquire)) return error.NoSuchWindow;
+        return &self.list[id];
+    }
+
+    /// Show `count` pages of the guest's memory from page `frame` on at page `at` of the window.
+    pub fn mapPages(self: *Windows, id: u32, at: u32, count: u32, frame: u32, write: bool) Error!void {
+        const window = try self.get(id);
+        const range = try rangeOf(at, count);
+        const address = @as(u64, frame) * page_size;
+        const region = for (self.regions) |*region| {
+            if (address >= region.start and address - region.start < region.len) break region;
+        } else return error.BadRange;
+        const offset = address - region.start;
+        if (range.len > region.len - offset or (write and !region.writable)) return error.BadRange;
+        if (mapFile(window, range, region.fd, offset, write)) return;
+        // The host lets a process have only so many mappings. Those of this window can go.
+        self.clear(window, 0, len);
+        if (mapFile(window, range, region.fd, offset, write)) return;
+        self.clearAll();
+        if (!mapFile(window, range, region.fd, offset, write)) return error.OutOfMemory;
+    }
+
+    /// Take `count` pages from page `at` on out of the window, or all of them if that is 0.
+    pub fn clearPages(self: *Windows, id: u32, at: u32, count: u32) Error!void {
+        const window = try self.get(id);
+        const range: Range = if (count == 0) .{ .start = 0, .len = len } else try rangeOf(at, count);
+        self.clear(window, range.start, range.len);
+    }
+
+    /// The program writes to a page that the kernel has not let it write to. Without the page it faults again,
+    /// for the kernel to see.
+    pub fn refuse(self: *Windows, window: *Window, offset: u64) void {
+        const host_page = std.heap.pageSize();
+        self.clear(window, std.mem.alignBackward(u64, offset, host_page), host_page);
+    }
+
+    /// The program must not see any more what was there, so this cannot fail.
+    fn clear(self: *Windows, window: *Window, start: u64, length: u64) void {
+        const protection: c.PROT = .{ .READ = true, .WRITE = true };
+        const flags: c.MAP = .{ .TYPE = .SHARED, .FIXED = true, .NORESERVE = true };
+        const base = window.base.raw;
+        if (c.mmap(@ptrFromInt(base + start), length, protection, flags, self.empty, 0) != c.MAP_FAILED) return;
+        // That can take one more mapping than before, but the whole window is a single one.
+        if (c.mmap(@ptrFromInt(base), len, protection, flags, self.empty, 0) != c.MAP_FAILED) return;
+        std.debug.panic("rekernel-host: cannot take pages away from a program: {t}", .{c.errno(-1)});
+    }
+
+    fn clearAll(self: *Windows) void {
+        for (self.list[1..self.end.load(.acquire)]) |*window| {
+            if (window.base.load(.acquire) != 0) self.clear(window, 0, len);
+        }
+    }
+};
+
+const Range = struct { start: u64, len: u64 };
+
+fn rangeOf(at: u32, count: u32) Error!Range {
+    const range: Range = .{ .start = @as(u64, at) * page_size, .len = @as(u64, count) * page_size };
+    if (count == 0 or range.start + range.len > len) return error.BadRange;
+    return range;
+}
+
+fn mapFile(window: *const Window, range: Range, fd: c.fd_t, offset: u64, write: bool) bool {
+    var flags: c.MAP = .{ .TYPE = .SHARED, .FIXED = true };
+    // The kernel has just used these pages, so the host has them all: map them now, not at a fault of each.
+    if (builtin.os.tag == .linux) flags.POPULATE = true;
+    const address: *align(std.heap.page_size_min) anyopaque = @ptrFromInt(window.base.raw + range.start);
+    return c.mmap(address, range.len, .{ .READ = true, .WRITE = write }, flags, fd, @intCast(offset)) != c.MAP_FAILED;
+}
+
+// ---- Tests ----
+
+const testing = std.testing;
+
+const TestMachine = struct {
+    ram: []align(std.heap.page_size_min) u8,
+    regions: [2]Region,
+    windows: Windows,
+
+    const ram_len = 1 << 20;
+    const disk_start = 4 << 30;
+
+    fn file(length: usize) !c.fd_t {
+        var path = "/tmp/rekernel-windows-XXXXXX".*;
+        const fd = mkstemp(&path);
+        if (fd < 0) return error.NoFile;
+        _ = c.unlink(&path);
+        if (c.ftruncate(fd, @intCast(length)) != 0) return error.NoFile;
+        return fd;
+    }
+
+    fn init(self: *TestMachine) !void {
+        const ram = try file(ram_len);
+        const disk = try file(ram_len);
+        self.regions = .{
+            .{ .fd = ram, .start = 0, .len = ram_len },
+            .{ .fd = disk, .start = disk_start, .len = ram_len, .writable = false },
+        };
+        const mapped = c.mmap(null, ram_len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, ram, 0);
+        if (mapped == c.MAP_FAILED) return error.OutOfMemory;
+        self.ram = @as([*]align(std.heap.page_size_min) u8, @ptrCast(@alignCast(mapped)))[0..ram_len];
+        self.windows = .init(&self.regions, try file(0), &describe);
+    }
+
+    fn describe(base: usize) callconv(.c) ?*anyopaque {
+        return @ptrFromInt(base);
+    }
+
+    fn deinit(self: *TestMachine) void {
+        self.windows.deinit();
+        _ = c.munmap(self.ram.ptr, ram_len);
+        for (self.regions) |region| _ = c.close(region.fd);
+    }
+
+    fn at(self: *TestMachine, id: u32, address: u64) *volatile u8 {
+        return @ptrFromInt(self.windows.list[id].base.raw + address);
+    }
+
+    /// Whether the host has something at that page of the window. A read of a page that is not there raises a
+    /// signal, but in a system call it is an error.
+    fn has(self: *TestMachine, id: u32, address: u64) bool {
+        return c.pwrite(self.regions[0].fd, @ptrCast(@volatileCast(self.at(id, address))), 1, ram_len - 1) == 1;
+    }
+};
+
+extern "c" fn mkstemp(template: [*:0]u8) c.fd_t;
+
+/// As many of the kernel's pages as one of the host's, which mappings are made of.
+fn unit() u32 {
+    return @intCast(std.heap.pageSize() / page_size);
+}
+
+test "programs see the RAM, each at addresses of its own" {
+    var machine: TestMachine = undefined;
+    try machine.init();
+    defer machine.deinit();
+    const windows = &machine.windows;
+    const n = unit();
+    const host_page: u64 = std.heap.pageSize();
+
+    const a = try windows.create();
+    const b = try windows.create();
+    try testing.expect(a != 0 and b != 0 and a != b);
+    machine.ram[3 * host_page + 5] = 42;
+    try windows.mapPages(a, 7 * n, 2 * n, 3 * n, true);
+    try windows.mapPages(b, 9 * n, n, 3 * n, false);
+    try testing.expectEqual(42, machine.at(a, 7 * host_page + 5).*);
+    try testing.expectEqual(42, machine.at(b, 9 * host_page + 5).*);
+    machine.at(a, 7 * host_page + 5).* = 43;
+    try testing.expectEqual(43, machine.at(b, 9 * host_page + 5).*);
+    machine.at(a, 8 * host_page).* = 44;
+    try testing.expectEqual(44, machine.ram[4 * host_page]);
+    try testing.expect(!machine.has(a, 9 * host_page));
+
+    try windows.clearPages(a, 7 * n, n);
+    try testing.expect(!machine.has(a, 7 * host_page));
+    try testing.expect(machine.has(a, 8 * host_page));
+    try testing.expect(machine.has(b, 9 * host_page));
+    try windows.clearPages(b, 0, 0);
+    try testing.expect(!machine.has(b, 9 * host_page));
+
+    // The next program there finds nothing of the last one.
+    try windows.destroy(a);
+    try testing.expectEqual(a, try windows.create());
+    try testing.expect(!machine.has(a, 8 * host_page));
+}
+
+test "an address belongs to one window" {
+    var machine: TestMachine = undefined;
+    try machine.init();
+    defer machine.deinit();
+    const windows = &machine.windows;
+    const a = try windows.get(try windows.create());
+    const b = try windows.get(try windows.create());
+    for ([_]*Window{ a, b }, [_]*Window{ b, a }) |mine, other| for ([_]u64{ 0, 4097, len - 1, len, reach - 1 }) |offset| {
+        const address = mine.base.raw + offset;
+        try testing.expectEqual(offset, mine.offsetOf(address));
+        try testing.expectEqual(null, other.offsetOf(address));
+    };
+    try testing.expectEqual(null, a.offsetOf(0));
+    try testing.expectEqual(null, a.offsetOf(a.base.raw - 1));
+    try testing.expectEqual(@as(*anyopaque, @ptrFromInt(a.base.raw)), a.memory);
+}
+
+test "a page that a program may not write to goes away" {
+    var machine: TestMachine = undefined;
+    try machine.init();
+    defer machine.deinit();
+    const windows = &machine.windows;
+    const host_page: u64 = std.heap.pageSize();
+    const id = try windows.create();
+    try windows.mapPages(id, 0, 2 * unit(), 0, false);
+    windows.refuse(try windows.get(id), host_page + 7);
+    try testing.expect(machine.has(id, 0));
+    try testing.expect(!machine.has(id, host_page));
+}
+
+test "a program can only get memory of the guest" {
+    var machine: TestMachine = undefined;
+    try machine.init();
+    defer machine.deinit();
+    const windows = &machine.windows;
+    const n = unit();
+    const pages = TestMachine.ram_len / page_size;
+    const disk = TestMachine.disk_start / page_size;
+    const id = try windows.create();
+    try windows.mapPages(id, 0, pages, 0, true);
+    try windows.mapPages(id, 0, pages, disk, false);
+    // Beyond the RAM, and what is not the program's to write.
+    try testing.expectError(error.BadRange, windows.mapPages(id, 0, pages + n, 0, true));
+    try testing.expectError(error.BadRange, windows.mapPages(id, 0, n, pages, true));
+    try testing.expectError(error.BadRange, windows.mapPages(id, 0, n, disk + pages, false));
+    try testing.expectError(error.BadRange, windows.mapPages(id, 0, n, std.math.maxInt(u32), false));
+    try testing.expectError(error.BadRange, windows.mapPages(id, 0, n, disk, true));
+    // Beyond the window.
+    try windows.mapPages(id, len / page_size - n, n, 0, true);
+    try testing.expectError(error.BadRange, windows.mapPages(id, len / page_size - n, 2 * n, 0, true));
+    try testing.expectError(error.BadRange, windows.mapPages(id, 0, 0, 0, true));
+    try testing.expectError(error.BadRange, windows.clearPages(id, std.math.maxInt(u32), std.math.maxInt(u32)));
+    // Other windows than there are.
+    for ([_]u32{ 0, id + 1, max, std.math.maxInt(u32) }) |none| {
+        try testing.expectError(error.NoSuchWindow, windows.mapPages(none, 0, n, 0, true));
+        try testing.expectError(error.NoSuchWindow, windows.clearPages(none, 0, n));
+        try testing.expectError(error.NoSuchWindow, windows.destroy(none));
+    }
+    try windows.destroy(id);
+    try testing.expectError(error.NoSuchWindow, windows.destroy(id));
+}
