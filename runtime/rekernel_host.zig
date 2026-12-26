@@ -5362,9 +5362,10 @@ fn hnetPoll(vm: *KwW2cVm, hfds_ptr: u64, events_ptr: u64, revents_ptr: u64, nfds
                         .events = linux.EPOLL.IN,
                         .data = .{ .u64 = HNET_WAKE_TAG },
                     };
-                    if (linux.errno(linux.epoll_ctl(g_hnet_kq, linux.EPOLL.CTL_ADD, wake_rfd, &wev)) == .SUCCESS) {
-                        g_hnet_kq_wake_fd = wake_rfd;
-                    }
+                    const arc = linux.epoll_ctl(g_hnet_kq, linux.EPOLL.CTL_ADD, wake_rfd, &wev);
+                    // The host limits how much a user's epolls watch; poll() needs none of that.
+                    g_hnet_kq_wake_fd = if (linux.errno(arc) == .SUCCESS) wake_rfd else -1;
+                    if (g_hnet_kq_wake_fd < 0) break :fast_path;
                 }
 
                 // 1. Add/update any new or changed sockets in epoll (0 syscalls in steady state!).
@@ -5392,13 +5393,13 @@ fn hnetPoll(vm: *KwW2cVm, hfds_ptr: u64, events_ptr: u64, revents_ptr: u64, nfds
                             .events = ep_ev,
                             .data = .{ .u64 = @intCast(hfd_u) },
                         };
-                        if (cur_fd == fd and cur_mask != 0) {
-                            const mrc = linux.epoll_ctl(g_hnet_kq, linux.EPOLL.CTL_MOD, fd, &ev);
-                            if (linux.errno(mrc) != .SUCCESS) {
-                                _ = linux.epoll_ctl(g_hnet_kq, linux.EPOLL.CTL_ADD, fd, &ev);
-                            }
-                        } else {
-                            _ = linux.epoll_ctl(g_hnet_kq, linux.EPOLL.CTL_ADD, fd, &ev);
+                        const known = cur_fd == fd and cur_mask != 0 and
+                            linux.errno(linux.epoll_ctl(g_hnet_kq, linux.EPOLL.CTL_MOD, fd, &ev)) == .SUCCESS;
+                        if (!known and linux.errno(linux.epoll_ctl(g_hnet_kq, linux.EPOLL.CTL_ADD, fd, &ev)) != .SUCCESS) {
+                            if (was_active) hnetEpRemoveActiveSlot(hfd_u);
+                            g_hnet_ep_fd[hfd_u] = -1;
+                            g_hnet_ep_mask[hfd_u] = 0;
+                            break :fast_path;
                         }
                         if (!was_active) {
                             g_hnet_ep_active[g_hnet_ep_active_len] = @intCast(hfd_u);
