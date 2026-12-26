@@ -50,6 +50,11 @@
 //
 // removes files of an XFS just before their process ends: the kernel gives
 // their space back later, on the CPU that goes down then.
+//
+//        cow-fork-stress trap
+//
+// traps in a process that the first one did not fork itself. The image has to
+// end by that, with status 254: a CPU went away with all that it held.
 
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -1156,6 +1161,22 @@ static int files(const char *disk)
 	return 0;
 }
 
+/* ---- trap */
+
+static int trap(void)
+{
+	pid_t pid = xfork();
+
+	if (pid == 0) {
+		pid = xfork();
+		if (pid == 0)
+			__builtin_trap();
+		_exit(reap(pid));
+	}
+	printf("FAIL the image goes on: %d\n", reap(pid));
+	return 1;
+}
+
 static const struct {
 	const char *name;
 	void (*run)(void);
@@ -1197,6 +1218,8 @@ int main(int argc, char **argv)
 		return calls(argv[2]);
 	if (argc == 3 && strcmp(argv[1], "files") == 0)
 		return files(argv[2]);
+	if (argc == 2 && strcmp(argv[1], "trap") == 0)
+		return trap();
 	for (int k = 1; k < argc; k++) {
 		if (!is_test(argv[k])) {
 			fprintf(stderr, "no test %s\n", argv[k]);

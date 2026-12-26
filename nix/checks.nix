@@ -84,6 +84,21 @@ in
         "$image" --cpus 32 -- refused 31
     ''}
 
+    # A process that traps ends the image, and whoever ran that gets to know it, once.
+    traps() { # NAME STATUS COMMAND...
+      local name="$1" want="$2" status=0
+      shift 2
+      timeout -s KILL 60 "$@" > "$name.log" 2>&1 < /dev/null || status=$?
+      cat "$name.log"
+      if [ "$status" -ne "$want" ] || [ "$(grep -c 'wasm trap' "$name.log")" -ne 1 ]; then
+        echo "not ok $name (status $status)" >&2
+        exit 1
+      fi
+      echo "ok $name" | tee -a "$out"
+    }
+    traps trap 254 "$image" --cpus 4 -- trap
+    traps trap-library 1 ${embedded} trap
+
     run args "$image" -- args 1000 $(seq -f argument-%g 1000)
     refuses() { # NAME MESSAGE COUNT: neither the host nor the guest takes COUNT arguments
       if "$image" -- args "$3" $(seq -f argument-%g "$3") > "$1.log" 2>&1; then

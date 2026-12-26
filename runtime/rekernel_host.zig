@@ -2334,25 +2334,7 @@ export fn w2c_wasi__snapshot__preview1_sched_yield(w: *W2cWasi) callconv(.c) u32
 
 export fn w2c_wasi__snapshot__preview1_proc_exit(w: *W2cWasi, code: u32) callconv(.c) void {
     const vm = w.vm.?;
-    if (cfg.is_smp and vm.is_secondary) {
-        if (vm.smp_ctrl) |sc| {
-            sc.exit_code = @intCast(code);
-            @atomicStore(i32, &sc.exit_requested, 1, .release);
-        }
-        if (detEnabled(vm)) |det| {
-            @atomicStore(u32, &det.turn_cpu, 0, .release);
-            _ = uk_meta_futex_wake32(@ptrCast(&det.turn_cpu), KW_MAX_CPUS);
-        }
-        if (vm.env.mem) |mem| {
-            if (vm.irq_word_addr != 0 and vm.irq_word_addr + 4 <= uk_meta_mem_size(mem)) {
-                const irq_p: *u32 = @ptrCast(@alignCast(uk_meta_mem_data(mem) + @as(usize, @intCast(vm.irq_word_addr))));
-                _ = @atomicRmw(u32, irq_p, .Or, 1 << 7, .release);
-                _ = uk_meta_atomic_notify(mem, vm.irq_word_addr, 1);
-            }
-        }
-        wakeVm(vm);
-        c._exit(@intCast(code));
-    }
+    if (cfg.is_smp and vm.is_secondary) exitMachineFromCpuProcess(vm, @intCast(code));
     vm.exit_code = @intCast(code);
     uk_meta_exit_longjmp(1, @intCast(code));
 }
@@ -2807,21 +2789,44 @@ export fn w2c_unkernel_wasm_cpu_start(uk: *W2cUnkernel, cpu: u32, idle: u64) cal
     var trap_code: c_int = 0;
     var exit_code: c_int = 0;
     const status = uk_meta_run_guarded(secondaryEntryTrampoline, &rarg, &trap_code, &exit_code);
-    if (status == -1) {
-        var buf: [96]u8 = undefined;
-        const msg = std.fmt.bufPrint(&buf, "rekernel-host: cpu {d} wasm trap {d}\n", .{ cpu, trap_code }) catch "rekernel-host: cpu wasm trap\n";
-        writeStderr(msg);
-        sc.exit_code = 254;
-        @atomicStore(i32, &sc.exit_requested, 1, .release);
-        if (detEnabled(vm)) |det| {
-            @atomicStore(u32, &det.turn_cpu, 0, .release);
-            _ = uk_meta_futex_wake32(@ptrCast(&det.turn_cpu), KW_MAX_CPUS);
-        }
-        wakeVm(vm);
-        c._exit(254);
+    endCpuProcess(vm, status, trap_code, exit_code);
+}
+
+/// The host process of a CPU ends with what uk_meta_run_guarded() returned in it. A trap ends the
+/// whole machine: the CPU went away with its locks, and with whatever others wait for.
+fn endCpuProcess(vm: *KwW2cVm, status: c_int, trap_code: c_int, exit_code: c_int) noreturn {
+    switch (status) {
+        -1 => {
+            var buf: [96]u8 = undefined;
+            const msg = std.fmt.bufPrint(&buf, "rekernel-host: cpu {d} wasm trap {d}\n", .{ vm.cpu_id, trap_code }) catch "rekernel-host: cpu wasm trap\n";
+            writeStderr(msg);
+            exitMachineFromCpuProcess(vm, 254);
+        },
+        1 => c._exit(exit_code),
+        else => c._exit(0),
     }
-    if (status == 1) c._exit(exit_code);
-    c._exit(0);
+}
+
+/// End the machine with `code`, from the host process of another CPU than the first: the first
+/// process returns it from kw_w2c_run().
+fn exitMachineFromCpuProcess(vm: *KwW2cVm, code: c_int) noreturn {
+    if (vm.smp_ctrl) |sc| {
+        sc.exit_code = code;
+        @atomicStore(i32, &sc.exit_requested, 1, .release);
+    }
+    if (detEnabled(vm)) |det| {
+        @atomicStore(u32, &det.turn_cpu, 0, .release);
+        _ = uk_meta_futex_wake32(@ptrCast(&det.turn_cpu), KW_MAX_CPUS);
+    }
+    if (vm.env.mem) |mem| {
+        if (vm.irq_word_addr != 0 and vm.irq_word_addr + 4 <= uk_meta_mem_size(mem)) {
+            const irq_p: *u32 = @ptrCast(@alignCast(uk_meta_mem_data(mem) + @as(usize, @intCast(vm.irq_word_addr))));
+            _ = @atomicRmw(u32, irq_p, .Or, 1 << 7, .release);
+            _ = uk_meta_atomic_notify(mem, vm.irq_word_addr, 1);
+        }
+    }
+    wakeVm(vm);
+    c._exit(code);
 }
 
 // ---- Process-Split Wasm64 COW fork() host imports (CONFIG_KW_UNIKERNEL + SMP) ----
@@ -4308,6 +4313,9 @@ export fn kw_w2c_run(vm_opt: ?*KwW2cVm) callconv(.c) c_int {
     var trap_code: c_int = 0;
     var exit_code: c_int = 0;
     const status = uk_meta_run_guarded(primaryStartTrampoline, vm, &trap_code, &exit_code);
+    // The process of a guest's fork() is a copy of this one, and what ends it comes here too. The
+    // rest is the first process's to do, and nobody called this one.
+    if (cfg.is_smp and vm.is_secondary) endCpuProcess(vm, status, trap_code, exit_code);
     const ret: c_int = switch (status) {
         0 => 0,
         1 => exit_code,
