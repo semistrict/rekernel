@@ -437,8 +437,8 @@ const PhaseTimer = struct {
     }
 };
 
-/// Run `jobs`, as many at once as `maxJobs` says. Returns how long each took, in ns.
-fn runJobs(gpa: std.mem.Allocator, a: std.mem.Allocator, io: std.Io, jobs: []const CompileJob, cache: ?*obj_cache.ObjCache, tmp_dir: []const u8) ![]const i96 {
+/// Run `jobs`, `at_once` of them at a time. Returns how long each took, in ns.
+fn runJobs(gpa: std.mem.Allocator, a: std.mem.Allocator, io: std.Io, jobs: []const CompileJob, at_once: usize, cache: ?*obj_cache.ObjCache, tmp_dir: []const u8) ![]const i96 {
     const durations_ns = try a.alloc(i96, jobs.len);
     @memset(durations_ns, 0);
     var ctx: PoolCtx = .{
@@ -451,7 +451,7 @@ fn runJobs(gpa: std.mem.Allocator, a: std.mem.Allocator, io: std.Io, jobs: []con
         .next_idx = .init(0),
         .failed = .init(false),
     };
-    const threads = try a.alloc(std.Thread, @min(maxJobs(), jobs.len));
+    const threads = try a.alloc(std.Thread, @min(at_once, jobs.len));
     for (threads) |*t| t.* = try std.Thread.spawn(.{}, workerFn, .{&ctx});
     for (threads) |t| t.join();
     if (ctx.failed.load(.acquire)) return error.CompileFailed;
@@ -513,13 +513,37 @@ fn defaultShards(wasm_size: u64) u32 {
     return @max(at_least, by_size);
 }
 
-/// Compilers to run at once: as many as Nix allows (`--cores`), or one per CPU.
-fn maxJobs() usize {
-    if (c.getenv("NIX_BUILD_CORES")) |cores| {
-        const n = std.fmt.parseInt(usize, std.mem.span(cores), 10) catch 0;
-        if (n > 0) return n;
+/// Compilers to run at once: as many as Nix allows (`--cores`), or one per CPU, if `memory` bytes hold them all
+/// (`defaultShards` says what one needs; this leaves some for the rest of the machine).
+fn maxJobs(memory: u64) usize {
+    const compiler_memory = 1280 * 1024 * 1024;
+    const allowed: usize = if (c.getenv("NIX_BUILD_CORES")) |cores| std.fmt.parseInt(usize, std.mem.span(cores), 10) catch 0 else 0;
+    const cpus = if (allowed > 0) allowed else std.Thread.getCpuCount() catch 4;
+    return @intCast(std.math.clamp(memory / compiler_memory, 1, cpus));
+}
+
+/// Memory that a new process can have without taking any from others, in bytes. Only Linux says; elsewhere it is all that
+/// the machine has.
+fn availableMemory(io: std.Io) u64 {
+    if (builtin.os.tag == .linux) {
+        var buffer: [4096]u8 = undefined;
+        if (std.Io.Dir.cwd().readFile(io, "/proc/meminfo", &buffer)) |meminfo| {
+            if (memAvailable(meminfo)) |bytes| return bytes;
+        } else |_| {}
     }
-    return std.Thread.getCpuCount() catch 4;
+    return std.process.totalSystemMemory() catch std.math.maxInt(u64);
+}
+
+/// What `/proc/meminfo` says is available, in bytes.
+fn memAvailable(meminfo: []const u8) ?u64 {
+    var lines = std.mem.tokenizeScalar(u8, meminfo, '\n');
+    while (lines.next()) |line| {
+        var words = std.mem.tokenizeScalar(u8, line, ' ');
+        if (!std.mem.eql(u8, words.next() orelse continue, "MemAvailable:")) continue;
+        const kib = std.fmt.parseInt(u64, words.next() orelse return null, 10) catch return null;
+        return kib * 1024;
+    }
+    return null;
 }
 
 /// `path` as a command that runs in another directory finds it.
@@ -606,6 +630,8 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
     const simde_dir = try std.fmt.allocPrint(a, "{s}/third_party/simde", .{wabt_dir});
     const include_dir = try std.fmt.allocPrint(a, "{s}/unkernel/unikernel/include", .{opts.repo_root});
 
+    const max_jobs = maxJobs(availableMemory(io));
+
     // Determine shard count from wasm file size.
     const wasm_stat = try std.Io.Dir.cwd().statFile(io, opts.wasm_path, .{});
     const shards: u32 = @max(@as(u32, 1), opts.shards orelse defaultShards(wasm_stat.size));
@@ -651,7 +677,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
             try std.fmt.allocPrint(a, "{s}/{s}.c", .{ tmp, module.* }),
         }) });
     }
-    _ = try runJobs(gpa, a, io, translations.items, null, tmp);
+    _ = try runJobs(gpa, a, io, translations.items, max_jobs, null, tmp);
     timer.lap(a, "wasm2c");
     const uk_h_bytes = try std.Io.Dir.cwd().readFileAlloc(io, uk_h, a, .unlimited);
     const is_smp = std.mem.indexOf(u8, uk_h_bytes, "wasm_rt_shared_memory_t") != null;
@@ -1012,7 +1038,6 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
     var c_only_flags: std.ArrayList([]const u8) = .empty;
     var link_flags: std.ArrayList([]const u8) = .empty;
     const is_clang = isClang(a, io, cc);
-    const max_jobs = maxJobs();
     if (opts.lto) {
         try c_only_flags.append(a, "-flto=thin");
         try link_flags.append(a, "-flto=thin");
@@ -1232,7 +1257,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
         };
         timer.lap(a, "obj-cache-init");
     }
-    const durations_ns = try runJobs(gpa, a, io, jobs.items, if (cache_state) |*cs| cs else null, tmp);
+    const durations_ns = try runJobs(gpa, a, io, jobs.items, max_jobs, if (cache_state) |*cs| cs else null, tmp);
     timer.lap(a, "compile");
     if (opts.timings and jobs.items.len > 0) {
         var sum_ns: i96 = 0;
@@ -1399,6 +1424,16 @@ test "a large module is split into more C files" {
     try std.testing.expectEqual(32, defaultShards(96 * mib));
     try std.testing.expectEqual(132, defaultShards(396 * mib));
     try std.testing.expectEqual(240, defaultShards(4096 * mib));
+}
+
+test "no more compilers at once than the memory holds" {
+    const gib = 1024 * 1024 * 1024;
+    try std.testing.expectEqual(1, maxJobs(0));
+    try std.testing.expectEqual(1, maxJobs(gib));
+    try std.testing.expect(maxJobs(8 * gib) <= 6);
+    const meminfo = "MemTotal:       32859640 kB\nMemFree:         1021444 kB\nMemAvailable:   30521444 kB\nBuffers: 0 kB\n";
+    try std.testing.expectEqual(30521444 * 1024, memAvailable(meminfo).?);
+    try std.testing.expectEqual(null, memAvailable("MemTotal:       32859640 kB\n"));
 }
 
 test "the C name of a program's module is one word" {
