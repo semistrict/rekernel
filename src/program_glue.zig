@@ -36,8 +36,8 @@ const fork_state = "0x5F_rk_fork_state";
 /// Imports that are not the kernel's export of the same name.
 const special = [_]struct { name: []const u8, type: []const u8, value: []const u8 }{
     .{ .name = "memory", .type = "wasm_rt_shared_memory_t*", .value = "k->memory" },
-    .{ .name = "0x5F_memory_base", .type = "u64*", .value = "&k->memory_base" },
-    .{ .name = "0x5F_table_base", .type = "u64*", .value = "&k->table_base" },
+    .{ .name = "0x5F_memory_base", .type = "u64*", .value = "&memory_base" },
+    .{ .name = "0x5F_table_base", .type = "u64*", .value = "&table_base" },
     .{ .name = "0x5F_stack_pointer", .type = "u64*", .value = "&k->stack_pointer" },
     .{ .name = "kw_uk_tls", .type = "u64*", .value = "&k->thread_pointer" },
 };
@@ -159,6 +159,7 @@ pub fn generate(arena: std.mem.Allocator, kernel_header: []const u8, programs: [
     const w = &out.writer;
     try w.writeAll("/* By rekernel's src/program_glue.zig. */\n#include \"uk_programs.h\"\n");
     for (programs) |p| try w.print("#include \"{s}.h\"\n", .{p.module});
+    try w.print("\nstatic u64 memory_base = {d}, table_base = {d};\n", .{ wasm_window.memory_base, wasm_window.table_base });
     try w.writeAll("\nconst struct uk_program uk_programs[] = {\n");
     for (programs) |p| try g.writeProgram(w, p);
     try w.print("}};\nconst size_t uk_program_count = {d};\n\n", .{programs.len});
@@ -210,6 +211,7 @@ test "a program calls the kernel's exports" {
     errdefer std.debug.print("{s}\n", .{problem});
     const code = try testGenerate(arena_state.allocator(), test_exports ++
         \\extern wasm_rt_shared_memory_t* w2c_kernel_memory(struct w2c_kernel*);
+        \\extern u64* w2c_kernel_0x5F_table_base(struct w2c_kernel*);
         \\extern u64* w2c_kernel_kw_uk_tls(struct w2c_kernel*);
         \\extern u64* w2c_kernel_GOT0x2Emem0x2Eweak(struct w2c_kernel*);
         \\u64 w2c_kernel_kw_sys_read(struct w2c_kernel*, u64, u64, u64);
@@ -221,6 +223,8 @@ test "a program calls the kernel's exports" {
         \\/* By rekernel's src/program_glue.zig. */
         \\#include "uk_programs.h"
         \\#include "prog_a.h"
+        \\
+        \\static u64 memory_base = 1048576, table_base = 16;
         \\
         \\const struct uk_program uk_programs[] = {
         \\  {.name = "/bin/a\"\077", .instance_size = sizeof(w2c_prog_a), .mem_size = 4096, .mem_align = 16,
@@ -234,6 +238,7 @@ test "a program calls the kernel's exports" {
         \\const size_t uk_program_count = 1;
         \\
         \\wasm_rt_shared_memory_t* w2c_kernel_memory(struct w2c_kernel *k) { return k->memory; }
+        \\u64* w2c_kernel_0x5F_table_base(struct w2c_kernel *k) { return &table_base; }
         \\u64* w2c_kernel_kw_uk_tls(struct w2c_kernel *k) { return &k->thread_pointer; }
         \\u64* w2c_kernel_GOT0x2Emem0x2Eweak(struct w2c_kernel *k) { return &k->none; }
         \\u64 w2c_kernel_kw_sys_read(struct w2c_kernel *k, u64 a0, u64 a1, u64 a2) {

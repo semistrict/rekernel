@@ -50,8 +50,6 @@ pub const Imports = extern struct {
     thread_pointer: u64 = 0,
     /// The window, as wasm2c's runtime has memories.
     memory: *anyopaque,
-    memory_base: u64 = memory_base,
-    table_base: u64 = 1,
     /// The address of what is not there.
     none: u64 = 0,
     /// Below this, the stack is the kernel's.

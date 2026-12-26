@@ -28,8 +28,7 @@ const wasm_pic = @import("wasm_pic.zig");
 
 /// The kernel's UK_MMU_DATA_BASE (asm/processor.h).
 pub const memory_base: i64 = 0x0010_0000;
-/// 0 is the null function pointer.
-pub const table_base: i64 = 1;
+pub const table_base: i64 = wasm_pic.first_function;
 pub const pic_options: wasm_pic.Options = .{
     .memory_base = memory_base,
     .table_base = table_base,
@@ -389,11 +388,11 @@ test "a program's data, table and start wait for the kernel" {
     defer gpa.free(res);
 
     try testing.expectEqual(null, try sectionOf(res, .start));
-    try testing.expectEqualSlices(u8, &.{ 1, 0x70, 0x05, 3, 3 }, (try sectionOf(res, .table)).?);
+    try testing.expectEqualSlices(u8, &.{ 1, 0x70, 0x05, 18, 18 }, (try sectionOf(res, .table)).?);
     try testing.expectEqualSlices(u8, "\x03" ++ "\x06kernel\x0d__memory_base\x03\x7e\x00" ++ "\x06kernel\x0c__table_base\x03\x7e\x00" ++
         "\x06kernel\x0cGOT.mem.weak\x03\x7e\x01", (try sectionOf(res, .import)).?);
     try testing.expectEqualSlices(u8, &.{ 1, i64_t, 0, op.i64_const, 0x80, 0x80, 0xc0, 0x00, op.i64_const, 8, op.i64_add, op.end }, (try sectionOf(res, .global)).?);
-    try testing.expectEqualSlices(u8, &.{ 1, 0, op.i64_const, 1, op.end, 2, 0, 1 }, (try sectionOf(res, .element)).?);
+    try testing.expectEqualSlices(u8, &.{ 1, 0, op.i64_const, 16, op.end, 2, 0, 1 }, (try sectionOf(res, .element)).?);
     try testing.expect(std.mem.endsWith(u8, (try sectionOf(res, .@"export")).?, "\x0f" ++ fork_state_export ++ "\x03\x02"));
     // The two functions, then: start and relocations; the calls through the table.
     try testing.expectEqualSlices(u8, &([_]u8{ 6, 2, 0, op.end, 2, 0, op.end } ++

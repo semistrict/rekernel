@@ -30,6 +30,7 @@
 
 const std = @import("std");
 const wasm_codec = @import("wasm_codec.zig");
+const wasm_pic = @import("wasm_pic.zig");
 const ExternalKind = wasm_codec.ExternalKind;
 const Reader = wasm_codec.Reader;
 const Section = wasm_codec.Section;
@@ -3682,7 +3683,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
     const emitPrivateTable = struct {
         fn f(a: std.mem.Allocator, o: *Writer, dl: DylinkInfo, tflags: u8, existing_payload: ?[]const u8) !void {
             var tw: Writer = .{ .gpa = a };
-            const tbase: u64 = @max(dl.table_align, 1);
+            const tbase: u64 = @max(dl.table_align, wasm_pic.first_function);
             const tsize: u64 = tbase + dl.table_size;
             if (existing_payload) |ep| {
                 var tr: Reader = .{ .buf = ep };
@@ -3966,6 +3967,8 @@ test "instrumentProgram adds pt memory, fault import, private table, branch hint
     try testing.expect(std.mem.indexOf(u8, res.bytes, call_clone_export) != null);
     try testing.expect(std.mem.indexOf(u8, res.bytes, "metadata.code.branch_hint") != null);
     try testing.expect(std.mem.indexOf(u8, res.bytes, "__indirect_function_table") == null);
+    // Two functions, none of them where a pointer to it would be SIG_IGN.
+    try testing.expect(std.mem.indexOf(u8, res.bytes, &.{ @backingInt(Section.table), 5, 1, op.funcref, 0x05, 18, 18 }) != null);
 }
 
 test "instrumentProgram handles unaligned loads, bulk memory, and atomics" {

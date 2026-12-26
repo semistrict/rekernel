@@ -49,6 +49,10 @@ pub const tls_base_export = "__tls_base";
 pub const tls_size_export = "__tls_size";
 pub const tls_align_export = "__tls_align";
 
+/// Where a function table of a program's own has its functions. Pointers to functions have meanings below that: null,
+/// SIG_IGN (1) and SIG_HOLD (2), and other small numbers in some programs.
+pub const first_function = 16;
+
 /// The module that Asyncify's functions are imported from.
 const asyncify_module = "asyncify";
 

@@ -23,7 +23,6 @@ struct w2c_kernel {
   _Atomic uint32_t in_kernel;
   u64 stack_pointer, thread_pointer; /* the program's */
   wasm_rt_shared_memory_t *memory;
-  u64 memory_base, table_base;
   u64 none;
   uintptr_t stack_limit;
 };
