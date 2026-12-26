@@ -12,10 +12,14 @@
 //     sockets, zero DNS syscalls, and zero Seatbelt/seccomp relaxation in the VM.
 //   - Enforces the exact same `--allow-host` egress policy (`host_wire.egressAllowed`)
 //     on DNS queries, TCP connections, and UDP flows.
+//   - A guest whose TCP connections are sockets of the host (`host_tcp.zig`) asks for them over another
+//     socketpair: the broker connects, by the same policy, and passes the socket.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const c = std.c;
+const fd_passing = @import("fd_passing.zig");
+const host_tcp = @import("host_tcp.zig");
 pub const wire = @import("host_wire.zig");
 
 const is_macos = builtin.os.tag == .macos;
@@ -28,11 +32,14 @@ pub const GW_IP = [4]u8{ 10, 0, 2, 2 };
 pub const DNS_IP = [4]u8{ 10, 0, 2, 3 };
 pub const NET_MASK = [4]u8{ 255, 255, 255, 0 };
 
+pub fn addressText(comptime ip: [4]u8) []const u8 {
+    return std.fmt.comptimePrint("{d}.{d}.{d}.{d}", .{ ip[0], ip[1], ip[2], ip[3] });
+}
+
 pub const MAX_FRAME_LEN: usize = 65600;
 const TCP_MSS: usize = 1460;
 const MAX_TCP_CONNS: usize = 128;
 const MAX_UDP_FLOWS: usize = 32;
-const MAX_DNS_CACHE: usize = 64;
 const TCP_UNACKED_CAP: usize = 65536;
 const TCP_TX_CAP: usize = 65536;
 const LOCAL_WSCALE: u4 = 2; // Advertise window * 4 (up to 256 KiB)
@@ -140,8 +147,8 @@ fn writeAllFd(fd: c_int, buf: []const u8) bool {
         const n = c.write(fd, buf.ptr + off, buf.len - off);
         if (n < 0) {
             const e = c._errno().*;
-            if (e == @intFromEnum(c.E.INTR)) continue;
-            if (e == @intFromEnum(c.E.AGAIN)) {
+            if (e == @backingInt(c.E.INTR)) continue;
+            if (e == @backingInt(c.E.AGAIN)) {
                 var pfd = [_]c.pollfd{.{ .fd = fd, .events = c.POLL.OUT, .revents = 0 }};
                 _ = c.poll(&pfd, 1, 100);
                 continue;
@@ -160,8 +167,8 @@ fn readExactFd(fd: c_int, buf: []u8) bool {
         const n = c.read(fd, buf.ptr + off, buf.len - off);
         if (n < 0) {
             const e = c._errno().*;
-            if (e == @intFromEnum(c.E.INTR)) continue;
-            if (e == @intFromEnum(c.E.AGAIN)) {
+            if (e == @backingInt(c.E.INTR)) continue;
+            if (e == @backingInt(c.E.AGAIN)) {
                 var pfd = [_]c.pollfd{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
                 const pr = c.poll(&pfd, 1, 1000);
                 if (pr <= 0) return false;
@@ -183,14 +190,7 @@ fn sendFrame(vm_fd: c_int, frame: []const u8) void {
     _ = writeAllFd(vm_fd, frame);
 }
 
-// ---- Policy & DNS cache ----
-
-const DnsCacheEntry = struct {
-    ip: u32 = 0,
-    domain: [256]u8 = @splat(0),
-    domain_len: u16 = 0,
-    expires_ms: u64 = 0,
-};
+// ---- Policy ----
 
 pub const PolicyCtx = struct {
     has_allowlist: bool = false,
@@ -267,7 +267,7 @@ pub const PolicyCtx = struct {
                 hints.socktype = c.SOCK.STREAM;
                 var res_opt: ?*c.addrinfo = null;
                 const gai = c.getaddrinfo(@ptrCast(&hbuf), null, &hints, &res_opt);
-                if (gai == @as(@TypeOf(gai), @enumFromInt(0))) {
+                if (gai == @as(@TypeOf(gai), @fromBackingInt(@intCast(0)))) {
                     defer if (res_opt) |r| c.freeaddrinfo(r);
                     var cur = res_opt;
                     while (cur) |ai| : (cur = ai.next) {
@@ -288,7 +288,7 @@ pub const PolicyCtx = struct {
         return initWithResolve(allow_specs, true);
     }
 
-    pub fn recordDns(self: *PolicyCtx, ip: [4]u8, domain: []const u8, _: u64) void {
+    pub fn recordDns(self: *PolicyCtx, ip: [4]u8, domain: []const u8) void {
         if (!self.has_allowlist) return;
         const clean = stripTrailingDot(domain);
         for (0..self.num_domains) |i| {
@@ -316,21 +316,28 @@ pub const PolicyCtx = struct {
         return false;
     }
 
-    pub fn isIpPortAllowed(self: *const PolicyCtx, ip: [4]u8, port: u16, _: u64) bool {
-        // Never allow reaching virtual subnet 10.0.2.0/24 or host loopback 127.0.0.0/8.
-        if (ip[0] == 10 and ip[1] == 0 and ip[2] == 2) return false;
-        if (ip[0] == 127 or ip[0] == 0) return false;
-        if (!self.has_allowlist) return true;
-        var addr: [16]u8 = @splat(0);
-        @memcpy(addr[0..4], &ip);
-        const req: wire.EgressReq = .{
-            .af = 2,
-            .sock_type = 1,
-            .nonblock = 1,
-            .port_be = std.mem.nativeToBig(u16, port),
-            .addr = addr,
-        };
-        return wire.egressAllowed(true, self.rules[0..self.num_rules], &req);
+    /// What the guest calls `ip` is this for the host, if the guest may use `port` there. The gateway is the host
+    /// itself, its loopback interface, and only for who names it: `--allow-host 10.0.2.2:PORT`.
+    pub fn destination(self: *const PolicyCtx, ip: [4]u8, port: u16) ?[4]u8 {
+        if (std.mem.eql(u8, &ip, &GW_IP)) return if (self.names(ip, port)) .{ 127, 0, 0, 1 } else null;
+        // The rest of the virtual network, and what is the host's own by another name.
+        if (ip[0] == 10 and ip[1] == 0 and ip[2] == 2) return null;
+        if (ip[0] == 127 or ip[0] == 0) return null;
+        const wanted = request(ip, port);
+        return if (wire.egressAllowed(self.has_allowlist, self.rules[0..self.num_rules], &wanted)) ip else null;
+    }
+
+    /// Whether a rule is for this address alone.
+    fn names(self: *const PolicyCtx, ip: [4]u8, port: u16) bool {
+        const wanted = request(ip, port);
+        for (self.rules[0..self.num_rules]) |*rule| {
+            if (rule.prefix_len == 32 and wire.egressAllowed(true, rule[0..1], &wanted)) return true;
+        }
+        return false;
+    }
+
+    fn request(ip: [4]u8, port: u16) wire.EgressReq {
+        return .{ .af = 2, .sock_type = 1, .nonblock = 1, .port_be = std.mem.nativeToBig(u16, port), .addr = ip ++ @as([12]u8, @splat(0)) };
     }
 };
 
@@ -555,75 +562,152 @@ pub fn parseDnsQname(pkt: []const u8, start_pos: usize, out: *[256]u8) ?struct {
     return null;
 }
 
-fn handleDns(vm_fd: c_int, policy: *PolicyCtx, src_mac: [6]u8, src_ip: [4]u8, src_port: u16, payload: []const u8, now: u64) void {
-    if (payload.len < 12) return;
-    const qdcount = std.mem.readInt(u16, payload[4..6], .big);
-    if (qdcount == 0) return;
+/// A question of the guest's, which can take the host long to answer: that is for a thread, so that nothing else waits.
+const DnsQuery = struct {
+    mac: [6]u8,
+    ip: [4]u8,
+    port: u16,
+    /// The question, as the answer repeats it.
+    packet: [512]u8 = undefined,
+    packet_len: usize = 0,
+    name: [256]u8 = @splat(0),
+    name_len: usize = 0,
+    wants_address: bool = false,
+    addresses: [4][4]u8 = undefined,
+    num_addresses: usize = 0,
+    done: c_int = -1,
 
-    var name_buf: [256]u8 = @splat(0);
-    const parsed = parseDnsQname(payload, 12, &name_buf) orelse return;
-    if (parsed.next + 4 > payload.len) return;
-    const qtype = std.mem.readInt(u16, payload[parsed.next..][0..2], .big);
-    const qclass = std.mem.readInt(u16, payload[parsed.next + 2 ..][0..2], .big);
-    const q_end = parsed.next + 4;
-    if (q_end > 512) return;
+    const Code = enum(u8) { ok = 0, server_failed = 2, no_such_name = 3, refused = 5 };
 
-    const domain = name_buf[0..parsed.len];
-    var resp: [1024]u8 = @splat(0);
-    @memcpy(resp[0..q_end], payload[0..q_end]);
-    const rd: u8 = payload[2] & 0x01;
-    resp[2] = 0x80 | rd; // QR=1
-    resp[3] = 0x80; // RA=1, RCODE=0
-    std.mem.writeInt(u16, resp[4..6], 1, .big); // QDCOUNT=1
-    std.mem.writeInt(u16, resp[6..8], 0, .big); // ANCOUNT
-    std.mem.writeInt(u16, resp[8..10], 0, .big); // NSCOUNT
-    std.mem.writeInt(u16, resp[10..12], 0, .big); // ARCOUNT
-
-    var pos: usize = q_end;
-    var ancount: u16 = 0;
-
-    if (!policy.isDomainAllowed(domain)) {
-        resp[3] = 0x80 | 5; // REFUSED
-        sendUdpFrame(vm_fd, src_mac, DNS_IP, src_ip, 53, src_port, resp[0..pos]);
-        return;
+    fn parse(self: *DnsQuery, payload: []const u8) bool {
+        if (payload.len < 12 or std.mem.readInt(u16, payload[4..6], .big) == 0) return false;
+        const parsed = parseDnsQname(payload, 12, &self.name) orelse return false;
+        const end = parsed.next + 4;
+        if (end > payload.len or end > self.packet.len) return false;
+        const qtype = std.mem.readInt(u16, payload[parsed.next..][0..2], .big);
+        const qclass = std.mem.readInt(u16, payload[parsed.next + 2 ..][0..2], .big);
+        self.name_len = parsed.len;
+        self.wants_address = qtype == 1 and qclass == 1 and parsed.len > 0;
+        @memcpy(self.packet[0..end], payload[0..end]);
+        self.packet_len = end;
+        return true;
     }
 
-    if (qclass == 1 and qtype == 1 and domain.len > 0) {
+    /// The thread: `done` gets a pointer to the query, which has the addresses.
+    fn lookUp(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
+        const self: *DnsQuery = @ptrCast(@alignCast(arg.?));
         var hints: c.addrinfo = std.mem.zeroes(c.addrinfo);
         hints.family = c.AF.INET;
         hints.socktype = c.SOCK.STREAM;
-        var res_opt: ?*c.addrinfo = null;
-        const gai = c.getaddrinfo(@ptrCast(&name_buf), null, &hints, &res_opt);
-        if (gai == @as(@TypeOf(gai), @enumFromInt(0))) {
-            defer if (res_opt) |r| c.freeaddrinfo(r);
-            var cur = res_opt;
-            while (cur) |ai| : (cur = ai.next) {
-                if (ancount >= 4 or pos + 16 > resp.len) break;
-                if (ai.addr) |sa| {
-                    const sin: *const SockAddrIn = @ptrCast(@alignCast(sa));
-                    const ip = sin.addr;
-                    policy.recordDns(ip, domain, now);
-                    // Compressed pointer to offset 12 (0xc00c)
-                    resp[pos + 0] = 0xc0;
-                    resp[pos + 1] = 0x0c;
-                    std.mem.writeInt(u16, resp[pos + 2 ..][0..2], 1, .big); // A
-                    std.mem.writeInt(u16, resp[pos + 4 ..][0..2], 1, .big); // IN
-                    std.mem.writeInt(u32, resp[pos + 6 ..][0..4], 60, .big); // TTL=60s
-                    std.mem.writeInt(u16, resp[pos + 10 ..][0..2], 4, .big); // RDLENGTH=4
-                    @memcpy(resp[pos + 12 .. pos + 16], &ip);
-                    pos += 16;
-                    ancount += 1;
-                }
+        var first: ?*c.addrinfo = null;
+        if (c.getaddrinfo(@ptrCast(&self.name), null, &hints, &first) == @as(c.EAI, @fromBackingInt(@intCast(0)))) {
+            defer if (first) |it| c.freeaddrinfo(it);
+            var next = first;
+            while (next) |it| : (next = it.next) {
+                if (self.num_addresses == self.addresses.len) break;
+                const address: *const SockAddrIn = @ptrCast(@alignCast(it.addr orelse continue));
+                self.addresses[self.num_addresses] = address.addr;
+                self.num_addresses += 1;
             }
-            if (ancount == 0) resp[3] = 0x80 | 3; // NXDOMAIN
-        } else {
-            resp[3] = 0x80 | 3; // NXDOMAIN
         }
+        const pointer = @intFromPtr(self);
+        _ = writeAllFd(self.done, std.mem.asBytes(&pointer));
+        return null;
     }
-    // For AAAA (qtype == 28) or other queries: return clean NOERROR with 0 answers.
 
-    std.mem.writeInt(u16, resp[6..8], ancount, .big);
-    sendUdpFrame(vm_fd, src_mac, DNS_IP, src_ip, 53, src_port, resp[0..pos]);
+    fn answer(self: *const DnsQuery, vm_fd: c_int, code: Code) void {
+        var resp: [self.packet.len + 4 * 16]u8 = undefined;
+        @memcpy(resp[0..self.packet_len], self.packet[0..self.packet_len]);
+        resp[2] = 0x80 | (resp[2] & 0x01); // QR=1, RD as asked
+        resp[3] = 0x80 | @backingInt(code); // RA=1
+        // One question, the answers, and nothing else.
+        for ([_]usize{ 1, self.num_addresses, 0, 0 }, 0..) |count, i| std.mem.writeInt(u16, resp[4 + 2 * i ..][0..2], @intCast(count), .big);
+        var pos = self.packet_len;
+        for (self.addresses[0..self.num_addresses]) |address| {
+            const record = resp[pos..][0..16];
+            std.mem.writeInt(u16, record[0..2], 0xc00c, .big); // the name in the question
+            std.mem.writeInt(u16, record[2..4], 1, .big); // A
+            std.mem.writeInt(u16, record[4..6], 1, .big); // IN
+            std.mem.writeInt(u32, record[6..10], 60, .big); // TTL=60s
+            std.mem.writeInt(u16, record[10..12], 4, .big); // RDLENGTH=4
+            record[12..16].* = address;
+            pos += record.len;
+        }
+        sendUdpFrame(vm_fd, self.mac, DNS_IP, self.ip, 53, self.port, resp[0..pos]);
+    }
+};
+
+/// The questions that threads look for answers to.
+const Dns = struct {
+    /// Where those say that they are done.
+    pipe: [2]c_int,
+    waiting: usize = 0,
+
+    const max_waiting = 64;
+
+    fn init() Dns {
+        var self: Dns = .{ .pipe = undefined };
+        if (c.pipe(&self.pipe) != 0) c._exit(1);
+        return self;
+    }
+
+    fn ask(self: *Dns, vm_fd: c_int, policy: *const PolicyCtx, src_mac: [6]u8, src_ip: [4]u8, src_port: u16, payload: []const u8) void {
+        var query: DnsQuery = .{ .mac = src_mac, .ip = src_ip, .port = src_port, .done = self.pipe[1] };
+        if (!query.parse(payload)) return;
+        if (!policy.isDomainAllowed(query.name[0..query.name_len])) return query.answer(vm_fd, .refused);
+        // For AAAA and others: there is none.
+        if (!query.wants_address) return query.answer(vm_fd, .ok);
+        // The guest asks again.
+        if (self.waiting == max_waiting) return;
+        const heap = std.heap.c_allocator.create(DnsQuery) catch return;
+        heap.* = query;
+        var thread: c.pthread_t = undefined;
+        if (c.pthread_create(&thread, null, DnsQuery.lookUp, heap) != .SUCCESS) {
+            std.heap.c_allocator.destroy(heap);
+            return query.answer(vm_fd, .server_failed);
+        }
+        _ = c.pthread_detach(thread);
+        self.waiting += 1;
+    }
+
+    fn finish(self: *Dns, vm_fd: c_int, policy: *PolicyCtx) void {
+        var pointer: usize = undefined;
+        if (!readExactFd(self.pipe[0], std.mem.asBytes(&pointer))) return;
+        const query: *DnsQuery = @ptrFromInt(pointer);
+        defer std.heap.c_allocator.destroy(query);
+        self.waiting -= 1;
+        for (query.addresses[0..query.num_addresses]) |address| policy.recordDns(address, query.name[0..query.name_len]);
+        query.answer(vm_fd, if (query.num_addresses > 0) .ok else .no_such_name);
+    }
+};
+
+/// A connection for a guest whose sockets are the host's.
+fn handleConnect(guest: *fd_passing.Giver, policy: *const PolicyCtx) error{Closed}!void {
+    const request = try guest.receive(host_tcp.Request, .now) orelse return;
+    var err: c.E = .SUCCESS;
+    const socket: ?c_int = connectTcp(policy, request.address, request.port) catch |why| no_socket: {
+        err = switch (why) {
+            error.NotAllowed => .CONNREFUSED,
+            error.Failed => @fromBackingInt(@intCast(c._errno().*)),
+        };
+        break :no_socket null;
+    };
+    try guest.give(host_tcp.Answer{ .handle = request.handle, .@"error" = @backingInt(err) }, socket);
+}
+
+/// A socket that is connected, or will be.
+fn connectTcp(policy: *const PolicyCtx, ip: [4]u8, port: u16) error{ NotAllowed, Failed }!c_int {
+    const destination = policy.destination(ip, port) orelse return error.NotAllowed;
+    const fd = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+    if (fd < 0) return error.Failed;
+    setNonBlockCloexec(fd);
+    const address = makeSockAddrIn(destination, port);
+    if (c.connect(fd, @ptrCast(&address), @sizeOf(SockAddrIn)) == 0) return fd;
+    const err = c._errno().*;
+    if (err == @backingInt(c.E.INPROGRESS)) return fd;
+    _ = c.close(fd);
+    c._errno().* = err;
+    return error.Failed;
 }
 
 // ---- TCP NAT engine ----
@@ -799,8 +883,8 @@ fn flushTcpTx(conn: *TcpConn) bool {
         const n = c.write(conn.host_fd, buf, conn.tx_len);
         if (n < 0) {
             const e = c._errno().*;
-            if (e == @intFromEnum(c.E.INTR)) continue;
-            if (e == @intFromEnum(c.E.AGAIN)) return true;
+            if (e == @backingInt(c.E.INTR)) continue;
+            if (e == @backingInt(c.E.AGAIN)) return true;
             return false;
         }
         if (n == 0) return false;
@@ -864,10 +948,6 @@ fn handleTcp(
             }
             cn.close();
         }
-        if (!policy.isIpPortAllowed(dst_ip, dport, now)) {
-            sendStandaloneRst(vm_fd, src_mac, src_ip, sport, dst_ip, dport, 0, seq +% 1);
-            return;
-        }
         var slot: ?*TcpConn = null;
         for (conns) |*cn| {
             if (cn.state == .closed) {
@@ -879,12 +959,10 @@ fn handleTcp(
             sendStandaloneRst(vm_fd, src_mac, src_ip, sport, dst_ip, dport, 0, seq +% 1);
             return;
         };
-        const fd = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
-        if (fd < 0) {
+        const fd = connectTcp(policy, dst_ip, dport) catch {
             sendStandaloneRst(vm_fd, src_mac, src_ip, sport, dst_ip, dport, 0, seq +% 1);
             return;
-        }
-        setNonBlockCloexec(fd);
+        };
         const one: c_int = 1;
         _ = c.setsockopt(fd, c.IPPROTO.TCP, 1, &one, @sizeOf(c_int)); // TCP_NODELAY = 1 on macOS & Linux
 
@@ -898,21 +976,10 @@ fn handleTcp(
             return;
         };
 
-        var sa = makeSockAddrIn(dst_ip, dport);
-        const rc = c.connect(fd, @ptrCast(&sa), @sizeOf(SockAddrIn));
-        const e = c._errno().*;
-        if (rc != 0 and e != @intFromEnum(c.E.INPROGRESS) and e != @intFromEnum(c.E.ALREADY)) {
-            free(tx_raw);
-            free(unacked_raw);
-            _ = c.close(fd);
-            sendStandaloneRst(vm_fd, src_mac, src_ip, sport, dst_ip, dport, 0, seq +% 1);
-            return;
-        }
-
         const iss: u32 = @truncate((now *% 2654435761) ^ (@as(u64, sport) << 16) ^ dport);
         const next_gen = cn.gen +% 1;
         cn.* = .{
-            .state = if (rc == 0) .established else .connecting,
+            .state = .connecting,
             .host_fd = fd,
             .gen = next_gen,
             .guest_mac = src_mac,
@@ -931,9 +998,6 @@ fn handleTcp(
             .tx_buf = @ptrCast(tx_raw),
             .unacked_buf = @ptrCast(unacked_raw),
         };
-        if (rc == 0) {
-            cn.sendSegment(vm_fd, iss, TCP_SYN | TCP_ACK, &.{}, true);
-        }
         return;
     }
 
@@ -1024,7 +1088,7 @@ fn handleUdpFlow(
     payload: []const u8,
     now: u64,
 ) void {
-    if (!policy.isIpPortAllowed(dst_ip, dport, now)) return;
+    const destination = policy.destination(dst_ip, dport) orelse return;
     var found: ?*UdpFlow = null;
     for (flows) |*fl| {
         if (fl.active and fl.guest_port == sport and fl.remote_port == dport and
@@ -1040,7 +1104,7 @@ fn handleUdpFlow(
                 const fd = c.socket(c.AF.INET, c.SOCK.DGRAM, 0);
                 if (fd < 0) return;
                 setNonBlockCloexec(fd);
-                var sa = makeSockAddrIn(dst_ip, dport);
+                var sa = makeSockAddrIn(destination, dport);
                 if (c.connect(fd, @ptrCast(&sa), @sizeOf(SockAddrIn)) != 0) {
                     _ = c.close(fd);
                     return;
@@ -1071,6 +1135,7 @@ fn handleUdpFlow(
 fn handleGuestFrame(
     vm_fd: c_int,
     policy: *PolicyCtx,
+    dns: *Dns,
     conns: *[MAX_TCP_CONNS]TcpConn,
     flows: *[MAX_UDP_FLOWS]UdpFlow,
     frame: []const u8,
@@ -1116,7 +1181,7 @@ fn handleGuestFrame(
             if (dport == 67 and sport == 68) {
                 handleDhcp(vm_fd, src_mac, udata);
             } else if (dport == 53 and std.mem.eql(u8, &dst_ip, &DNS_IP)) {
-                handleDns(vm_fd, policy, src_mac, src_ip, sport, udata, now);
+                dns.ask(vm_fd, policy, src_mac, src_ip, sport, udata);
             } else {
                 handleUdpFlow(policy, flows, src_mac, src_ip, sport, dst_ip, dport, udata, now);
             }
@@ -1126,26 +1191,43 @@ fn handleGuestFrame(
     }
 }
 
-pub fn brokerLoop(vm_fd: c_int, allow_specs: []const [*:0]const u8) noreturn {
+/// What a descriptor that has something is.
+const Source = union(enum) {
+    vm,
+    /// Requests of `host_tcp`, and that sockets have arrived there.
+    requests,
+    arrivals,
+    dns,
+    tcp: Slot,
+    udp: Slot,
+
+    const Slot = struct { index: usize, gen: u64 };
+};
+
+const max_sources = 4 + MAX_TCP_CONNS + MAX_UDP_FLOWS;
+
+/// `requests` is for those of `host_tcp`, if the guest has that.
+pub fn brokerLoop(vm_fd: c_int, requests: ?*fd_passing.Giver, allow_specs: []const [*:0]const u8) noreturn {
     var policy = PolicyCtx.init(allow_specs);
+    var dns: Dns = .init();
     var conns: [MAX_TCP_CONNS]TcpConn = @splat(.{});
     var flows: [MAX_UDP_FLOWS]UdpFlow = @splat(.{});
 
     const frame_raw = malloc(MAX_FRAME_LEN) orelse c._exit(1);
     const frame_buf: [*]u8 = @ptrCast(frame_raw);
 
-    var pfds: [1 + MAX_TCP_CONNS + MAX_UDP_FLOWS]c.pollfd = undefined;
-    var pfd_kind: [1 + MAX_TCP_CONNS + MAX_UDP_FLOWS]u8 = undefined; // 0=vm, 1=tcp, 2=udp
-    var pfd_slot: [1 + MAX_TCP_CONNS + MAX_UDP_FLOWS]usize = undefined;
-    var pfd_gen: [1 + MAX_TCP_CONNS + MAX_UDP_FLOWS]u64 = undefined;
+    var pfds: [max_sources]c.pollfd = undefined;
+    var sources: [max_sources]Source = undefined;
 
     while (true) {
         var nfds: usize = 0;
-        pfds[nfds] = .{ .fd = vm_fd, .events = c.POLL.IN, .revents = 0 };
-        pfd_kind[nfds] = 0;
-        pfd_slot[nfds] = 0;
-        pfd_gen[nfds] = 0;
-        nfds += 1;
+        const giver_fds: [2]c_int = if (requests) |giver| .{ giver.socket, giver.arrivals } else .{ -1, -1 };
+        for ([_]c_int{ vm_fd, giver_fds[0], giver_fds[1], dns.pipe[0] }, [_]Source{ .vm, .requests, .arrivals, .dns }) |fd, source| {
+            if (fd < 0) continue;
+            pfds[nfds] = .{ .fd = fd, .events = c.POLL.IN, .revents = 0 };
+            sources[nfds] = source;
+            nfds += 1;
+        }
 
         for (&conns, 0..) |*cn, idx| {
             if (cn.state == .closed or cn.host_fd < 0) continue;
@@ -1161,18 +1243,14 @@ pub fn brokerLoop(vm_fd: c_int, allow_specs: []const [*:0]const u8) noreturn {
             }
             if (ev != 0) {
                 pfds[nfds] = .{ .fd = cn.host_fd, .events = ev, .revents = 0 };
-                pfd_kind[nfds] = 1;
-                pfd_slot[nfds] = idx;
-                pfd_gen[nfds] = cn.gen;
+                sources[nfds] = .{ .tcp = .{ .index = idx, .gen = cn.gen } };
                 nfds += 1;
             }
         }
         for (&flows, 0..) |*fl, idx| {
             if (!fl.active or fl.host_fd < 0) continue;
             pfds[nfds] = .{ .fd = fl.host_fd, .events = c.POLL.IN, .revents = 0 };
-            pfd_kind[nfds] = 2;
-            pfd_slot[nfds] = idx;
-            pfd_gen[nfds] = fl.gen;
+            sources[nfds] = .{ .udp = .{ .index = idx, .gen = fl.gen } };
             nfds += 1;
         }
 
@@ -1180,7 +1258,7 @@ pub fn brokerLoop(vm_fd: c_int, allow_specs: []const [*:0]const u8) noreturn {
         const now = monotonicMs();
 
         if (pr < 0) {
-            if (c._errno().* == @intFromEnum(c.E.INTR)) continue;
+            if (c._errno().* == @backingInt(c.E.INTR)) continue;
             break;
         }
 
@@ -1194,96 +1272,102 @@ pub fn brokerLoop(vm_fd: c_int, allow_specs: []const [*:0]const u8) noreturn {
                 if (flen > MAX_FRAME_LEN) break;
                 if (flen > 0) {
                     if (!readExactFd(vm_fd, frame_buf[0..flen])) break;
-                    handleGuestFrame(vm_fd, &policy, &conns, &flows, frame_buf[0..flen], now);
+                    handleGuestFrame(vm_fd, &policy, &dns, &conns, &flows, frame_buf[0..flen], now);
                 }
             } else if ((pfds[0].revents & c.POLL.HUP) != 0) {
                 break;
             }
 
-            // 2. Host TCP & UDP sockets -> Guest
+            // 2. Connections for the guest, answers to its questions, and what its sockets have for it
             for (1..nfds) |pi| {
                 const rev = pfds[pi].revents;
                 if (rev == 0) continue;
-                const slot = pfd_slot[pi];
-                if (pfd_kind[pi] == 1) {
-                    const cn = &conns[slot];
-                    if (cn.state == .closed or cn.gen != pfd_gen[pi]) continue;
-                    if (cn.state == .connecting) {
-                        var so_err: c_int = 0;
-                        var slen: c.socklen_t = @sizeOf(c_int);
-                        _ = c.getsockopt(cn.host_fd, c.SOL.SOCKET, c.SO.ERROR, &so_err, &slen);
-                        if (so_err != 0 or (rev & c.POLL.ERR) != 0) {
-                            cn.sendSegment(vm_fd, cn.snd_una, TCP_RST | TCP_ACK, &.{}, false);
-                            cn.close();
-                        } else {
-                            cn.state = .established;
-                            cn.last_tx_ms = now;
-                            cn.last_act_ms = now;
-                            cn.sendSegment(vm_fd, cn.snd_una, TCP_SYN | TCP_ACK, &.{}, true);
-                        }
-                        continue;
-                    }
-                    if ((rev & c.POLL.OUT) != 0 and cn.tx_len > 0) {
-                        if (!flushTcpTx(cn)) {
-                            cn.sendSegment(vm_fd, cn.snd_nxt, TCP_RST | TCP_ACK, &.{}, false);
-                            cn.close();
+                switch (sources[pi]) {
+                    .vm => unreachable,
+                    .requests => handleConnect(requests.?, &policy) catch c._exit(0),
+                    .arrivals => requests.?.settle() catch c._exit(0),
+                    .dns => dns.finish(vm_fd, &policy),
+                    .tcp => |slot| {
+                        const cn = &conns[slot.index];
+                        if (cn.state == .closed or cn.gen != slot.gen) continue;
+                        if (cn.state == .connecting) {
+                            var so_err: c_int = 0;
+                            var slen: c.socklen_t = @sizeOf(c_int);
+                            _ = c.getsockopt(cn.host_fd, c.SOL.SOCKET, c.SO.ERROR, &so_err, &slen);
+                            if (so_err != 0 or (rev & c.POLL.ERR) != 0) {
+                                cn.sendSegment(vm_fd, cn.snd_una, TCP_RST | TCP_ACK, &.{}, false);
+                                cn.close();
+                            } else {
+                                cn.state = .established;
+                                cn.last_tx_ms = now;
+                                cn.last_act_ms = now;
+                                cn.sendSegment(vm_fd, cn.snd_una, TCP_SYN | TCP_ACK, &.{}, true);
+                            }
                             continue;
                         }
-                        if (cn.guest_fin and cn.tx_len == 0) {
-                            _ = c.shutdown(cn.host_fd, c.SHUT.WR);
+                        if ((rev & c.POLL.OUT) != 0 and cn.tx_len > 0) {
+                            if (!flushTcpTx(cn)) {
+                                cn.sendSegment(vm_fd, cn.snd_nxt, TCP_RST | TCP_ACK, &.{}, false);
+                                cn.close();
+                                continue;
+                            }
+                            if (cn.guest_fin and cn.tx_len == 0) {
+                                _ = c.shutdown(cn.host_fd, c.SHUT.WR);
+                            }
                         }
-                    }
-                    if ((rev & (c.POLL.IN | c.POLL.HUP | c.POLL.ERR)) != 0 and !cn.host_eof) {
-                        const inflight: u32 = cn.snd_nxt -% cn.snd_una;
-                        const wnd_room: usize = if (cn.peer_wnd > inflight) cn.peer_wnd - inflight else 0;
-                        const buf_room: usize = TCP_UNACKED_CAP - cn.unacked_len;
-                        const max_read = @min(@min(wnd_room, buf_room), 16 * TCP_MSS);
-                        if (max_read > 0) {
-                            var rbuf: [16 * TCP_MSS]u8 = undefined;
-                            const n = c.read(cn.host_fd, &rbuf, max_read);
-                            if (n > 0) {
-                                const got: usize = @intCast(n);
-                                cn.last_act_ms = now;
-                                cn.last_tx_ms = now;
-                                if (cn.unacked_buf) |ub| {
-                                    @memcpy(ub[cn.unacked_len .. cn.unacked_len + got], rbuf[0..got]);
-                                    cn.unacked_len += got;
-                                }
-                                var off: usize = 0;
-                                while (off < got) {
-                                    const chunk = @min(TCP_MSS, got - off);
-                                    const fl: u8 = if (off + chunk == got) TCP_ACK | TCP_PSH else TCP_ACK;
-                                    cn.sendSegment(vm_fd, cn.snd_nxt, fl, rbuf[off .. off + chunk], false);
-                                    cn.snd_nxt +%= @intCast(chunk);
-                                    off += chunk;
-                                }
-                            } else if (n == 0) {
-                                cn.host_eof = true;
-                            } else {
-                                const e = c._errno().*;
-                                if (e != @intFromEnum(c.E.AGAIN) and e != @intFromEnum(c.E.INTR)) {
-                                    cn.sendSegment(vm_fd, cn.snd_nxt, TCP_RST | TCP_ACK, &.{}, false);
-                                    cn.close();
-                                    continue;
+                        if ((rev & (c.POLL.IN | c.POLL.HUP | c.POLL.ERR)) != 0 and !cn.host_eof) {
+                            const inflight: u32 = cn.snd_nxt -% cn.snd_una;
+                            const wnd_room: usize = if (cn.peer_wnd > inflight) cn.peer_wnd - inflight else 0;
+                            const buf_room: usize = TCP_UNACKED_CAP - cn.unacked_len;
+                            const max_read = @min(@min(wnd_room, buf_room), 16 * TCP_MSS);
+                            if (max_read > 0) {
+                                var rbuf: [16 * TCP_MSS]u8 = undefined;
+                                const n = c.read(cn.host_fd, &rbuf, max_read);
+                                if (n > 0) {
+                                    const got: usize = @intCast(n);
+                                    cn.last_act_ms = now;
+                                    cn.last_tx_ms = now;
+                                    if (cn.unacked_buf) |ub| {
+                                        @memcpy(ub[cn.unacked_len .. cn.unacked_len + got], rbuf[0..got]);
+                                        cn.unacked_len += got;
+                                    }
+                                    var off: usize = 0;
+                                    while (off < got) {
+                                        const chunk = @min(TCP_MSS, got - off);
+                                        const fl: u8 = if (off + chunk == got) TCP_ACK | TCP_PSH else TCP_ACK;
+                                        cn.sendSegment(vm_fd, cn.snd_nxt, fl, rbuf[off .. off + chunk], false);
+                                        cn.snd_nxt +%= @intCast(chunk);
+                                        off += chunk;
+                                    }
+                                } else if (n == 0) {
+                                    cn.host_eof = true;
+                                } else {
+                                    const e = c._errno().*;
+                                    if (e != @backingInt(c.E.AGAIN) and e != @backingInt(c.E.INTR)) {
+                                        cn.sendSegment(vm_fd, cn.snd_nxt, TCP_RST | TCP_ACK, &.{}, false);
+                                        cn.close();
+                                        continue;
+                                    }
                                 }
                             }
                         }
-                    }
-                    if (cn.host_eof and cn.state == .established) {
-                        cn.state = .fin_sent;
-                        cn.last_tx_ms = now;
-                        cn.sendSegment(vm_fd, cn.snd_nxt, TCP_FIN | TCP_ACK, &.{}, false);
-                        cn.snd_nxt +%= 1;
-                    }
-                } else if (pfd_kind[pi] == 2) {
-                    const fl = &flows[slot];
-                    if (!fl.active or fl.gen != pfd_gen[pi]) continue;
-                    var ubuf: [1473]u8 = undefined;
-                    const n = c.recv(fl.host_fd, &ubuf, ubuf.len, 0);
-                    if (n > 0 and n <= 1472) {
-                        fl.last_act_ms = now;
-                        sendUdpFrame(vm_fd, fl.guest_mac, fl.remote_ip, fl.guest_ip, fl.remote_port, fl.guest_port, ubuf[0..@intCast(n)]);
-                    }
+                        if (cn.host_eof and cn.state == .established) {
+                            cn.state = .fin_sent;
+                            cn.last_tx_ms = now;
+                            cn.sendSegment(vm_fd, cn.snd_nxt, TCP_FIN | TCP_ACK, &.{}, false);
+                            cn.snd_nxt +%= 1;
+                        }
+                    },
+                    .udp => |slot| {
+                        const fl = &flows[slot.index];
+                        if (!fl.active or fl.gen != slot.gen) continue;
+                        var ubuf: [1473]u8 = undefined;
+                        const n = c.recv(fl.host_fd, &ubuf, ubuf.len, 0);
+                        if (n > 0 and n <= 1472) {
+                            fl.last_act_ms = now;
+                            sendUdpFrame(vm_fd, fl.guest_mac, fl.remote_ip, fl.guest_ip, fl.remote_port, fl.guest_port, ubuf[0..@intCast(n)]);
+                        }
+                    },
                 }
             }
         }
@@ -1321,4 +1405,91 @@ pub fn brokerLoop(vm_fd: c_int, allow_specs: []const [*:0]const u8) noreturn {
     free(frame_raw);
     _ = c.close(vm_fd);
     c._exit(0);
+}
+
+// ---- Tests ----
+
+const testing = std.testing;
+
+fn listenAnywhere() !struct { socket: c_int, port: u16 } {
+    const socket = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+    var address = makeSockAddrIn(.{ 127, 0, 0, 1 }, 0);
+    try testing.expectEqual(0, c.bind(socket, @ptrCast(&address), @sizeOf(SockAddrIn)));
+    try testing.expectEqual(0, c.listen(socket, 4));
+    var len: c.socklen_t = @sizeOf(SockAddrIn);
+    try testing.expectEqual(0, c.getsockname(socket, @ptrCast(&address), &len));
+    return .{ .socket = socket, .port = std.mem.bigToNative(u16, address.port) };
+}
+
+test "it connects a guest whose sockets are the host's, where the rules let it" {
+    const allowed = try listenAnywhere();
+    defer _ = c.close(allowed.socket);
+    const other = try listenAnywhere();
+    defer _ = c.close(other.socket);
+    const unused = try listenAnywhere();
+    _ = c.close(unused.socket);
+
+    var rules: [2][32]u8 = undefined;
+    const specs = [_][*:0]const u8{
+        try std.fmt.bufPrintSentinel(&rules[0], "10.0.2.2:{d}", .{allowed.port}, 0),
+        try std.fmt.bufPrintSentinel(&rules[1], "10.0.2.2:{d}", .{unused.port}, 0),
+    };
+    var requests = fd_passing.pair().?;
+    var frames: [2]c_int = undefined;
+    try testing.expectEqual(0, c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &frames));
+    const pid = c.fork();
+    if (pid == 0) {
+        _ = c.close(frames[0]);
+        requests.taker.close();
+        brokerLoop(frames[1], &requests.giver, &specs);
+    }
+    _ = c.close(frames[1]);
+    requests.giver.close();
+    var tcp: host_tcp.HostTcp = try .init(&.{}, requests.taker);
+    defer tcp.deinit();
+
+    const What = host_tcp.What;
+    const cases = [_]struct { address: [4]u8, port: u16, connects: bool = false }{
+        .{ .address = GW_IP, .port = allowed.port, .connects = true },
+        .{ .address = GW_IP, .port = unused.port }, // nobody listens
+        .{ .address = GW_IP, .port = other.port }, // no rule names it
+        .{ .address = .{ 127, 0, 0, 1 }, .port = allowed.port }, // the host's own
+        .{ .address = DNS_IP, .port = allowed.port },
+        .{ .address = .{ 203, 0, 113, 1 }, .port = allowed.port },
+    };
+    for (cases, 0..) |case, id| {
+        const handle = tcp.connect(@intCast(id), case.address, case.port).ok;
+        var interrupts: u32 = 0;
+        var event: [1]host_tcp.Event = undefined;
+        var what: u32 = 0;
+        const deadline = monotonicMs() + 10_000;
+        while (what & (What.writable | What.failed) == 0) {
+            if (monotonicMs() > deadline) return error.TestTimeout;
+            // It can be only the broker that has answered.
+            if (tcp.wait(0, &interrupts, &event, 10 * std.time.ns_per_s).ok == 0) continue;
+            if (event[0].id == id) what |= event[0].what;
+        }
+        testing.expectEqual(case.connects, what & What.failed == 0) catch |err| {
+            std.debug.print("{any}:{d}\n", .{ case.address, case.port });
+            return err;
+        };
+        if (!case.connects) {
+            try testing.expectEqual(host_tcp.Error.CONNREFUSED, tcp.takeError(handle).?);
+        } else {
+            const peer = c.accept(allowed.socket, null, null);
+            defer _ = c.close(peer);
+            try testing.expectEqual(5, tcp.send(handle, "hello").ok);
+            var buffer: [8]u8 = undefined;
+            try testing.expectEqual(5, c.recv(peer, &buffer, buffer.len, 0));
+            try testing.expectEqualStrings("hello", buffer[0..5]);
+        }
+        try testing.expect(tcp.close(handle, false));
+    }
+
+    // The broker ends when the guest does.
+    _ = c.close(frames[0]);
+    var status: c_int = undefined;
+    try testing.expectEqual(pid, c.waitpid(pid, &status, 0));
+    try testing.expectEqual(0, status);
+    requests.taker.close();
 }

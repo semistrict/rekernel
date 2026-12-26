@@ -99,14 +99,14 @@ const seccomp = struct {
     /// What needs no look at its arguments: a descriptor is one that the process has, and none of these makes one
     /// of something else. The kernel itself makes a process call restart_syscall(), when it was stopped in a wait.
     const always_allowed = [_][]const u8{
-        "read",        "write",           "pread64",         "pwrite64",    "lseek",        "fsync",           "fdatasync",
-        "fallocate",   "close",           "fstat",           "poll",        "ppoll",        "fcntl",           "epoll_create1",
-        "epoll_ctl",   "epoll_wait",      "epoll_pwait",     "accept",      "accept4",      "sendto",          "recvfrom",
-        "sendmsg",     "recvmsg",         "getsockname",     "getpeername", "shutdown",     "setsockopt",      "getsockopt",
-        "munmap",      "msync",           "mincore",         "madvise",     "brk",          "arch_prctl",      "clock_gettime",
-        "nanosleep",   "clock_nanosleep", "getrandom",       "futex",       "rt_sigaction", "rt_sigprocmask",  "rt_sigreturn",
-        "sched_yield", "sigaltstack",     "wait4",           "getpid",      "gettid",       "set_robust_list", "rseq",
-        "exit",        "exit_group",      "restart_syscall",
+        "read",            "write",           "pread64",     "pwrite64",     "lseek",           "fsync",         "fdatasync",
+        "fallocate",       "close",           "fstat",       "poll",         "ppoll",           "fcntl",         "epoll_create1",
+        "epoll_ctl",       "epoll_wait",      "epoll_pwait", "epoll_pwait2", "accept",          "accept4",       "recvfrom",
+        "recvmsg",         "getsockname",     "getpeername", "shutdown",     "setsockopt",      "getsockopt",    "munmap",
+        "msync",           "mincore",         "madvise",     "brk",          "arch_prctl",      "clock_gettime", "nanosleep",
+        "clock_nanosleep", "getrandom",       "futex",       "rt_sigaction", "rt_sigprocmask",  "rt_sigreturn",  "sched_yield",
+        "sigaltstack",     "wait4",           "getpid",      "gettid",       "set_robust_list", "rseq",          "exit",
+        "exit_group",      "restart_syscall",
     };
 
     const no_child_of_these = linux.CLONE.PTRACE | linux.CLONE.NEWNS | linux.CLONE.NEWCGROUP | linux.CLONE.NEWUTS |
@@ -131,6 +131,9 @@ const seccomp = struct {
             // Memory is never executable: there is no code but the program's.
             f.callUnlessAny(Call.mmap, 2, @bitCast(linux.PROT{ .EXEC = true }));
             f.callUnlessAny(Call.mprotect, 2, @bitCast(linux.PROT{ .EXEC = true }));
+            // Which connects a socket whose connection has failed anew, to anywhere.
+            f.callUnlessAny(Call.sendto, 3, linux.MSG.FASTOPEN);
+            f.callUnlessAny(Call.sendmsg, 2, linux.MSG.FASTOPEN);
             if (options.processes) {
                 f.callUnlessAny(Call.clone, 0, no_child_of_these);
                 f.call(Call.kill, &.{.{ .k = allow, .code = Instruction.@"return" }});
@@ -201,8 +204,8 @@ const seccomp = struct {
     };
 };
 
-/// The answer to a system call of `arch`, with its first three arguments.
-fn verdictOf(filter: *const seccomp.Filter, arch: seccomp.Arch, number: usize, args: [3]u64) u32 {
+/// The answer to a system call of `arch`, with its first four arguments.
+fn verdictOf(filter: *const seccomp.Filter, arch: seccomp.Arch, number: usize, args: [4]u64) u32 {
     return filter.verdict(.{
         .nr = @intCast(number),
         .arch = @backingInt(arch),
@@ -210,7 +213,7 @@ fn verdictOf(filter: *const seccomp.Filter, arch: seccomp.Arch, number: usize, a
         .arg0 = args[0],
         .arg1 = args[1],
         .arg2 = args[2],
-        .arg3 = 0,
+        .arg3 = args[3],
         .arg4 = 0,
         .arg5 = 0,
     });
@@ -233,27 +236,38 @@ test "the filter allows what the host does, and looks at arguments" {
             const allow = seccomp.allow;
             const refuse = seccomp.refuse;
             const of_processes = if (processes) allow else refuse;
-            const cases = [_]struct { Call, [3]u64, u32 }{
-                .{ .read, .{ 0, 0, 0 }, allow },
-                .{ .exit_group, .{ 0, 0, 0 }, allow },
-                .{ .mmap, .{ 0, 4096, read_write }, allow },
-                .{ .mmap, .{ 0, 4096, executable }, refuse },
-                .{ .mprotect, .{ 0, 4096, read_write }, allow },
-                .{ .mprotect, .{ 0, 4096, executable }, refuse },
-                .{ .clone, .{ thread, 0, 0 }, allow },
-                .{ .clone, .{ fork, 0, 0 }, of_processes },
-                .{ .clone, .{ fork | CLONE.NEWUSER, 0, 0 }, refuse },
-                .{ .clone, .{ fork | CLONE.PTRACE, 0, 0 }, refuse },
-                .{ .clone3, .{ 0, 0, 0 }, 0x00050026 }, // ENOSYS
-                .{ .tgkill, .{ 1234, 1235, 10 }, allow },
-                .{ .tgkill, .{ 1, 1, 9 }, of_processes },
-                .{ .kill, .{ 1, 9, 0 }, of_processes },
-                .{ .execve, .{ 0, 0, 0 }, refuse },
-                .{ .openat, .{ 0, 0, 0 }, refuse },
-                .{ .socket, .{ 0, 0, 0 }, refuse },
-                .{ .connect, .{ 0, 0, 0 }, refuse },
-                .{ .ptrace, .{ 0, 0, 0 }, refuse },
-                .{ .ioctl, .{ 0, 0, 0 }, refuse },
+            const cases = [_]struct { Call, [4]u64, u32 }{
+                .{ .read, .{ 0, 0, 0, 0 }, allow },
+                .{ .exit_group, .{ 0, 0, 0, 0 }, allow },
+                .{ .mmap, .{ 0, 4096, read_write, 0 }, allow },
+                .{ .mmap, .{ 0, 4096, executable, 0 }, refuse },
+                .{ .mprotect, .{ 0, 4096, read_write, 0 }, allow },
+                .{ .mprotect, .{ 0, 4096, executable, 0 }, refuse },
+                .{ .clone, .{ thread, 0, 0, 0 }, allow },
+                .{ .clone, .{ fork, 0, 0, 0 }, of_processes },
+                .{ .clone, .{ fork | CLONE.NEWUSER, 0, 0, 0 }, refuse },
+                .{ .clone, .{ fork | CLONE.PTRACE, 0, 0, 0 }, refuse },
+                .{ .clone3, .{ 0, 0, 0, 0 }, 0x00050026 }, // ENOSYS
+                .{ .tgkill, .{ 1234, 1235, 10, 0 }, allow },
+                .{ .tgkill, .{ 1, 1, 9, 0 }, of_processes },
+                .{ .kill, .{ 1, 9, 0, 0 }, of_processes },
+                .{ .execve, .{ 0, 0, 0, 0 }, refuse },
+                .{ .openat, .{ 0, 0, 0, 0 }, refuse },
+                // Connections come from listeners and from the broker (host_tcp.zig).
+                .{ .accept4, .{ 0, 0, 0, 0 }, allow },
+                .{ .epoll_pwait2, .{ 0, 0, 0, 0 }, allow },
+                .{ .setsockopt, .{ 0, 0, 0, 0 }, allow },
+                .{ .getsockopt, .{ 0, 0, 0, 0 }, allow },
+                .{ .shutdown, .{ 0, 0, 0, 0 }, allow },
+                .{ .recvmsg, .{ 0, 0, 0, 0 }, allow },
+                .{ .sendmsg, .{ 0, 0, linux.MSG.NOSIGNAL, 0 }, allow },
+                .{ .sendmsg, .{ 0, 0, linux.MSG.FASTOPEN, 0 }, refuse },
+                .{ .sendto, .{ 0, 0, 0, linux.MSG.NOSIGNAL }, allow },
+                .{ .sendto, .{ 0, 0, 0, linux.MSG.NOSIGNAL | linux.MSG.FASTOPEN }, refuse },
+                .{ .socket, .{ 0, 0, 0, 0 }, refuse },
+                .{ .connect, .{ 0, 0, 0, 0 }, refuse },
+                .{ .ptrace, .{ 0, 0, 0, 0 }, refuse },
+                .{ .ioctl, .{ 0, 0, 0, 0 }, refuse },
             };
             for (cases) |case| {
                 testing.expectEqual(case[2], verdictOf(&filter, arch, @backingInt(case[0]), case[1])) catch |err| {
@@ -262,7 +276,7 @@ test "the filter allows what the host does, and looks at arguments" {
                 };
             }
             // Numbers mean something else to another architecture, such as that of 32-bit programs.
-            try testing.expectEqual(0x80000000, verdictOf(&filter, @fromBackingInt(@intCast(0x4000_0003)), @backingInt(Call.read), .{ 0, 0, 0 }));
+            try testing.expectEqual(0x80000000, verdictOf(&filter, @fromBackingInt(@intCast(0x4000_0003)), @backingInt(Call.read), .{ 0, 0, 0, 0 }));
         }
     }
 }

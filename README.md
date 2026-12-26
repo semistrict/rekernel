@@ -164,6 +164,10 @@ All of the guest's CPUs are threads of one host process then, and what the image
 - a trap ends the process by a signal, as an access outside of its memory does, and not the image;
 - `fork()` fails in a signal handler (`ENOSYS`), as in a browser's guest;
 - memory costs more when it is touched for the first time;
+- programs use Linux's own sockets, `epoll` among them, and see an Ethernet device `eth0` (`10.0.2.15/24`, gateway
+  `10.0.2.2`, name server `10.0.2.3`). TCP connections to outside, and to published ports (`-p`), are sockets of the
+  host, at its speed; UDP and ICMP go through `eth0`. The options are those of
+  [Outbound Networking](#outbound-networking---no-net----allow-host);
 - one process is kept from another's memory by the bounds checks of compiled code and by the guest kernel, not by the
   host's process boundary. Around the image are the same sandbox and the same checks (see [SECURITY.md](SECURITY.md)).
 
@@ -230,6 +234,9 @@ calls (including across `fork()`ed SMP worker processes):
 
 # Restrict outbound traffic to an explicit allowlist (IP, CIDR, or hostname, optional :PORT)
 ./result/bin/my-unikernel --cpus 4 --allow-host api.example.com:443 --allow-host 10.0.0.0/8
+
+# A server on the host itself, on its loopback interface: only for who names it (programs with address spaces of their own)
+./result/bin/my-unikernel --cpus 4 --allow-host 10.0.2.2:5432
 
 # Deny all outbound networking completely
 ./result/bin/my-unikernel --cpus 4 --no-net

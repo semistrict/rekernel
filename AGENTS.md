@@ -89,11 +89,14 @@ emulation, and zero Node.js dependency.
 - `src/seal.zig` — orchestrates asset packing, pure-Wasm64 unikernel linking, and `wasm2c` AOT sealing
 - `scripts/apply-kernel-patches.py` — applies guest kernel patches from `unkernel/kernel/patches/linux/` + downstream `--extra-patch` / `--extra-config`
 - `scripts/bench-selfhost.sh` — times a CMake + Ninja build in self-hosting images against each other and native toolchains
+- `test/sockets.sh` — tests connections between programs of a native image and the host
 - `scripts/build-program-test.sh` — builds the kernel of `unkernel/test/programs.test.ts` (programs run from files)
 - `SECURITY.md` — Wasm SFI + process-split SMP COW + Seatbelt/seccomp security model
 - `runtime/` — host runtimes (`rekernel_host.zig`, `rekernel-snapshot-host.c`)
 - `runtime/sandbox.zig` — the host's sandbox (Seatbelt, seccomp-bpf)
 - `runtime/fibers.zig` — a native stack for each of the guest's tasks
+- `runtime/kwnet_broker.zig` — the other end of the guest's Ethernet device, outside of the sandbox
+- `runtime/{host_tcp,tcp_calls,fd_passing}.zig` — TCP connections of the guest that are sockets of the host
 - `runtime/{program_host,programs,windows,cpu_threads,ticker}.zig` & `runtime/uk_programs.{c,h}` — programs with address
   spaces of their own: what the kernel asks for them, their instances, the address spaces, CPUs as threads, interrupts
 - `wabt/` — git submodule (`semistrict/wabt`, `wasm2c` compiler & C Wasm runtime)

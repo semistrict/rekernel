@@ -817,18 +817,30 @@ test "kwnet_broker checksum and DNS QNAME parser handle valid and malformed inpu
     try std.testing.expect(pol.isDomainAllowed("example.com"));
     try std.testing.expect(pol.isDomainAllowed("EXAMPLE.COM."));
     try std.testing.expect(!pol.isDomainAllowed("evil.com"));
-    pol.recordDns(.{ 93, 184, 216, 34 }, "example.com.", 0);
-    try std.testing.expect(pol.isIpPortAllowed(.{ 93, 184, 216, 34 }, 443, 0));
-    try std.testing.expect(!pol.isIpPortAllowed(.{ 93, 184, 216, 34 }, 80, 0));
-    // Virtual subnet 10.0.2.0/24 and host loopback 127.0.0.0/8 always denied
-    try std.testing.expect(!pol.isIpPortAllowed(.{ 127, 0, 0, 1 }, 443, 0));
-    try std.testing.expect(!pol.isIpPortAllowed(.{ 10, 0, 2, 2 }, 443, 0));
+    pol.recordDns(.{ 93, 184, 216, 34 }, "example.com.");
+    try std.testing.expectEqual([4]u8{ 93, 184, 216, 34 }, pol.destination(.{ 93, 184, 216, 34 }, 443));
+    try std.testing.expectEqual(null, pol.destination(.{ 93, 184, 216, 34 }, 80));
+    // The virtual subnet 10.0.2.0/24 and the host's loopback 127.0.0.0/8 are always denied
+    try std.testing.expectEqual(null, pol.destination(.{ 127, 0, 0, 1 }, 443));
+    try std.testing.expectEqual(null, pol.destination(.{ 10, 0, 2, 2 }, 443));
+
+    // The gateway is the host itself, for a rule that is for just that address
+    const open = kwnet_broker.PolicyCtx.initWithResolve(&.{}, false);
+    try std.testing.expectEqual([4]u8{ 1, 1, 1, 1 }, open.destination(.{ 1, 1, 1, 1 }, 443));
+    try std.testing.expectEqual(null, open.destination(.{ 10, 0, 2, 2 }, 443));
+    const wide = kwnet_broker.PolicyCtx.initWithResolve(&.{"10.0.0.0/8"}, false);
+    try std.testing.expectEqual([4]u8{ 10, 1, 2, 3 }, wide.destination(.{ 10, 1, 2, 3 }, 443));
+    try std.testing.expectEqual(null, wide.destination(.{ 10, 0, 2, 2 }, 443));
+    const named = kwnet_broker.PolicyCtx.initWithResolve(&.{"10.0.2.2:5432"}, false);
+    try std.testing.expectEqual([4]u8{ 127, 0, 0, 1 }, named.destination(.{ 10, 0, 2, 2 }, 5432));
+    try std.testing.expectEqual(null, named.destination(.{ 10, 0, 2, 2 }, 5433));
+    try std.testing.expectEqual(null, named.destination(.{ 10, 0, 2, 3 }, 5432));
 
     // Invalid --allow-host spec must fail closed
     const specs_bad = [_][*:0]const u8{":bad"};
     const pol_bad = kwnet_broker.PolicyCtx.initWithResolve(&specs_bad, false);
     try std.testing.expect(!pol_bad.isDomainAllowed("example.com"));
-    try std.testing.expect(!pol_bad.isIpPortAllowed(.{ 1, 1, 1, 1 }, 443, 0));
+    try std.testing.expectEqual(null, pol_bad.destination(.{ 1, 1, 1, 1 }, 443));
 
     // Regression (#5876): malformed custom section with unterminated LEB128 name length must return null, not underflow
     const bad_wasm = "\x00asm\x01\x00\x00\x00\x00\x01\x80\x00\x00";

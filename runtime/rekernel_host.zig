@@ -21,6 +21,7 @@ const cfg = @import("uk_cfg");
 const wire = @import("host_wire.zig");
 const Cmdline = @import("cmdline.zig").Cmdline;
 const exec_broker = @import("exec_broker.zig");
+const fd_passing = @import("fd_passing.zig");
 const disp = @import("display_wire.zig");
 const kwnet = @import("kwnet_broker.zig");
 const jit_canon = @import("jit_canon.zig");
@@ -29,6 +30,8 @@ const Fibers = fibers.Fibers;
 const futex = @import("futex.zig");
 const cpu_threads = @import("cpu_threads.zig");
 const program_host = @import("program_host.zig");
+const host_tcp = @import("host_tcp.zig");
+const tcp_calls = @import("tcp_calls.zig");
 const programs = @import("programs.zig");
 const sandbox = @import("sandbox.zig");
 
@@ -102,6 +105,7 @@ const MS_SYNC_FLAG: c_int = if (is_macos) 0x0010 else 4;
 const KW_W2C_IRQ_NET: u32 = 2;
 const KW_W2C_IRQ_INPUT: u32 = 5;
 const KW_W2C_IRQ_VSOCK: u32 = 6;
+pub const KW_W2C_IRQ_TCP: u32 = 16;
 
 const KW_W2C_ERR_INVALID: c_int = -1;
 const KW_W2C_ERR_TRAP: c_int = -2;
@@ -526,6 +530,8 @@ pub const KwW2cVm = struct {
     cpu: Cpu = .{},
     threads: if (cfg.has_programs) cpu_threads.CpuThreads else void = if (cfg.has_programs) .{} else {},
     program_host: if (cfg.has_programs) *program_host.ProgramHost else void = undefined,
+    /// Null: the guest has the TCP connections that its own kernel makes, or those of `wasm_hnet_*`.
+    tcp: ?*tcp_calls.Tcp = null,
     smp_ctrl: ?*SmpCtrl = null,
     det: ?*DetState = null,
     det_local: DetState = .{},
@@ -1793,13 +1799,22 @@ fn hostIrqs(vm: *const KwW2cVm) ?*u32 {
 }
 
 /// Raise an interrupt from the host. False if the kernel has no word for them.
-fn raiseHostIrq(vm: *KwW2cVm, bit: u5) bool {
+pub fn raiseHostIrq(vm: *KwW2cVm, bit: u5) bool {
     const irqs = hostIrqs(vm) orelse return false;
-    const before = @atomicRmw(u32, irqs, .Or, @as(u32, 1) << bit, .release);
+    const before = @atomicRmw(u32, irqs, .Or, @as(u32, 1) << bit, .seq_cst);
     // With others pending, the first CPU does not wait.
     if (before == 0) _ = uk_meta_atomic_notify(vm.mem.?, vm.irq_word_addr, 1);
-    if (cfg.has_programs) vm.program_host.kick(0);
+    kickCpu(vm, 0);
     return true;
+}
+
+/// CPU `id` has an interrupt, for which it looks when it runs the kernel, or waits for one with a futex.
+fn kickCpu(vm: *KwW2cVm, id: u32) void {
+    if (cfg.has_programs) vm.program_host.kick(id);
+    if (vm.tcp) |tcp| tcp.host.kick(id);
+}
+export fn w2c_unkernel_wasm_cpu_kick(cpu: *Cpu, id: u32) callconv(.c) void {
+    kickCpu(cpu.vm, id);
 }
 
 /// Have the first CPU look at checkExitRequested(), wherever it waits.
@@ -3355,7 +3370,8 @@ fn kwnetRxLoop(_: ?*anyopaque) callconv(.c) ?*anyopaque {
     return null;
 }
 
-fn spawnKwnetBroker(allow_specs: []const [*:0]const u8) bool {
+/// `connections`, if there are any, is for those of `vm.tcp`, which the broker makes.
+fn spawnKwnetBroker(allow_specs: []const [*:0]const u8, connections: ?*fd_passing.Pair) bool {
     var pair: [2]c_int = .{ -1, -1 };
     if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair) != 0) return false;
     const sock_buf_sz: c_int = 1024 * 1024;
@@ -3385,9 +3401,11 @@ fn spawnKwnetBroker(allow_specs: []const [*:0]const u8) bool {
             g_display_shm = null;
         }
         closeHostOnlyFdsInChild();
-        kwnet.brokerLoop(pair[0], allow_specs);
+        if (connections) |ends| ends.taker.close();
+        kwnet.brokerLoop(pair[0], if (connections) |ends| &ends.giver else null, allow_specs);
     }
     _ = c.close(pair[0]);
+    if (connections) |ends| ends.giver.close();
     g_kwnet_fd = pair[1];
     g_kwnet_broker_pid = pid;
     registerHostOnlyFd(g_kwnet_fd);
@@ -3959,7 +3977,7 @@ fn runResult(vm: *KwW2cVm, how: c_int, code: c_int) c_int {
 
 /// The CPUs go on, for as long as the process does: nothing of the machine can be freed.
 fn runWithPrograms(vm: *KwW2cVm) c_int {
-    vm.program_host.start() catch return KW_W2C_ERR_INVALID;
+    vm.program_host.start(tcp_calls.watch(vm)) catch return KW_W2C_ERR_INVALID;
     const end = vm.threads.run(vm) catch return KW_W2C_ERR_INVALID;
     return runResult(vm, end.how, end.code);
 }
@@ -5670,6 +5688,33 @@ fn bindTcpListener(host_port: u16) c_int {
     return fd;
 }
 
+/// A listener for each of `ports`. In the sandbox, the host cannot make any.
+fn bindTcpListeners(ports: []const PortMapping, listeners: []c_int) bool {
+    for (ports, 0..) |port, i| {
+        listeners[i] = bindTcpListener(port.host_port);
+        if (listeners[i] < 0) {
+            var buf: [128]u8 = undefined;
+            writeStderr(std.fmt.bufPrint(&buf, "rekernel-host: failed to bind 127.0.0.1:{d}\n", .{port.host_port}) catch "rekernel-host: bind failed\n");
+            for (listeners[0..i]) |listener| _ = c.close(listener);
+            return false;
+        }
+        registerHostOnlyFd(listeners[i]);
+    }
+    return true;
+}
+
+/// Let the process have more descriptors: `wanted`, if the system gives that many to one.
+fn raiseDescriptorLimit(wanted: c.rlim_t) void {
+    var limit: c.rlimit = undefined;
+    if (c.getrlimit(.NOFILE, &limit) != 0) return;
+    // macOS refuses more than kern.maxfilesperproc, whatever the limit says.
+    for ([_]c.rlim_t{ wanted, 10240, 4096 }) |some| {
+        const target = @min(some, wanted, limit.max);
+        if (limit.cur >= target) return;
+        if (c.setrlimit(.NOFILE, &.{ .cur = target, .max = limit.max }) == 0) return;
+    }
+}
+
 fn queueVsockPkt(
     mux: *PortForwardMux,
     src_port: u32,
@@ -6638,10 +6683,14 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         g_display_mu_init = true;
     }
 
-    // Set up built-in TCP port forwarding when --vsock-fd is not supplied by an external supervisor.
+    // An external supervisor, which has --vsock-fd, forwards the ports itself.
+    const publishes = vsock_fd < 0 and !no_ports and num_ports > 0;
+    var listeners: [MAX_PORT_MAPPINGS]c_int = undefined;
+    if (publishes and !bindTcpListeners(ports[0..num_ports], &listeners)) return 1;
+
     var port_mux: PortForwardMux = .{};
     var internal_vsock_pair: [2]c_int = .{ -1, -1 };
-    const use_builtin_ports = (vsock_fd < 0 and !no_ports and num_ports > 0);
+    const use_builtin_ports = publishes and !cfg.has_programs; // or else they are for vm.tcp
     if (use_builtin_ports) {
         if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &internal_vsock_pair) != 0) {
             perror("rekernel-host: socketpair for port forwarding");
@@ -6659,8 +6708,6 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         registerHostOnlyFd(internal_vsock_pair[0]);
         vsock_fd = internal_vsock_pair[1];
 
-        // Pre-bind all TCP listeners BEFORE kw_w2c_apply_sandbox() so zero network
-        // permissions are needed after entering Seatbelt / seccomp-bpf!
         var ports_env_buf: [512]u8 = undefined;
         var pos: usize = 0;
         const prefix = "kw.env.REKERNEL_PORTS=";
@@ -6668,19 +6715,8 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         pos = prefix.len;
 
         for (0..num_ports) |pi| {
-            const lfd = bindTcpListener(ports[pi].host_port);
-            if (lfd < 0) {
-                var ebuf: [128]u8 = undefined;
-                const emsg = std.fmt.bufPrint(&ebuf, "rekernel-host: failed to bind 127.0.0.1:{d}\n", .{ports[pi].host_port}) catch "rekernel-host: bind failed\n";
-                writeStderr(emsg);
-                for (0..port_mux.num_listeners) |k| _ = c.close(port_mux.listeners[k].fd);
-                _ = c.close(internal_vsock_pair[0]);
-                _ = c.close(internal_vsock_pair[1]);
-                return 1;
-            }
-            registerHostOnlyFd(lfd);
             port_mux.listeners[port_mux.num_listeners] = .{
-                .fd = lfd,
+                .fd = listeners[pi],
                 .host_port = ports[pi].host_port,
                 .guest_port = ports[pi].guest_port,
             };
@@ -6697,8 +6733,12 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         cmdline.append("kw.env.REKERNEL_PORTS=") catch return cmdlineTooLong();
     }
 
+    const has_net = !no_net and snapshot_out_fd < 0;
     var host_dns: HostDnsInfo = .{};
-    if (!no_net and snapshot_out_fd < 0) {
+    if (has_net and cfg.has_programs) {
+        // The virtual network's, which asks the host's.
+        if (!cmdline.hasOption("kw.dns=")) cmdline.append("kw.dns=" ++ comptime kwnet.addressText(kwnet.DNS_IP)) catch return cmdlineTooLong();
+    } else if (has_net) {
         host_dns = detectHostDnsServers();
         if (host_dns.cmdline_len > 0 and !cmdline.hasOption("kw.dns=")) {
             cmdline.append(host_dns.cmdline_buf[0..host_dns.cmdline_len]) catch return cmdlineTooLong();
@@ -6791,30 +6831,20 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
             }
         }
     }
-    // Raise RLIMIT_NOFILE before pre-creating per-CPU wake pipes & pre-bound listeners.
-    {
-        var rl: c.rlimit = undefined;
-        if (c.getrlimit(c.rlimit_resource.NOFILE, &rl) == 0) {
-            const want: c.rlim_t = 4096;
-            const target = if (rl.max != c.RLIM.INFINITY and rl.max < want) rl.max else want;
-            if (rl.cur < target) {
-                rl.cur = target;
-                _ = c.setrlimit(c.rlimit_resource.NOFILE, &rl);
-            }
-        }
-    }
+    // Each of the guest's connections is a descriptor here. Those of hnet are fewer.
+    raiseDescriptorLimit(if (cfg.has_programs) host_tcp.HostTcp.max_connections else 4096);
 
     // Pre-create the other CPUs' hnet wake pipes BEFORE entering Seatbelt/seccomp so forked
     // vCPU host processes inherit them and can wake each other out of host poll().
     const wake_cpu_count: usize = if (cfg.is_smp) @min(if (req_cpus > 0) req_cpus else KW_MAX_CPUS, KW_MAX_CPUS) else 1;
-    for (1..wake_cpu_count) |ci| {
+    if (!cfg.has_programs) for (1..wake_cpu_count) |ci| {
         var pfd: [2]c_int = .{ -1, -1 };
         if (c.pipe(&pfd) == 0) {
             setNonBlockCloexec(pfd[0]);
             setNonBlockCloexec(pfd[1]);
             g_hnet_wake_pipes[ci] = pfd;
         }
-    }
+    };
 
     if (use_builtin_ports) {
         if (c.pipe(&port_mux.ctrl_pipe) == 0) {
@@ -6832,18 +6862,33 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
 
     // Spawn all pre-sandbox broker child processes BEFORE starting helper threads so fork()
     // never runs while helper threads hold mutexes.
-    if (!no_net and snapshot_out_fd < 0) {
-        if (!spawnEgressBroker(allow_hosts[0..num_allow_hosts], host_dns)) {
+    var tcp_broker: ?fd_passing.Pair = if (has_net and cfg.has_programs) fd_passing.pair() orelse {
+        perror("rekernel-host: socketpair for connections");
+        return 255;
+    } else null;
+    if (has_net) {
+        if (!cfg.has_programs and !spawnEgressBroker(allow_hosts[0..num_allow_hosts], host_dns)) {
             perror("rekernel-host: spawn egress broker");
             return 255;
         }
         _ = pthread_mutex_init(&g_kwnet_rx_mu, null);
         _ = pthread_mutex_init(&g_kwnet_tx_mu, null);
         g_kwnet_mu_init = true;
-        if (!spawnKwnetBroker(allow_hosts[0..num_allow_hosts])) {
+        if (!spawnKwnetBroker(allow_hosts[0..num_allow_hosts], if (tcp_broker) |*ends| ends else null)) {
             perror("rekernel-host: spawn kwnet broker");
             return 255;
         }
+        if (tcp_broker) |ends| {
+            registerHostOnlyFd(ends.taker.socket);
+            registerHostOnlyFd(ends.taker.arrivals);
+        }
+    }
+    if (cfg.has_programs and (has_net or publishes)) {
+        const published = if (publishes) num_ports else 0;
+        vm.tcp = tcp_calls.Tcp.create(ports[0..published], listeners[0..published], if (tcp_broker) |ends| ends.taker else null) catch {
+            perror("rekernel-host: no room for the guest's connections");
+            return 255;
+        };
     }
 
     // Opt-in pre-sandbox dynamic exec broker (strictly disabled by default; requires --enable-wasm-exec or --enable-arm64-exec).
@@ -6867,7 +6912,7 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         }
     }
 
-    if (!no_net and snapshot_out_fd < 0 and g_kwnet_fd >= 0) {
+    if (has_net and g_kwnet_fd >= 0) {
         g_kwnet_vm = vm;
         if (pthread_create(&g_kwnet_rx_thread, null, kwnetRxLoop, null) == 0) {
             g_kwnet_rx_started = true;
@@ -6965,7 +7010,9 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
 
 comptime {
     if (cfg.has_programs and (!cfg.is_smp or cfg.is_lib or cfg.is_snapshot)) @compileError("programs in windows are for SMP executables");
-    _ = program_host; // its host functions
+    // Their host functions.
+    _ = program_host;
+    _ = tcp_calls;
     if (!cfg.is_lib) {
         @export(&hostMain, .{ .name = "main", .linkage = .strong });
     }

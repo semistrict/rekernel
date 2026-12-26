@@ -84,12 +84,13 @@ pub const ProgramHost = struct {
         return self;
     }
 
-    /// Before the first CPU.
-    pub fn start(self: *ProgramHost) error{NoThread}!void {
+    /// Before the first CPU. `watch`: for what comes while the CPUs run programs.
+    pub fn start(self: *ProgramHost, watch: ?ticker_zig.Watch) error{NoThread}!void {
         handle(.BUS, onBus, stops_program);
         handle(.SEGV, onSegv, c.SA.ONSTACK);
         handle(OnCpu.interrupt_signal, onInterrupt, stops_program);
         if (on_other_stack) handle(.TRAP, onCalled, c.SA.ONSTACK);
+        self.ticker.watch = watch;
         try self.ticker.start();
     }
 
@@ -376,7 +377,4 @@ export fn w2c_unkernel_wasm_mmu_map_range(cpu: *Cpu, window: u32, page: u32, cou
 /// All that the pages allow goes, even where the kernel would only take back that a program may write to them.
 export fn w2c_unkernel_wasm_mmu_clear_range(cpu: *Cpu, window: u32, page: u32, count: u32, _: u32) callconv(.c) void {
     if (cfg.has_programs) cpu.vm.program_host.windows.clearPages(window, page, count) catch {};
-}
-export fn w2c_unkernel_wasm_cpu_kick(cpu: *Cpu, id: u32) callconv(.c) void {
-    if (cfg.has_programs) cpu.vm.program_host.kick(id);
 }

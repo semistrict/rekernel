@@ -10,7 +10,8 @@
 # and where programs can have address spaces of their own (Linux, and Macs with Apple silicon):
 #
 #   programs           memory, fork(), signals and interrupts of such programs, by the tests of those
-#                      that a browser's guest runs (unkernel/test/programs) and those of `cow-fork`
+#                      that a browser's guest runs (unkernel/test/programs) and of `cow-fork`, and
+#                      their connections with this machine (test/sockets.sh)
 #   selfhost-programs  as `selfhost`, by `selfHostProgramsImage`
 {
   pkgs,
@@ -48,10 +49,7 @@ let
       ${cowForkLib}/lib/libcow-fork-stress.a -lm -lpthread -o "$out"
   '';
 
-  programs = {
-    mmu = "${testPrograms}/mmu.c";
-    forks = "${testPrograms}/forks.c";
-    interrupts = "${testPrograms}/interrupts.c";
+  programs = lib.genAttrs [ "mmu" "forks" "interrupts" "sockets" ] (name: "${testPrograms}/${name}.c") // {
     cow-fork-stress = "${../test/fixtures/cow-fork-stress.c}";
   };
   linkedPrograms = programPkgs.runCommandCC "rekernel-test-programs" { } (
@@ -70,6 +68,11 @@ let
     inherit cmdline;
     apps = map (name: { inherit name; path = "${linkedPrograms}/bin/${name}"; }) (lib.attrNames programs);
   };
+
+  # The other end of the image's connections.
+  sockets = pkgs.runCommandCC "rekernel-sockets" { } ''
+    $CC -Wall -O2 ${testPrograms}/sockets.c -lpthread -o "$out"
+  '';
 
   # A test script, with `run NAME IMAGE ARGUMENT...`: the image has to end well and print PASS,
   # and nothing that a kernel in trouble does. `suite` is for the programs that print "ok TEST" or
@@ -205,6 +208,10 @@ in
 
     # All of the memory is for programs, but for the little that the kernel needs.
     suite small 15 "$image" --cpus 4 --mem 48 -- mmu suite 4
+
+    mkdir logs
+    LOGS="$PWD/logs" bash ${../test/sockets.sh} "$image" ${sockets} 1 4 32
+    echo "ok sockets" | tee -a "$out"
 
     run cpus-8 "$image" --cpus 8 -- /usr/bin/cow-fork-stress
     run cpus-32 "$image" --cpus 32 -- /usr/bin/cow-fork-stress

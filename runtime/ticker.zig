@@ -3,7 +3,7 @@
 //
 // Programs in windows (windows.zig) do not look for interrupts themselves. This thread stops the ones
 // that run, again and again, for the guest's kernel to see what time it is and what else waits for the
-// CPU.
+// CPU. Meanwhile it can watch for something that a CPU would wait for if one had nothing to run.
 
 const std = @import("std");
 const c = std.c;
@@ -20,6 +20,13 @@ pub const Activity = enum(u8) {
     missed,
 };
 
+/// What this thread does in place of sleeping.
+pub const Watch = struct {
+    context: *anyopaque,
+    /// Returns once it has told a CPU of something, or after `ns`.
+    wait: *const fn (context: *anyopaque, ns: u64) void,
+};
+
 /// `Cpu` has `activity() Activity`, and `interrupt() void`, which sends its thread a signal.
 pub fn Ticker(comptime Cpu: type) type {
     return struct {
@@ -28,6 +35,7 @@ pub fn Ticker(comptime Cpu: type) type {
         /// The CPUs, in the order that they start.
         cpus: []const std.atomic.Value(?*Cpu),
         interval_ns: u64 = default_interval_ns,
+        watch: ?Watch = null,
         /// Other threads wake this one by a change of it.
         state: std.atomic.Value(u32) = .init(running),
 
@@ -56,9 +64,19 @@ pub fn Ticker(comptime Cpu: type) type {
                     if (self.busiest() != .idle) self.state.store(running, .seq_cst);
                     while (self.state.load(.seq_cst) == asleep) _ = futex.wait(&self.state.raw, asleep, null, .process);
                 },
-                .kernel, .program => sleep(self.interval_ns),
+                .kernel, .program => self.pause(),
                 .missed => sleep(@min(self.interval_ns, retry_ns)),
             };
+        }
+
+        fn pause(self: *Self) void {
+            const watch = self.watch orelse return sleep(self.interval_ns);
+            const start_ns = now();
+            while (true) {
+                const passed = now() - start_ns;
+                if (passed >= self.interval_ns) return;
+                watch.wait(watch.context, self.interval_ns - passed);
+            }
         }
 
         fn busiest(self: *Self) Activity {
@@ -88,9 +106,15 @@ pub const default_interval_ns = 4 * std.time.ns_per_ms;
 /// Until a program has room on its stack again, or is no longer between two states of fork().
 const retry_ns = 50 * std.time.ns_per_us;
 
-fn sleep(ns: u64) void {
+pub fn sleep(ns: u64) void {
     const time: c.timespec = .{ .sec = @intCast(ns / std.time.ns_per_s), .nsec = @intCast(ns % std.time.ns_per_s) };
     _ = c.nanosleep(&time, null);
+}
+
+fn now() u64 {
+    var time: c.timespec = undefined;
+    _ = c.clock_gettime(.MONOTONIC, &time);
+    return @as(u64, @intCast(time.sec)) * std.time.ns_per_s + @as(u64, @intCast(time.nsec));
 }
 
 // ---- Tests ----
@@ -112,10 +136,22 @@ const TestCpu = struct {
         while (self.interrupts.load(.seq_cst) -% from < count) sleep(std.time.ns_per_ms / 10);
     }
 
+    /// As something that comes all the time.
+    fn watch(context: *anyopaque, ns: u64) void {
+        const count: *std.atomic.Value(u32) = @ptrCast(@alignCast(context));
+        _ = count.fetchAdd(1, .seq_cst);
+        sleep(@min(ns, std.time.ns_per_us));
+    }
+
     // A ticker never ends, nor what it looks at.
     var cpus: [3]TestCpu = @splat(.{});
     var slots: [4]std.atomic.Value(?*TestCpu) = @splat(.init(null));
-    var ticker: Ticker(TestCpu) = .{ .cpus = &slots, .interval_ns = std.time.ns_per_ms / 10 };
+    var watched: std.atomic.Value(u32) = .init(0);
+    var ticker: Ticker(TestCpu) = .{
+        .cpus = &slots,
+        .interval_ns = std.time.ns_per_ms / 10,
+        .watch = .{ .context = &watched, .wait = &watch },
+    };
 };
 
 test "a program is interrupted, and nobody else" {
@@ -139,4 +175,5 @@ test "a program is interrupted, and nobody else" {
     }
     try testing.expectEqual(0, cpus[0].interrupts.load(.seq_cst));
     try testing.expectEqual(0, cpus[1].interrupts.load(.seq_cst));
+    try testing.expect(TestCpu.watched.load(.seq_cst) > 0);
 }

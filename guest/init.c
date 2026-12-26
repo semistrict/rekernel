@@ -2,14 +2,12 @@
 // Copyright (C) 2026 rekernel contributors
 //
 // PID 1 of an image whose command is a program from a file. It is part of the kernel's image, and does what a
-// container's runtime would: the file systems that programs expect, the loopback interface, a terminal that a shell
-// can control. Then it runs the command, reaps the orphans, and ends as the command did, with that the machine.
+// container's runtime would: the file systems that programs expect, the network, a terminal that a shell can
+// control. Then it runs the command, reaps the orphans, and ends as the command did, with that the machine.
 
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <net/if.h>
-#include <netinet/in.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -17,10 +15,11 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#include "../unkernel/guest/src/kw_net_up.h"
 
 extern char **environ;
 
@@ -53,20 +52,6 @@ static void mount_all(void)
 	/* The image may have it, with files in it, but without the mode. */
 	(void)mkdir("/tmp", 01777);
 	(void)chmod("/tmp", 01777);
-}
-
-static void loopback_up(void)
-{
-	struct ifreq ifr = { .ifr_name = "lo" };
-	int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-
-	if (s < 0)
-		return;
-	if (ioctl(s, SIOCGIFFLAGS, &ifr) == 0) {
-		ifr.ifr_flags |= IFF_UP;
-		(void)ioctl(s, SIOCSIFFLAGS, &ifr);
-	}
-	close(s);
 }
 
 static int is_program(const char *path)
@@ -108,7 +93,7 @@ int rk_init_main(char **argv)
 	pid_t pid, got;
 
 	mount_all();
-	loopback_up();
+	(void)kw_net_up();
 	set_defaults();
 	/* Its session is the command's too, whose signals from the terminal do not end PID 1. */
 	(void)setsid();

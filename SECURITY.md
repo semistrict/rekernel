@@ -198,8 +198,17 @@ failure to apply the sandbox aborts startup):
       providing ARP/DHCP/ICMP/DNS/TCP/UDP NAT while enforcing the exact same
       `--allow-host` policy (preserving port restrictions on resolved domains)
       and unconditionally blocking `10.0.2.0/24`, `127.0.0.0/8`, and `0.0.0.0/8`.
+      The gateway, `10.0.2.2`, is the host's loopback interface, but only for the
+      ports that a rule names: `--allow-host 10.0.2.2:PORT`.
+  - A guest whose programs have address spaces of their own uses only the second
+    broker. Its TCP connections are sockets of the host (`runtime/host_tcp.zig`):
+    the broker looks at the same rules, connects, and passes the socket to the
+    sandboxed process, which only sends and receives with it. Handles that the
+    guest's kernel names are checked at each call.
   - The sandboxed Wasm host process itself still holds **zero** `socket()`,
-    `bind()`, or `connect()` syscall authority.
+    `bind()`, or `connect()` syscall authority. Nor can it have a connected
+    socket connect anew: `seccomp-bpf` refuses `sendto` and `sendmsg` with
+    `MSG_FASTOPEN`.
 - **Display & Input (`--display` / `--display-headless` — `kwfb` & `kwinput`):**
   - Disabled by default (guests receive `-ENODEV` for `kwfb`/`kwinput` unless
     explicitly enabled).
