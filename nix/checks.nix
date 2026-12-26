@@ -9,6 +9,7 @@
 {
   pkgs,
   mkUnikernel,
+  rekernel,
   kernelKit,
   selfHostImage,
 }:
@@ -39,13 +40,13 @@ let
   # A test script, with `run NAME IMAGE ARGUMENT...`: the image has to end well and print PASS,
   # and nothing that a kernel in trouble does.
   mkCheck = name: script: pkgs.runCommand "rekernel-check-${name}" {
-    nativeBuildInputs = [ pkgs.e2fsprogs ] ++ lib.optional isLinux pkgs.util-linux; # unshare
+    nativeBuildInputs = [ pkgs.e2fsprogs rekernel ] ++ lib.optional isLinux pkgs.util-linux; # unshare
   } ''
     export HOME="$TMPDIR"
     finish() { # NAME STATUS
       cat "$1.log"
       if [ "$2" -ne 0 ] || ! grep -q '^PASS' "$1.log" ||
-        grep -E 'wasm trap|BUG:|WARNING:|Oops|Kernel panic|no free SMP' "$1.log"; then
+        grep -E 'wasm trap|BUG:|WARNING:|Oops|Kernel panic|no free SMP|does not go down' "$1.log"; then
         echo "not ok $1 (status $2)" >&2
         exit 1
       fi
@@ -68,11 +69,13 @@ in
     run cpus-8 "$image" --cpus 8
     run cpus-32 "$image" --cpus 32
     # As a library, with the CPUs that it has when nobody says how many, and without a sandbox.
-    run library ${embedded} killed threads deep exec execlive state spawn orphan twice busy
+    run library ${embedded} rescue killed threads deep exec execlive state spawn orphan twice busy
 
     truncate -s 64M disk.img
     mke2fs -q -t ext4 disk.img
     run calls "$image" --cpus 8 --disk "$PWD/disk.img" -- calls /dev/wda
+    rekernel mkdisk xfs.img --size 512 --fs xfs
+    run files "$image" --cpus 16 --disk "$PWD/xfs.img" -- files /dev/wda
 
     ${lib.optionalString isLinux ''
       # The host makes no more processes, though the guest has CPUs for them: counted in a user

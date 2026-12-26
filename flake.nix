@@ -317,7 +317,7 @@
       checks = forAllSystems (system: import ./nix/checks.nix {
         pkgs = import nixpkgs { inherit system; };
         inherit (self.lib.${system}) mkUnikernel;
-        inherit (self.packages.${system}) kernelKit selfHostImage;
+        inherit (self.packages.${system}) rekernel kernelKit selfHostImage;
       });
 
       # Individual pure-wasm64 distro packages (every package from `mkDistroPkgs`, plus

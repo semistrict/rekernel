@@ -19,6 +19,7 @@
 //   twice     a signal handler and the function of a clone() return in two processes
 //   toobig    execve() refuses more arguments than fit, and returns
 //   orphan    a process outlives its parent
+//   rescue    a thread of the kernel that helped on a process's CPU outlives it
 //   busy      processes come and go while others compute, and make no system call
 //
 // Usage: cow-fork-stress [TEST...] (default: all). Prints "ok NAME" per test
@@ -44,6 +45,11 @@
 //
 // lets a CPU wait for the answers of others that compute, while more go down.
 // DISK has a file system (ext4) that the test may write to.
+//
+//        cow-fork-stress files DISK
+//
+// removes files of an XFS just before their process ends: the kernel gives
+// their space back later, on the CPU that goes down then.
 
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -951,6 +957,80 @@ static void test_busy(void)
 	munmap(busy, 4096);
 }
 
+/* ---- rescue */
+
+/*
+ * Work that the kernel has for one CPU waits there for a thread to run it. If
+ * the CPU's process computes and the thread is long in coming, the kernel sends
+ * a rescuer there, one for all CPUs. It has to be able to leave: the process
+ * ends, its CPU goes down, and the next one needs the rescuer.
+ *
+ * That is so only for the first work on a CPU, whose thread stays. So this test
+ * comes before the others.
+ */
+struct rescue {
+	atomic_int computing; /* the process whose turn it is */
+	atomic_int done;
+};
+
+static void need_rescue(int number, struct rescue *rescue, int turn)
+{
+	char c, name[32], page[4096] = { 0 };
+	int fd;
+
+	CHECK(read(turn, &c, 1) == 1);
+	/* The CPU holds on to the page, and is asked to let go of it. */
+	snprintf(name, sizeof(name), "/rescue-%d", number);
+	fd = open(name, O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+	CHECK(fd >= 0 && write(fd, page, sizeof(page)) == sizeof(page));
+	atomic_store(&rescue->computing, number);
+	while (atomic_load(&rescue->done) < number) {
+		/* Longer than the kernel waits for its thread. */
+		for (double end = now() + 0.05; now() < end;) {
+		}
+		sched_yield();
+	}
+	CHECK(unlink(name) == 0);
+	_exit(7);
+}
+
+static void test_rescue(void)
+{
+	struct rescue *rescue = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	int drop = open("/proc/sys/vm/drop_caches", O_WRONLY | O_CLOEXEC), count = cpus < 8 ? cpus - 1 : 7;
+	int turn[8][2];
+	pid_t pids[8];
+
+	CHECK(rescue != MAP_FAILED && drop >= 0);
+	/* All at once, so that each has a CPU that is new. */
+	for (int i = 1; i <= count; i++) {
+		CHECK(pipe(turn[i]) == 0);
+		pids[i] = xfork();
+		if (pids[i] == 0)
+			need_rescue(i, rescue, turn[i][0]);
+	}
+	for (int i = 1; i <= count; i++) {
+		pid_t pid;
+
+		CHECK(write(turn[i][1], "", 1) == 1);
+		while (atomic_load(&rescue->computing) < i)
+			usleep(1000);
+		/* Returns when the CPU has let go of its pages. */
+		CHECK(write(drop, "1", 1) == 1);
+		atomic_store(&rescue->done, i);
+		CHECK(reap(pids[i]) == 7);
+		/* A fork() waits until the CPU is down, and takes it. */
+		pid = xfork();
+		if (pid == 0)
+			_exit(7);
+		CHECK(reap(pid) == 7);
+		close(turn[i][0]);
+		close(turn[i][1]);
+	}
+	close(drop);
+	munmap(rescue, 4096);
+}
+
 /* ---- calls */
 
 /*
@@ -985,16 +1065,21 @@ static void flush(const char *disk, atomic_int *stop)
 	_exit(0);
 }
 
+static void mount_disk(const char *disk, const char *type)
+{
+	mkdir("/dev", 0755);
+	(void)mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
+	CHECK(mkdir("/disk", 0755) == 0);
+	CHECK(mount(disk, "/disk", type, 0, NULL) == 0);
+}
+
 static int calls(const char *disk)
 {
 	atomic_int *stop = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
 	pid_t pids[3];
 
 	CHECK(stop != MAP_FAILED);
-	mkdir("/dev", 0755);
-	(void)mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
-	CHECK(mkdir("/disk", 0755) == 0);
-	CHECK(mount(disk, "/disk", "ext4", 0, NULL) == 0);
+	mount_disk(disk, "ext4");
 	for (int i = 0; i < 3; i++) {
 		pids[i] = xfork();
 		if (pids[i] == 0) {
@@ -1018,11 +1103,64 @@ static int calls(const char *disk)
 	return 0;
 }
 
+/* ---- files */
+
+static void remove_files(int number)
+{
+	static char block[65536];
+
+	for (int i = 0; i < 6; i++) {
+		char name[32];
+		int fd;
+
+		snprintf(name, sizeof(name), "/disk/%d-%d", number, i);
+		fd = open(name, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+		CHECK(fd >= 0);
+		/*
+		 * With holes, so that there are many pieces to free. A write is
+		 * short where the disk is full until that has been done.
+		 */
+		for (int k = 0; k < 8; k++) {
+			for (size_t done = 0; done < sizeof(block);) {
+				ssize_t n = pwrite(fd, block + done, sizeof(block) - done,
+						   (off_t)k * 200000 + done);
+
+				CHECK(n > 0);
+				done += n;
+			}
+		}
+		if (i == 5)
+			CHECK(fsync(fd) == 0);
+		CHECK(unlink(name) == 0);
+		close(fd);
+	}
+	_exit(7);
+}
+
+static int files(const char *disk)
+{
+	mount_disk(disk, "xfs");
+	for (int round = 0; round < 100; round++) {
+		pid_t pids[6];
+
+		for (int i = 0; i < 6; i++) {
+			pids[i] = xfork();
+			if (pids[i] == 0)
+				remove_files(i);
+		}
+		for (int i = 0; i < 6; i++)
+			CHECK(reap(pids[i]) == 7);
+	}
+	CHECK(umount("/disk") == 0);
+	puts("PASS");
+	return 0;
+}
+
 static const struct {
 	const char *name;
 	void (*run)(void);
 } tests[] = {
-	{ "killed", test_killed }, { "threads", test_threads }, { "deep", test_deep },
+	{ "rescue", test_rescue }, { "killed", test_killed }, { "threads", test_threads }, { "deep", test_deep },
 	{ "exec", test_exec }, { "execth", test_execth }, { "execlive", test_execlive },
 	{ "state", test_state }, { "spawn", test_spawn }, { "toobig", test_toobig },
 	{ "orphan", test_orphan }, { "twice", test_twice }, { "busy", test_busy }, { "churn", test_churn },
@@ -1057,6 +1195,8 @@ int main(int argc, char **argv)
 		return refused(atoi(argv[2]));
 	if (argc == 3 && strcmp(argv[1], "calls") == 0)
 		return calls(argv[2]);
+	if (argc == 3 && strcmp(argv[1], "files") == 0)
+		return files(argv[2]);
 	for (int k = 1; k < argc; k++) {
 		if (!is_test(argv[k])) {
 			fprintf(stderr, "no test %s\n", argv[k]);
