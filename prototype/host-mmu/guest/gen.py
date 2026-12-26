@@ -54,7 +54,7 @@ def main():
     kernel = declarations(pathlib.Path(kernel_dir, "uk.h").read_text())
     implemented = set(re.findall(r"^[\w ]+?[ *](w2c_\w+)\(", pathlib.Path(host).read_text(), re.M))
     lines = ['#include "host.h"']
-    imports, table = {}, []
+    imports, table, weak = {}, [], set()
     for program in programs:
         path, directory = program.split(":")
         name = pathlib.Path(directory).name
@@ -62,9 +62,17 @@ def main():
         mem_size, mem_align = dylink(pathlib.Path(path).read_bytes())
         lines.append(f'#include "{directory}/{name}.h"')
         imports |= {k: v for k, v in declarations(header).items() if k.startswith("w2c_env_")}
+        # Its other imports are addresses of weak symbols that nothing defines.
+        weak |= set(re.findall(r"\bu64\* ?(w2c_GOT0x2E\w+)\((struct w2c_\w+)\*\);", header))
+        modules = re.search(rf"wasm2c_{name}_instantiate\(([^)]*)\)", header)[1].split(", ")[1:]
+        arguments = ", ".join("env" if m == "struct w2c_env*" else "NULL" for m in modules)
+        lines.append(f"static void instantiate_{name}(void *in, struct w2c_env *env)"
+                     f" {{ wasm2c_{name}_instantiate(in, {arguments}); }}")
         fields = "".join(f", .{k} = (void *)w2c_{name}_{mangle(v)}" for k, v in EXPORTS.items())
+        if f"w2c_{name}_0x5F_rk_fork_state(" in header:
+            fields += f", .fork_state = (void *)w2c_{name}_0x5F_rk_fork_state"
         table.append(f'  {{.name = "{name}", .instance_size = sizeof(w2c_{name}), .mem_size = {mem_size}, .mem_align = {mem_align},'
-                     f" .instantiate = (void *)wasm2c_{name}_instantiate{fields}}},")
+                     f" .instantiate = instantiate_{name}{fields}}},")
     lines += ["const struct program programs[] = {", *table, "};",
               f"const int program_count = {len(table)};", "", "// What programs import."]
     globals_ = {"__memory_base": "&env->memory_base", "__table_base": "&env->table_base",
@@ -73,6 +81,7 @@ def main():
         lines.append(f"u64 *w2c_env_{mangle(name)}(struct w2c_env *env) {{ return {value}; }}")
         imports.pop(f"w2c_env_{mangle(name)}", None)
     imports.pop("w2c_env_memory", None)
+    lines += [f"u64 *{name}({owner} *none) {{ static u64 null; (void)none; return &null; }}" for name, owner in sorted(weak)]
     for name, (result, types) in sorted(imports.items()):
         export = name.replace("w2c_env_", "w2c_uk_", 1)
         if export in kernel:

@@ -24,6 +24,7 @@ struct program {
   u32 (*call_clone)(void *, u64 fn, u64 arg);
   void (*call_sighandler)(void *, u64 fn, u32 sig);
   void (*call_sigaction)(void *, u64 fn, u32 sig, u64 info, u64 uc);
+  u32 *(*fork_state)(void *);  // not 0 while fork() unwinds its stack; NULL if it has no fork()
 };
 extern const struct program programs[];
 extern const int program_count;

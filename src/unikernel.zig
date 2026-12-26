@@ -58,6 +58,7 @@ const PROGRAM_ABI = [_][]const u8{
 const PROGRAM_ABI_OPTIONAL = [_][]const u8{
     "kw_uk_usp",
     "kw_uk_mmu_fault_pfn",
+    "kw_uk_in_user",
 };
 
 /// Have the linked kernel offer programs its system calls, and a function table that the host

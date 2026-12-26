@@ -46,6 +46,7 @@ struct instance {  // of a program, for one task: its globals hold the state of 
 struct fiber {
   struct ctx ctx;
   struct instance *instance;  // of the last program it ran
+  struct window *window;      // of that program
   uint64_t task;
   struct fiber *next;  // in its bucket, or free
   char *stack;         // NULL: the thread's own
@@ -81,7 +82,9 @@ struct cpu {
   uint64_t boot_prev, boot_next, switched_from;
   struct slot slots[MAX_HANDLES];
   uint32_t first_slot;
-  uint64_t faults, demoted, switches, maps, mapped, flushes;
+  uint64_t faults, demoted, switches, maps, mapped, flushes, interrupts;
+  pid_t tid;
+  volatile bool busy;  // makes an instance of a program
 };
 
 static struct cpu *cpus[MAX_CPUS];
@@ -100,6 +103,7 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static struct handle handles[MAX_HANDLES];
 static uint64_t handle_ids;
 static struct window windows[MAX_WINDOWS];
+static int window_end = 1;  // of those that were ever used
 static struct { uint64_t id; const struct program *program; } published[MAX_HANDLES];
 
 _Noreturn static void fatal(const char *format, ...) {
@@ -119,10 +123,10 @@ static _Noreturn void finish(int code) {
     for (int i = 0; i < cpu_count; i++)
       if (cpus[i]) {
         t.faults += cpus[i]->faults, t.demoted += cpus[i]->demoted, t.switches += cpus[i]->switches;
-        t.maps += cpus[i]->maps, t.mapped += cpus[i]->mapped, t.flushes += cpus[i]->flushes;
+        t.maps += cpus[i]->maps, t.mapped += cpus[i]->mapped, t.flushes += cpus[i]->flushes, t.interrupts += cpus[i]->interrupts;
       }
-    fprintf(stderr, "host: %.3f s; in windows %lu page faults, %lu writes to read-only pages, %lu mappings of %lu pages, %lu flushes; %lu switches\n",
-            (now_us() - started) / 1e6, t.faults, t.demoted, t.maps, t.mapped, t.flushes, t.switches);
+    fprintf(stderr, "host: %.3f s; in windows %lu page faults, %lu writes to read-only pages, %lu mappings of %lu pages, %lu flushes; %lu switches, %lu interrupts of programs\n",
+            (now_us() - started) / 1e6, t.faults, t.demoted, t.maps, t.mapped, t.flushes, t.switches, t.interrupts);
   }
   _exit(code);
 }
@@ -152,16 +156,18 @@ u32 w2c_unkernel_wasm_mmu_create(struct w2c_unkernel *uk) {
   u32 pt = 1;
   while (pt < MAX_WINDOWS && windows[pt].used) pt++;
   if (pt < MAX_WINDOWS) windows[pt].used = true;
+  if (pt < MAX_WINDOWS && (int)pt >= window_end) __atomic_store_n(&window_end, (int)pt + 1, __ATOMIC_RELEASE);
   pthread_mutex_unlock(&lock);
   if (pt == MAX_WINDOWS) return (u32)ENOMEM_;
   struct window *w = &windows[pt];
   if (!w->base) {
     // Every page of a mapping of an empty file raises SIGBUS, which the program's own stack handles.
-    w->base = must_map(NULL, RESERVED, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, empty_fd, 0);
+    char *base = must_map(NULL, RESERVED, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, empty_fd, 0);
     w->memory = ram;
-    w->memory.data = (void *)w->base;
+    w->memory.data = (void *)base;
     w->memory.size = w->memory.ram_size = WINDOW_BYTES;  // beyond, the code itself traps
     w->memory.pages = WINDOW_BYTES >> 16;
+    __atomic_store_n(&w->base, base, __ATOMIC_RELEASE);
   }
   return pt;
 }
@@ -310,6 +316,7 @@ static struct instance *instance_of(struct slot *s) {
   struct handle *p = handle_of(s->handle);
   struct instance *in = s->cpu->cur->instance;
   if (!in || in->handle_id != p->id) {
+    s->cpu->busy = true;
     free(in);
     in = aligned_alloc(64, (sizeof *in + p->program->instance_size + 63) & ~(size_t)63);
     memset(in, 0, sizeof *in + p->program->instance_size);
@@ -318,6 +325,8 @@ static struct instance *instance_of(struct slot *s) {
     in->env = (struct w2c_env){s->cpu, s->cpu->kernel, &p->window->memory, 0x100000, 1};
     p->program->instantiate(in->wasm, &in->env);
     s->cpu->cur->instance = in;
+    s->cpu->cur->window = p->window;
+    s->cpu->busy = false;
   }
   return in;
 }
@@ -472,9 +481,68 @@ void host_trap(wasm_rt_trap_t code) {
   }
 }
 
+static const char *get_pc(const ucontext_t *uc) {
+#if defined(__x86_64__)
+  return (const char *)uc->uc_mcontext.gregs[REG_RIP];
+#else
+  return (const char *)uc->uc_mcontext.pc;
+#endif
+}
+
+// ---- Interrupts ----
+
+// Programs do not poll. While one runs its own code, a signal stops it, for another CPU's sake or as the time has come
+// to look at the clock, and the kernel takes its interrupts as if the program had called it there.
+#define SIGKICK SIGUSR1
+#define TICK_NS 4000000
+
+extern char __start_program_code[], __stop_program_code[];
+
+// Only between two instructions of a program itself: the kernel and the host, which it calls, finish what they do.
+static bool interruptible(struct cpu *c, const char *pc) {
+  if (pc < __start_program_code || pc >= __stop_program_code || c->busy || !w2c_uk_kw_uk_in_user(c->kernel)) return false;
+  struct instance *in = c->cur->instance;
+  return !in->program->fork_state || !*in->program->fork_state(in->wasm);
+}
+static void on_kick(int sig, siginfo_t *info, void *context) {
+  (void)sig, (void)info;
+  struct cpu *c = this_cpu;
+  if (!c || !interruptible(c, get_pc(context))) return;
+  int saved_errno = errno;
+  // An exception may be on its way to its handler. Others that this thread runs meanwhile have theirs.
+  char value[64];
+  wasm_rt_tag_t tag = wasm_rt_exception_tag();
+  uint32_t size = wasm_rt_exception_size();
+  if (size > sizeof value) return;
+  memcpy(value, wasm_rt_exception(), size);
+  c->interrupts++;
+  w2c_uk_kw_uk_preempt(c->kernel);
+  wasm_rt_load_exception(tag, size, value);
+  errno = saved_errno;
+}
+void w2c_unkernel_wasm_cpu_kick(struct w2c_unkernel *uk, u32 cpu) {
+  struct cpu *c = cpu < MAX_CPUS ? __atomic_load_n(&cpus[cpu], __ATOMIC_ACQUIRE) : NULL;
+  // One that is about to run a program sees its interrupts at the next tick, at the latest.
+  if (c && c != uk->cpu && w2c_uk_kw_uk_in_user(c->kernel)) tgkill(getpid(), c->tid, SIGKICK);
+}
+static void tick(void) {  // of the CPU time that this thread uses: an idle CPU has none
+  const char *test_us = getenv("GUEST_TICK_US");  // of real time, for tests: the other clock is not that fine
+  struct sigevent e = {.sigev_notify = SIGEV_THREAD_ID, .sigev_signo = SIGKICK};
+  e._sigev_un._tid = gettid();  // glibc's name for sigev_notify_thread_id
+  timer_t timer;
+  long ns = test_us ? atol(test_us) * 1000 : TICK_NS;
+  struct itimerspec every = {{0, ns}, {0, ns}};
+  if (timer_create(test_us ? CLOCK_MONOTONIC : CLOCK_THREAD_CPUTIME_ID, &e, &timer) || timer_settime(timer, 0, &every, NULL)) die("timer");
+}
+
 static struct window *window_at(const char *p) {
-  for (int i = 1; i < MAX_WINDOWS && windows[i].base; i++)
-    if (p >= windows[i].base && p < windows[i].base + RESERVED) return &windows[i];
+  struct window *mine = this_cpu->cur && this_cpu->cur->instance ? this_cpu->cur->window : NULL;
+  if (mine && p >= mine->base && p < mine->base + RESERVED) return mine;
+  // Not in their order: another CPU may be making one with a lower number.
+  for (int i = 1, end = __atomic_load_n(&window_end, __ATOMIC_ACQUIRE); i < end; i++) {
+    const char *base = __atomic_load_n(&windows[i].base, __ATOMIC_ACQUIRE);
+    if (base && p >= base && p < base + RESERVED) return &windows[i];
+  }
   return NULL;
 }
 static bool is_write(const ucontext_t *uc) {
@@ -526,12 +594,7 @@ static void on_segv(int sig, siginfo_t *info, void *context) {
     set_pc_sp(context, trap_segv, f->stack + STACK_SPARE);
     return;
   }
-  const ucontext_t *uc = context;
-#if defined(__x86_64__)
-  fatal("SIGSEGV at %p, pc %llx", (void *)p, uc->uc_mcontext.gregs[REG_RIP]);
-#else
-  fatal("SIGSEGV at %p, pc %llx", (void *)p, uc->uc_mcontext.pc);
-#endif
+  fatal("SIGSEGV at %p, pc %p", (void *)p, (void *)get_pc(context));
 }
 
 // ---- CPUs ----
@@ -552,11 +615,14 @@ static struct cpu *cpu_new(int id) {
   c->wasi.cpu = c;
   c->cur = calloc(1, sizeof *c->cur);
   *bucket(c, 0) = c->cur;
-  this_cpu = cpus[id] = c;
+  c->tid = gettid();
   altstack();
   wasm_rt_init_thread();
   wasm2c_uk_instantiate(c->kernel, &c->env, &c->unkernel, &c->wasi);
   add_slots(c);
+  this_cpu = c;
+  __atomic_store_n(&cpus[id], c, __ATOMIC_RELEASE);
+  tick();
   return c;
 }
 
@@ -793,8 +859,11 @@ int main(int argc, char **argv) {
 
   struct sigaction sa = {.sa_sigaction = on_bus, .sa_flags = SA_SIGINFO | SA_NODEFER};
   sigaction(SIGBUS, &sa, NULL);
+  sa.sa_sigaction = on_kick;
+  sigaction(SIGKICK, &sa, NULL);
   sa.sa_sigaction = on_segv;
   sa.sa_flags |= SA_ONSTACK;
+  sigaddset(&sa.sa_mask, SIGKICK);  // no other task may run while this one is on the alternate stack
   sigaction(SIGSEGV, &sa, NULL);
   pthread_join(cpu_thread(0, 0), NULL);
 }

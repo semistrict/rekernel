@@ -34,6 +34,8 @@ pub const Stats = struct {
 pub const Result = struct {
     bytes: []u8,
     stats: Stats,
+    /// The global that is 0 but while the call stack is unwound (1) or wound up again (2).
+    state_global: ?u32 = null,
 };
 
 const op = struct {
@@ -2521,6 +2523,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
     return .{
         .bytes = try out.out.toOwnedSlice(gpa),
         .stats = stats,
+        .state_global = h.g_state,
     };
 }
 

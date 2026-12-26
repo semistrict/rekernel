@@ -612,14 +612,16 @@ fn linkRelocatableOutput(
         // and before wasm_mmu (so wasm_mmu translates the 10 push/pop helpers once instead of
         // per call site). Free each pass's input buffer immediately to keep peak RSS low.
         {
-            const program = try wasm_pic.finalizeProgram(gpa, cur, if (window) wasm_window.load_address else .{});
+            const program = try wasm_pic.finalizeProgram(gpa, cur, if (window) wasm_window.pic_options else .{});
             gpa.free(cur);
             cur = program.bytes;
         }
+        var fork_state: ?u32 = null;
         if (uses_fork) {
             const fork_res = try wasm_fork.instrumentProgram(gpa, cur);
             gpa.free(cur);
             cur = fork_res.bytes;
+            fork_state = fork_res.state_global;
         }
         if (mmu) {
             const mmu_res = try wasm_mmu.instrumentProgram(gpa, cur);
@@ -627,7 +629,7 @@ fn linkRelocatableOutput(
             cur = mmu_res.bytes;
         }
         if (window) {
-            const program = try wasm_window.finalizeProgram(gpa, cur);
+            const program = try wasm_window.finalizeProgram(gpa, cur, fork_state);
             gpa.free(cur);
             cur = program;
         }

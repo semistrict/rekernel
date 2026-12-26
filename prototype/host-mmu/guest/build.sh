@@ -8,7 +8,7 @@
 #   REKERNEL_KIT, REKERNEL_PROGRAM_KIT   nix build .#kernelKit .#programSysroot
 #   REKERNEL_WASM_CLANG, REKERNEL_WASM_LD, REKERNEL_LLVM_BIN   LLVM 22, with the lld that `nix build .#kernelKit` patches
 #   WASM2C   the wasm2c of wabt/   KERNEL_WASM   a kernel linked before   SEGUE=1   windows through %gs
-#   OPT="-O2 -march=native"   LINK=--ld-path=...
+#   OPT="-O2 -march=native"   LINK=--ld-path=...   (host.c also reads GUEST_STATS, GUEST_TRACE, GUEST_SMALL_PAGES, GUEST_TICK_US)
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../../.." && pwd)"
@@ -32,12 +32,7 @@ translate() { # MODULE SHARDS WASM: only what changed
 	cmp -s "$3" "$out/$1/of.wasm" && return
 	rm -f "$out/$1"/*
 	"$WASM2C" --enable-threads --no-debug-names "--module-name=$1" "--num-outputs=$2" "$3" -o "$out/$1/$1.c"
-	if [ "$1" != uk ] && [ "${FORCE_READS:-1}" = 1 ]; then
-		# A read whose value nothing uses still has to fault. wasm2c lets the C compiler drop it from a shared memory.
-		perl -0pi -e 's/(#define FORCE_READ_INT\(var\))\n/$1 __asm__("" :: "r"(var))\n/; s/(#define FORCE_READ_FLOAT\(var\))\n/$1 __asm__("" :: "x"(var))\n/;
-			s/(t1 result; *\\\n *wasm_rt_memcpy\(&result, MEM_ADDR_MEMOP\(mem, addr\), sizeof\(t1\)\); *\\\n) *return \(t3\)\(t2\)result; *\\\n/$1 t3 ret = (t3)(t2)result; force_read(ret); return ret; \\\n/' "$out/$1"/*.[ch]
-	fi
-	cp "$3" "$out/$1/of.wasm"
+	cp -f "$3" "$out/$1/of.wasm"
 }
 
 names=() generated=() assets=()
@@ -50,7 +45,7 @@ for program in "$@"; do
 		REKERNEL_LINK_MODE=pic-fork-window REKERNEL_KIT="$REKERNEL_PROGRAM_KIT" \
 			"$rekernel" _toolchain cc -O2 "$source" -o "$out/bin/$name.wasm" &
 	else
-		cp "$source" "$out/bin/$name.wasm"
+		cp -f "$source" "$out/bin/$name.wasm"
 	fi
 	stub "$name" "$out/bin/$name"
 	generated+=("$out/bin/$name.wasm:$out/$name")
@@ -79,7 +74,7 @@ program_flags="" # also for the runtime
 if [ "${SEGUE:-0}" = 1 ]; then
 	program_flags="-DWASM_RT_ALLOW_SEGUE=1 -DWASM_RT_SEGUE_FREE_SEGMENT=1 -mfsgsbase"
 fi
-cc="${CC:-clang}"
+cc="${CC:-clang -fbracket-depth=4096}"
 {
 	echo "all: $out/guest"
 	objects=()
@@ -96,7 +91,7 @@ cc="${CC:-clang}"
 	done
 	for name in "${names[@]}"; do
 		for f in "$out/$name/$name"_*.c "$out/$name/$name.c"; do
-			[ ! -e "$f" ] || rule "$f" "$program_flags"
+			[ ! -e "$f" ] || rule "$f" "$program_flags -include $here/program.h"
 		done
 	done
 	printf '%s: %s\n\t%s %s -o $@ $^ -lpthread -lm\n' "$out/guest" "${objects[*]}" "$cc" "${LINK:-}"

@@ -24,7 +24,17 @@ const op = wasm_pic.op;
 pub const memory_base: i64 = 0x0010_0000;
 /// 0 is the null function pointer.
 pub const table_base: i64 = 1;
-pub const load_address: wasm_pic.Options = .{ .memory_base = memory_base, .table_base = table_base };
+pub const pic_options: wasm_pic.Options = .{
+    .memory_base = memory_base,
+    .table_base = table_base,
+    // The host interrupts it with signals.
+    .polls = false,
+    .keep_dropped_loads = true,
+};
+
+/// The export of the global that is not 0 while the program's call stack is unwound or wound up again, for
+/// fork(). None of its functions may be called then, so no signal handler either.
+const fork_state_export = "__rk_fork_state";
 
 const table_import = "__indirect_function_table";
 const apply_relocs = "__wasm_apply_data_relocs";
@@ -177,6 +187,13 @@ const Import = struct {
     }
 };
 
+fn writeExport(w: *Writer, name: []const u8, kind: wasm_pic.ExternalKind, index: u32) !void {
+    try w.uleb(name.len);
+    try w.bytes(name);
+    try w.bytes(&.{@backingInt(kind)});
+    try w.uleb(index);
+}
+
 /// Sections in the order that the format wants them.
 fn order(id: Section) u8 {
     return switch (id) {
@@ -186,8 +203,9 @@ fn order(id: Section) u8 {
     };
 }
 
-/// Rewrite a program after `wasm_pic` (with `load_address`) and `wasm_fork`. The caller owns the result.
-pub fn finalizeProgram(gpa: std.mem.Allocator, wasm: []const u8) ![]u8 {
+/// Rewrite a program after `wasm_pic` (with `pic_options`) and, if it can fork(), `wasm_fork`, whose global
+/// `fork_state` is. The caller owns the result.
+pub fn finalizeProgram(gpa: std.mem.Allocator, wasm: []const u8, fork_state: ?u32) ![]u8 {
     if (wasm.len < 8 or !std.mem.eql(u8, wasm[0..8], "\x00asm\x01\x00\x00\x00")) return error.InvalidWasmMagic;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -251,14 +269,10 @@ pub fn finalizeProgram(gpa: std.mem.Allocator, wasm: []const u8) ![]u8 {
                 }
             },
             .@"export" => {
-                try w.uleb(try r.uleb(usize) + added.len);
+                try w.uleb(try r.uleb(usize) + added.len + @intFromBool(fork_state != null));
                 try w.bytes(payload[r.pos..]);
-                for (added, 0..) |a, i| {
-                    try w.uleb(a.name.len);
-                    try w.bytes(a.name);
-                    try w.bytes(&.{0});
-                    try w.uleb(m.imported_funcs + m.defined_funcs + i);
-                }
+                for (added, 0..) |a, i| try writeExport(&w, a.name, .func, @intCast(m.imported_funcs + m.defined_funcs + i));
+                if (fork_state) |global| try writeExport(&w, fork_state_export, .global, global);
             },
             .start => continue,
             .element => {
@@ -352,7 +366,7 @@ test "a program's data, table and start wait for the kernel" {
     const gpa = testing.allocator;
     const module = try testModule(gpa, "\x01\x01\x02hi");
     defer gpa.free(module);
-    const res = try finalizeProgram(gpa, module);
+    const res = try finalizeProgram(gpa, module, 2);
     defer gpa.free(res);
 
     try testing.expectEqual(null, try sectionOf(res, .start));
@@ -360,6 +374,7 @@ test "a program's data, table and start wait for the kernel" {
     try testing.expectEqualSlices(u8, "\x02" ++ "\x03env\x0d__memory_base\x03\x7e\x00" ++ "\x03env\x0c__table_base\x03\x7e\x00", (try sectionOf(res, .import)).?);
     try testing.expectEqualSlices(u8, &.{ 1, i64_t, 0, op.i64_const, 0x80, 0x80, 0xc0, 0x00, op.i64_const, 8, op.i64_add, op.end }, (try sectionOf(res, .global)).?);
     try testing.expectEqualSlices(u8, &.{ 1, 0, op.i64_const, 1, op.end, 2, 0, 1 }, (try sectionOf(res, .element)).?);
+    try testing.expect(std.mem.endsWith(u8, (try sectionOf(res, .@"export")).?, "\x0f" ++ fork_state_export ++ "\x03\x02"));
     // The two functions, then: start and relocations; the calls through the table.
     try testing.expectEqualSlices(u8, &([_]u8{ 6, 2, 0, op.end, 2, 0, op.end } ++
         [_]u8{ 6, 0, op.call, 0, op.call, 1, op.end } ++
@@ -372,5 +387,5 @@ test "a program must not write its memory when it is instantiated" {
     const gpa = testing.allocator;
     const module = try testModule(gpa, &.{ 1, 0, op.i64_const, 0, op.end, 1, 'x' });
     defer gpa.free(module);
-    try testing.expectError(error.ActiveDataSegment, finalizeProgram(gpa, module));
+    try testing.expectError(error.ActiveDataSegment, finalizeProgram(gpa, module, null));
 }

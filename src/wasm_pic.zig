@@ -20,6 +20,7 @@
 //
 // A program that has an address space of its own is always at the same address
 // (`Options`), so its reads of `__memory_base` and `__table_base` become constants.
+// If a native host runs it there, signals interrupt it, and it need not poll.
 //
 // A program that uses fork() (link mode `pic-fork`) goes through Binaryen's
 // Asyncify after this. It imports the functions that unwind its call stack and
@@ -56,6 +57,7 @@ pub const Stats = struct {
     polled_functions: usize = 0,
     tls_reads: usize = 0,
     rewritten_catch_all: usize = 0,
+    kept_loads: usize = 0,
 };
 
 pub const Result = struct {
@@ -63,10 +65,16 @@ pub const Result = struct {
     stats: Stats,
 };
 
-/// Where the program is loaded, if that is known when it is linked.
+/// What is known when it is linked about how the program will run.
 pub const Options = struct {
+    /// Where it is loaded.
     memory_base: ?i64 = null,
     table_base: ?i64 = null,
+    /// Whether it must ask for interrupts, as nothing stops its code.
+    polls: bool = true,
+    /// A load whose value is dropped still has to fault. `wasm2c` leaves it to the C compiler, which removes a
+    /// plain load, but not an atomic one.
+    keep_dropped_loads: bool = false,
 };
 
 pub const Section = enum(u8) {
@@ -513,6 +521,11 @@ fn isCall(opcode: u8) bool {
     };
 }
 
+/// i32.load to i64.load32_u
+fn isLoad(opcode: u8) bool {
+    return opcode >= 0x28 and opcode <= 0x35;
+}
+
 fn drivesAsyncify(m: *const Module, code: []const u8) !bool {
     if (m.asyncify_funcs.items.len == 0) return false;
     var r: Reader = .{ .buf = code };
@@ -613,7 +626,7 @@ fn rewriteBody(gpa: std.mem.Allocator, m: *const Module, params: u32, body: []co
 
     var code: Writer = .{ .gpa = gpa };
     defer code.out.deinit(gpa);
-    const polls = !try drivesAsyncify(m, body_code);
+    const polls = m.options.polls and !try drivesAsyncify(m, body_code);
     var has_loop = false;
     var has_call = false;
     while (!r.atEnd()) {
@@ -834,6 +847,15 @@ fn rewriteBody(gpa: std.mem.Allocator, m: *const Module, params: u32, body: []co
         }
 
         try skipImmediates(&r, opcode);
+        if (m.options.keep_dropped_loads and isLoad(opcode) and r.pos < body.len and body[r.pos] == op.drop) {
+            var memarg: Reader = .{ .buf = body[start + 1 .. r.pos] };
+            try memarg.skipLeb();
+            // i32.atomic.load8_u, as a byte is always aligned
+            try code.bytes(&.{ 0xfe, 0x12, 0 });
+            try code.bytes(memarg.buf[memarg.pos..]);
+            stats.kept_loads += 1;
+            continue;
+        }
         if (isCall(opcode)) has_call = true;
         if (m.asyncify_funcs.items.len > 0 and (opcode == op.return_call or opcode == op.return_call_indirect)) {
             try code.bytes(&.{if (opcode == op.return_call) op.call else op.call_indirect});
@@ -1070,6 +1092,26 @@ test "finalizeProgram knows the address of a program that has a window of its ow
     const res = try finalizeProgram(gpa, w.out.items, .{ .memory_base = 0x100000, .table_base = 1 });
     defer gpa.free(res.bytes);
     const want = [_]u8{ 1, 11, 0, op.i64_const, 0x80, 0x80, 0xc0, 0x00, op.i64_const, 1 } ++ code;
+    try testing.expectEqualSlices(u8, &want, res.bytes[res.bytes.len - want.len ..]);
+}
+
+test "finalizeProgram leaves a program that is interrupted without polls, and its unused loads" {
+    const gpa = testing.allocator;
+    const module = try testModule(gpa, &.{
+        op.loop, op.void_block, op.call, 1, op.i64_const, 0, 0x29, 3, 8, op.drop, 0x0c, 0, op.end, op.end,
+    }, 1);
+    defer gpa.free(module);
+    const res = try finalizeProgram(gpa, module, .{ .polls = false, .keep_dropped_loads = true });
+    defer gpa.free(res.bytes);
+    try testing.expectEqual(Stats{ .kept_loads = 1 }, res.stats);
+    const want = [_]u8{
+        1,       1,             0x7e,
+        op.loop, op.void_block, op.call,
+        1,       op.i64_const,  0,
+        0xfe,    0x12,          0,
+        8,       op.drop,       0x0c,
+        0,       op.end,        op.end,
+    };
     try testing.expectEqualSlices(u8, &want, res.bytes[res.bytes.len - want.len ..]);
 }
 

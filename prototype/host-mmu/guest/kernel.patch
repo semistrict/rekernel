@@ -137,7 +137,7 @@ index a7e8606..34ddc0b 100644
  			unsigned long end);
  int uk_mmu_setup_binary(struct linux_binprm *bprm, struct uk_program *prog);
 diff --git a/arch/wasm/include/asm/wasm.h b/arch/wasm/include/asm/wasm.h
-index f3ccf40..23728df 100644
+index f3ccf40..e91ed6d 100644
 --- a/arch/wasm/include/asm/wasm.h
 +++ b/arch/wasm/include/asm/wasm.h
 @@ -207,9 +207,13 @@ int wasm_mmu_create(void)
@@ -157,6 +157,28 @@ index f3ccf40..23728df 100644
  void wasm_mmu_clear_range(int pt_handle, unsigned int vpn,
  			  unsigned int count, int write_only)
  	__unkernel_import(wasm_mmu_clear_range);
+@@ -225,6 +229,9 @@ long wasm_hnet_send(int hfd, const void *buf, unsigned long len, unsigned int fl
+ int wasm_hnet_poll(const int *hfds, const unsigned int *events,
+ 		   unsigned int *revents, unsigned int nfds, int timeout_ms)
+ 	__unkernel_import(wasm_hnet_poll);
++/* CPU @cpu has interrupts: stop the program that it may be running. */
++void wasm_cpu_kick(unsigned int cpu)
++	__unkernel_import(wasm_cpu_kick);
+ void wasm_hnet_wake(unsigned int cpu)
+ 	__unkernel_import(wasm_hnet_wake);
+ int wasm_hnet_shutdown(int hfd, int how)
+diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
+index ecf22e0..0af4942 100644
+--- a/arch/wasm/kernel/irq.c
++++ b/arch/wasm/kernel/irq.c
+@@ -64,6 +64,7 @@ void kw_irq_raise(int cpu, u32 bits)
+ 	__builtin_wasm_memory_atomic_notify((int *)word, ~0U);
+ #ifdef CONFIG_KW_UNIKERNEL
+ 	if ((unsigned int)cpu < NR_CPUS) {
++		wasm_cpu_kick((unsigned int)cpu);
+ 		WRITE_ONCE(kw_hnet_cpu[cpu].guest_dirty, 1);
+ 		if (unlikely(READ_ONCE(kw_hnet_cpu[cpu].polling)))
+ 			wasm_hnet_wake((unsigned int)cpu);
 diff --git a/arch/wasm/kernel/uk_exec.c b/arch/wasm/kernel/uk_exec.c
 index d5241b4..90c9243 100644
 --- a/arch/wasm/kernel/uk_exec.c
@@ -643,6 +665,26 @@ index 87e6bb9..8c08842 100644
 +	wasm_mmu_destroy(prog->pt_handle);
 +	wasm_program_close(prog->mmu_handle);
  }
+diff --git a/arch/wasm/kernel/uk_syscalls.S b/arch/wasm/kernel/uk_syscalls.S
+index 2da696f..f618143 100644
+--- a/arch/wasm/kernel/uk_syscalls.S
++++ b/arch/wasm/kernel/uk_syscalls.S
+@@ -552,3 +552,15 @@ kw_uk_mmu_fault_pfn:
+ 	iLONG.store TASK_UK_IN_USER
+ 	local.get 3
+ 	end_function
++
++/*
++ * Does the CPU run a program's own code? For the host, which may ask at any
++ * instruction, about another CPU too: this uses no stack.
++ */
++.section .text.kw_uk_in_user,"",@
++.globl kw_uk_in_user
++kw_uk_in_user:
++	.functype kw_uk_in_user() -> (iLONG)
++	global.get current
++	iLONG.load TASK_UK_IN_USER
++	end_function
 diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
 index 8d78325..5cfcccd 100644
 --- a/arch/wasm/kernel/unikernel.c
