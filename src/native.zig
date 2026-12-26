@@ -444,13 +444,32 @@ fn maxJobs() usize {
     return std.Thread.getCpuCount() catch 4;
 }
 
-pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions) !NativeBuildResult {
+/// `path` as a command that runs in another directory finds it.
+fn absolutePath(a: std.mem.Allocator, io: std.Io, path: []const u8) ![]const u8 {
+    if (std.fs.path.isAbsolute(path)) return path;
+    return std.fs.path.join(a, &.{ try std.process.currentPathAlloc(io, a), path });
+}
+
+/// The same for a command, which PATH finds where its name has no directory.
+fn absoluteCommand(a: std.mem.Allocator, io: std.Io, command: []const u8) ![]const u8 {
+    if (std.mem.indexOfScalar(u8, command, '/') == null) return command;
+    return absolutePath(a, io, command);
+}
+
+pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions) !NativeBuildResult {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
+
+    // Most sources are compiled in their own directory (see `addJob`), so every path that a compiler
+    // gets has to be absolute.
+    var opts = given;
+    opts.repo_root = try absolutePath(a, io, given.repo_root);
+    if (given.pgo_use) |profile| opts.pgo_use = try absolutePath(a, io, profile);
+    if (given.jit_cache) |dir| opts.jit_cache = try absolutePath(a, io, dir);
     var timer = PhaseTimer.init(io, opts.timings);
 
-    const cc = try findCompiler(a, io, opts.cc_override);
+    const cc = try absoluteCommand(a, io, try findCompiler(a, io, opts.cc_override));
     const wasm2c_bin = try findWasm2c(a, io, opts.repo_root, opts.wasm2c_override);
     const wabt_dir = try std.fmt.allocPrint(a, "{s}/wabt", .{opts.repo_root});
     const runtime_dir = try std.fmt.allocPrint(a, "{s}/wasm2c", .{wabt_dir});
@@ -461,7 +480,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
     const wasm_stat = try std.Io.Dir.cwd().statFile(io, opts.wasm_path, .{});
     const shards: u32 = @max(@as(u32, 1), opts.shards orelse defaultShards(wasm_stat.size));
 
-    const tmp = try makeTempDir(a, io, "rekernel-native");
+    const tmp = try absolutePath(a, io, try makeTempDir(a, io, "rekernel-native"));
     defer std.Io.Dir.cwd().deleteTree(io, tmp) catch {};
 
     // 1. Transpile wasm64 -> sharded C via wasm2c.
@@ -2096,6 +2115,25 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, opts: NativeBuildOptions)
         .jit_obj_hits = jit_prep.cache_hits,
         .jit_obj_compiled = jit_prep.compiled_new,
     };
+}
+
+test "a path is made absolute, and a command's name is not" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = std.testing.io;
+    const here = try std.process.currentPathAlloc(io, a);
+
+    try std.testing.expectEqualStrings("/p/merged.profdata", try absolutePath(a, io, "/p/merged.profdata"));
+    try std.testing.expectEqualStrings(
+        try std.fmt.allocPrint(a, "{s}/merged.profdata", .{here}),
+        try absolutePath(a, io, "merged.profdata"),
+    );
+    try std.testing.expectEqualStrings(
+        try std.fmt.allocPrint(a, "{s}/bin/clang", .{here}),
+        try absoluteCommand(a, io, "bin/clang"),
+    );
+    try std.testing.expectEqualStrings("clang", try absoluteCommand(a, io, "clang"));
 }
 
 test "a large module is split into more C files" {
