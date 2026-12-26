@@ -64,7 +64,7 @@ let
       $CC -Wall -O2 -DOWN_ADDRESSES ${source} -o "$out/bin/${name}"
     '') programs)
   );
-  programsImage = mkUnikernel {
+  programsImage = lib.makeOverridable mkUnikernel {
     name = "rekernel-programs";
     kitDir = kernelKit;
     opt = "O2";
@@ -72,6 +72,9 @@ let
     inherit cmdline;
     apps = map (name: { inherit name; path = "${linkedPrograms}/bin/${name}"; }) (lib.attrNames programs);
   };
+
+  # Optimised as a whole, as `selfHostProgramsImage` is: the compiler looks from a program into the kernel, and back.
+  programsLtoImage = programsImage.override { name = "rekernel-programs-lto"; lto = true; };
 
   # A container whose image has the program in the kernel.
   fusedImage = mkUnikernel {
@@ -207,16 +210,19 @@ in
     image=${programsImage}/bin/rekernel-programs
     # Boots that have little to do with each other, all at once.
     boots=()
-    for cpus in 1 4 32; do
-      # Programs are stopped as often as usual, and far more often.
-      for tick in "" 50; do
-        for test in "mmu 15 suite $cpus" "forks 14 suite" "interrupts 6 suite" "cpus 8 suite $cpus"; do
-          read -r program count arguments <<< "$test"
-          REKERNEL_TICK_US="$tick" suite "$program-$cpus-''${tick:-usual}" "$count" \
-            "$image" --cpus "$cpus" -- "$program" $arguments &
-          boots+=($!)
-        done
+    suites() { # IMAGE CPUS TICK
+      local test program count arguments
+      for test in "mmu 15 suite $2" "forks 14 suite" "interrupts 6 suite" "cpus 8 suite $2"; do
+        read -r program count arguments <<< "$test"
+        REKERNEL_TICK_US="$3" suite "$(basename "$1")-$program-$2-''${3:-usual}" "$count" \
+          "$1" --cpus "$2" -- "$program" $arguments &
+        boots+=($!)
       done
+    }
+    # Programs are stopped as often as usual, and far more often.
+    for tick in "" 50; do
+      for cpus in 1 4 32; do suites "$image" "$cpus" "$tick"; done
+      suites ${programsLtoImage}/bin/rekernel-programs-lto 8 "$tick"
     done
     for boot in "''${boots[@]}"; do wait "$boot"; done
 

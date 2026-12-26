@@ -54,13 +54,8 @@ void uk_program_yield(struct w2c_kernel *k);
 #if WASM_RT_USE_SEGUE && WASM_RT_SEGUE_FREE_SEGMENT
 /* The register that has the address of a memory. What a module exports sets it to that of the module, and
  * leaves it so: after a call from one module to another, the caller's is to be set again. */
-static inline uintptr_t uk_segment(void) { return wasm_rt_last_segment_val; }
-static inline void uk_set_segment(uintptr_t base) {
-  if (wasm_rt_last_segment_val == base) return;
-  wasm_rt_last_segment_val = base;
-  if (wasm_rt_fsgsbase_inst_supported) __builtin_ia32_wrgsbase64(base);
-  else wasm_rt_syscall_set_segue_base((void *)base);
-}
+static inline uintptr_t uk_segment(void) { return wasm_rt_segue_read_base(); }
+static inline void uk_set_segment(uintptr_t base) { wasm_rt_segue_write_base(base); }
 #else
 static inline uintptr_t uk_segment(void) { return 0; }
 static inline void uk_set_segment(uintptr_t base) { (void)base; }
