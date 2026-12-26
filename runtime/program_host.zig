@@ -47,6 +47,7 @@ extern "c" fn uk_program_add_entries(
     count: u32,
 ) u32;
 extern "c" fn uk_program_returns() void;
+extern "c" fn uk_program_catches(program: *Imports) void;
 extern "c" fn uk_program_fault(program: *Imports, address: u64, write: c_int) void;
 extern "c" fn uk_program_preempt(program: *Imports) void;
 extern "c" fn uk_program_trap(kernel: *anyopaque, signal: u32) void;
@@ -463,7 +464,10 @@ export fn w2c_unkernel_wasm_program_resume(cpu: *Cpu) callconv(.c) void {
 }
 /// An exception of the program, which the kernel had caught, goes on to one of the program's functions.
 export fn w2c_unkernel_wasm_program_rethrow(cpu: *Cpu) callconv(.c) void {
-    if (cfg.has_programs) if (cpu.programs.current()) |instance| instance.imports.toProgram();
+    if (!cfg.has_programs) return;
+    const instance = cpu.programs.current() orelse return;
+    instance.imports.toProgram();
+    uk_program_catches(&instance.imports);
 }
 
 export fn w2c_unkernel_wasm_mmu_create(cpu: *Cpu) callconv(.c) i32 {
