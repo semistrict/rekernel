@@ -8,6 +8,7 @@ const c = std.c;
 const container_state = @import("container_state.zig");
 const control = @import("control.zig");
 const disk_image = @import("disk_image.zig");
+const fds = @import("fds.zig");
 const guest_exec = @import("guest_exec.zig");
 const supervisor = @import("supervisor.zig");
 
@@ -283,6 +284,16 @@ fn startSupervisor(host: *Host, container: Container, listener: c.fd_t, lock: c.
     }
 }
 
+/// Nobody types at the terminal of a container in the background, but its input does not end either: a shell would end
+/// with it. This process has the other end for as long as it lives.
+fn openIdleInput() !void {
+    var ends: [2]c.fd_t = undefined;
+    if (c.pipe(&ends) != 0) return error.NoInput;
+    fds.closeOnExec(ends[1]);
+    defer _ = c.close(ends[0]);
+    if (c.dup2(ends[0], c.STDIN_FILENO) < 0) return error.NoInput;
+}
+
 /// What startSupervisor() starts.
 pub fn superviseMain(arena: std.mem.Allocator, io: std.Io, args: []const []const u8) !u8 {
     if (args.len != 4) return error.InvalidArguments;
@@ -290,6 +301,7 @@ pub fn superviseMain(arena: std.mem.Allocator, io: std.Io, args: []const []const
     const listener = try std.fmt.parseInt(c.fd_t, args[2], 10);
     const lock = try std.fmt.parseInt(c.fd_t, args[3], 10);
     const state = try container.load(arena, io);
+    try openIdleInput();
     return supervisor.supervise(std.heap.smp_allocator, io, container, state, listener, lock);
 }
 

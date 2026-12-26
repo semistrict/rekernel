@@ -1961,9 +1961,34 @@ export fn w2c_wasi__snapshot__preview1_fd_write(
     return WASI_ESUCCESS;
 }
 
+extern "c" fn select(nfds: c_int, readable: *[32]u32, writable: ?*[32]u32, exceptional: ?*[32]u32, timeout: *c.timeval) c_int;
+
+/// Whether reading from standard input returns at once: with input, or because there is no more.
 fn stdinReadable(vm: *const KwW2cVm) bool {
+    if (is_macos) {
+        // Its poll() has no devices, such as /dev/null.
+        var readable: [32]u32 = @splat(0);
+        readable[0] = @as(u32, 1) << @intCast(vm.stdin_fd);
+        var at_once: c.timeval = .{ .sec = 0, .usec = 0 };
+        return select(vm.stdin_fd + 1, &readable, null, null, &at_once) > 0;
+    }
     var pfd = [_]c.pollfd{.{ .fd = vm.stdin_fd, .events = c.POLL.IN, .revents = 0 }};
-    return c.poll(&pfd, 1, 0) > 0 and (pfd[0].revents & c.POLL.IN) != 0;
+    return c.poll(&pfd, 1, 0) > 0;
+}
+
+/// Input for the guest's console, or null if there is none yet. The console is a terminal, whose input has no end but
+/// a key that says so to the program that reads. Where standard input has ended, somebody leans on that key: the first
+/// one may only end a line, and whoever reads later is to know it too. The guest takes as many as its buffers hold.
+fn readStdin(vm: *const KwW2cVm, buf: []u8) ?u32 {
+    const ctrl_d = 0x04;
+    const n = c.read(vm.stdin_fd, buf.ptr, buf.len);
+    if (n > 0) return @intCast(n);
+    if (n < 0) switch (std.posix.errno(n)) {
+        .INTR, .AGAIN => return null,
+        else => {},
+    };
+    @memset(buf, ctrl_d);
+    return @intCast(buf.len);
 }
 
 export fn w2c_wasi__snapshot__preview1_fd_read(
@@ -1976,22 +2001,12 @@ export fn w2c_wasi__snapshot__preview1_fd_read(
     const vm = cpu.vm;
     var total: u32 = 0;
     if (fd == 0) {
-        if (vm.stdin_fd < 0) {
-            memWriteU32(vm, nread_ptr, 0);
-            return WASI_EAGAIN;
-        }
-        if (!stdinReadable(vm)) {
-            memWriteU32(vm, nread_ptr, 0);
-            return WASI_EAGAIN;
-        }
         for (0..iovs_len) |i| {
             const p = memReadU32(vm, iovs_ptr + @as(u64, i) * 8);
             const len = memReadU32(vm, iovs_ptr + @as(u64, i) * 8 + 4);
             if (len == 0) continue;
-            const n = c.read(vm.stdin_fd, memPtr(vm, p, len), len);
-            if (n <= 0) break;
-            total += @intCast(n);
-            if (@as(u32, @intCast(n)) < len) break;
+            if (vm.stdin_fd < 0 or !stdinReadable(vm)) break;
+            total +|= readStdin(vm, memPtr(vm, p, len)[0..len]) orelse break;
         }
         memWriteU32(vm, nread_ptr, total);
         return if (total > 0) WASI_ESUCCESS else WASI_EAGAIN;
@@ -2199,7 +2214,7 @@ export fn w2c_wasi__snapshot__preview1_poll_oneoff(
             const rc = c.poll(&pfds, npfds, ms);
             if (rc > 0) {
                 if ((pfds[0].revents & c.POLL.IN) != 0) drainWakePipe(vm);
-                if (has_stdin and (pfds[1].revents & c.POLL.IN) != 0) stdin_ready = true;
+                if (has_stdin and pfds[1].revents != 0) stdin_ready = stdinReadable(vm);
             }
         }
     }

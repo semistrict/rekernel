@@ -212,9 +212,9 @@ rekernel rm -f web
 
 A container ends when its command does, and its exit code is that of `rekernel run`. `run -d` returns once programs
 can run in it. What follows the image is a command in place of its own. The command has the console of the image,
-which is a terminal: input from a file or a pipe gets to it, but not its end (`exec -i` is for that). All that there
-is of a container is in `~/.rekernel/containers/NAME` (or `$REKERNEL_HOME/containers/NAME`), among it `console.log`,
-which has the output of one in the background.
+which is a terminal: input from a file or a pipe is typed there, with Ctrl-D for its end (`exec -i` has pipes, for
+what is not text). With `-d` nobody types. All that there is of a container is in `~/.rekernel/containers/NAME` (or
+`$REKERNEL_HOME/containers/NAME`), among it `console.log`, which has the output of one in the background.
 
 `rekernel exec` needs an image whose
 [programs have address spaces of their own](#programs-with-address-spaces-of-their-own-in-a-native-image).

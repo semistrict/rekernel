@@ -116,8 +116,6 @@ test_foreground() {
 	# What is no program is an argument of the image's own command.
 	fails 2 'what is nothing?' rk run --name foreground "$image" nothing
 	rk rm foreground
-	fails 0 'read: text' rk run --name foreground "$image" contained line <<<text
-	rk rm foreground
 	"$rekernel" run --name foreground "$image" contained until-signal /ended 4 >"$logs/output" & local pid=$! status=0
 	until_true grep -q waiting "$logs/output"
 	is "$(rk exec foreground contained say out err 0 2>/dev/null)" out
@@ -125,6 +123,22 @@ test_foreground() {
 	wait "$pid" || status=$?
 	is "$status" 4
 	rk rm foreground
+}
+
+# The command reads what `run` has for standard input, up to its end. In the background there is no input, and no end.
+reads() { # TEXT CONTAINER IMAGE COMMAND...
+	fails 0 "$1" rk run --name "${@:2}"
+	rk rm "$2"
+}
+test_input() {
+	reads 'read: text' input "$image" contained line <<<text
+	reads 'read 7 bytes, then 0' input "$image" contained count < <(printf 'one\ntwo')
+	reads 'read 108894 bytes, then 0' input "$image" contained count < <(seq 1 20000)
+	reads 'read 0 bytes, then 0' input "$image" contained count </dev/null
+	rk run -d --name input "$image" contained count
+	sleep 0.5
+	is "$(status_of input)" running
+	rk rm -f input
 }
 
 # There is no container after a `run` that failed.
@@ -201,6 +215,7 @@ test_fused() {
 	rk rm fused
 	rk run --name fused "$fused" put /kept text
 	rk rm fused
+	reads 'read 7 bytes, then 0' fused "$fused" count < <(printf 'one\ntwo')
 }
 
 run() { # TEST

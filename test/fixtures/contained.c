@@ -80,6 +80,23 @@ static int copy(void)
 	return n ? fail("read") : 0;
 }
 
+/* Standard input to its end, which is still there for who reads after that. */
+static int count(void)
+{
+	char buf[8192];
+	long bytes[2] = { 0 };
+	ssize_t n;
+
+	for (int i = 0; i < 2; i++) {
+		while ((n = read(0, buf, sizeof(buf))) > 0)
+			bytes[i] += n;
+		if (n < 0)
+			return fail("read");
+	}
+	printf("read %ld bytes, then %ld\n", bytes[0], bytes[1]);
+	return 0;
+}
+
 static int read_line(void)
 {
 	char text[4096];
@@ -136,6 +153,8 @@ int main(int argc, char **argv)
 		return remove(argv[2]) ? fail(argv[2]) : 0;
 	if (!strcmp(what, "copy"))
 		return copy();
+	if (!strcmp(what, "count"))
+		return count();
 	if (!strcmp(what, "line"))
 		return read_line();
 	if (!strcmp(what, "say") && argc == 5) {	/* on both, with an exit code */
