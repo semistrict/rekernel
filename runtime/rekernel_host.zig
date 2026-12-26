@@ -8,7 +8,7 @@
 //     MAP_SHARED Wasm64 linear memory (+ optional MAP_PRIVATE COW user region)
 //   - Host-private SMP control plane (PIDs, FDs, shutdown) OUTSIDE Wasm memory
 //   - Capability-only kwblk (/dev/wda..) and kwvsock (AF_VSOCK) I/O
-//   - Unconditional host OS sandbox: macOS Seatbelt / Linux seccomp-bpf (always enforced)
+//   - Unconditional host OS sandbox: macOS Seatbelt / Linux seccomp-bpf (always enforced, sandbox.zig)
 //   - Both standalone CLI executable mode and --lib static C library ABI (unkernel_w2c.h)
 
 const std = @import("std");
@@ -24,6 +24,7 @@ const jit_canon = @import("jit_canon.zig");
 const fibers = @import("fibers.zig");
 const Fibers = fibers.Fibers;
 const futex = @import("futex.zig");
+const sandbox = @import("sandbox.zig");
 
 const is_macos = builtin.os.tag == .macos;
 const is_linux = builtin.os.tag == .linux;
@@ -147,8 +148,6 @@ extern "c" fn renameat(olddirfd: c_int, oldpath: [*:0]const u8, newdirfd: c_int,
 
 // Platform-specific externs
 extern "c" fn arc4random_buf(buf: *anyopaque, nbytes: usize) void;
-extern "c" fn sandbox_init(profile: [*:0]const u8, flags: u64, errorbuf: *?[*:0]u8) c_int;
-extern "c" fn sandbox_free_error(errorbuf: [*:0]u8) void;
 extern "c" fn getrandom(buf: *anyopaque, buflen: usize, flags: c_uint) isize;
 extern "c" fn prctl(option: c_int, ...) c_int;
 
@@ -3959,95 +3958,14 @@ fn destroyVm(vm: *KwW2cVm) void {
     free(vm);
 }
 
-// ---- Host OS default-deny sandbox (macOS Seatbelt / Linux seccomp-bpf) ----
+// ---- Host OS default-deny sandbox (sandbox.zig) ----
 
 export fn kw_w2c_apply_sandbox() callconv(.c) c_int {
-    if (is_macos) {
-        const profile: [*:0]const u8 = if (cfg.is_smp)
-            "(version 1)\n(deny default)\n(allow process-info* (target self))\n(allow process-fork)\n(allow signal (target same-sandbox))\n(allow sysctl-read)\n"
-        else
-            "(version 1)\n(deny default)\n(allow process-info* (target self))\n(allow sysctl-read)\n";
-        var errbuf: ?[*:0]u8 = null;
-        const rc = sandbox_init(profile, 0, &errbuf);
-        if (rc != 0) {
-            if (errbuf) |eb| {
-                writeStderr("kw_w2c_apply_sandbox: sandbox_init failed: ");
-                writeStderr(cSpan(eb));
-                writeStderr("\n");
-                sandbox_free_error(eb);
-            }
-            c._errno().* = @intFromEnum(c.E.PERM);
-            return -1;
-        }
-        return 0;
-    } else if (is_linux and (is_arm64 or is_x64)) {
-        const PR_SET_NO_NEW_PRIVS: c_int = 38;
-        const PR_SET_SECCOMP: c_int = 22;
-        const SECCOMP_MODE_FILTER: c_long = 2;
-        const SECCOMP_RET_KILL_PROCESS: u32 = 0x80000000;
-        const SECCOMP_RET_ALLOW: u32 = 0x7fff0000;
-        const SECCOMP_RET_ERRNO: u32 = 0x00050000;
-        const BPF_LD: u16 = 0x00;
-        const BPF_W: u16 = 0x00;
-        const BPF_ABS: u16 = 0x20;
-        const BPF_JMP: u16 = 0x05;
-        const BPF_JEQ: u16 = 0x10;
-        const BPF_K: u16 = 0x00;
-        const BPF_RET: u16 = 0x06;
-        const expected_arch: u32 = if (is_arm64) 0xc00000b7 else 0xc000003e;
-
-        const SockFilter = extern struct { code: u16, jt: u8, jf: u8, k: u32 };
-        const SockFprog = extern struct { len: u16, filter: [*]const SockFilter };
-        const syscalls = if (is_arm64) [_]u32{
-            63, 64, 67, 68, 62, 82, 83, 47, 57, 80, 73, 25, // read/write/pread64/pwrite64/lseek/fsync/fdatasync/fallocate/close/fstat/ppoll/fcntl
-            20, 21, 22, // epoll_create1/epoll_ctl/epoll_pwait
-            202, 242, 206, 207, 211, 212, 204, 205, 210, 208, 209, // accept/accept4/sendto/recvfrom/sendmsg/recvmsg/getsockname/getpeername/shutdown/setsockopt/getsockopt (pre-opened FDs only; socket/bind/connect denied)
-            222, 215, 226, 227, 232, 233, 214, // mmap/munmap/mprotect/msync/mincore/madvise/brk
-            113, 101, 115, 278, 98, 134, 135, 139, 124, // clock_gettime/nanosleep/clock_nanosleep/getrandom/futex/rt_sigaction/rt_sigprocmask/rt_sigreturn/sched_yield
-            220, 132, 260, 129, 131, 172, 178, 99, 293, // clone/sigaltstack/wait4/kill/tgkill/getpid/gettid/set_robust_list/rseq
-            93, 94, // exit/exit_group
-        } else [_]u32{
-            0, 1, 17, 18, 8, 74, 75, 285, 3, 5, 7, 271, 72, // read/write/pread64/pwrite64/lseek/fsync/fdatasync/fallocate/close/fstat/poll/ppoll/fcntl
-            291, 233, 232, 281, // epoll_create1/epoll_ctl/epoll_wait/epoll_pwait
-            43, 288, 44, 45, 46, 47, 51, 52, 48, 54, 55, // accept/accept4/sendto/recvfrom/sendmsg/recvmsg/getsockname/getpeername/shutdown/setsockopt/getsockopt (pre-opened FDs only; socket/bind/connect denied)
-            9, 11, 10, 26, 27, 28, 12, // mmap/munmap/mprotect/msync/mincore/madvise/brk
-            228, 35, 230, 318, 202, 13, 14, 15, 24, 158, // clock_gettime/nanosleep/clock_nanosleep/getrandom/futex/rt_sigaction/rt_sigprocmask/rt_sigreturn/sched_yield/arch_prctl
-            56, 131, 61, 62, 234, 39, 186, 273, 334, // clone/sigaltstack/wait4/kill/tgkill/getpid/gettid/set_robust_list/rseq
-            60, 231, // exit/exit_group
-        };
-
-        var filter: [4 + syscalls.len * 2 + 3]SockFilter = undefined;
-        var idx: usize = 0;
-        filter[idx] = .{ .code = BPF_LD | BPF_W | BPF_ABS, .jt = 0, .jf = 0, .k = 4 }; // offsetof(seccomp_data, arch)
-        idx += 1;
-        filter[idx] = .{ .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = 1, .jf = 0, .k = expected_arch };
-        idx += 1;
-        filter[idx] = .{ .code = BPF_RET | BPF_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_KILL_PROCESS };
-        idx += 1;
-        filter[idx] = .{ .code = BPF_LD | BPF_W | BPF_ABS, .jt = 0, .jf = 0, .k = 0 }; // offsetof(seccomp_data, nr)
-        idx += 1;
-        for (syscalls) |nr| {
-            filter[idx] = .{ .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = 0, .jf = 1, .k = nr };
-            idx += 1;
-            filter[idx] = .{ .code = BPF_RET | BPF_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_ALLOW };
-            idx += 1;
-        }
-        // Return ENOSYS (38) for clone3 (435) so glibc cleanly falls back to clone().
-        filter[idx] = .{ .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = 0, .jf = 1, .k = 435 };
-        idx += 1;
-        filter[idx] = .{ .code = BPF_RET | BPF_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_ERRNO | 38 };
-        idx += 1;
-        filter[idx] = .{ .code = BPF_RET | BPF_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_ERRNO | 1 }; // EPERM
-        idx += 1;
-
-        if (prctl(PR_SET_NO_NEW_PRIVS, @as(c_long, 1), @as(c_long, 0), @as(c_long, 0), @as(c_long, 0)) != 0) return -1;
-        var prog: SockFprog = .{ .len = @intCast(idx), .filter = &filter };
-        if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, @intFromPtr(&prog), @as(c_long, 0), @as(c_long, 0)) != 0) return -1;
-        return 0;
-    } else {
-        c._errno().* = @intFromEnum(c.E.NOSYS);
+    sandbox.enter(.{ .processes = cfg.is_smp }) catch |err| {
+        if (err == error.Unsupported) c._errno().* = @intFromEnum(c.E.NOSYS);
         return -1;
-    }
+    };
+    return 0;
 }
 
 // ---- Standalone CLI executable wrapper (omitted when --lib) ----

@@ -134,14 +134,18 @@ failure to apply the sandbox aborts startup):
   - Strictly denies `process-exec*`, `file-read*`, `file-write*`, `network*`,
     `mach-lookup`, and `iokit*`.
 - **Linux (`seccomp-bpf` + `PR_SET_NO_NEW_PRIVS`):**
-  - Strict BPF allowlist permitting memory management (`mmap`/`munmap`/
-    `madvise`, with `PROT_EXEC` rejected), synchronization (`futex`),
-    `read`/`write`/`pread64`/`pwrite64`/`fdatasync`/`fsync` on pre-opened FDs,
-    `poll`/`clock_gettime`/`getrandom`, restricted `clone`/`fork` (blocking
-    namespace/ptrace flags), and `exit`/`exit_group`.
+  - Strict BPF allowlist (`runtime/sandbox.zig`) permitting memory management
+    (`mmap`/`munmap`/`madvise`, with `PROT_EXEC` rejected), synchronization
+    (`futex`), `read`/`write`/`pread64`/`pwrite64`/`fdatasync`/`fsync` on
+    pre-opened FDs, `poll`/`clock_gettime`/`getrandom`, restricted `clone`
+    (without namespace/ptrace flags; only threads where the guest's CPUs are
+    threads, whose `tgkill` reaches no other process either), and
+    `exit`/`exit_group`.
   - Strictly denies `execve`/`execveat`, `open`/`openat`, `socket`/`connect`,
     `ptrace`, `ioctl`, and `mprotect(..., PROT_EXEC)`.
-  - Every forked child irreversibly inherits the identical `seccomp-bpf` filter.
+  - The filter holds for all threads of the process, those started before it too
+    (`SECCOMP_FILTER_FLAG_TSYNC`), and every forked child irreversibly inherits
+    it.
 
 ### Layer 4 — Capability-Only I/O (`kwblk` & `kwvsock`)
 
