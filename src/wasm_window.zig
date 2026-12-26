@@ -14,11 +14,14 @@
 //! `wasm2c` needs no copy of it for each instance. (`wasm_pic.zig` makes the addresses in the code constants.)
 
 const std = @import("std");
+const wasm_codec = @import("wasm_codec.zig");
+const ExternalKind = wasm_codec.ExternalKind;
+const Reader = wasm_codec.Reader;
+const Section = wasm_codec.Section;
+const Writer = wasm_codec.Writer;
+const op = wasm_codec.op;
+const skipImmediates = wasm_codec.skipImmediates;
 const wasm_pic = @import("wasm_pic.zig");
-const Reader = wasm_pic.Reader;
-const Writer = wasm_pic.Writer;
-const Section = wasm_pic.Section;
-const op = wasm_pic.op;
 
 /// The kernel's UK_MMU_DATA_BASE (asm/processor.h).
 pub const memory_base: i64 = 0x0010_0000;
@@ -130,7 +133,7 @@ const Module = struct {
                     try w.sleb(value);
                     continue;
                 }
-            } else try wasm_pic.skipImmediates(r, opcode);
+            } else try skipImmediates(r, opcode);
             try w.bytes(r.buf[start..r.pos]);
             if (opcode == op.end) return;
         }
@@ -158,13 +161,13 @@ const Module = struct {
 const Import = struct {
     module: []const u8,
     field: []const u8,
-    kind: wasm_pic.ExternalKind,
+    kind: ExternalKind,
     desc: []const u8,
 
     fn read(r: *Reader) !Import {
         const module = try r.name();
         const field = try r.name();
-        const kind: wasm_pic.ExternalKind = @fromBackingInt(@intCast(try r.byte()));
+        const kind: ExternalKind = @fromBackingInt(@intCast(try r.byte()));
         const start = r.pos;
         switch (kind) {
             .func => try r.skipLeb(),
@@ -187,7 +190,7 @@ const Import = struct {
     }
 };
 
-fn writeExport(w: *Writer, name: []const u8, kind: wasm_pic.ExternalKind, index: u32) !void {
+fn writeExport(w: *Writer, name: []const u8, kind: ExternalKind, index: u32) !void {
     try w.uleb(name.len);
     try w.bytes(name);
     try w.bytes(&.{@backingInt(kind)});
