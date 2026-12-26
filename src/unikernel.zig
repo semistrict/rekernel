@@ -455,7 +455,7 @@ pub fn linkWasmUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: LinkUnikernel
     // Localize the entire user bundle so ZERO symbols collide with Linux 7.3 vmlinux.o!
     const bundle_raw = try std.Io.Dir.cwd().readFileAlloc(io, user_reloc, a, .unlimited);
     const bundle_loc = try wasm_obj.localizeWasmObject(a, bundle_raw, .{
-        .keep = &.{"kw_unikernel_entry"},
+        .keep = &.{ "kw_unikernel_entry", "kw_uk_only_init" },
         .ctor_prefix = "__uk_user_ctor_",
         .tag_user_cow_segments = cow_fork,
     });

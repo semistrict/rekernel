@@ -190,6 +190,11 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
         \\extern int rk_init_main(char **argv);
         \\
     );
+    if (opts.programs.len == 0) try out.appendSlice(arena,
+        \\/* The kernel sets no memory aside for programs that are linked to it (setup_arch()). */
+        \\const char kw_uk_only_init[1] = { 1 };
+        \\
+    );
     try out.appendSlice(arena, "\nstatic const kw_prog_entry_t kw_prog_table[] = {\n");
     for (opts.programs) |prog| {
         try out.appendSlice(arena, "    { ");
@@ -1160,6 +1165,17 @@ pub fn generateMulticallDispatchC(arena: std.mem.Allocator, opts: MulticallDispa
     );
 
     return try out.toOwnedSlice(arena);
+}
+
+test "only an init is linked to the kernel" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const app: MulticallProgramSpec = .{ .guest_path = "/usr/bin/app", .name = "app", .id = "app", .entry_symbol = "kw_prog_app_main" };
+    for ([_][]const MulticallProgramSpec{ &.{}, &.{app} }) |programs| {
+        const src = try generateMulticallDispatchC(a, .{ .programs = programs, .has_init = true, .binary_name = "mybox" });
+        try std.testing.expectEqual(programs.len == 0, std.mem.indexOf(u8, src, "kw_uk_only_init[1]") != null);
+    }
 }
 
 test "generateMulticallDispatchC emits entry and netd" {
