@@ -195,7 +195,7 @@ test_options() {
 
 hears() { # PORT TEXT
 	local got
-	exec 3<>"/dev/tcp/127.0.0.1/$1" && read -r got <&3 && [ "$got" = "$2" ]
+	exec 3<>"/dev/tcp/127.0.0.1/$1" && read -r -t 10 got <&3 && [ "$got" = "$2" ]
 }
 test_ports() {
 	rk run -d --name ports -p "$port:7000" "$image" contained until-signal /ended 0
@@ -203,6 +203,39 @@ test_ports() {
 	until_true hears "$port" hello
 	wait "$pid"
 	rk rm -f ports
+}
+
+# Connections come though the CPU always has something to run. (Threads stay on theirs in a fused image, and with more
+# CPUs one could have none.)
+hears_busy() { # NAME PORT IMAGE COMMAND...
+	rk run -d --name "$1" --cpus 1 -p "$2:7000" "${@:3}" listen-busy 7000
+	until_log "$1" listening
+	local i
+	for i in 1 2 3 4 5; do hears "$2" hello; done
+	rk rm -f "$1"
+}
+test_busy() { hears_busy busy $((port + 1)) "$image" contained; }
+test_busy_fused() {
+	[ "$fused" ] || return 0
+	hears_busy busy-fused $((port + 2)) "$fused"
+}
+
+# What is stopped while it starts ends in good order too, with or without its command, which may not have its handler
+# yet.
+stops_early() { # NAME IMAGE COMMAND...
+	local i status
+	for i in 1 2 3 4 5; do
+		rk run -d --name "$1" "${@:2}" until-signal /ended 5
+		rk stop "$1"
+		status=$(status_of "$1")
+		[ "$status" = 'exited (143)' ] || is "$status" 'exited (5)'
+		rk rm "$1"
+	done
+}
+test_stops_early() { stops_early early "$image" contained; }
+test_stops_early_fused() {
+	[ "$fused" ] || return 0
+	stops_early early-fused "$fused"
 }
 
 # Without programs of their own there is the command alone.
@@ -219,12 +252,17 @@ test_fused() {
 }
 
 run() { # TEST
-	local log="$logs/$1" status=0
-	(set -eE; trap 'echo "line $LINENO: status $?" >&9' ERR; "test_$1") >"$log" 2>&1 9>&1 || status=$?
-	if [ "$status" = 0 ]; then echo "ok $1"; else
+	local log="$logs/$1"
+	# Not before a `||` or in an `if`: `set -e` would do nothing there.
+	(set -eE; trap 'echo "line $LINENO: status $?" >&9' ERR; "test_$1") >"$log" 2>&1 9>&1
+	if [ $? = 0 ]; then echo "ok $1"; else
 		{ echo "$log:" && tail -n 30 "$log"; } >&2
 		echo "not ok $1"
 	fi
 }
 for test in ${ONLY:-$(declare -F | sed -n 's/^declare -f test_//p')}; do run "$test" & done | sort | tee "$logs/results"
+# What a test that failed has left would go on, and keep its port.
+for left in "$REKERNEL_HOME"/containers/*/; do
+	[ ! -d "$left" ] || rk stop "$(basename "$left")" >/dev/null 2>&1
+done
 ! grep -q '^not ok' "$logs/results"

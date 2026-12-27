@@ -7,6 +7,8 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -107,17 +109,34 @@ static int read_line(void)
 	return 0;
 }
 
-static int listen_once(int port)
+/* Always has something to do, for which it needs the kernel now and then. */
+static void *keep_busy(void *unused)
+{
+	for (;;)
+		(void)poll(NULL, 0, 0);
+	return unused;
+}
+
+/* Greets who connects: the first, or if @busy everybody, while no CPU ever waits. */
+static int greet(int port, int busy)
 {
 	struct sockaddr_in at = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port) };
 	int l = socket(AF_INET, SOCK_STREAM, 0), s, on = 1;
+	pthread_t thread;
 
 	setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
 	if (bind(l, (struct sockaddr *)&at, sizeof(at)) || listen(l, 1))
 		return fail("listen");
-	s = accept(l, NULL, NULL);
-	if (s < 0 || write(s, "hello\n", 6) != 6)
-		return fail("accept");
+	for (long i = busy ? sysconf(_SC_NPROCESSORS_ONLN) : 0; i > 0; i--)
+		if ((errno = pthread_create(&thread, NULL, keep_busy, NULL)))
+			return fail("pthread_create");
+	puts("listening");
+	fflush(stdout);
+	do {
+		s = accept(l, NULL, NULL);
+		if (s < 0 || write(s, "hello\n", 6) != 6 || close(s))
+			return fail("accept");
+	} while (busy);
 	return 0;
 }
 
@@ -169,7 +188,9 @@ int main(int argc, char **argv)
 		return 0;
 	}
 	if (!strcmp(what, "listen") && argc == 3)
-		return listen_once(atoi(argv[2]));
+		return greet(atoi(argv[2]), 0);
+	if (!strcmp(what, "listen-busy") && argc == 3)
+		return greet(atoi(argv[2]), 1);
 	if (!strcmp(what, "connect") && argc == 4)
 		return connect_to(argv[2], atoi(argv[3]));
 	fprintf(stderr, "contained: what is %s?\n", what);
