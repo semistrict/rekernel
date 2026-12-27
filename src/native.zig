@@ -984,7 +984,9 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
     // 4. Build compile job list (runtime, host, embedded assets, shards).
     var base_flags: std.ArrayList([]const u8) = .empty;
     // For all but the programs, whose memory is not the only one of its kind.
-    var kernel_flags: std.ArrayList([]const u8) = .empty;
+    var only_memory_flags: std.ArrayList([]const u8) = .empty;
+    // For what reaches its memory through a segment register, and for the runtime, which sets that.
+    var segment_flags: std.ArrayList([]const u8) = .empty;
     try base_flags.append(a, try std.fmt.allocPrint(a, "-{s}", .{opts.opt}));
     const cpu_flags: CpuFlags = .of(builtin.cpu.arch, if (c.getenv("NIX_BUILD_TOP") != null) .any else .this);
     if (cpu_flags.cc) |flag| try base_flags.append(a, flag);
@@ -1017,13 +1019,13 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
         try base_flags.append(a, "-DWASM_RT_FAST_SHARED_MEM=1");
         try base_flags.append(a, "-DWASM_RT_MEM64_GUARD_PAGES=1");
         try base_flags.append(a, "-DWASM_RT_MEM64_VIRTUAL_GUARD=1");
-        try kernel_flags.append(a, "-DWASM_RT_SINGLE_GLOBAL_MEM_BASE=1");
+        try only_memory_flags.append(a, "-DWASM_RT_SINGLE_GLOBAL_MEM_BASE=1");
         // Otherwise the CPUs are threads of one process.
         if (!has_programs) try base_flags.append(a, "-DWASM_RT_SINGLE_THREAD_UNWIND=1");
         try base_flags.append(a, "-DWASM_RT_FIXED_MEMORY_SIZE=1");
         if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
-            try base_flags.append(a, "-DWASM_RT_ALLOW_SEGUE=1");
-            try base_flags.append(a, "-DWASM_RT_SEGUE_FREE_SEGMENT=1");
+            try segment_flags.append(a, "-DWASM_RT_ALLOW_SEGUE=1");
+            try segment_flags.append(a, "-DWASM_RT_SEGUE_FREE_SEGMENT=1");
             try base_flags.append(a, "-mfsgsbase");
         }
     }
@@ -1037,7 +1039,14 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
 
     // A frame could be larger than what guards the end of a task's stack.
     if (has_programs and builtin.os.tag == .linux) try base_flags.append(a, "-fstack-clash-protection");
-    try kernel_flags.appendSlice(a, base_flags.items);
+    const program_flags = try std.mem.concat(a, []const u8, &.{ base_flags.items, segment_flags.items });
+    const runtime_flags = try std.mem.concat(a, []const u8, &.{ only_memory_flags.items, base_flags.items, segment_flags.items });
+    // Writing that register takes as long as much of a short system call. Programs with memories of their own have it to
+    // themselves, and the kernel finds its memory without.
+    const kernel_flags = if (has_programs)
+        try std.mem.concat(a, []const u8, &.{ only_memory_flags.items, base_flags.items })
+    else
+        runtime_flags;
 
     var c_only_flags: std.ArrayList([]const u8) = .empty;
     var link_flags: std.ArrayList([]const u8) = .empty;
@@ -1125,7 +1134,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
         try extra.appendSlice(a, host_harden_flags.items);
         try extra.appendSlice(a, &wasm_rt_defines);
         try extra.appendSlice(a, darwin_warn);
-        try addJob(a, &jobs, &objs, cc, kernel_flags.items, extra.items, null, src, try std.fmt.allocPrint(a, "{s}/rt_{d}.o", .{ tmp, i }), true);
+        try addJob(a, &jobs, &objs, cc, runtime_flags, extra.items, null, src, try std.fmt.allocPrint(a, "{s}/rt_{d}.o", .{ tmp, i }), true);
     }
     if (is_zig_host) {
         const zig_bin = try findZig(a, io);
@@ -1180,7 +1189,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
         try extra.appendSlice(a, c_only_flags.items);
         try extra.appendSlice(a, host_harden_flags.items);
         try extra.appendSlice(a, darwin_warn);
-        try addJob(a, &jobs, &objs, cc, kernel_flags.items, extra.items, null, opts.host_src, try std.fmt.allocPrint(a, "{s}/host.o", .{tmp}), false);
+        try addJob(a, &jobs, &objs, cc, runtime_flags, extra.items, null, opts.host_src, try std.fmt.allocPrint(a, "{s}/host.o", .{tmp}), false);
     }
     for (extra_sources.items, 0..) |src, i| {
         var extra: std.ArrayList([]const u8) = .empty;
@@ -1188,7 +1197,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
             try extra.appendSlice(a, c_only_flags.items);
             try extra.appendSlice(a, host_harden_flags.items);
         }
-        try addJob(a, &jobs, &objs, cc, kernel_flags.items, extra.items, std.fs.path.dirname(src), src, try std.fmt.allocPrint(a, "{s}/emb_{d}.o", .{ tmp, i }), false);
+        try addJob(a, &jobs, &objs, cc, runtime_flags, extra.items, std.fs.path.dirname(src), src, try std.fmt.allocPrint(a, "{s}/emb_{d}.o", .{ tmp, i }), false);
     }
     var shard_flags: std.ArrayList([]const u8) = .empty;
     try shard_flags.appendSlice(a, c_only_flags.items);
@@ -1203,10 +1212,10 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
     }
     try shard_flags.append(a, "-w");
     for (shard_files.items, 0..) |src, i| {
-        try addJob(a, &jobs, &objs, cc, kernel_flags.items, shard_flags.items, tmp, src, try std.fmt.allocPrint(a, "{s}/shard_{d}.o", .{ tmp, i }), true);
+        try addJob(a, &jobs, &objs, cc, kernel_flags, shard_flags.items, tmp, src, try std.fmt.allocPrint(a, "{s}/shard_{d}.o", .{ tmp, i }), true);
     }
     for (program_shards.items) |src| {
-        try addJob(a, &jobs, &objs, cc, base_flags.items, shard_flags.items, tmp, src, try std.fmt.allocPrint(a, "{s}.o", .{src}), true);
+        try addJob(a, &jobs, &objs, cc, program_flags, shard_flags.items, tmp, src, try std.fmt.allocPrint(a, "{s}.o", .{src}), true);
     }
 
     // Schedule compilation of any uncached kw_host_jit AOT modules into the
@@ -1219,7 +1228,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
                 const tmp_obj = mod.tmp_obj_path.?;
                 var argv: std.ArrayList([]const u8) = .empty;
                 try argv.append(a, cc);
-                try argv.appendSlice(a, kernel_flags.items);
+                try argv.appendSlice(a, runtime_flags);
                 if (!jit_use_obj_cache) {
                     try argv.appendSlice(a, c_only_flags.items);
                 } else if (opts.lto) {

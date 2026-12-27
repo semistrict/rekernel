@@ -15,6 +15,8 @@ const max_memory = "17179869184"; // 16 GiB, the most that wasm-ld and the engin
 
 /// What the kernel, the passes over programs or the linker itself define.
 const kernel_symbols = [_][]const u8{
+    // The one system call that is not Linux's, and so has no number.
+    "kw_sys_clock_ns",
     "kw_uk_syscall",
     "kw_uk_clone",
     "kw_uk_tls_set",

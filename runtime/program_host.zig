@@ -46,7 +46,6 @@ extern "c" fn uk_program_add_entries(
     entry_size: usize,
     count: u32,
 ) u32;
-extern "c" fn uk_program_returns() void;
 extern "c" fn uk_program_catches(program: *Imports) void;
 extern "c" fn uk_program_fault(program: *Imports, address: u64, write: c_int) void;
 extern "c" fn uk_program_preempt(program: *Imports) void;
@@ -124,7 +123,7 @@ pub const ProgramHost = struct {
             .kernel = kernel,
             .stack_pointer = uk_kernel_stack_pointer(kernel),
             .thread_pointer = uk_kernel_thread_pointer(kernel),
-        }, .{ .fail = &failed, .returned = &uk_program_returns, .ended = &ended, .call = &callFromKernel, .throw = &host.wasm_rt_throw });
+        }, .{ .fail = &failed, .ended = &ended, .call = &callFromKernel, .throw = &host.wasm_rt_throw });
         on_cpu.thread = c.pthread_self();
         const entries = &on_cpu.entries;
         on_cpu.first_entry = uk_program_add_entries(kernel, &.{}, entries, @sizeOf(OnCpu.Entry), entries.len);

@@ -414,6 +414,11 @@ export fn w2c_env_kw_uk_tls_set(_: *W2cDynEnv, tp: u64) callconv(.c) void {
     g_dyn.tls_val = tp;
 }
 
+/// The C library then asks for the time as programs of any Linux do.
+export fn w2c_env_kw_sys_clock_ns(_: *W2cDynEnv, _: u64) callconv(.c) u64 {
+    return @bitCast(-LINUX_ENOSYS);
+}
+
 export fn w2c_env_kw_uk_poll(_: *W2cDynEnv) callconv(.c) void {}
 
 export fn w2c_env_kw_uk_unmap_exit(_: *W2cDynEnv, _: u64, _: u64) callconv(.c) void {

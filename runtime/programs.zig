@@ -321,8 +321,6 @@ pub const OnCpu = struct {
     pub const Hooks = struct {
         /// The kernel cannot go on: it called what is not a program, or there is no memory for an instance.
         fail: *const fn (Error) noreturn,
-        /// A program returned to the kernel.
-        returned: *const fn () callconv(.c) void,
         /// The first function of a program, or of a thread of one, returned `code` on the CPU of `kernel`.
         ended: *const fn (kernel: *anyopaque, code: u64) noreturn,
         /// Call `function`. False if it left with an exception, which is on its way until `throw`.
@@ -435,7 +433,6 @@ fn enter(to: *OnCpu.Entry) *Instance {
 /// What the task started for has returned. Other CPUs may have run it since, so it does not return to the kernel here.
 fn end(instance: *Instance, to: *OnCpu.Entry, code: u64) noreturn {
     instance.imports.toKernel();
-    to.cpu.hooks.returned();
     to.cpu.hooks.ended(instance.imports.cpu.kernel, code);
 }
 
@@ -467,7 +464,6 @@ fn callAndReturn(to: *OnCpu.Entry, args: anytype, comptime run: fn (*const Progr
     const returned = hooks.call(&Call.do, &it);
     it.instance.imports.toKernel();
     it.instance.kernel_waits -= 1;
-    hooks.returned();
     if (!returned) hooks.throw();
 }
 
@@ -584,7 +580,7 @@ const TestMachine = struct {
             .kernel = &self.kernel,
             .stack_pointer = &self.kernel.stack_pointer[number],
             .thread_pointer = &self.kernel.thread_pointer[number],
-        }, .{ .fail = &failed, .returned = &returned, .ended = &ended, .call = &call, .throw = &throw });
+        }, .{ .fail = &failed, .ended = &ended, .call = &call, .throw = &throw });
     }
     fn destroy(self: *TestMachine) void {
         Instance.destroyAll(self.cpu.task.instances);
@@ -596,11 +592,6 @@ const TestMachine = struct {
     fn failed(err: Error) noreturn {
         std.debug.panic("{t}", .{err});
     }
-    var returns: u32 = 0;
-    fn returned() callconv(.c) void {
-        returns += 1;
-    }
-
     fn ended(_: *anyopaque, _: u64) noreturn {
         unreachable;
     }
@@ -719,10 +710,8 @@ test "a task has its own instance of a program" {
     try programs.attach(sh, machine.window(1));
     const handle = (Functions{}).call_sighandler;
 
-    TestMachine.returns = 0;
     handle(&cpu.entries[sh], 100, 2);
     handle(&cpu.entries[sh], 100, 3);
-    try testing.expectEqual(2, TestMachine.returns);
     const mine = cpu.current().?;
     try testing.expectEqual(1, TestProgram.live);
     const program = TestProgram.of(mine.wasm());

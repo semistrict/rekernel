@@ -290,7 +290,7 @@ in
     boots=()
     suites() { # IMAGE CPUS TICK
       local test program count arguments
-      for test in "mmu 17 suite $2" "forks 14 suite" "interrupts 6 suite" "cpus 9 suite $2"; do
+      for test in "mmu 17 suite $2" "forks 14 suite" "interrupts 7 suite" "cpus 9 suite $2"; do
         read -r program count arguments <<< "$test"
         REKERNEL_TICK_US="$3" suite "$(basename "$1")-$program-$2-''${3:-usual}" "$count" \
           "$1" --cpus "$2" -- "$program" $arguments &

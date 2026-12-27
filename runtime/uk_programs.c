@@ -61,9 +61,6 @@ uint32_t uk_program_add_entries(w2c_uk *kernel, const wasm_rt_function_ptr_t fun
 
 /* ---- The kernel in the middle of a program ---- */
 
-/* The kernel's, which has the only memory of its kind (WASM_RT_SINGLE_GLOBAL_MEM_BASE). */
-extern uint8_t *wasm_rt_global_memory_base;
-void uk_program_returns(void) { uk_set_segment((uintptr_t)wasm_rt_global_memory_base); }
 /* An exception on its way from the kernel does not pass uk_leave_kernel(). */
 void uk_program_catches(struct w2c_kernel *k) { uk_set_segment((uintptr_t)k->memory->data); }
 
