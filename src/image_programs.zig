@@ -10,6 +10,7 @@ const cpio = @import("cpio.zig");
 const host_wire = @import("host").host_wire;
 const native = @import("native.zig");
 const program = @import("program.zig");
+const workers = @import("workers.zig");
 
 pub const Finished = struct {
     /// Files that were finished.
@@ -59,9 +60,7 @@ pub fn finishAll(a: std.mem.Allocator, rootfs: *cpio.RootfsOverlay, host: progra
     }
 
     var next: std.atomic.Value(usize) = .init(0);
-    const threads = try a.alloc(std.Thread, @min(jobs.items.len, std.Thread.getCpuCount() catch 4));
-    for (threads) |*thread| thread.* = try std.Thread.spawn(.{}, Job.runAll, .{ jobs.items, &next, host });
-    for (threads) |thread| thread.join();
+    try workers.run(a, @min(jobs.items.len, std.Thread.getCpuCount() catch 4), Job.runAll, .{ jobs.items, &next, host });
 
     const finished = try a.alloc([]const u8, jobs.items.len);
     for (jobs.items, finished) |job, *wasm| {

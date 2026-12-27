@@ -76,12 +76,12 @@ emulation, and zero Node.js dependency.
 - `src/ext2.zig` — pure-Zig sparse Linux `ext2`/`ext4`-mountable disk formatter
 - `src/wasm.zig` — custom sections of a kernel for the browser: its files, its command line
 - `src/wasm_obj.zig` — pure-Zig relocatable Wasm64 `.o` localizer, symbol inspector, `main` arity/renamer, ctor deferrer
-- `src/wasm_codec.zig` — reader and writer of Wasm modules for the passes below
+- `src/wasm_codec.zig` & `src/wasm_ops.zig` — reader and writer of Wasm modules, and of their instructions, for the passes below
 - `src/program.zig` — runs those passes over a linked program, for the host that it is for
 - `src/wasm_task.zig` — pass over every linked program: its TLS, its catches, and polls in its loops where nothing else stops it
 - `src/wasm_fork.zig` — pass that gives a program `fork()`: its call stack can be unwound and wound up again
 - `src/wasm_fork_function.zig` — the two versions of a function that `fork()` may be behind: the usual one, and one to resume in
-- `src/wasm_liveness.zig` & `src/wasm_ops.zig` — which locals a call leaves needed; instructions and what they do to the operand stack
+- `src/wasm_liveness.zig` — which locals a call leaves needed
 - `src/wasm_mmu.zig` — pure-Zig 4 GiB software-MMU pass with CoW `fork()` and branch-hinting, for programs of a browser's guest and of images that are replayed
 - `src/program_link.zig` — links such programs, for the toolchain and for `rekernel seal`
 - `src/wasm_static.zig` — programs linked for the one address that they have in an address space of their own
@@ -98,6 +98,7 @@ emulation, and zero Node.js dependency.
 - `src/guest_compiler.zig` — compiles the apps of an image, and what is linked to its kernel
 - `src/unikernel.zig` — pure-Wasm64 `CONFIG_KW_UNIKERNEL` linker driver (`--kit`, `--app`, `wasm-ld --shared-memory`)
 - `src/native.zig` — pure-Zig parallel `wasm2c` + C shard compiler driver, and what of `runtime/` goes into an image
+- `src/workers.zig` — threads that share work
 - `src/cluster.zig` & `src/cluster_switch.zig` — `rekernel cluster`: machines that run the same way each time, and the switch between them
 - `src/container.zig` & `src/container_cli.zig` — container lifecycle, and its command line
 - `src/container_state.zig` — a container's directory: state, lock, names

@@ -11,6 +11,7 @@ const obj_cache = @import("obj_cache.zig");
 const program = @import("program.zig");
 const program_glue = @import("program_glue.zig");
 const wasm = @import("wasm.zig");
+const workers = @import("workers.zig");
 
 /// `span_log2` in `runtime/fibers.zig`: a stack of a guest's task starts at a multiple of 1 << this.
 const stack_align_log2 = 24;
@@ -444,9 +445,7 @@ fn runJobs(gpa: std.mem.Allocator, a: std.mem.Allocator, io: std.Io, jobs: []con
         .next_idx = .init(0),
         .failed = .init(false),
     };
-    const threads = try a.alloc(std.Thread, @min(at_once, jobs.len));
-    for (threads) |*t| t.* = try std.Thread.spawn(.{}, workerFn, .{&ctx});
-    for (threads) |t| t.join();
+    try workers.run(a, @min(at_once, jobs.len), workerFn, .{&ctx});
     if (ctx.failed.load(.acquire)) return error.CompileFailed;
     return durations_ns;
 }
