@@ -4,7 +4,8 @@
 The host against a guest's kernel that somebody else took over (hostile_kernel.c): each thing that no kernel may do,
 and then storms of host calls with arguments of all kinds, on several CPUs at once, with all devices that a
 machine can have. With a kit, it runs programs in address spaces of their own too (hostile_program.c), and has the host
-map there what it likes. The machine may end. The host may not do anything else than it is asked to, or go wrong itself.
+map there what it likes, in windows or in page tables. The machine may end. The host may not do anything else than it is
+asked to, or go wrong itself.
 """
 
 import contextlib
@@ -56,10 +57,10 @@ def attack(image: Path, secrets: Secrets, name: str) -> None:
 
 
 class Storm:
-    """One machine, whose devices follow from its seed."""
+    """One machine, whose devices follow from its seed. If `can_replay`, it may be one that does the same each time."""
 
-    def __init__(self, image: Path, seed: int, calls: int, directory: Path) -> None:
-        self.image, self.seed, self.calls = image, seed, calls
+    def __init__(self, image: Path, seed: int, calls: int, directory: Path, can_replay: bool) -> None:
+        self.image, self.seed, self.calls, self.can_replay = image, seed, calls, can_replay
         self.directory = directory / f"storm-{seed}"
         self.rng = random.Random(seed)
         self.options: list[str] = []
@@ -95,7 +96,28 @@ class Storm:
         self.options += ["--allow-host", f"10.0.2.2:{server.port}", "-p", f"{unused_port()}:80"]
         self.words.append(f"port={server.port}")
 
+    def replay(self, secrets: Secrets) -> int:
+        """The same twice, whatever the kernel does."""
+        rng = self.rng
+        argv = [
+            str(self.image), "--cpus", str(rng.choice([1, 2, 4, 8])), "--deterministic", "--verify-hash",
+            "--seed", str(rng.getrandbits(32)), "--schedule", str(rng.randrange(3)),
+            "--fuel-quantum", str(rng.choice([100, 5_000, 100_000])), "--", *self.words,
+        ]
+        name = " ".join(argv)
+        first, second = [run(argv, timeout=60) for _ in range(2)]
+        for done in (first, second):
+            done.expect(name, *self.statuses)
+            secrets.check(name, done)
+        if "REKERNEL_DET_HASH=" not in first.out + first.err:
+            raise AssertionError(f"{name}: no hash\n{first.err}")
+        if first != second:
+            raise AssertionError(f"{name}: not the same twice\n--- first:\n{first.err}\n--- then:\n{second.err}")
+        return first.status
+
     def run(self, secrets: Secrets) -> int:
+        if self.can_replay and self.rng.random() < 0.5:
+            return self.replay(secrets)
         self.directory.mkdir()
         rng = self.rng
         # A server that has much to say.
@@ -131,17 +153,21 @@ class Storm:
 
 def phase(tools: Tools, rng: random.Random, iterations: int, directory: Path) -> None:
     kernel = str(link_kernel(tools, directory))
-    images = {"fused": tools.sealed(directory / "hostile-fused", "--kernel", kernel)}
+    images = {"fused": (tools.sealed(directory / "hostile-fused", "--kernel", kernel), {"ATTACK"})}
     if tools.kit:
-        images["separate"] = tools.sealed(directory / "hostile-separate", "--kernel", kernel, "--app", str(PROGRAM), mode="separate")
+        program = ("--kernel", kernel, "--app", str(PROGRAM))
+        in_windows = tools.sealed(directory / "hostile-separate", *program, mode="separate")
+        images["separate"] = in_windows, {"ATTACK", "PROGRAM_ATTACK", "WINDOW_ATTACK"}
+        replayed = tools.sealed(directory / "hostile-replayed", *program, "--deterministic-fuel", mode="separate")
+        images["replayed"] = replayed, {"ATTACK", "PROGRAM_ATTACK"}
     attacks = re.findall(r"\b(\w*ATTACK)\((\w+)\),", KERNEL.read_text())
     # Some of the machines have more CPUs than there may be here, and that is part of the test.
     with Secrets() as secrets, ThreadPoolExecutor(max(2, (os.cpu_count() or 4) // 3)) as pool:
-        for mode, image in images.items():
-            names = [name for kind, name in attacks if kind == "ATTACK" or mode == "separate"]
+        for mode, (image, kinds) in images.items():
+            names = [name for kind, name in attacks if kind in kinds]
             for ended in [pool.submit(attack, image, secrets, name) for name in names]:
                 ended.result()
             print(f"  ok {mode}: {len(names)} things that no kernel may do")
-            storms = [Storm(image, rng.getrandbits(32), 20_000, directory) for _ in range(iterations * 10)]
+            storms = [Storm(image, rng.getrandbits(32), 20_000, directory, mode == "replayed") for _ in range(iterations * 10)]
             statuses = [ended.result() for ended in [pool.submit(storm.run, secrets) for storm in storms]]
             print(f"  ok {mode}: {len(storms)} storms of host calls, of which {statuses.count(DONE)} lasted to their end")

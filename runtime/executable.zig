@@ -174,10 +174,6 @@ fn refuseWhatTheImageCannot(options: *const Options) Error!void {
         report.say("the image cannot run the same way each time: it was not sealed with --deterministic-fuel", .{});
         return error.Invalid;
     }
-    if (options.replay != null and cfg.has_programs) {
-        report.say("the image can have no --deterministic: its programs have address spaces of their own", .{});
-        return error.Invalid;
-    }
 }
 
 /// Of the guest's first program.

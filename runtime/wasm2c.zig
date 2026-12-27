@@ -89,11 +89,9 @@ pub const Kernel = opaque {
 };
 
 /// How much this thread may run until the handler is called. Only of code with --deterministic-fuel.
-pub const setFuel = uk_meta_set_fuel;
-pub const getFuel = uk_meta_get_fuel;
+pub const fuel = uk_meta_fuel;
 pub const setFuelHandler = uk_meta_set_fuel_handler;
-extern "c" fn uk_meta_set_fuel(fuel: i64) void;
-extern "c" fn uk_meta_get_fuel() i64;
+extern "c" fn uk_meta_fuel() *i64;
 extern "c" fn uk_meta_set_fuel_handler(handler: *const fn () callconv(.c) void) void;
 
 /// What the instructions memory.atomic.wait32, .wait64 and .notify do. Their addresses are in the memory, and aligned.

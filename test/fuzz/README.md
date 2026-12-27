@@ -44,6 +44,8 @@ host stands up to one that a program took over. So `--phase hostile` has a kerne
   source ([host_calls.py](host_calls.py)), so a new one takes part by itself.
 - In `separate` mode it runs programs too ([hostile_program.c](hostile_program.c)), which move between CPUs, get
   signals, throw exceptions through the kernel, and end anywhere.
+- So it does in an image of `--deterministic-fuel`, where these have page tables in software. Half of the storms there are
+  replayed, and have to leave the same memory both times.
 
 A storm's `wild` says how often it does what makes no sense. With `wild=0` the kernel is an honest one that does odd
 things in odd order: such a storm has to last to its end, with the host and the kernel of one mind about which tasks may
@@ -74,6 +76,7 @@ By `hostile`, all in the host of native images:
   of times, on a busy machine. Now some of the programs' threads do little else than throw.
 - The kernel can ask where it is, for a report. The text had addresses in it: so the guest knew where the host's code is,
   and a replayed machine did not have the same memory again.
+- `memory.atomic.wait64` ended a machine that is replayed.
 - The handler of traps called `getenv` while the program could still be interrupted, whose lock was then taken twice.
 
 By the others, before:

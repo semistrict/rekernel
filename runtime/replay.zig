@@ -3,9 +3,11 @@
 //
 // Machines that run the same way each time: nothing of the host decides what happens in them. Of
 // their CPUs, one runs at a time, and the code counts what it does (`wasm2c --deterministic-fuel`),
-// so that its turn ends at the same place always. schedule.zig says which one is next, and what time
-// it is. What is random for the guest comes from a number, and there are no devices with anything of
-// the host behind them, but for the other machines of a cluster, which keep to the same time.
+// so that its turn ends at the same place always. Programs with address spaces of their own count for
+// themselves (src/wasm_task.zig), and the turn ends when they call the kernel. schedule.zig says which
+// CPU is next, and what time it is. What is random for the guest comes from a number, and there are no
+// devices with anything of the host behind them, but for the other machines of a cluster, which keep to
+// the same time.
 
 const std = @import("std");
 const c = std.c;
@@ -68,12 +70,12 @@ pub const Replay = struct {
 
     /// Time passes for what the CPU has done.
     pub fn charge(self: *Replay, cpu: *Cpu) void {
-        self.schedule.charge(cpu.id, wasm2c.getFuel());
+        self.schedule.charge(cpu.id, wasm2c.fuel().*);
         self.arm(cpu.id);
     }
 
     fn arm(self: *Replay, id: u32) void {
-        wasm2c.setFuel(@intCast(self.schedule.cpus[id].units));
+        wasm2c.fuel().* = @intCast(self.schedule.cpus[id].units);
     }
 
     /// Others may run now. Until it is this CPU's turn again.
@@ -133,11 +135,11 @@ pub const Replay = struct {
         self.pass(cpu);
     }
 
-    /// As waits.wait().
-    pub fn wait(self: *Replay, word: *const u32, expected: u32, timeout_ns: ?u64) futex.Woken {
+    /// As waits.wait(), for a word of any size.
+    pub fn wait(self: *Replay, word: anytype, expected: @TypeOf(word.*), timeout_ns: ?u64) futex.Woken {
         const cpu = machine_zig.currentCpu();
         self.charge(cpu);
-        if (@atomicLoad(u32, word, .seq_cst) != expected) return .changed;
+        if (@atomicLoad(@TypeOf(expected), word, .seq_cst) != expected) return .changed;
         if (timeout_ns == 0) return .timeout;
         self.schedule.wait(cpu.id, @intFromPtr(word), timeout_ns);
         self.pass(cpu);
@@ -202,10 +204,13 @@ pub const Replay = struct {
 
 /// The code of this thread has done what it had units for.
 fn endTurn() callconv(.c) void {
-    if (!machine_zig.isCpu()) return wasm2c.setFuel(std.math.maxInt(i64));
+    if (!machine_zig.isCpu()) {
+        wasm2c.fuel().* = std.math.maxInt(i64);
+        return;
+    }
     const cpu = machine_zig.currentCpu();
     const self = cpu.machine.replay.?;
-    self.schedule.charge(cpu.id, wasm2c.getFuel());
+    self.schedule.charge(cpu.id, wasm2c.fuel().*);
     self.schedule.renew(cpu.id);
     self.arm(cpu.id);
     const every = self.options.keyframe_every;
@@ -218,18 +223,19 @@ fn endTurn() callconv(.c) void {
 // ---- The instructions memory.atomic.wait32, .wait64 and .notify ----
 
 fn wait32(memory: *wasm2c.Memory, address: u64, expected: u32, timeout_ns: i64) callconv(.c) u32 {
-    const self = replayOf() orelse return @backingInt(futex.Woken.timeout);
-    return @backingInt(self.wait(wordAt(memory, address), expected, std.math.cast(u64, timeout_ns)));
+    return waitFor(wordAt(u32, memory, address), expected, timeout_ns);
 }
-
-/// Nothing of the guest has a use for it.
-fn wait64(_: *wasm2c.Memory, _: u64, _: u64, _: i64) callconv(.c) u32 {
-    wasm2c.trap(.unreachable_code);
+fn wait64(memory: *wasm2c.Memory, address: u64, expected: u64, timeout_ns: i64) callconv(.c) u32 {
+    return waitFor(wordAt(u64, memory, address), expected, timeout_ns);
+}
+fn waitFor(word: anytype, expected: @TypeOf(word.*), timeout_ns: i64) u32 {
+    const self = replayOf() orelse return @backingInt(futex.Woken.timeout);
+    return @backingInt(self.wait(word, expected, std.math.cast(u64, timeout_ns)));
 }
 
 fn notify(memory: *wasm2c.Memory, address: u64, count: u32) callconv(.c) u32 {
     const self = replayOf() orelse return 0;
-    return self.wake(wordAt(memory, address), count);
+    return self.wake(wordAt(u32, memory, address), count);
 }
 
 /// Null: this is no CPU, but makes one.
@@ -238,6 +244,6 @@ fn replayOf() ?*Replay {
 }
 
 /// wasm2c's runtime looked at `address` before.
-fn wordAt(memory: *wasm2c.Memory, address: u64) *const u32 {
+fn wordAt(comptime T: type, memory: *wasm2c.Memory, address: u64) *const T {
     return @ptrCast(@alignCast(memory.data() + address));
 }

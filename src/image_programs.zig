@@ -10,7 +10,6 @@ const cpio = @import("cpio.zig");
 const host_wire = @import("host").host_wire;
 const native = @import("native.zig");
 const program = @import("program.zig");
-const TargetKind = @import("wasm_opt.zig").TargetKind;
 
 pub const Finished = struct {
     /// Files that were finished.
@@ -27,7 +26,7 @@ const Job = struct {
     path: []const u8,
     result: anyerror![]u8 = error.NotRun,
 
-    fn runAll(jobs: []Job, next: *std.atomic.Value(usize), memory: program.Memory) void {
+    fn runAll(jobs: []Job, next: *std.atomic.Value(usize), host: program.Host) void {
         while (true) {
             const i = next.fetchAdd(1, .monotonic);
             if (i >= jobs.len) return;
@@ -36,14 +35,14 @@ const Job = struct {
                 job.result = err;
                 continue;
             };
-            job.result = program.finish(std.heap.c_allocator, linked, memory);
+            job.result = program.finish(std.heap.c_allocator, linked, host);
         }
     }
 };
 
 /// Finish all programs of `rootfs` that are as the linker left them, and change their files to what the guest has of
 /// them. `a` is an arena.
-pub fn finishAll(a: std.mem.Allocator, rootfs: *cpio.RootfsOverlay, target: TargetKind) !Finished {
+pub fn finishAll(a: std.mem.Allocator, rootfs: *cpio.RootfsOverlay, host: program.Host) !Finished {
     var jobs: std.ArrayList(Job) = .empty;
     var by_content: std.StringHashMapUnmanaged(usize) = .empty;
     var uses: std.ArrayList(struct { path: []const u8, job: usize }) = .empty;
@@ -51,7 +50,7 @@ pub fn finishAll(a: std.mem.Allocator, rootfs: *cpio.RootfsOverlay, target: Targ
         const linked = rootfs.map.get(path).?.data;
         const info = try program.inspect(linked) orelse continue;
         if (!info.is_linked_only) {
-            if (target == .native) std.debug.print("rekernel: /{s} is a program for the browser, which this image cannot run: link it with REKERNEL_LINK_MODE=relocatable\n", .{path});
+            if (host != .browser) std.debug.print("rekernel: /{s} is a program for the browser, which this image cannot run: link it with REKERNEL_LINK_MODE=relocatable\n", .{path});
             continue;
         }
         const known = try by_content.getOrPutValue(a, linked, jobs.items.len);
@@ -60,9 +59,8 @@ pub fn finishAll(a: std.mem.Allocator, rootfs: *cpio.RootfsOverlay, target: Targ
     }
 
     var next: std.atomic.Value(usize) = .init(0);
-    const memory: program.Memory = if (target == .web) .mmu else .window;
     const threads = try a.alloc(std.Thread, @min(jobs.items.len, std.Thread.getCpuCount() catch 4));
-    for (threads) |*thread| thread.* = try std.Thread.spawn(.{}, Job.runAll, .{ jobs.items, &next, memory });
+    for (threads) |*thread| thread.* = try std.Thread.spawn(.{}, Job.runAll, .{ jobs.items, &next, host });
     for (threads) |thread| thread.join();
 
     const finished = try a.alloc([]const u8, jobs.items.len);
@@ -77,9 +75,9 @@ pub fn finishAll(a: std.mem.Allocator, rootfs: *cpio.RootfsOverlay, target: Targ
     for (uses.items) |use| {
         const job = &jobs.items[use.job];
         const file = rootfs.map.getPtr(use.path).?;
-        file.data = if (target == .web) finished[use.job] else try nameFile(a, job);
+        file.data = if (host == .browser) finished[use.job] else try nameFile(a, job);
     }
-    if (target == .web) return .{ .files = uses.items.len, .to_compile = &.{} };
+    if (host == .browser) return .{ .files = uses.items.len, .to_compile = &.{} };
 
     const to_compile = try a.alloc(native.Program, jobs.items.len);
     for (jobs.items, finished, to_compile) |job, wasm, *to| to.* = .{ .name = try guestPath(a, job.path), .wasm = wasm };
@@ -104,7 +102,7 @@ test "files that are no programs stay" {
     var rootfs = cpio.RootfsOverlay.init(a);
     try rootfs.addFile("/bin/script", "#!/bin/sh\n", 0o755);
     try rootfs.addSymlink("/bin/sh", "\x00asm");
-    const finished = try finishAll(a, &rootfs, .web);
+    const finished = try finishAll(a, &rootfs, .browser);
     try std.testing.expectEqual(0, finished.files);
     try std.testing.expectEqualStrings("#!/bin/sh\n", rootfs.get("/bin/script").?.data);
 }

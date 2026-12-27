@@ -98,8 +98,8 @@ pub const Machine = struct {
         const self = try std.heap.c_allocator.create(Machine);
         errdefer std.heap.c_allocator.destroy(self);
         // Programs in windows have parts of it at other addresses.
-        const file = if (cfg.has_programs) wasm2c.createMemoryFile(pages << 16) else -1;
-        if (cfg.has_programs and file < 0) {
+        const file = if (cfg.has_windows) wasm2c.createMemoryFile(pages << 16) else -1;
+        if (cfg.has_windows and file < 0) {
             report.failed("memory for the guest", .{});
             return error.Failed;
         }
@@ -155,7 +155,7 @@ pub const Machine = struct {
     /// Until the machine ends.
     pub fn run(self: *Machine) error{NoThread}!End {
         (if (self.replay != null) replay.hooks else waits.hooks).install();
-        if (cfg.has_programs) {
+        if (cfg.has_windows) {
             try self.program_host.start(if (self.tcp) |tcp| tcp.watch(self) else null);
         }
         signals.install();
@@ -207,7 +207,7 @@ pub const Machine = struct {
 
     /// CPU `id` has an interrupt, for which it looks when it runs the kernel, or waits for one with a futex.
     pub fn kick(self: *Machine, id: u32) void {
-        if (cfg.has_programs) self.program_host.kick(id);
+        if (cfg.has_windows) self.program_host.kick(id);
         if (self.tcp) |tcp| tcp.host.kick(id);
     }
 };

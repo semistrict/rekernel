@@ -25,7 +25,7 @@ const wasm_task = @import("wasm_task.zig");
 
 pub const task_options: wasm_task.Options = .{
     // The host interrupts it with signals.
-    .polls = false,
+    .polls = .none,
     .keep_dropped_loads = true,
 };
 

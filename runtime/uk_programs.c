@@ -10,15 +10,15 @@
 #include "wasm-rt-exceptions.h"
 #include "wasm-rt-impl.h"
 
-/* A window at @base, as wasm2c's runtime has memories. */
-void *uk_program_memory(uintptr_t base) {
+/* A memory of @pages at @base, as wasm2c's runtime has them: a window, or a page table. */
+void *uk_memory_at(uintptr_t base, uint32_t pages, bool is64) {
   wasm_rt_shared_memory_t *memory = calloc(1, sizeof(*memory));
   if (!memory) return NULL;
   memory->data = (void *)base;
   memory->page_size = 65536;
-  memory->pages = memory->max_pages = 65536;
+  memory->pages = memory->max_pages = pages;
   memory->size = memory->ram_size = memory->pages * memory->page_size;
-  memory->is64 = true;
+  memory->is64 = is64;
   return memory;
 }
 
@@ -81,7 +81,19 @@ __attribute__((noinline)) static void uk_continue(const struct uk_stopped *s) {
   uk_set_segment(s->segment);
 }
 
-/* The program touched @address, which the kernel has to allow first, or ends it for. */
+/* The program found no page at @address. The kernel puts one there, or ends it. Before the program goes on, others may
+ * run, for which the kernel takes the page away again. */
+u32 uk_program_frame(struct w2c_kernel *k, u64 address, u32 write) {
+  u32 frame;
+  do {
+    uk_enter_kernel(k);
+    (void)w2c_uk_kw_uk_mmu_fault_pfn(k->cpu->kernel, address, write);
+    uk_leave_kernel(k);
+    frame = uk_page_table_look_up(k, address, write);
+  } while (!frame);
+  return frame;
+}
+/* The program touched @address in its window, which the kernel has to allow first, or ends it for. */
 void uk_program_fault(struct w2c_kernel *k, u64 address, int write) {
   struct uk_stopped s;
   uk_stop(&s);

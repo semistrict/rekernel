@@ -187,8 +187,7 @@ uint64_t uk_meta_max_mem_pages(void) { return wasm2c_uk_max_env_memory; }
 
 /* ---- What the code of all threads calls ---- */
 
-void uk_meta_set_fuel(int64_t fuel) { wasm_rt_set_fuel(fuel); }
-int64_t uk_meta_get_fuel(void) { return wasm_rt_get_fuel(); }
+int64_t *uk_meta_fuel(void) { return &wasm_rt_fuel; }
 void uk_meta_set_fuel_handler(void (*handler)(void)) { wasm_rt_set_fuel_exhausted_handler(handler); }
 /* What memory.atomic.wait32, .wait64 and .notify do: waits.zig, or replay.zig. */
 void uk_meta_set_waits(uint32_t (*wait32)(void *memory, uint64_t address, uint32_t expected, int64_t timeout_ns),

@@ -98,32 +98,36 @@ let
     both-separate = { mode = "separate"; apps = [ "alone" "forks" ]; };
   }));
 
-  # For test/features.sh, by the names that it has for them.
-  featureImages = pkgs.linkFarm "rekernel-feature-images" (lib.mapAttrs (name: image: "${image}/bin/${name}") {
-    replay = featureImage "replay" { deterministicFuel = true; };
-    node = featureImage "node" { deterministicFuel = true; };
-    picture = featureImage "picture" { kitDir = displayKit; };
-    mapped = featureImage "picture" { name = "mapped"; mode = "separate"; kitDir = displayKit; };
-    resumed = featureImage "resumed" {
+  # For test/features.sh, by the names of their programs and their modes.
+  featureImages = pkgs.linkFarm "rekernel-feature-images" (lib.concatMapAttrs (program: options:
+    lib.listToAttrs (map (mode: rec {
+      name = "${program}-${mode}";
+      value = "${featureImage program mode options}/bin/${name}";
+    }) [ "fused" "separate" ])) {
+    replay = { deterministicFuel = true; };
+    node = { deterministicFuel = true; };
+    picture = { kitDir = displayKit; };
+    resumed = {
       snapshot = true;
       snapshotDaxMiB = 512;
       env = { DISK = "/disk/runs"; REKERNEL_DAX_MOUNT = "/disk"; };
     };
-    embedded = featureImage "embedded" { };
-    library = pkgs.runCommandCC "library" { } ''
-      mkdir -p "$out/bin"
-      $CC -Wall -Werror -I${embeddedLibrary}/include ${../test/fixtures/features/embed.c} \
-        ${embeddedLibrary}/lib/libembedded.a -lm -lpthread -o "$out/bin/library"
-    '';
+  } // {
+    embedded-fused = "${featureImage "embedded" "fused" { }}/bin/embedded-fused";
+    library = "${embeddingProgram}/bin/library";
   });
-  embeddedLibrary = featureImage "embedded" { emitLib = true; };
-  featureImage = program: options: mkUnikernel ({
-    name = program;
+  embeddingProgram = pkgs.runCommandCC "library" { } ''
+    mkdir -p "$out/bin"
+    $CC -Wall -Werror -I${embeddedLibrary}/include ${../test/fixtures/features/embed.c} \
+      ${embeddedLibrary}/lib/libembedded.a -lm -lpthread -o "$out/bin/library"
+  '';
+  embeddedLibrary = featureImage "embedded" "fused" { name = "embedded"; emitLib = true; };
+  featureImage = program: mode: options: mkUnikernel ({
+    name = "${program}-${mode}";
     kitDir = kernelKit;
     opt = "O2";
     memoryMiB = 512;
-    inherit cmdline;
-    mode = "fused";
+    inherit cmdline mode;
     apps = [ { name = program; path = "${../test/fixtures/features}/${program}.c"; } ];
   } // options);
   displayKit = mkKernelKit {

@@ -438,7 +438,7 @@ fn linkRelocatableOutput(
             error.LinkFailed => return 1,
             else => return err,
         };
-        const finished = try program.finish(gpa, linked, .mmu);
+        const finished = try program.finish(gpa, linked, .browser);
         defer gpa.free(finished);
         try tc_os.writeFile(arena, io, out_path, finished);
         tc_os.chmodExec(arena, io, out_path);

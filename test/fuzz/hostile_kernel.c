@@ -837,7 +837,7 @@ static void end_and_go_on(void) {
 }
 static void throw_to_nobody(void) { throw(); }
 
-/* In an image with programs. */
+/* In an image with programs, and those of windows only where these are the host MMU's. */
 static void start_program_on_first_task(void) {
   while (!set_up_program(get_this_cpu(), &programs[0])) continue;
   (void)((u64 (*)(u64))programs[0].functions[0])(1ul << 20);
@@ -856,6 +856,7 @@ static void show_in_no_window(void) { host_wasm_mmu_map_range(1000, 0, UNIT, 0, 
 static const struct { const char *name; void (*run)(void); } attacks[] = {
 #define ATTACK(name) {#name, name}
 #define PROGRAM_ATTACK(name) {#name, name}
+#define WINDOW_ATTACK(name) {#name, name}
   ATTACK(load_past_the_end), ATTACK(load_before_the_start), ATTACK(load_in_the_middle), ATTACK(store_past_the_end),
   ATTACK(store_before_the_start), ATTACK(fill_past_the_end), ATTACK(copy_past_the_end), ATTACK(atomic_past_the_end),
   ATTACK(atomic_in_between), ATTACK(wait_past_the_end), ATTACK(wake_past_the_end), ATTACK(call_with_another_type),
@@ -864,7 +865,7 @@ static const struct { const char *name; void (*run)(void); } attacks[] = {
   ATTACK(go_on_with_no_task), ATTACK(end_and_go_on), ATTACK(throw_to_nobody),
   PROGRAM_ATTACK(start_program_on_first_task), PROGRAM_ATTACK(go_on_with_no_program),
   PROGRAM_ATTACK(go_back_to_what_was_left),
-  PROGRAM_ATTACK(show_what_is_not_there), PROGRAM_ATTACK(show_behind_the_window), PROGRAM_ATTACK(show_in_no_window),
+  WINDOW_ATTACK(show_what_is_not_there), PROGRAM_ATTACK(show_behind_the_window), PROGRAM_ATTACK(show_in_no_window),
 };
 
 /* ---- The command line ---- */

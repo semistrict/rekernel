@@ -88,6 +88,12 @@ Linux 7.4 (and any bitcode-fused userland) is compiled to WebAssembly 64-bit
   window's size (16 GiB), behind which inaccessible pages catch the rest. A page
   is in the window only once the guest kernel gave it one of the guest's RAM or
   DAX disks, with the protection it asked for, and is never executable.
+- **An image whose runs are the same each time (`--deterministic-fuel`) has no
+  windows:** `rekernel seal` adds code to its programs (`src/wasm_mmu.zig`) that
+  looks each address up in a table (`runtime/page_tables.zig`). That is outside of
+  the guest's memory, and only the host writes to it, for the guest kernel. With
+  what it says, the program touches the guest's RAM, and the check of that is the
+  one that the kernel's own code has: a wrong page is one of the guest's still.
 - **Programs run as Wasm of their own:** a program's module imports the guest
   kernel's system calls and nothing of the host's, and calls through its own
   typed function table.

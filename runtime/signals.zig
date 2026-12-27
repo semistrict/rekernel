@@ -2,8 +2,8 @@
 // Copyright (C) 2026 rekernel contributors
 //
 // The signals by which the host's kernel says that the guest touched memory that it does not have,
-// or the end of its stack. A trap ends the machine then, or with programs in windows, maybe only one
-// of those (program_host.zig).
+// or the end of its stack. A trap ends the machine then, or with programs that have address spaces of
+// their own, maybe only one of those (program_host.zig).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -35,7 +35,7 @@ pub fn prepare() void {
 
 /// Before the first CPU. Programs in windows have handlers of their own.
 pub fn install() void {
-    if (cfg.has_programs) return;
+    if (cfg.has_windows) return;
     handle(.SEGV, onFault, c.SA.ONSTACK);
     handle(.BUS, onFault, c.SA.ONSTACK);
 }

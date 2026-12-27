@@ -14,12 +14,20 @@ const wasm_task = @import("wasm_task.zig");
 const wasm_window = @import("wasm_window.zig");
 const Reader = wasm_codec.Reader;
 
-/// What gives a program its address space.
-pub const Memory = enum {
-    /// Its own code, which translates each address (`wasm_mmu.zig`), for JavaScript engines.
-    mmu,
-    /// The host's MMU (`wasm_window.zig`), for native hosts.
-    window,
+/// What a program runs on, by which it gets its address space, and the kernel its interrupts.
+pub const Host = enum {
+    /// A JavaScript engine: the program's own code translates each address (`wasm_mmu.zig`), and asks for interrupts.
+    browser,
+    /// A native image: the MMU of its host does the one (`wasm_window.zig`), and signals the other.
+    native,
+    /// A native image whose runs are the same each time. When a signal comes is not, so the program translates its
+    /// addresses as in the browser, and calls the kernel once it has done as much as the host lets it.
+    replay,
+
+    /// Of native images that count what their code does (`--deterministic-fuel`), or that do not.
+    pub fn ofImage(has_fuel: bool) Host {
+        return if (has_fuel) .replay else .native;
+    }
 };
 
 /// What the kernel and `seal` read of a program's file.
@@ -52,14 +60,15 @@ pub fn inspect(file: []const u8) !?Info {
 
 /// Finish a program that the linker made. Takes `linked`, and returns the program, both of `gpa`. It frees what it
 /// is done with as early as it can: programs are large, and a guest that links them small.
-pub fn finish(gpa: std.mem.Allocator, linked: []u8, memory: Memory) ![]u8 {
+pub fn finish(gpa: std.mem.Allocator, linked: []u8, host: Host) ![]u8 {
     var program = linked;
     errdefer gpa.free(program);
     const forks = try wasm_fork.importsStartUnwind(program);
 
-    try replace(gpa, &program, (try wasm_task.finalizeProgram(gpa, program, switch (memory) {
-        .mmu => .{},
-        .window => wasm_window.task_options,
+    try replace(gpa, &program, (try wasm_task.finalizeProgram(gpa, program, switch (host) {
+        .browser => .{},
+        .native => wasm_window.task_options,
+        .replay => .{ .polls = .limited },
     })).bytes);
     // After the polls, for no other task may run while the call stack is unwound, and before the translation of
     // addresses, which then has only the few functions to do that save and restore the stack.
@@ -69,10 +78,11 @@ pub fn finish(gpa: std.mem.Allocator, linked: []u8, memory: Memory) ![]u8 {
         try replace(gpa, &program, instrumented.bytes);
         fork_state = instrumented.state_global;
     }
-    switch (memory) {
-        .mmu => try replace(gpa, &program, (try wasm_mmu.instrumentProgram(gpa, program)).bytes),
-        .window => try replace(gpa, &program, try wasm_window.finalizeProgram(gpa, program, fork_state)),
-    }
+    try replace(gpa, &program, switch (host) {
+        .browser => (try wasm_mmu.instrumentProgram(gpa, program, wasm_mmu.browser_module)).bytes,
+        .replay => (try wasm_mmu.instrumentProgram(gpa, program, wasm_window.import_module)).bytes,
+        .native => try wasm_window.finalizeProgram(gpa, program, fork_state),
+    });
     return program;
 }
 

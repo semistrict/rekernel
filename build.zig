@@ -74,8 +74,8 @@ pub fn build(b: *std.Build) void {
     for ([_][]const u8{
         "cluster_node", "cluster_wire", "cmdline",      "descriptors", "fd_passing", "fibers",       "futex",
         "host_tcp",     "host_wire",    "kwnet_broker", "large_pages", "options",    "packet_queue", "packet_socket",
-        "power_button", "programs",     "sandbox",      "schedule",    "storage",    "ticker",       "udp_flows",
-        "windows",
+        "page_tables",  "power_button", "programs",     "sandbox",     "schedule",   "storage",      "ticker",
+        "udp_flows",    "windows",
     }) |name| {
         const tests = b.addTest(.{
             .name = name,

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
 //
-// What the guest's kernel asks of the host for programs that run in windows (programs.zig,
-// windows.zig), and the signals by which the host's kernel says what those do: a page that is not
-// there, the end of a stack, or time for another task. Where one stops a program, it calls the
-// guest's kernel, as an interrupt would.
+// What the guest's kernel asks of the host for programs with address spaces of their own (programs.zig,
+// address_spaces.zig). If those are of the host's MMU (windows.zig), it says by signals what the programs do: a page that
+// is not there, the end of a stack, or time for another task. Where one stops a program, it calls the
+// guest's kernel, as an interrupt would. Otherwise (page_tables.zig) the programs' code calls the kernel itself for all
+// of that.
 //
 // The CPUs of such a guest are threads of one process (cpu_threads.zig).
 
@@ -16,12 +17,13 @@ const abi = @import("abi.zig");
 const dax = @import("dax.zig");
 const fibers = @import("fibers.zig");
 const machine_zig = @import("machine.zig");
+const page_tables = @import("page_tables.zig");
 const programs_zig = @import("programs.zig");
 const report = @import("report.zig");
 const signals = @import("signals.zig");
 const ticker_zig = @import("ticker.zig");
 const wasm2c = @import("wasm2c.zig");
-const windows_zig = @import("windows.zig");
+const windows = @import("windows.zig");
 const Cpu = machine_zig.Cpu;
 const Error = programs_zig.Error;
 const Handled = signals.Handled;
@@ -30,12 +32,13 @@ const Machine = machine_zig.Machine;
 const OnCpu = programs_zig.OnCpu;
 const Program = programs_zig.Program;
 const Programs = programs_zig.Programs;
-const Region = windows_zig.Region;
 const Signal = signals.Signal;
 const Stack = fibers.Stack;
 const Task = programs_zig.Task;
-const Windows = windows_zig.Windows;
 const currentCpu = machine_zig.currentCpu;
+
+/// What the programs' address spaces are made of.
+const Mmu = if (cfg.has_windows) windows.Windows else page_tables.PageTables;
 
 comptime {
     // What the code of the programs was compiled for.
@@ -44,7 +47,7 @@ comptime {
 
 // ---- uk_programs.c and uk_signals.c ----
 
-extern "c" fn uk_program_memory(base: usize) ?*anyopaque;
+extern "c" fn uk_memory_at(base: usize, pages: u32, is64: bool) ?*anyopaque;
 extern "c" fn uk_program_add_entries(
     kernel: *anyopaque,
     functions: *const programs_zig.Functions,
@@ -75,24 +78,30 @@ fn table() []const Program {
 
 /// What a machine has for its programs, on all CPUs.
 pub const ProgramHost = struct {
-    regions: [1 + dax.max_devices]Region,
-    windows: Windows,
+    mmu: Mmu,
     programs: Programs,
     /// Those that run.
-    cpus: [abi.max_cpus]std.atomic.Value(?*OnCpu),
+    cpus: [abi.max_cpus]std.atomic.Value(?*OnCpu) = @splat(.init(null)),
+    /// What windows need beside themselves.
+    regions: [1 + dax.max_devices]windows.Region = undefined,
     ticker: ticker_zig.Ticker(OnCpu),
     /// The tasks that any CPU can go on with.
     movable: machine_zig.Tasks.Movable = .{},
 
     /// Before the sandbox. `ram` is the file with the guest's RAM, for windows only from now on.
     pub fn create(machine: *Machine, ram: c.fd_t) error{ Failed, OutOfMemory }!*ProgramHost {
+        const self = try std.heap.c_allocator.create(ProgramHost);
+        errdefer std.heap.c_allocator.destroy(self);
+        self.* = .{ .mmu = undefined, .programs = .init(table(), &self.mmu.spaces), .ticker = .{ .cpus = &self.cpus } };
+        if (!cfg.has_windows) {
+            self.mmu = .init(machine.memory, &uk_memory_at);
+            return self;
+        }
         // The kernel gives pages of its own size to programs, which the host has to map.
         if (cfg.page_size % std.heap.pageSize() != 0) {
             report.say("this image needs a host with pages of {d} KiB", .{cfg.page_size >> 10});
             return error.Failed;
         }
-        const self = try std.heap.c_allocator.create(ProgramHost);
-        errdefer std.heap.c_allocator.destroy(self);
         self.regions[0] = .{ .fd = ram, .start = 0, .len = machine.ram_len, .large = try .init(std.heap.c_allocator, machine.ram()) };
         const devices = machine.dax.slice();
         for (devices, self.regions[1..][0..devices.len]) |device, *region| region.* = .{
@@ -101,15 +110,12 @@ pub const ProgramHost = struct {
             .len = device.size,
             .writable = !device.read_only,
         };
-        self.windows = Windows.init(self.regions[0 .. 1 + devices.len], &uk_program_memory) catch return error.OutOfMemory;
-        self.programs = .init(table(), &self.windows);
-        self.cpus = @splat(.init(null));
-        self.ticker = .{ .cpus = &self.cpus, .interval_ns = tickInterval() };
-        self.movable = .{};
+        self.mmu = windows.Windows.init(self.regions[0 .. 1 + devices.len], &uk_memory_at) catch return error.OutOfMemory;
+        self.ticker.interval_ns = tickInterval();
         return self;
     }
 
-    /// Before the first CPU. `watch`: for what comes while the CPUs run programs.
+    /// Before the first CPU, for programs in windows. `watch`: for what comes while the CPUs run programs.
     pub fn start(self: *ProgramHost, watch: ?ticker_zig.Watch) error{NoThread}!void {
         signals.handle(.BUS, onBus, stops_program | c.SA.NODEFER);
         signals.handle(.SEGV, onSegv, c.SA.ONSTACK);
@@ -128,6 +134,7 @@ pub const ProgramHost = struct {
             .kernel = kernel,
             .stack_pointer = uk_kernel_stack_pointer(kernel),
             .thread_pointer = uk_kernel_thread_pointer(kernel),
+            .fuel = wasm2c.fuel(),
         }, .{ .fail = &failed, .ended = &ended, .start = &started, .call = &callFromKernel, .throw = &wasm2c.wasm_rt_throw });
         on_cpu.thread = c.pthread_self();
         const entries = &on_cpu.entries;
@@ -144,7 +151,7 @@ pub const ProgramHost = struct {
         if (task.stopped) blockInterrupts(true);
         // The thread's own stack is that of the task that waits for others.
         const was_idle = on_cpu.idle.swap(stack == null, .seq_cst);
-        if (was_idle and stack != null) self.ticker.wake();
+        if (cfg.has_windows and was_idle and stack != null) self.ticker.wake();
     }
 
     /// The task that `cpu` runs has to wait.
@@ -296,10 +303,15 @@ fn onBus(cpu: *Cpu, signal: *const Signal, context: *anyopaque) Handled {
     const refused = on_cpu.refused;
     on_cpu.refused = 0;
     const address = if (refused != 0) refused else signal.address;
-    const touched = on_cpu.touched(address) orelse return onSegv(cpu, signal, context);
+    const touched = offsetOf(on_cpu, address) orelse return onSegv(cpu, signal, context);
     if (signal.sp < on_cpu.stack_limit) return signals.stackEnded(signal, context);
-    callFrom(context, &allow, touched.@"1", refused != 0 or signal.write != 0);
+    callFrom(context, &allow, touched, refused != 0 or signal.write != 0);
     return .done;
+}
+
+/// What the program that the CPU runs calls `address`. Null if it cannot have touched that.
+fn offsetOf(on_cpu: *OnCpu, address: usize) ?u64 {
+    return windows.offsetIn((on_cpu.running() orelse return null).space, address);
 }
 
 fn allow(address: u64, write: u32) callconv(.c) void {
@@ -308,7 +320,7 @@ fn allow(address: u64, write: u32) callconv(.c) void {
 
 fn onSegv(cpu: *Cpu, signal: *const Signal, context: *anyopaque) Handled {
     const on_cpu = &cpu.programs;
-    if (signal.write != 0 and on_cpu.touched(signal.address) != null) {
+    if (signal.write != 0 and offsetOf(on_cpu, signal.address) != null) {
         // Its window does not let the program write there. The kernel may, but that is not for this stack.
         on_cpu.refused = signal.address;
         _ = c.pthread_kill(c.pthread_self(), .BUS);
@@ -333,6 +345,7 @@ comptime {
     if (cfg.has_programs) {
         @export(&programStackEnded, .{ .name = "uk_program_stack_ended" });
         @export(&yield, .{ .name = "uk_program_yield" });
+        @export(&lookUp, .{ .name = "uk_page_table_look_up" });
         @export(&passedKernel, .{ .name = "uk_program_passed_kernel" });
     }
 }
@@ -363,6 +376,12 @@ fn guestSignal(why: wasm2c.Trap) u32 {
     };
 }
 
+/// `uk_page_table_look_up`
+fn lookUp(program: *const Imports, address: u64, write: u32) callconv(.c) u32 {
+    const its: *wasm2c.Memory = @ptrCast(program.memories.page_table orelse failed(error.BadHandle));
+    return page_tables.lookUp(its.data(), address, write != 0);
+}
+
 /// A program that is low on stack calls the kernel, which needs more: end it as `onSegv` does.
 fn programStackEnded() callconv(.c) noreturn {
     const end: *volatile u8 = @ptrFromInt(Stack.at(@frameAddress()).bottom() - 1);
@@ -372,7 +391,10 @@ fn programStackEnded() callconv(.c) noreturn {
 
 // ---- Host functions of the kernel (asm/wasm.h) ----
 
-const flag_window = 1 << 0;
+/// All CPUs may run the program's tasks, and change its address space (WASM_PROG_WINDOW). The code of one without a
+/// window keeps the pages that it has found in its page table, until it calls the kernel. So that is only for a machine
+/// whose CPUs take turns that end in the kernel (replay.zig).
+const flag_any_cpu = 1 << 0;
 
 fn errno(err: Error) i32 {
     return switch (err) {
@@ -401,7 +423,7 @@ export fn w2c_unkernel_wasm_program_compile(cpu: *Cpu, handle_id: u32, info: u64
     const program = cpu.programs.programs.identify(handle_id) catch |err| return errno(err);
     cpu.machine.write(u64, info, program.mem_size);
     cpu.machine.write(u32, info + 8, 1); // no more to load
-    cpu.machine.write(u32, info + 12, flag_window);
+    cpu.machine.write(u32, info + 12, if (cfg.has_windows or cpu.machine.replay != null) flag_any_cpu else 0);
     return 0;
 }
 export fn w2c_unkernel_wasm_program_close(cpu: *Cpu, handle_id: u32) callconv(.c) void {
@@ -422,9 +444,9 @@ export fn w2c_unkernel_wasm_program_import(cpu: *Cpu, number: u64) callconv(.c) 
 export fn w2c_unkernel_wasm_program_unpublish(cpu: *Cpu, number: u64) callconv(.c) void {
     if (cfg.has_programs) cpu.programs.programs.unpublish(number);
 }
-export fn w2c_unkernel_wasm_program_start(cpu: *Cpu, handle_id: u32, window: u32, exports: u64) callconv(.c) i32 {
+export fn w2c_unkernel_wasm_program_start(cpu: *Cpu, handle_id: u32, space: u32, exports: u64) callconv(.c) i32 {
     if (!cfg.has_programs) return -abi.errno.NOSYS;
-    cpu.programs.programs.attach(handle_id, window) catch |err| return errno(err);
+    cpu.programs.programs.attach(handle_id, space) catch |err| return errno(err);
     const first: u64 = cpu.programs.first_entry + handle_id * programs_zig.Functions.count;
     for (0..programs_zig.Functions.count) |i| cpu.machine.write(u64, exports + i * 8, first + i);
     return 0;
@@ -444,22 +466,22 @@ export fn w2c_unkernel_wasm_program_resume(cpu: *Cpu) callconv(.c) void {
 
 export fn w2c_unkernel_wasm_mmu_create(cpu: *Cpu) callconv(.c) i32 {
     if (!cfg.has_programs) return -abi.errno.NOSYS;
-    return if (cpu.machine.program_host.windows.create()) |id| @intCast(id) else |_| -abi.errno.NOMEM;
+    return if (cpu.machine.program_host.mmu.create()) |id| @intCast(id) else |_| -abi.errno.NOMEM;
 }
-export fn w2c_unkernel_wasm_mmu_destroy(cpu: *Cpu, window: u32) callconv(.c) void {
-    if (cfg.has_programs) cpu.machine.program_host.windows.destroy(window) catch {};
+export fn w2c_unkernel_wasm_mmu_destroy(cpu: *Cpu, space: u32) callconv(.c) void {
+    if (cfg.has_programs) cpu.machine.program_host.mmu.destroy(space) catch {};
 }
-export fn w2c_unkernel_wasm_mmu_map_range(cpu: *Cpu, window: u32, page: u32, count: u32, frame: u32, write: u32) callconv(.c) void {
+export fn w2c_unkernel_wasm_mmu_map_range(cpu: *Cpu, space: u32, page: u32, count: u32, frame: u32, write: u32) callconv(.c) void {
     machine_zig.checkThread(cpu);
     if (!cfg.has_programs) return;
     // Without the page, the program would touch it again, and again.
-    cpu.machine.program_host.windows.mapPages(window, page, count, frame, write != 0) catch |err| failed(switch (err) {
+    cpu.machine.program_host.mmu.mapPages(space, page, count, frame, write != 0) catch |err| failed(switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        error.BadRange, error.NoSuchWindow => error.BadHandle,
+        error.BadRange, error.NoSuchSpace => error.BadHandle,
     });
 }
-export fn w2c_unkernel_wasm_mmu_clear_range(cpu: *Cpu, window: u32, page: u32, count: u32, only_writes: u32) callconv(.c) void {
+export fn w2c_unkernel_wasm_mmu_clear_range(cpu: *Cpu, space: u32, page: u32, count: u32, only_writes: u32) callconv(.c) void {
     if (!cfg.has_programs) return;
-    const windows = &cpu.machine.program_host.windows;
-    (if (only_writes != 0) windows.protectPages(window, page, count) else windows.clearPages(window, page, count)) catch {};
+    const mmu = &cpu.machine.program_host.mmu;
+    (if (only_writes != 0) mmu.protectPages(space, page, count) else mmu.clearPages(space, page, count)) catch {};
 }

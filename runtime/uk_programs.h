@@ -2,7 +2,7 @@
 // Copyright (C) 2026 rekernel contributors
 //
 // What the C code of the guest's programs and that of its kernel need to call each other, for the
-// programs that run in windows (windows.zig). src/program_glue.zig writes the code for each image.
+// programs with address spaces of their own. src/program_glue.zig writes the code for each image.
 #pragma once
 
 #include <stdatomic.h>
@@ -15,6 +15,7 @@ struct uk_cpu {
   u64 *stack_pointer, *thread_pointer; /* in that, for the program that runs */
   _Atomic uint32_t in_program;
   uint32_t yield; /* the kernel asks for uk_program_yield() */
+  int64_t *fuel; /* of its thread: what is left until others are to run, if the kernel counts that */
 };
 
 /* What a program imports from: `Imports` in programs.zig, which says more. */
@@ -22,9 +23,12 @@ struct w2c_kernel {
   struct uk_cpu *cpu;
   _Atomic uint32_t in_kernel;
   u64 stack_pointer, thread_pointer; /* the program's */
-  wasm_rt_shared_memory_t *memory;
+  wasm_rt_shared_memory_t *memory, *page_table; /* `Memories` in address_spaces.zig */
   uintptr_t stack_limit;
+  uint32_t *units, given; /* of the fuel, what is left to the program, and what it was given. Null: it does not count */
 };
+/* It calls the kernel after that, however much there is. */
+#define UK_MOST_UNITS 65536
 
 /* `Program` in programs.zig. */
 struct uk_program {
@@ -39,11 +43,18 @@ struct uk_program {
   void (*call_sighandler)(void *, u64 function, u32 signal);
   void (*call_sigaction)(void *, u64 function, u32 signal, u64 info, u64 context);
   u32 *(*fork_state)(void *);
+  u32 *(*units)(void *);
 };
 extern const struct uk_program uk_programs[];
 extern const size_t uk_program_count;
 
+/* The page of the guest's memory that a program finds at @address, for one that looks for it itself (wasm_mmu.zig). */
+u32 uk_program_frame(struct w2c_kernel *k, u64 address, u32 write);
+
 /* program_host.zig: */
+
+/* That page, or 0 if there is none that the program may use so. */
+u32 uk_page_table_look_up(const struct w2c_kernel *k, u64 address, u32 write);
 
 /* The running task has no more stack: it ends as if it had touched the end. */
 _Noreturn void uk_program_stack_ended(void);
@@ -69,6 +80,10 @@ static inline void uk_to_kernel(struct w2c_kernel *k) {
   atomic_store_explicit(&k->in_kernel, 1, memory_order_relaxed);
   atomic_signal_fence(memory_order_seq_cst);
   struct uk_cpu *cpu = k->cpu;
+  if (k->units) {
+    *cpu->fuel -= k->given - *k->units;
+    k->given = *k->units;
+  }
   *cpu->stack_pointer = k->stack_pointer;
   atomic_store_explicit(&cpu->in_program, 0, memory_order_relaxed);
   atomic_signal_fence(memory_order_seq_cst);
@@ -78,6 +93,10 @@ static inline void uk_to_program(struct w2c_kernel *k) {
   struct uk_cpu *cpu = k->cpu;
   k->stack_pointer = *cpu->stack_pointer;
   k->thread_pointer = *cpu->thread_pointer;
+  if (k->units) {
+    const int64_t fuel = *cpu->fuel;
+    *k->units = k->given = fuel < 1 ? 1 : fuel > UK_MOST_UNITS ? UK_MOST_UNITS : (uint32_t)fuel;
+  }
   atomic_signal_fence(memory_order_seq_cst);
   atomic_store_explicit(&cpu->in_program, 1, memory_order_relaxed);
   atomic_signal_fence(memory_order_seq_cst);

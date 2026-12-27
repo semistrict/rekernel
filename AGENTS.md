@@ -82,10 +82,10 @@ emulation, and zero Node.js dependency.
 - `src/wasm_fork.zig` — pass that gives a program `fork()`: its call stack can be unwound and wound up again
 - `src/wasm_fork_function.zig` — the two versions of a function that `fork()` may be behind: the usual one, and one to resume in
 - `src/wasm_liveness.zig` & `src/wasm_ops.zig` — which locals a call leaves needed; instructions and what they do to the operand stack
-- `src/wasm_mmu.zig` — pure-Zig 4 GiB software-MMU pass with CoW `fork()` and branch-hinting, for programs of a browser's guest
+- `src/wasm_mmu.zig` — pure-Zig 4 GiB software-MMU pass with CoW `fork()` and branch-hinting, for programs of a browser's guest and of images that are replayed
 - `src/program_link.zig` — links such programs, for the toolchain and for `rekernel seal`
 - `src/wasm_static.zig` — programs linked for the one address that they have in an address space of their own
-- `src/wasm_window.zig` — pass over programs of native images, whose address spaces are the host MMU's
+- `src/wasm_window.zig` — pass over programs of other native images, whose address spaces are the host MMU's
 - `src/image_apps.zig` — makes an image's programs a part of its kernel, or files of its own, as its mode says (`fused`, `separate`)
 - `src/image_programs.zig` — finishes the latter; the guest's file for one only names it
 - `src/program_glue.zig` — C code between the compiled programs and the compiled kernel
@@ -121,8 +121,8 @@ emulation, and zero Node.js dependency.
 - `runtime/{executable,options,cmdline,library}.zig` — an image as a program, or as a library (`unkernel_w2c.h`)
 - `runtime/{machine,cpu_threads,fibers,waits,futex,clock,ticker,signals,wasm2c}.zig` — the machine, its CPUs as threads, a
   native stack for each of the guest's tasks, waiting, interrupts, and what is compiled C
-- `runtime/{program_host,programs,windows}.zig` & `runtime/{uk_programs.{c,h},uk_catch.h}` — programs with address spaces of their own:
-  what the kernel asks for them, their instances, and the address spaces
+- `runtime/{program_host,programs,address_spaces,windows,page_tables}.zig` & `runtime/{uk_programs.{c,h},uk_catch.h}` — programs with
+  address spaces of their own: what the kernel asks for them, their instances, and the address spaces, of the host's MMU or of software
 - `runtime/{storage,block,dax,ethernet,vsock,display,wasi,absent_devices}.zig` — the guest's devices
 - `runtime/{kwnet_broker,udp_flows}.zig` — the other end of the guest's Ethernet device, outside of the sandbox
 - `runtime/{host_tcp,tcp_calls,fd_passing}.zig` — TCP connections of the guest that are sockets of the host

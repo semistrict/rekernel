@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
-//! The C code between a kernel and the programs of its image that run in windows (`wasm_window.zig`): the table of
+//! The C code between a kernel and the programs of its image that have address spaces of their own: the table of
 //! the programs, for `runtime/programs.zig`, and what they import. A program's imports are the exports of the kernel
 //! by the same name, which it calls through `uk_enter_kernel` (`runtime/uk_programs.h`).
 //!
@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const wasm_codec = @import("wasm_codec.zig");
+const wasm_mmu = @import("wasm_mmu.zig");
 const wasm_window = @import("wasm_window.zig");
 
 pub const Program = struct {
@@ -31,11 +32,17 @@ const entries = [_]struct { field: []const u8, name: []const u8 }{
     .{ .field = "call_sighandler", .name = "0x5Frk_call_sighandler" },
     .{ .field = "call_sigaction", .name = "0x5Frk_call_sigaction" },
 };
-const fork_state = "0x5F_rk_fork_state";
+/// Globals of a program that the host uses if there are any.
+const globals = [_]struct { field: []const u8, name: []const u8 }{
+    .{ .field = "fork_state", .name = "0x5F_rk_fork_state" },
+    .{ .field = "units", .name = "0x5F_rk_units" },
+};
 
 /// Imports that are not the kernel's export of the same name.
 const special = [_]struct { name: []const u8, type: []const u8, value: []const u8 }{
     .{ .name = "memory", .type = "wasm_rt_shared_memory_t*", .value = "k->memory" },
+    .{ .name = wasm_mmu.pt_memory_import, .type = "wasm_rt_shared_memory_t*", .value = "k->page_table" },
+    .{ .name = wasm_mmu.mmu_fault_import, .type = "u32", .value = "uk_program_frame(k, a0, a1)" },
     .{ .name = "0x5F_stack_pointer", .type = "u64*", .value = "&k->stack_pointer" },
     .{ .name = "kw_uk_tls", .type = "u64*", .value = "&k->thread_pointer" },
 };
@@ -107,7 +114,9 @@ const Glue = struct {
             }
             try w.print(",\n   .{s} = (void *)w2c_{s}_{s}", .{ entry.field, p.module, entry.name });
         }
-        if (exports.contains(fork_state)) try w.print(",\n   .fork_state = (void *)w2c_{s}_{s}", .{ p.module, fork_state });
+        for (globals) |global| if (exports.contains(global.name)) {
+            try w.print(",\n   .{s} = (void *)w2c_{s}_{s}", .{ global.field, p.module, global.name });
+        };
         try w.writeAll("},\n");
     }
 
@@ -134,7 +143,7 @@ const Glue = struct {
         }
         try w.writeAll("\n  uk_enter_kernel(k);\n  ");
         if (returns) try w.print("{s} r = ", .{import.result});
-        try w.print("w2c_" ++ kernel_module ++ "_{s}(k->cpu->kernel", .{import.name});
+        try w.print("w2c_" ++ kernel_module ++ "_{s}(k->cpu->kernel", .{callee.name});
         for (0..import.params.len) |i| try w.print(", a{d}", .{i});
         try w.writeAll(");\n  uk_leave_kernel(k);\n");
         if (returns) try w.writeAll("  return r;\n");
@@ -245,13 +254,20 @@ test "a program calls the kernel's exports" {
     , code);
 }
 
-test "a program that can fork() says while it does" {
+test "the host uses the globals that a program has for it" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var problem: []const u8 = "";
     errdefer std.debug.print("{s}\n", .{problem});
-    const code = try testGenerate(arena_state.allocator(), test_exports ++ "u32* w2c_prog_a_0x5F_rk_fork_state(w2c_prog_a* instance);\n", &problem);
-    try testing.expect(std.mem.indexOf(u8, code, ".fork_state = (void *)w2c_prog_a_0x5F_rk_fork_state},") != null);
+    const code = try testGenerate(arena_state.allocator(), test_exports ++
+        \\u32* w2c_prog_a_0x5F_rk_fork_state(w2c_prog_a* instance);
+        \\u32* w2c_prog_a_0x5F_rk_units(w2c_prog_a* instance);
+        \\
+    , &problem);
+    try testing.expect(std.mem.indexOf(u8, code,
+        \\   .fork_state = (void *)w2c_prog_a_0x5F_rk_fork_state,
+        \\   .units = (void *)w2c_prog_a_0x5F_rk_units},
+    ) != null);
 }
 
 test "what does not fit the kernel is an error of the build" {

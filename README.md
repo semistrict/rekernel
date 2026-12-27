@@ -162,7 +162,7 @@ rekernel seal --kit "$KIT" --mode fused --app hello=hello.c -o hello.image
 rekernel seal --kit "$KIT" --mode separate --app server=server.o --app tool=tool.o -o server.image
 ```
 
-`--lib` and `--deterministic-fuel` are for `fused`. In a `separate` image, files
+A library (`--lib`) is for `fused`. In a `separate` image, files
 (`--asset`, `mkUnikernel`'s `assets`) that can be executed and are what `mkUnikernelPkgs` or `rekernel _toolchain cc` makes
 of a program are programs too. What the image starts with is an init of rekernel's own (`guest/init.c`), or yours:
 `--init init.c` (`mkUnikernel`'s `init`) is PID 1 then, and gets the command as its arguments.
@@ -335,6 +335,11 @@ Because execution fuel, virtual time, PRNG, and 4 KiB memory hashing are
 same `.wasm` binary on **macOS Apple Silicon (`arm64`)** and **Linux (`amd64`)**
 produces the **exact same 256-bit `REKERNEL_DET_HASH`**, virtual timestamp,
 random bytes, and order of threads. Such an image has no network and no display.
+
+It is the same for both modes. The programs of a `separate` image, and the children that they `fork()`, run on all
+CPUs, in an order that `--schedule` chooses too. But when the host's MMU stops a program is not the same each time. So
+such an image has the page tables in software that a browser has, and its programs are slower than those of other
+native images. Started without `--deterministic`, it runs its CPUs in parallel, with all threads of a process on one.
 
 ### Parallel Deterministic Multi-Node Clusters (`rekernel cluster`)
 

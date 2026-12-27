@@ -15,11 +15,11 @@ const wasm = @import("wasm.zig");
 /// `span_log2` in `runtime/fibers.zig`: a stack of a guest's task starts at a multiple of 1 << this.
 const stack_align_log2 = 24;
 
-/// A program of the guest that is compiled with the image, and which runs in a window of the host's MMU.
+/// A program of the guest that is compiled with the image, and has an address space of its own.
 pub const Program = struct {
     /// As the guest's file for it says (`writeProgramFile` in `host_wire.zig`).
     name: []const u8,
-    /// Finished for a window (`program.zig`).
+    /// Finished for `program.Host.ofImage` (`program.zig`).
     wasm: []const u8,
 };
 
@@ -685,10 +685,11 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
         "--module-name=uk",
         num_outputs_arg,
     });
-    if (opts.deterministic_fuel) {
-        try wasm2c_argv.append(a, "--deterministic-fuel");
-    }
+    // Programs count for themselves (`program.Host.replay`).
+    if (opts.deterministic_fuel) try wasm2c_argv.append(a, "--deterministic-fuel");
     try wasm2c_argv.appendSlice(a, &.{ "-o", uk_c });
+    const has_programs = opts.programs.len > 0;
+    const has_windows = has_programs and program.Host.ofImage(opts.deterministic_fuel) == .native;
     var translations: std.ArrayList(CompileJob) = .empty;
     try translations.append(a, .{ .argv = wasm2c_argv.items });
     const program_modules = try a.alloc([]const u8, opts.programs.len);
@@ -701,7 +702,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
                 wasm2c_bin,
                 wasm_path,
                 "--enable-threads",
-                // What `wasm_fork.zig` says of branches and functions that are rarely taken and called.
+                // What the passes over programs say of branches and functions that are rarely taken and called.
                 "--enable-code-metadata",
                 "--no-debug-names",
                 try std.fmt.allocPrint(a, "--module-name={s}", .{module.*}),
@@ -714,7 +715,6 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
     _ = try runJobs(gpa, a, io, translations.items, max_jobs, null, tmp);
     timer.lap(a, "wasm2c");
     const uk_h_bytes = try std.Io.Dir.cwd().readFileAlloc(io, uk_h, a, .unlimited);
-    const has_programs = opts.programs.len > 0;
     const is_snapshot = opts.snapshot_blob != null;
     const instance_arguments = try instanceArguments(a, uk_h_bytes, is_snapshot);
 
@@ -812,11 +812,13 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
     // A frame could be larger than what guards the end of a task's stack.
     if (builtin.os.tag == .linux) try base_flags.append(a, "-fstack-clash-protection");
     const catch_h = try std.fmt.allocPrint(a, "{s}/runtime/uk_catch.h", .{opts.repo_root});
-    const program_flags = try std.mem.concat(a, []const u8, &.{ base_flags.items, segment_flags.items, &.{ "-include", catch_h } });
+    const program_flags = try std.mem.concat(a, []const u8, &.{
+        base_flags.items, if (has_windows) segment_flags.items else &.{}, &.{ "-include", catch_h },
+    });
     const runtime_flags = try std.mem.concat(a, []const u8, &.{ only_memory_flags.items, base_flags.items, segment_flags.items });
-    // Writing that register takes as long as much of a short system call. Programs with memories of their own have it to
+    // Writing that register takes as long as much of a short system call. Programs in windows have it to
     // themselves, and the kernel finds its memory without.
-    const kernel_flags = if (has_programs)
+    const kernel_flags = if (has_windows)
         try std.mem.concat(a, []const u8, &.{ only_memory_flags.items, base_flags.items })
     else
         runtime_flags;
@@ -914,13 +916,16 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = uk_cfg_path, .data = try std.fmt.allocPrint(a,
             \\pub const is_lib: bool = {};
             \\pub const is_snapshot: bool = {};
+            \\/// Files name programs that are compiled with the kernel, and have address spaces of their own.
             \\pub const has_programs: bool = {};
+            \\/// Those are windows, of the host's MMU (runtime/windows.zig).
+            \\pub const has_windows: bool = {};
             \\/// The code counts what it does (`wasm2c --deterministic-fuel`).
             \\pub const has_fuel: bool = {};
             \\pub const page_size: usize = {d};
             \\pub const stack_align_log2 = {d};
             \\
-        , .{ opts.lib, is_snapshot, has_programs, opts.deterministic_fuel, opts.page_size, stack_align_log2 }) });
+        , .{ opts.lib, is_snapshot, has_programs, has_windows, opts.deterministic_fuel, opts.page_size, stack_align_log2 }) });
         const host_obj = try std.fmt.allocPrint(a, "{s}/host.o", .{tmp});
         const zopt: []const u8 = if (std.mem.eql(u8, opts.opt, "O0")) "-ODebug" else "-OReleaseFast";
         // Note: in Zig 0.17.1, `-O*` applies per-module to the *following* `-M...` flag!
@@ -943,8 +948,8 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
         try objs.append(a, host_obj);
     }
     // Not of libraries: whoever has one of those shows what it wants itself.
-    const has_windows = builtin.os.tag == .macos and !opts.lib;
-    if (has_windows) {
+    const shows_display = builtin.os.tag == .macos and !opts.lib;
+    if (shows_display) {
         const object = try std.fmt.allocPrint(a, "{s}/display_macos.o", .{tmp});
         try jobs.append(a, .{ .argv = try a.dupe([]const u8, &.{
             cc,
@@ -1050,7 +1055,7 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
         try link_argv.append(a, try std.fmt.allocPrint(a, "-{s}", .{opts.opt}));
         try link_argv.appendSlice(a, link_flags.items);
         try link_argv.appendSlice(a, objs.items);
-        if (has_windows) {
+        if (shows_display) {
             try link_argv.appendSlice(a, &.{ "-framework", "Cocoa", "-framework", "CoreGraphics", "-framework", "QuartzCore" });
         }
         if (builtin.os.tag == .linux) {

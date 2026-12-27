@@ -6,10 +6,10 @@
 //
 //   - Nothing interrupts it. The kernel polls for its timer, IPIs and signals,
 //     so code without system calls would hold its CPU for as long as it runs
-//     and could not be killed. Each `loop` counts its iterations in a local
-//     and calls the kernel's `kw_uk_preempt` every `poll_interval` of them. For
-//     recursion, functions that call others count their calls in a global.
-//     (Native hosts interrupt it with signals, and it need not poll: `Options`.)
+//     and could not be killed. So it calls the kernel's `kw_uk_preempt` in its
+//     loops and, for recursion, in functions that call others, every so often:
+//     `Polls` says when. (Hosts that interrupt it with signals have it do
+//     without.)
 //
 //   - wasm-ld keeps the thread's TLS block in `__tls_base`, one global of the
 //     instance, but all threads of the program share that instance. Under
@@ -42,6 +42,9 @@ pub const tls_base_export = "__tls_base";
 pub const tls_size_export = "__tls_size";
 pub const tls_align_export = "__tls_align";
 
+/// A global of the program with what it may do until it has to call the kernel (`Polls.limited`).
+pub const units_export = "__rk_units";
+
 /// The module that the functions of `wasm_fork.zig` are imported from.
 const unwind_module = "asyncify";
 
@@ -65,10 +68,19 @@ pub const Result = struct {
     stats: Stats,
 };
 
+/// When the program's own code calls the kernel, for that to look at what waits for the CPU.
+pub const Polls = enum {
+    /// Never: the host stops it for that.
+    none,
+    /// Every `poll_interval` iterations of a loop, which it counts in a local, and as many calls, in a global.
+    counted,
+    /// After as many iterations and calls as the host says, by `units_export`, whenever it lets the program run.
+    limited,
+};
+
 /// What is known when it is linked about how the program will run.
 pub const Options = struct {
-    /// Whether it must ask for interrupts, as nothing stops its code.
-    polls: bool = true,
+    polls: Polls = .counted,
     /// A load whose value is dropped still has to fault. `wasm2c` leaves it to the C compiler, which removes a
     /// plain load, but not an atomic one.
     keep_dropped_loads: bool = false,
@@ -252,8 +264,8 @@ const Module = struct {
         }
     }
 
-    /// The global the pass adds: calls of functions that call others.
-    fn callCounter(m: *const Module) u32 {
+    /// The global the pass adds, which counts calls, or is `units_export`.
+    fn pollGlobal(m: *const Module) u32 {
         return m.imported_globals + @as(u32, @intCast(m.global_values.items.len));
     }
 
@@ -267,11 +279,39 @@ const Module = struct {
     }
 };
 
-/// if (!(<i32 on the stack> & (poll_interval - 1))) kw_uk_preempt();
-fn writePoll(m: *const Module, code: *Writer) !void {
-    try code.bytes(&.{op.i32_const});
-    try code.sleb(poll_interval - 1);
-    try code.bytes(&.{ op.i32_and, op.i32_eqz, op.@"if", op.void_block, op.call });
+/// Where an iteration of a loop begins, which `counter` counts, or a function: call the kernel if it is time to.
+fn writePoll(m: *const Module, code: *Writer, counter: ?u32) !void {
+    const global = m.pollGlobal();
+    switch (m.options.polls) {
+        .none => return,
+        .counted => {
+            try code.bytes(&.{if (counter == null) op.global_get else op.local_get});
+            try code.uleb(counter orelse global);
+            try code.bytes(&.{ op.i32_const, 1, op.i32_add });
+            if (counter) |local| {
+                try code.bytes(&.{op.local_tee});
+                try code.uleb(local);
+            } else {
+                try code.bytes(&.{op.global_set});
+                try code.uleb(global);
+                try code.bytes(&.{op.global_get});
+                try code.uleb(global);
+            }
+            try code.bytes(&.{op.i32_const});
+            try code.sleb(poll_interval - 1);
+            try code.bytes(&.{ op.i32_and, op.i32_eqz, op.@"if", op.void_block });
+        },
+        .limited => {
+            try code.bytes(&.{op.global_get});
+            try code.uleb(global);
+            try code.bytes(&.{ op.i32_const, 1, op.i32_sub, op.global_set });
+            try code.uleb(global);
+            try code.bytes(&.{op.global_get});
+            try code.uleb(global);
+            try code.bytes(&.{ op.i32_eqz, op.@"if", op.void_block });
+        },
+    }
+    try code.bytes(&.{op.call});
     try code.uleb(m.preempt_func orelse return error.MissingPreemptImport);
     try code.bytes(&.{ op.drop, op.end });
 }
@@ -389,7 +429,7 @@ fn rewriteBody(gpa: std.mem.Allocator, m: *const Module, params: u32, body: []co
 
     var code: Writer = .{ .gpa = gpa };
     defer code.out.deinit(gpa);
-    const polls = m.options.polls and !try unwinds(m, body_code);
+    const polls = m.options.polls != .none and !try unwinds(m, body_code);
     var has_loop = false;
     var has_call = false;
     while (!r.atEnd()) {
@@ -423,11 +463,7 @@ fn rewriteBody(gpa: std.mem.Allocator, m: *const Module, params: u32, body: []co
                     if (opcode == op.loop and polls) {
                         has_loop = true;
                         stats.polled_loops += 1;
-                        try code.bytes(&.{op.local_get});
-                        try code.uleb(counter);
-                        try code.bytes(&.{ op.i32_const, 1, op.i32_add, op.local_tee });
-                        try code.uleb(counter);
-                        try writePoll(m, &code);
+                        try writePoll(m, &code, counter);
                     }
                     continue;
                 },
@@ -618,35 +654,26 @@ fn rewriteBody(gpa: std.mem.Allocator, m: *const Module, params: u32, body: []co
 
         has_loop = true;
         stats.polled_loops += 1;
-        try code.bytes(&.{op.local_get});
-        try code.uleb(counter);
-        try code.bytes(&.{ op.i32_const, 1, op.i32_add, op.local_tee });
-        try code.uleb(counter);
-        try writePoll(m, &code);
+        try writePoll(m, &code, counter);
     }
 
     var func: Writer = .{ .gpa = gpa };
     defer func.out.deinit(gpa);
-    try func.uleb(groups + @intFromBool(needs_exn_local) + @intFromBool(has_loop));
+    const counts = has_loop and m.options.polls == .counted;
+    try func.uleb(groups + @intFromBool(needs_exn_local) + @intFromBool(counts));
     try func.bytes(decls);
     if (needs_exn_local) try func.bytes(&.{ 1, op.exnref });
-    if (has_loop) try func.bytes(&.{ 1, 0x7f }); // one i32
+    if (counts) try func.bytes(&.{ 1, 0x7f }); // one i32
     if (has_call and polls) {
         stats.polled_functions += 1;
-        try func.bytes(&.{op.global_get});
-        try func.uleb(m.callCounter());
-        try func.bytes(&.{ op.i32_const, 1, op.i32_add, op.global_set });
-        try func.uleb(m.callCounter());
-        try func.bytes(&.{op.global_get});
-        try func.uleb(m.callCounter());
-        try writePoll(m, &func);
+        try writePoll(m, &func, null);
     }
     try func.bytes(code.out.items);
     try out.uleb(func.out.items.len);
     try out.bytes(func.out.items);
 }
 
-fn rewriteExports(gpa: std.mem.Allocator, payload: []const u8, out: *Writer) !void {
+fn rewriteExports(gpa: std.mem.Allocator, m: *const Module, payload: []const u8, out: *Writer) !void {
     var r: Reader = .{ .buf = payload };
     var kept: Writer = .{ .gpa = gpa };
     defer kept.out.deinit(gpa);
@@ -664,6 +691,12 @@ fn rewriteExports(gpa: std.mem.Allocator, payload: []const u8, out: *Writer) !vo
             try kept.bytes(payload[start..r.pos]);
             count += 1;
         }
+    }
+    if (m.options.polls == .limited) {
+        try kept.name(units_export);
+        try kept.bytes(&.{@backingInt(ExternalKind.global)});
+        try kept.uleb(m.pollGlobal());
+        count += 1;
     }
     try out.uleb(count);
     try out.bytes(kept.out.items);
@@ -726,14 +759,14 @@ pub fn finalizeProgram(gpa: std.mem.Allocator, wasm: []const u8, options: Option
                 r = .{ .buf = payload };
                 _ = try r.uleb(usize);
                 try globals.bytes(payload[r.pos..]);
-                try globals.bytes(&.{ 0x7f, 1, op.i32_const, 0, op.end }); // callCounter()
+                try globals.bytes(&.{ 0x7f, 1, op.i32_const, 0, op.end }); // pollGlobal()
                 try out.section(id, globals.out.items);
                 continue;
             },
             .@"export" => {
                 try m.parseExports(&r);
                 var kept: Writer = .{ .gpa = arena };
-                try rewriteExports(arena, payload, &kept);
+                try rewriteExports(arena, &m, payload, &kept);
                 try out.section(id, kept.out.items);
                 continue;
             },
@@ -829,13 +862,31 @@ test "finalizeProgram polls the kernel in functions that call others" {
     }, .{ .polled_functions = 1 });
 }
 
+test "finalizeProgram polls the kernel once the program has done what it may" {
+    const gpa = testing.allocator;
+    // loop call 1 br 0 end end
+    const module = try testModule(gpa, &.{ op.loop, op.void_block, op.call, 1, op.br, 0, op.end, op.end }, 1);
+    defer gpa.free(module);
+    const res = try finalizeProgram(gpa, module, .{ .polls = .limited });
+    defer gpa.free(res.bytes);
+    try testing.expectEqual(Stats{ .polled_loops = 1, .polled_functions = 1 }, res.stats);
+    // Global 3 is the one that the pass adds.
+    const poll = [_]u8{
+        op.global_get, 3, op.i32_const, 1,            op.i32_sub, op.global_set, 3,       op.global_get, 3,
+        op.i32_eqz,    op.@"if",        op.void_block, op.call,    0,             op.drop, op.end,
+    };
+    const want = [_]u8{ 1, 1, 0x7e } ++ poll ++ [_]u8{ op.loop, op.void_block } ++ poll ++ [_]u8{ op.call, 1, op.br, 0, op.end, op.end };
+    try testing.expectEqualSlices(u8, &want, res.bytes[res.bytes.len - want.len ..]);
+    try testing.expect(std.mem.indexOf(u8, res.bytes, "\x02\x05start\x00\x01\x0a" ++ units_export ++ "\x03\x03") != null);
+}
+
 test "finalizeProgram leaves a program that is interrupted without polls, and its unused loads" {
     const gpa = testing.allocator;
     const module = try testModule(gpa, &.{
         op.loop, op.void_block, op.call, 1, op.i64_const, 0, 0x29, 3, 8, op.drop, 0x0c, 0, op.end, op.end,
     }, 1);
     defer gpa.free(module);
-    const res = try finalizeProgram(gpa, module, .{ .polls = false, .keep_dropped_loads = true });
+    const res = try finalizeProgram(gpa, module, .{ .polls = .none, .keep_dropped_loads = true });
     defer gpa.free(res.bytes);
     try testing.expectEqual(Stats{ .kept_loads = 1 }, res.stats);
     const want = [_]u8{

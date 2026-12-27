@@ -12,6 +12,7 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+#include "child.h"
 
 enum { PORT = 7000, MESSAGES = 20, MAX_NODES = 16 };
 
@@ -95,6 +96,13 @@ static int ask(int node)
 	return 0;
 }
 
+static int take_part(void)
+{
+	int id = atoi(getenv("REKERNEL_NODE_ID"));
+
+	return id == 0 ? serve(atoi(getenv("REKERNEL_CLUSTER_NODES")) - 1) : ask(id);
+}
+
 int main(void)
 {
 	const char *id = getenv("REKERNEL_NODE_ID"), *count = getenv("REKERNEL_CLUSTER_NODES");
@@ -102,7 +110,7 @@ int main(void)
 
 	if (!id || !count || atoi(count) > MAX_NODES)
 		return 2;
-	status = atoi(id) == 0 ? serve(atoi(count) - 1) : ask(atoi(id));
+	status = in_child(take_part);
 	if (!status)
 		puts("PASS");
 	return status;

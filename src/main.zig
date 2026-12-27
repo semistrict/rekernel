@@ -78,7 +78,7 @@ const USAGE =
     \\  --pgo-gen DIR           Instrument sealed binary to emit LLVM PGO profiles into DIR
     \\  --pgo-use PATH          Optimize sealed binary with merged LLVM PGO profile (.profdata)
     \\  --pgo-cmd CMD           1-step auto PGO: instrument, run CMD ($REKERNEL_PGO_BIN), merge, reseal
-    \\  --deterministic-fuel    Insert wasm2c fuel checks for exact deterministic replay
+    \\  --deterministic-fuel    Count what the code does, for runs that are the same each time (IMAGE --deterministic)
     \\  --opt O0|O1|O2|O3       C compiler optimization level (default: O3; also accepts -O0..-O3/-Os/-Oz)
     \\  --shards N              Number of wasm2c C shards
     \\  --wasm2c PATH           Path to wasm2c binary [REKERNEL_WASM2C]

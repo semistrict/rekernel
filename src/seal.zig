@@ -14,6 +14,7 @@ const image_apps = @import("image_apps.zig");
 const image_programs = @import("image_programs.zig");
 const kit_mod = @import("kit.zig");
 const native = @import("native.zig");
+const Host = @import("program.zig").Host;
 const snapshot = @import("snapshot.zig");
 const spec_mod = @import("spec.zig");
 const unikernel = @import("unikernel.zig");
@@ -187,7 +188,6 @@ fn buildFinalOrAutoPgo(
 fn whyOnlyFused(opts: SealOptions) ?[]const u8 {
     if (opts.target == .web) return null;
     if (opts.lib) return "--lib";
-    if (opts.deterministic_fuel or opts.spec.deterministic_fuel) return "--deterministic-fuel";
     if (std.mem.endsWith(u8, opts.output, ".wasm")) return "a .wasm file";
     if (builtin.os.tag == .macos and builtin.cpu.arch != .aarch64) return "a Mac without Apple silicon";
     return null;
@@ -307,16 +307,18 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
     // Programs look for their own files next to it.
     if (mode == .fused) if (kernel_program) |program| if (!asset_overlay.has(program.guest_path))
         try asset_overlay.addFile(program.guest_path, "#!rekernel-wasm64\n", 0o100755);
+    const has_fuel = opts.deterministic_fuel or spec.deterministic_fuel;
+    const program_host: Host = if (opts.target == .web) .browser else .ofImage(has_fuel);
     // Those of a guest in the browser may all be on its disks.
     const programs: image_programs.Finished = switch (mode) {
         .fused => .{ .files = 0, .to_compile = &.{} },
-        .separate => try image_programs.finishAll(a, &asset_overlay, opts.target),
+        .separate => try image_programs.finishAll(a, &asset_overlay, program_host),
     };
     if (mode == .separate and opts.target == .native and programs.to_compile.len == 0) {
         std.debug.print("rekernel seal: an image made with --mode separate needs a program (--app, or a file)\n", .{});
         return error.NoPrograms;
     }
-    const page_size: kit_mod.PageSize = if (programs.to_compile.len > 0) try hostPageSize() else .@"4k";
+    const page_size: kit_mod.PageSize = if (programs.to_compile.len > 0 and program_host == .native) try hostPageSize() else .@"4k";
     const initrd_bytes: []const u8 = blk: {
         if (asset_overlay.count() > 0) {
             if (embedded_initrd) |ei| {
@@ -454,7 +456,7 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
         .lto = opts.lto,
         .pgo_generate = opts.pgo_generate,
         .pgo_use = opts.pgo_use,
-        .deterministic_fuel = opts.deterministic_fuel or spec.deterministic_fuel,
+        .deterministic_fuel = has_fuel,
         .lib = opts.lib,
         .strip = opts.strip,
         .wasm2c_override = opts.wasm2c,

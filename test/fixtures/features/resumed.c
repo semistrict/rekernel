@@ -2,8 +2,9 @@
 // Copyright (C) 2026 rekernel contributors
 //
 // resumed SECONDS CPUS: whether an image that starts from a snapshot has what is only known when it runs: arguments, the
-// environment, the time (SECONDS since 1970), its CPUS, other random numbers than each time before, a disk, on which it
-// counts how often it ran, and, with PORT in the environment, connections from the host, one of which it answers.
+// environment, the time (SECONDS since 1970), its CPUS, other random numbers than each time before, a disk, on which a
+// child, if there can be one, counts how often it ran, and, with PORT in the environment, connections from the host, one
+// of which it answers.
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <stdint.h>
@@ -14,6 +15,7 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+#include "child.h"
 
 static int answer(int port)
 {
@@ -31,11 +33,28 @@ static int answer(int port)
 	return length > 0 && write(connection, question, length) == length && !close(connection);
 }
 
+static int count_run(void)
+{
+	const char *disk = getenv("DISK");
+	int fd = open(disk, O_RDWR | O_CREAT, 0644), runs = 0;
+
+	if (fd < 0 || pread(fd, &runs, sizeof(runs), 0) < 0) {
+		perror(disk);
+		return 1;
+	}
+	runs++;
+	if (pwrite(fd, &runs, sizeof(runs), 0) != sizeof(runs) || fsync(fd) || close(fd)) {
+		perror(disk);
+		return 1;
+	}
+	printf("run %d\n", runs);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
-	const char *word = getenv("WORD"), *disk = getenv("DISK"), *port = getenv("PORT");
+	const char *word = getenv("WORD"), *port = getenv("PORT");
 	uint64_t random;
-	int runs = 0;
 
 	if (argc != 3 || !word || strcmp(word, "two words") != 0) {
 		fprintf(stderr, "%d arguments, WORD=%s\n", argc, word ? word : "");
@@ -55,20 +74,9 @@ int main(int argc, char **argv)
 	}
 	if (getrandom(&random, sizeof(random), 0) != sizeof(random))
 		return 1;
-	if (disk) {
-		int fd = open(disk, O_RDWR | O_CREAT, 0644);
-
-		if (fd < 0 || pread(fd, &runs, sizeof(runs), 0) < 0) {
-			perror(disk);
-			return 1;
-		}
-		runs++;
-		if (pwrite(fd, &runs, sizeof(runs), 0) != sizeof(runs) || fsync(fd)) {
-			perror(disk);
-			return 1;
-		}
-		close(fd);
-	}
-	printf("random %016llx\nPASS %d\n", (unsigned long long)random, runs);
+	printf("random %016llx\n", (unsigned long long)random);
+	if (in_child(count_run))
+		return 1;
+	puts("PASS");
 	return 0;
 }

@@ -3,14 +3,13 @@
 # Copyright (C) 2026 rekernel contributors
 #
 # features.sh IMAGES REKERNEL: what a native image can do beside running its programs. IMAGES has images of
-# test/fixtures/features, by the names of their programs:
+# test/fixtures/features, by the names of their programs and their modes:
 #
-#   replay    --deterministic: the same seed gives the same run, to the last bit of its memory
-#   node      `rekernel cluster`: the same of machines that are connected
-#   picture   --display-headless and --display-screenshot
-#   mapped    the same of a program with an address space of its own
-#   resumed   sealed with --snapshot and room for a disk, which is on /disk
-#   embedded  a program of which a thread traps
+#   replay-MODE     --deterministic: the same seed gives the same run, to the last bit of its memory
+#   node-MODE       `rekernel cluster`: the same of machines that are connected
+#   picture-MODE    --display-headless and --display-screenshot
+#   resumed-MODE    sealed with --snapshot and room for a disk, which is on /disk
+#   embedded-fused  a program of which a thread traps
 #
 # and `library`, which is embed.c with that image in it, sealed with --lib.
 #
@@ -40,50 +39,66 @@ value() { # LOG NAME
 	sed -n "s/^$2[ =]\([^ ]*\).*/\1/p" "$logs/$1.log"
 }
 
-test_replay() {
-	local cpus
+# Whether what the program says only with children is there, for its mode.
+has_children() { # LOG MODE LINE
+	local want=0 found
+	[ "$2" = fused ] || want=1
+	grep -q "$3" "$logs/$1.log" && found=1 || found=0
+	[ "$found" -eq "$want" ] || fail "'$3' of mode $2: $found"
+}
+
+replay() { # LOG MODE CPUS OPTIONS...
+	run "$1" "$images/replay-$2" --cpus "$3" --deterministic "${@:4}" --verify-hash || return
+	grep -qx PASS "$logs/$1.log" || fail "no PASS" || return
+	[ -n "$(value "$1" REKERNEL_DET_HASH)" ] || fail "no hash" || return
+	has_children "$1" "$2" "^children "
+}
+
+test_replay() { # MODE
+	local cpus log
 	for cpus in 1 4; do
-		run "replay-$cpus" "$images/replay" --cpus "$cpus" --deterministic --seed 42 --epoch 1704067200 --verify-hash &&
-			run "replay-$cpus-again" "$images/replay" --cpus "$cpus" --deterministic --seed 42 --epoch 1704067200 --verify-hash &&
-			run "replay-$cpus-other" "$images/replay" --cpus "$cpus" --deterministic --seed 43 --epoch 1704067200 --verify-hash || return
-		grep -qx PASS "$logs/replay-$cpus.log" || fail "no PASS" || return
-		[ -n "$(value "replay-$cpus" REKERNEL_DET_HASH)" ] || fail "no hash" || return
-		cmp "$logs/replay-$cpus.log" "$logs/replay-$cpus-again.log" || return
-		[ "$(value "replay-$cpus" random)" != "$(value "replay-$cpus-other" random)" ] || fail "random numbers of another seed" || return
-		case "$(value "replay-$cpus" date)" in 1704067200.*) ;; *) fail "date $(value "replay-$cpus" date)" || return ;; esac
+		log="replay-$1-$cpus"
+		replay "$log" "$1" "$cpus" --seed 42 --epoch 1704067200 &&
+			replay "$log-again" "$1" "$cpus" --seed 42 --epoch 1704067200 &&
+			replay "$log-other" "$1" "$cpus" --seed 43 --epoch 1704067200 || return
+		cmp "$logs/$log.log" "$logs/$log-again.log" || return
+		[ "$(value "$log" random)" != "$(value "$log-other" random)" ] || fail "random numbers of another seed" || return
+		case "$(value "$log" date)" in 1704067200.*) ;; *) fail "date $(value "$log" date)" || return ;; esac
 	done
 }
 
-# Threads that would run on in another order.
-test_schedule() {
-	local schedule
+# Threads and children that would run on in another order.
+test_schedule() { # MODE
+	local schedule log="schedule-$1" players
 	for schedule in 0 1 2; do
-		run "schedule-$schedule" "$images/replay" --cpus 4 --deterministic --schedule "$schedule" --fuel-quantum 10000 --verify-hash &&
-			run "schedule-$schedule-again" "$images/replay" --cpus 4 --deterministic --schedule "$schedule" --fuel-quantum 10000 --verify-hash || return
-		grep -qx PASS "$logs/schedule-$schedule.log" || fail "no PASS" || return
-		cmp "$logs/schedule-$schedule.log" "$logs/schedule-$schedule-again.log" || return
+		replay "$log-$schedule" "$1" 4 --schedule "$schedule" --fuel-quantum 10000 &&
+			replay "$log-$schedule-again" "$1" 4 --schedule "$schedule" --fuel-quantum 10000 || return
+		cmp "$logs/$log-$schedule.log" "$logs/$log-$schedule-again.log" || return
 	done
-	[ "$(for schedule in 0 1 2; do value "schedule-$schedule" order; done | sort -u | wc -l)" -gt 1 ] || fail "always the same order"
+	for players in order children; do
+		[ "$players $1" != "children fused" ] || continue
+		[ "$(for schedule in 0 1 2; do value "$log-$schedule" "$players"; done | sort -u | wc -l)" -gt 1 ] ||
+			fail "$players: always the same" || return
+	done
 }
 
-test_cluster() {
-	local nodes=4 one=(--nodes 4 --seed 42 --epoch 1704067200 --verify-hash)
-	run cluster "$rekernel" cluster "${one[@]}" "$images/node" &&
-		run cluster-again "$rekernel" cluster "${one[@]}" "$images/node" || return
-	[ "$(grep -c 'PASS$' "$logs/cluster.log")" -eq "$nodes" ] || fail "$(cat "$logs/cluster.log")" || return
-	[ -n "$(value cluster REKERNEL_CLUSTER_HASH)" ] || fail "no hash" || return
-	[ "$(value cluster REKERNEL_CLUSTER_HASH)" = "$(value cluster-again REKERNEL_CLUSTER_HASH)" ] || fail "another hash"
+test_cluster() { # MODE
+	local nodes=4 log="cluster-$1" one=(--nodes 4 --seed 42 --epoch 1704067200 --verify-hash)
+	run "$log" "$rekernel" cluster "${one[@]}" "$images/node-$1" &&
+		run "$log-again" "$rekernel" cluster "${one[@]}" "$images/node-$1" || return
+	[ "$(grep -c 'PASS$' "$logs/$log.log")" -eq "$nodes" ] || fail "$(cat "$logs/$log.log")" || return
+	has_children "$log" "$1" 'in a child$' || return
+	[ -n "$(value "$log" REKERNEL_CLUSTER_HASH)" ] || fail "no hash" || return
+	[ "$(value "$log" REKERNEL_CLUSTER_HASH)" = "$(value "$log-again" REKERNEL_CLUSTER_HASH)" ] || fail "another hash"
 }
 
-test_picture() { # [IMAGE ARGUMENTS...]
-	local image="${1:-picture}"
-	run "$image" "$images/$image" --display-headless=320x200 --display-screenshot "$logs/$image.png" "${@:2}" || return
+# Only what has an address space of its own can have the screen in it.
+test_picture() { # MODE
+	local image="picture-$1" arguments=()
+	[ "$1" = fused ] || arguments=(mapped)
+	run "$image" "$images/$image" --display-headless=320x200 --display-screenshot "$logs/$image.png" ${arguments[@]+"${arguments[@]}"} || return
 	grep -qx "PASS 320x200" "$logs/$image.log" || fail "$(cat "$logs/$image.log")" || return
 	node "$here/fixtures/features/picture.mjs" "$logs/$image.png" 320 200
-}
-
-test_mapped() {
-	test_picture mapped mapped
 }
 
 new_disk() { # NAME
@@ -91,15 +106,16 @@ new_disk() { # NAME
 	"$rekernel" mkdisk "$logs/$1.img" --size 512 >"$logs/$1.mkdisk" 2>&1 || fail "$(cat "$logs/$1.mkdisk")"
 }
 
-resume() { # LOG DISK CPUS OPTIONS...
-	run "$1" "$images/resumed" --dax "$logs/$2.img" --env "WORD=two words" --cpus "$3" "${@:4}" -- "$(date +%s)" "$3"
+resume() { # LOG MODE DISK CPUS RUN OPTIONS...
+	run "$1" "$images/resumed-$2" --dax "$logs/$3.img" --env "WORD=two words" --cpus "$4" "${@:6}" -- "$(date +%s)" "$4" || return
+	grep -qx PASS "$logs/$1.log" && grep -qx "run $5" "$logs/$1.log" || fail "$(cat "$logs/$1.log")" || return
+	has_children "$1" "$2" "^in a child"
 }
 
-test_resumed() {
-	new_disk resumed && resume resumed resumed 1 && resume resumed-again resumed 4 || return
-	grep -qx "PASS 1" "$logs/resumed.log" && grep -qx "PASS 2" "$logs/resumed-again.log" ||
-		fail "$(cat "$logs/resumed.log" "$logs/resumed-again.log")" || return
-	[ "$(value resumed random)" != "$(value resumed-again random)" ] || fail "the same random numbers"
+test_resumed() { # MODE
+	local log="resumed-$1"
+	new_disk "$log" && resume "$log" "$1" "$log" 1 1 && resume "$log-again" "$1" "$log" 4 2 || return
+	[ "$(value "$log" random)" != "$(value "$log-again" random)" ] || fail "the same random numbers"
 }
 
 # What it says to the image that listens on a port of the host.
@@ -116,18 +132,19 @@ ask() { # LOG PORT WORDS
 	[ "$answer" = "$3" ] || fail "the answer was '$answer'"
 }
 
-test_ports() {
-	local image asked=0
-	new_disk ports || return
-	resume ports ports 32 -p 17190:7070 --env PORT=7070 &
+test_ports() { # MODE
+	local image asked=0 log="ports-$1" port=17190
+	[ "$1" = fused ] || port=17192
+	new_disk "$log" || return
+	resume "$log" "$1" "$log" 32 1 -p "$port:7070" --env PORT=7070 &
 	image=$!
-	ask ports 17190 "hello there" || asked=$?
-	wait "$image" && [ "$asked" -eq 0 ] && grep -qx "PASS 1" "$logs/ports.log"
+	ask "$log" "$port" "hello there" || asked=$?
+	wait "$image" && [ "$asked" -eq 0 ]
 }
 
 # In the kernel, or in a program that is a part of it. The other CPUs wait for whatever there is to wait for.
 test_trap() {
-	! run trap "$images/embedded" --cpus 4 -p 17191:7070 -- trap 2>"$logs/trap.status" || fail "nobody noticed the trap" || return
+	! run trap "$images/embedded-fused" --cpus 4 -p 17191:7070 -- trap 2>"$logs/trap.status" || fail "nobody noticed the trap" || return
 	grep -q '^status 254:' "$logs/trap.status" && traps_once trap || fail "$(cat "$logs/trap.status")"
 }
 
@@ -143,18 +160,21 @@ test_library() {
 	grep -qx 'boot 1 ended with -2, trap 5' "$logs/library-trap.log" && traps_once library-trap || fail "$(cat "$logs/library-trap.log")"
 }
 
-failed=0 tests=(replay schedule cluster picture mapped resumed ports trap library)
-for name in "${tests[@]}"; do
-	(test_"$name") >"$logs/$name.result" 2>&1 &
-	eval "pid_$name=$!"
+# Those of images of both modes, and those that are only for `fused`.
+tests=(trap library)
+for name in replay schedule cluster picture resumed ports; do tests+=("$name fused" "$name separate"); done
+pids=() failed=0
+for test in "${tests[@]}"; do
+	read -r name mode <<<"$test"
+	("test_$name" $mode) >"$logs/${test/ /-}.result" 2>&1 &
+	pids+=($!)
 done
-for name in "${tests[@]}"; do
-	pid="pid_$name"
-	if wait "${!pid}"; then
-		echo "ok $name"
+for i in "${!tests[@]}"; do
+	if wait "${pids[i]}"; then
+		echo "ok ${tests[i]}"
 	else
-		echo "not ok $name"
-		cat "$logs/$name.result"
+		echo "not ok ${tests[i]}"
+		cat "$logs/${tests[i]/ /-}.result"
 		failed=1
 	fi
 done

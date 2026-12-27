@@ -5,12 +5,13 @@
 //
 // Each MMU-protected process runs in its own isolated 4 GiB virtual address
 // space (4 KiB pages, matching Linux PAGE_SHIFT=12) backed by a host-allocated
-// 8 MiB shared 32-bit WebAssembly.Memory imported as `env.pt` (memory 1):
+// 8 MiB shared 32-bit memory imported as `pt` (memory 1), from `env` in a
+// browser, and from the kernel's module in a native image (`program.Host.replay`):
 //   - [0x000000, 0x400000): pt_read[vpn]  -> 32-bit physical page frame number (PFN = pa >> 12), 0 = fault
 //   - [0x400000, 0x800000): pt_write[vpn] -> 32-bit physical page frame number (PFN = pa >> 12), 0 = fault/CoW
 //   (32-bit PFNs address up to 2^32 * 4 KiB = 16 TiB of physical/FS-DAX memory.)
 //
-// Misses (or virtual addresses >= 4 GiB) call `env.kw_uk_mmu_fault(va, write)`
+// Misses (or virtual addresses >= 4 GiB) call its import `kw_uk_mmu_fault(va, write)`
 // into the Linux kernel, which runs `handle_mm_fault()` (demand paging, CoW
 // copy, or SIGSEGV) and returns the 32-bit PFN.
 //
@@ -42,6 +43,8 @@ const parseDylink = wasm_codec.parseDylink;
 pub const mmu_section_name = "rekernel.mmu";
 pub const mmu_fault_import = "kw_uk_mmu_fault";
 pub const pt_memory_import = "pt";
+/// Where a JavaScript engine has what programs import.
+pub const browser_module = "env";
 pub const init_data_export = "__rk_init_data";
 pub const call_clone_export = "_rk_call_clone";
 pub const call_sighandler_export = "_rk_call_sighandler";
@@ -2869,7 +2872,8 @@ fn parseIncomingBranchHints(
 /// Rewrite a linked wasm64 program (after `wasm_task` and, if it can fork(), `wasm_fork`)
 /// to run inside an isolated 4 GiB software-MMU virtual address space.
 /// The caller owns `Result.bytes`.
-pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
+/// All that the result imports is from `import_module`.
+pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8, import_module: []const u8) !Result {
     if (wasm.len < 8 or !std.mem.eql(u8, wasm[0..8], "\x00asm\x01\x00\x00\x00"))
         return error.InvalidWasmMagic;
 
@@ -3695,8 +3699,8 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
                 const n = try r.uleb(u32);
                 var kept_count: u32 = 0;
                 for (0..n) |_| {
-                    const start = r.pos;
                     const mod = try r.name();
+                    const start = r.pos;
                     const field = try r.name();
                     const kind: ExternalKind = @fromBackingInt(@intCast(try r.byte()));
                     switch (kind) {
@@ -3719,18 +3723,19 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
                     if (kind == .table and std.mem.eql(u8, mod, "env") and std.mem.eql(u8, field, "__indirect_function_table")) {
                         continue;
                     }
+                    try kept.name(import_module);
                     try kept.bytes(rs.payload[start..r.pos]);
                     kept_count += 1;
                 }
-                // Append env.pt (memory 1: 8 MiB shared memory32) and env.kw_uk_mmu_fault (func).
-                try kept.name("env");
+                // Append pt (memory 1: 8 MiB shared memory32) and kw_uk_mmu_fault (func).
+                try kept.name(import_module);
                 try kept.name(pt_memory_import);
                 try kept.bytes(&.{ @backingInt(ExternalKind.memory), 0x03 }); // shared + has_max (32-bit)
                 try kept.uleb(pt_mem_pages);
                 try kept.uleb(pt_mem_pages);
                 kept_count += 1;
 
-                try kept.name("env");
+                try kept.name(import_module);
                 try kept.name(mmu_fault_import);
                 try kept.byte(@backingInt(ExternalKind.func));
                 try kept.uleb(t_fault);
@@ -3858,7 +3863,7 @@ test "instrumentProgram adds pt memory, fault import, private table, branch hint
     const mod = try testProgram(gpa, &body);
     defer gpa.free(mod);
 
-    const res = try instrumentProgram(gpa, mod);
+    const res = try instrumentProgram(gpa, mod, browser_module);
     defer gpa.free(res.bytes);
 
     try testing.expectEqual(@as(usize, 1), res.stats.functions_rewritten);
@@ -3887,7 +3892,7 @@ test "instrumentProgram handles unaligned loads, bulk memory, and atomics" {
     const mod = try testProgram(gpa, &body);
     defer gpa.free(mod);
 
-    const res = try instrumentProgram(gpa, mod);
+    const res = try instrumentProgram(gpa, mod, browser_module);
     defer gpa.free(res.bytes);
 
     try testing.expectEqual(@as(usize, 1), res.stats.cross_page_guarded);
@@ -3953,7 +3958,7 @@ test "instrumentProgram guards naturally-aligned single multi-byte loads against
     const mod = try testProgram(gpa, &body);
     defer gpa.free(mod);
 
-    const res = try instrumentProgram(gpa, mod);
+    const res = try instrumentProgram(gpa, mod, browser_module);
     defer gpa.free(res.bytes);
 
     try testing.expectEqual(@as(usize, 1), res.stats.cross_page_guarded);
@@ -3985,7 +3990,7 @@ test "instrumentProgram emits rekernel.mmu v2 PFN marker and i64 grouped PB loca
     const mod = try testProgram(gpa, &body);
     defer gpa.free(mod);
 
-    const res = try instrumentProgram(gpa, mod);
+    const res = try instrumentProgram(gpa, mod, browser_module);
     defer gpa.free(res.bytes);
 
     // Custom section "rekernel.mmu" must carry ABI version 2 (PFN-encoded 32-bit PT).
@@ -4089,7 +4094,7 @@ test "instrumentProgram hoists invariant loops across kw_uk_preempt" {
     const mod = try testProgram(gpa, &body);
     defer gpa.free(mod);
 
-    const res = try instrumentProgram(gpa, mod);
+    const res = try instrumentProgram(gpa, mod, browser_module);
     defer gpa.free(res.bytes);
 
     try testing.expectEqual(@as(usize, 1), res.stats.hoisted_groups);
@@ -4106,7 +4111,7 @@ test "instrumentProgram checks less where it knows the address" {
     };
     const mod = try testProgram(gpa, &body);
     defer gpa.free(mod);
-    const res = try instrumentProgram(gpa, mod);
+    const res = try instrumentProgram(gpa, mod, browser_module);
     defer gpa.free(res.bytes);
     try testing.expectEqual(@as(usize, 1), res.stats.static_fast_accesses);
     try testing.expectEqual(@as(usize, 1), res.stats.cross_page_guarded);
@@ -4147,7 +4152,7 @@ test "instrumentProgram emits compact offset fast helpers without hi-mask bloat"
     try cs.bytes(fb.out.items);
     try mod.section(.code, cs.out.items);
 
-    const res = try instrumentProgram(gpa, mod.out.items);
+    const res = try instrumentProgram(gpa, mod.out.items, browser_module);
     defer gpa.free(res.bytes);
 
     try testing.expectEqual(@as(usize, 1), res.stats.compact_funcs);
