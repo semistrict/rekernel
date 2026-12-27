@@ -1,19 +1,13 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later
- * Copyright (C) 2026 rekernel contributors
- *
- * Adversarial Wasm64 guest harness for end-to-end execution fuzzing of sealed
- * rekernel native binaries. Driven by a 64-bit fuzz seed (argv[1] or
- * FUZZ_SEED env) plus optional mode flags:
- *   fuzz_guest <seed_hex> <mode> [extra...]
- *
- * Modes:
- *   all       - full adversarial battery (syscalls, COW fork storm, canary probes, disk/dax)
- *   syscalls  - randomized OOB/overflow boundary syscalls
- *   fork      - rapid SMP COW fork + pipe + waitpid + global isolation check
- *   netprobe  - outbound TCP/UDP connect probes to target ip:port (egress oracle)
- *   fsprobe   - mount and stress-test /dev/kwdax0 or /dev/wda (including bit-flipped images)
- *   canary    - attempt host filesystem read escape against host canary path
- */
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 rekernel contributors
+//
+// A program that attacks its kernel, and what is around the machine (guests.py):
+//
+//   guest SEED [all]                system calls of all kinds, fork() if FUZZ_FORKS is set, and what follows
+//   guest SEED netprobe IP PORT     connect to a server
+//   guest SEED syscalls|fork|canary|fsprobe    one of them alone
+//
+// FUZZ_CANARY_PATH is a file of the host that it must not find, FUZZ_NET_IP and FUZZ_NET_PORT are a server.
 
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -149,7 +143,21 @@ static int run_syscall_fuzz(int rounds) {
     return 0;
 }
 
+/* A program that is a part of the kernel cannot do that, and has to go on. */
+static int run_refused_fork(void) {
+    pid_t pid = fork();
+    if (pid == 0) _exit(1);
+    if (pid > 0 || errno != ENOSYS) {
+        fprintf(stderr, "fork of a fused program: %d errno=%d\n", (int)pid, errno);
+        return 8;
+    }
+    printf("FUZZ_FORK_OK refused\n");
+    fflush(stdout);
+    return 0;
+}
+
 static int run_fork_storm(int children) {
+    if (!getenv("FUZZ_FORKS")) return run_refused_fork();
     g_cow_sentinel = 0x13572468u;
     int passed = 0;
 

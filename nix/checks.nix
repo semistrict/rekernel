@@ -12,6 +12,7 @@
 #              of containers that have them (test/containers.sh)
 #   servers    PostgreSQL, Redis, git and make, with the scripts of test/servers.test.ts
 #   selfhost   `selfHostImage` builds a CMake project of C++ programs on 16 jobs, again and again
+#   hostile    the host against a kernel that somebody else took over (test/fuzz, --phase hostile)
 #
 # There are none for Macs without Apple silicon, where programs cannot have address spaces of their own.
 {
@@ -19,6 +20,7 @@
   mkUnikernel,
   mkKernelKit,
   rekernel,
+  wasm2c,
   kernelKit,
   selfHostImage,
   # Nixpkgs for the guest.
@@ -182,8 +184,9 @@ let
   # A test script, with `run NAME IMAGE ARGUMENT...`: the image has to end well and print PASS,
   # and nothing that a kernel in trouble does. `suite` is for the programs that print "ok TEST" or
   # "not ok TEST" for each of COUNT tests.
-  mkCheck = name: script: pkgs.runCommand "rekernel-check-${name}" {
-    nativeBuildInputs = [ pkgs.procps rekernel ];
+  mkCheck = name: script: mkCheckWith [ ] name script;
+  mkCheckWith = tools: name: script: pkgs.runCommand "rekernel-check-${name}" {
+    nativeBuildInputs = [ pkgs.procps rekernel ] ++ tools;
   } ''
     export HOME="$TMPDIR"
     finish() { # NAME STATUS PASSED
@@ -215,6 +218,11 @@ let
     }
     ${script}
   '';
+
+  # What test/fuzz makes its images with: that does so while it runs.
+  llvmPkgs = pkgs.llvmPackages_22;
+  wasmLlvm = pkgs.symlinkJoin { name = "rekernel-wasm-llvm"; paths = [ llvmPkgs.clang-unwrapped llvmPkgs.lld ]; };
+  fuzzers = lib.fileset.toSource { root = ../.; fileset = lib.fileset.unions [ ../test/fuzz ../runtime ]; };
 in
 lib.optionalAttrs (isLinux || pkgs.stdenv.hostPlatform.isAarch64) {
   modes = mkCheck "modes" ''
@@ -303,6 +311,15 @@ lib.optionalAttrs (isLinux || pkgs.stdenv.hostPlatform.isAarch64) {
         read -r name count <<< "$test"
         suite "$name-$cpus" "$count" ${serversImage}/bin/rekernel-servers --cpus "$cpus" -- "/tests/test-$name.sh"
       done
+    done
+  '';
+
+  hostile = mkCheckWith [ pkgs.python3 pkgs.zig llvmPkgs.clang wasm2c ] "hostile" ''
+    export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-cache" ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local"
+    export REKERNEL_WASM_CLANG=${wasmLlvm}/bin/clang REKERNEL_LLVM_BIN=${wasmLlvm}/bin
+    for seed in 1 2 3; do
+      python3 ${fuzzers}/test/fuzz --phase hostile --kit ${kernelKit} --iters 32 --seed "$seed"
+      echo "ok seed $seed" | tee -a "$out"
     done
   '';
 

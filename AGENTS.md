@@ -61,7 +61,7 @@ emulation, and zero Node.js dependency.
 - `nix/mkUnikernel.nix` — declarative Nix unikernel builder invoking `rekernel seal --spec`
 - `nix/programFiles.nix` — programs of a guest package set in an image, with the links and data of their packages
 - `nix/mkSelfHostImage.nix` — native image of LLVM 22, CMake, Ninja and GNU userland that builds wasm64 programs
-- `nix/checks.nix` — tests of native images (`nix build .#checks.<system>.{modes,features,programs,servers,selfhost}`)
+- `nix/checks.nix` — tests of native images (`nix build .#checks.<system>.{modes,features,programs,servers,selfhost,hostile}`)
 - `nix/mkKernelKit.nix` — declarative Nix guest kernel builder with `extraPatches` / `extraConfig` / `extraConfigFragments`
 - `nix/mkBrowserToolsDisk.nix` — declarative Nix builder for sparse ext4/`.kwsparse.gz` browser tools disks (thin `wasm64` OS core + `kwwasi` `wasm32-wasip1` tools + `kwjs` JS tools)
 - `nix/mkWasiGoPackage.nix` — zero-patch `GOOS=wasip1 GOARCH=wasm` Go WASI CLI builder (e.g. `tsgo`)
@@ -112,6 +112,7 @@ emulation, and zero Node.js dependency.
 - `test/features.sh` & `test/fixtures/features/` — tests snapshots, deterministic runs, clusters, the display and libraries
 - `test/sockets.sh` — tests connections between programs of a native image and the host
 - `test/containers.sh` — tests the life of containers
+- `test/fuzz/` — fuzzers of the tool and of images, with a kernel that attacks the host (`hostile_kernel.c`)
 - `test/servers/` — tests of PostgreSQL, Redis, git and make, for native images (`nix/checks.nix`) and Node.js (`test/servers.test.ts`)
 - `scripts/build-program-test.sh` — builds the kernel of `unkernel/test/programs.test.ts` (programs run from files)
 - `SECURITY.md` — what is trusted and what is not, and what keeps a guest in its place

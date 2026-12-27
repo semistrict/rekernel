@@ -473,10 +473,9 @@ Linux `amd64`) are tracked in [benchmarks/](benchmarks/README.md).
 
 ## Fuzzing & Verification
 
-`rekernel` fuzzes the entire pipeline from untrusted manifests/CPIO/Wasm64
-modules through `wasm-opt`, `wasm-ld`, `wasm2c`, C compilation/ThinLTO/PGO, and
-**executing the final sealed native binary** under Seatbelt / `seccomp-bpf`.
-See [test/FUZZING.md](test/FUZZING.md):
+There are fuzzers for all of it, from the manifests and modules that the tool
+reads to a host whose guest's kernel somebody else took over: see
+[test/fuzz/README.md](test/fuzz/README.md).
 
 ```sh
 zig build test                                            # unit tests + fuzz corpus replay
@@ -486,8 +485,8 @@ nix build .#checks.x86_64-linux.features                  # snapshots, determini
 nix build .#checks.x86_64-linux.programs                  # programs with address spaces of their own, sockets, containers
 nix build .#checks.x86_64-linux.servers                   # PostgreSQL, Redis, git and make
 nix build .#checks.x86_64-linux.selfhost                  # selfHostImage builds a CMake project on 16 jobs
-python3 scripts/fuzz-toolchain.py --phase wasm-exec       # direct full-Wasm64 -> seal (O0/O3/LTO/PGO) -> execute
-python3 scripts/fuzz-toolchain.py --phase all --kit "$KIT" # full E2E including C synthesis & Linux 7.4 adversarial harness
+nix build .#checks.x86_64-linux.hostile                   # the host against a hostile kernel
+python3 test/fuzz --phase all --kit "$KIT"                # that, and all the other fuzzers of images
 ```
 
 ## Security Model

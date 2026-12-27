@@ -224,5 +224,6 @@ Every change to `runtime/` or `src/` must preserve these invariants:
 6. **Fail-closed egress & end-to-end fuzzing:** An active `--allow-host` policy
    must always fail closed if zero rules resolve, and changes to parsers,
    compilers, or host imports must pass both coverage-guided Zig fuzzing
-   (`zig build fuzz --fuzz=50K`) and end-to-end sealed-binary execution fuzzing
-   (`scripts/fuzz-toolchain.py`, see [test/FUZZING.md](test/FUZZING.md)).
+   (`zig build fuzz --fuzz=50K`) and the fuzzers of images that run
+   ([test/fuzz](test/fuzz/README.md)). A change of what the kernel can ask of the
+   host needs a storm, an attack or a unit test that fails without its checks.
