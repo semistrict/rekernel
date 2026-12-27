@@ -340,8 +340,6 @@ pub const OnCpu = struct {
     /// What the program has just written to though its window (windows.zig) does not let it, until the kernel hears of
     /// that.
     refused: usize = 0,
-    /// It has no task to run.
-    idle: std.atomic.Value(bool) = .init(true),
     /// The program that it runs could not be interrupted at the last try.
     missed: std.atomic.Value(bool) = .init(false),
     thread: c.pthread_t = undefined,
@@ -396,9 +394,8 @@ pub const OnCpu = struct {
         return can;
     }
 
-    /// What the CPU does, for other threads.
+    /// What the task that the CPU has does, for other threads.
     pub fn activity(self: *OnCpu) Activity {
-        if (self.idle.load(.seq_cst)) return .idle;
         if (self.shared.in_program.load(.acquire) == 0) return .kernel;
         return if (self.missed.load(.monotonic)) .missed else .program;
     }
@@ -829,7 +826,6 @@ test "a task has its own instance of a program" {
     try testing.expect(!cpu.interruptible(76));
     program.fork_state = 1;
     try testing.expect(!cpu.interruptible(100));
-    cpu.idle.raw = false;
     try testing.expectEqual(.missed, cpu.activity());
     program.fork_state = 0;
     try testing.expect(cpu.interruptible(100));

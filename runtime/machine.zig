@@ -25,6 +25,7 @@ const report = @import("report.zig");
 const signals = @import("signals.zig");
 const snapshot = @import("snapshot.zig");
 const Tcp = @import("tcp_calls.zig").Tcp;
+const ticker_zig = @import("ticker.zig");
 const vsock = @import("vsock.zig");
 const waits = @import("waits.zig");
 const wasi = @import("wasi.zig");
@@ -55,6 +56,9 @@ pub const Machine = struct {
     cpu_count: u32,
     first: Cpu,
     threads: cpu_threads.CpuThreads = .{},
+    /// Those that have started, for the ticker and `kick`.
+    cpus: [max_cpus]std.atomic.Value(?*Cpu) = @splat(.init(null)),
+    ticker: ticker_zig.Ticker(Cpu),
     /// The kernel's `wasm_host_irqs`: interrupts, for which the first CPU waits.
     interrupts: *u32,
     cmdline: Cmdline = .{},
@@ -111,6 +115,7 @@ pub const Machine = struct {
             .ram_len = memory.size(),
             .cpu_count = std.math.clamp(options.cpus orelse defaultCpus(), 1, max_cpus),
             .first = undefined,
+            .ticker = .{ .cpus = &self.cpus, .interval_ns = ticker_zig.wantedInterval() },
             .interrupts = undefined,
             .console = options.console,
             .files = .{ .initrd = options.initrd orelse wasm2c.uk_meta_embedded_initrd()[0..wasm2c.uk_meta_embedded_initrd_len()] },
@@ -155,10 +160,14 @@ pub const Machine = struct {
     /// Until the machine ends.
     pub fn run(self: *Machine) error{NoThread}!End {
         (if (self.replay != null) replay.hooks else waits.hooks).install();
-        if (cfg.has_windows) {
-            try self.program_host.start(if (self.tcp) |tcp| tcp.watch(self) else null);
-        }
+        if (cfg.has_windows) self.program_host.start();
         signals.install();
+        // A machine that runs the same way each time does not hear of what happens when.
+        if (cfg.has_windows or (self.tcp != null and self.replay == null)) {
+            std.debug.assert(has_ticker);
+            if (self.tcp) |tcp| self.ticker.watch = tcp.watch(self);
+            try self.ticker.start();
+        }
         return self.threads.run(self);
     }
 
@@ -207,8 +216,10 @@ pub const Machine = struct {
 
     /// CPU `id` has an interrupt, for which it looks when it runs the kernel, or waits for one with a futex.
     pub fn kick(self: *Machine, id: u32) void {
-        if (cfg.has_windows) self.program_host.kick(id);
         if (self.tcp) |tcp| tcp.host.kick(id);
+        if (!cfg.has_windows or id >= max_cpus) return;
+        const cpu = self.cpus[id].load(.acquire) orelse return;
+        if (cpu != tls_cpu and cpu.activity() == .program) cpu.interrupt();
     }
 };
 
@@ -232,6 +243,8 @@ pub const Cpu = struct {
     base: fibers.Base = .{},
     tasks: Tasks = .{},
     programs: if (cfg.has_programs) programs.OnCpu else void = undefined,
+    /// It has no task to run.
+    idle: std.atomic.Value(bool) = .init(true),
     /// The word that it waits for (waits.zig).
     waits_for: std.atomic.Value(?*const u32) = .init(null),
 
@@ -261,7 +274,30 @@ pub const Cpu = struct {
     pub fn check(self: *Cpu) void {
         if (cfg.is_lib and self.machine.threads.hasEnded()) self.base.goBack();
     }
+
+    /// It goes on with another task than its last.
+    fn enterTask(self: *Cpu) void {
+        if (!has_ticker) return;
+        // The thread's own stack is that of the task that waits for others.
+        const is_idle = self.tasks.stack() == null;
+        const was_idle = self.idle.swap(is_idle, .seq_cst);
+        if (was_idle and !is_idle) self.machine.ticker.wake();
+    }
+
+    /// What it does, for other threads.
+    pub fn activity(self: *Cpu) ticker_zig.Activity {
+        if (self.idle.load(.seq_cst)) return .idle;
+        return if (cfg.has_windows) self.programs.activity() else .kernel;
+    }
+
+    /// Have it look at what waits for it, though it runs a program in a window.
+    pub fn interrupt(self: *Cpu) void {
+        if (cfg.has_windows) self.programs.interrupt();
+    }
 };
+
+/// Whether a machine can need the ticker, for programs in windows or for connections. A library has neither.
+pub const has_ticker = cfg.has_windows or !cfg.is_lib;
 
 /// The CPU that this thread runs.
 pub threadlocal var tls_cpu: ?*Cpu = null;
@@ -283,24 +319,23 @@ pub fn checkThread(cpu: *Cpu) void {
 // ---- Tasks ----
 
 /// What a task of the guest has on this host besides its stack.
-const TaskState = if (cfg.has_programs) struct {
-    programs: programs.Task = .{},
+const TaskState = struct {
+    programs: if (cfg.has_programs) programs.Task else void = if (cfg.has_programs) .{} else {},
 
     pub fn leave(self: *TaskState) void {
+        if (!cfg.has_programs) return;
         const cpu = currentCpu();
         self.programs = cpu.machine.program_host.leaveTask(cpu);
     }
     pub fn enter(self: *TaskState) void {
+        if (!cfg.has_programs and !has_ticker) return;
         const cpu = currentCpu();
-        cpu.machine.program_host.enterTask(cpu, self.programs);
+        if (cfg.has_programs) cpu.machine.program_host.enterTask(cpu, self.programs);
+        cpu.enterTask();
     }
     pub fn deinit(self: *TaskState) void {
-        programs.Instance.destroyAll(self.programs.instances);
+        if (cfg.has_programs) programs.Instance.destroyAll(self.programs.instances);
     }
-} else struct {
-    pub fn leave(_: *TaskState) void {}
-    pub fn enter(_: *TaskState) void {}
-    pub fn deinit(_: *TaskState) void {}
 };
 pub const Tasks = fibers.Fibers(TaskState);
 

@@ -173,6 +173,7 @@ fn useCpu() callconv(.c) void {
     const machine = cpu.machine;
     if (machine.replay) |replay| replay.begin(cpu);
     if (cfg.has_programs) machine.program_host.enterCpu(cpu) catch wasm2c.trap(.exhaustion);
+    machine.cpus[cpu.id].store(cpu, .seq_cst);
     // The first one boots the kernel, and starts the others.
     if (machine.threads.slots[cpu.id].idle) |idle| {
         cpu.kernel.startOther(idle);

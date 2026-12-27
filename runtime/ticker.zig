@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
 //
-// Programs in windows (windows.zig) do not look for interrupts themselves. This thread stops the ones
-// that run, again and again, for the guest's kernel to see what time it is and what else waits for the
-// CPU. Meanwhile it can watch for something that a CPU would wait for if one had nothing to run.
+// While some CPU has something to run, this thread watches for what a CPU would wait for if it had nothing to run.
+// And it stops programs in windows (windows.zig), again and again, for the guest's kernel to see what time it is and
+// what else waits for the CPU: they do not look for interrupts themselves.
 
 const std = @import("std");
 const c = std.c;
@@ -103,7 +103,15 @@ pub fn Ticker(comptime Cpu: type) type {
 }
 
 /// As often as the guest's kernel wants to see the time.
-pub const default_interval_ns = 4 * std.time.ns_per_ms;
+const default_interval_ns = 4 * std.time.ns_per_ms;
+
+/// REKERNEL_TICK_US, for tests: the more often programs are stopped, the more places that they are stopped at.
+pub fn wantedInterval() u64 {
+    const text = c.getenv("REKERNEL_TICK_US") orelse return default_interval_ns;
+    const us = std.fmt.parseInt(u32, std.mem.span(text), 10) catch return default_interval_ns;
+    return @as(u64, @max(us, 1)) * std.time.ns_per_us;
+}
+
 /// Until a program has room on its stack again, or is no longer between two states of fork().
 const retry_ns = 50 * std.time.ns_per_us;
 

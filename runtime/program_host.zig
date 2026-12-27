@@ -21,7 +21,6 @@ const page_tables = @import("page_tables.zig");
 const programs_zig = @import("programs.zig");
 const report = @import("report.zig");
 const signals = @import("signals.zig");
-const ticker_zig = @import("ticker.zig");
 const wasm2c = @import("wasm2c.zig");
 const windows = @import("windows.zig");
 const Cpu = machine_zig.Cpu;
@@ -80,11 +79,8 @@ fn table() []const Program {
 pub const ProgramHost = struct {
     mmu: Mmu,
     programs: Programs,
-    /// Those that run.
-    cpus: [abi.max_cpus]std.atomic.Value(?*OnCpu) = @splat(.init(null)),
     /// What windows need beside themselves.
     regions: [1 + dax.max_devices]windows.Region = undefined,
-    ticker: ticker_zig.Ticker(OnCpu),
     /// The tasks that any CPU can go on with.
     movable: machine_zig.Tasks.Movable = .{},
 
@@ -92,7 +88,7 @@ pub const ProgramHost = struct {
     pub fn create(machine: *Machine, ram: c.fd_t) error{ Failed, OutOfMemory }!*ProgramHost {
         const self = try std.heap.c_allocator.create(ProgramHost);
         errdefer std.heap.c_allocator.destroy(self);
-        self.* = .{ .mmu = undefined, .programs = .init(table(), &self.mmu.spaces), .ticker = .{ .cpus = &self.cpus } };
+        self.* = .{ .mmu = undefined, .programs = .init(table(), &self.mmu.spaces) };
         if (!cfg.has_windows) {
             self.mmu = .init(machine.memory, &uk_memory_at);
             return self;
@@ -111,18 +107,15 @@ pub const ProgramHost = struct {
             .writable = !device.read_only,
         };
         self.mmu = windows.Windows.init(self.regions[0 .. 1 + devices.len], &uk_memory_at) catch return error.OutOfMemory;
-        self.ticker.interval_ns = tickInterval();
         return self;
     }
 
-    /// Before the first CPU, for programs in windows. `watch`: for what comes while the CPUs run programs.
-    pub fn start(self: *ProgramHost, watch: ?ticker_zig.Watch) error{NoThread}!void {
+    /// Before the first CPU, for programs in windows.
+    pub fn start(_: *ProgramHost) void {
         signals.handle(.BUS, onBus, stops_program | c.SA.NODEFER);
         signals.handle(.SEGV, onSegv, c.SA.ONSTACK);
         signals.handle(OnCpu.interrupt_signal, onInterrupt, stops_program);
         if (on_other_stack) signals.handle(.TRAP, onCalled, c.SA.ONSTACK);
-        self.ticker.watch = watch;
-        try self.ticker.start();
     }
 
     /// This thread runs `cpu` from now on.
@@ -140,18 +133,12 @@ pub const ProgramHost = struct {
         const entries = &on_cpu.entries;
         on_cpu.first_entry = uk_program_add_entries(kernel, &.{}, entries, @sizeOf(OnCpu.Entry), entries.len);
         if (on_cpu.first_entry == 0) return error.OutOfMemory;
-        self.cpus[cpu.id].store(on_cpu, .seq_cst);
     }
 
     /// `cpu` goes on with another task than its last, on this thread.
-    pub fn enterTask(self: *ProgramHost, cpu: *Cpu, task: Task) void {
-        const stack = cpu.tasks.stack();
-        const on_cpu = &cpu.programs;
-        on_cpu.enterTask(task, if (stack) |s| s.bottom() + fibers.kernel_room else 0);
+    pub fn enterTask(_: *ProgramHost, cpu: *Cpu, task: Task) void {
+        cpu.programs.enterTask(task, if (cpu.tasks.stack()) |stack| stack.bottom() + fibers.kernel_room else 0);
         if (task.stopped) blockInterrupts(true);
-        // The thread's own stack is that of the task that waits for others.
-        const was_idle = on_cpu.idle.swap(stack == null, .seq_cst);
-        if (cfg.has_windows and was_idle and stack != null) self.ticker.wake();
     }
 
     /// The task that `cpu` runs has to wait.
@@ -160,22 +147,7 @@ pub const ProgramHost = struct {
         if (task.stopped) blockInterrupts(false);
         return task;
     }
-
-    /// Another CPU, or the host, has an interrupt for CPU `id`. The kernel looks for those itself, but programs do not.
-    pub fn kick(self: *ProgramHost, id: u32) void {
-        if (id >= self.cpus.len) return;
-        const on_cpu = self.cpus[id].load(.acquire) orelse return;
-        if (machine_zig.tls_cpu) |cpu| if (on_cpu == &cpu.programs) return;
-        if (on_cpu.activity() == .program) on_cpu.interrupt();
-    }
 };
-
-/// REKERNEL_TICK_US, for tests: the more often programs are stopped, the more places that they are stopped at.
-fn tickInterval() u64 {
-    const text = c.getenv("REKERNEL_TICK_US") orelse return ticker_zig.default_interval_ns;
-    const us = std.fmt.parseInt(u32, std.mem.span(text), 10) catch return ticker_zig.default_interval_ns;
-    return @as(u64, @max(us, 1)) * std.time.ns_per_us;
-}
 
 /// macOS ends a process whose stack has no room for a signal, so there it handles all of them on the other stack.
 const on_other_stack = builtin.os.tag == .macos;
