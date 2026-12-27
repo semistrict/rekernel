@@ -93,6 +93,8 @@ let
       { name = file; path = "${image}/bin/${file}"; }) [ "native" "web" ]) {
     alone-fused = { mode = "fused"; apps = [ "alone" ]; };
     alone-separate = { mode = "separate"; apps = [ "alone" ]; };
+    atomics-fused = { mode = "fused"; apps = [ "atomics" ]; };
+    atomics-separate = { mode = "separate"; apps = [ "atomics" ]; };
     forks-separate = { mode = "separate"; apps = [ "forks" ]; };
     spawns-separate = { mode = "separate"; apps = [ "spawns" ]; };
     both-separate = { mode = "separate"; apps = [ "alone" "forks" ]; };

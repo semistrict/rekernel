@@ -251,20 +251,56 @@ pub const StackEffect = struct {
     unconditional_transfer: bool = false,
 };
 
+/// What an atomic instruction, but for `atomic.fence`, takes after its address, and what it leaves.
+pub const AtomicType = struct {
+    /// Of these, `n_operands` are operands.
+    operand_types: [2]u8,
+    n_operands: u2,
+    result: ?u8,
+    /// Which its address has to have, and that the instruction has to name.
+    align_log2: u2,
+
+    /// How many numbers there are of such instructions.
+    pub const count = 0x4f;
+
+    pub fn of(sub: u32) !AtomicType {
+        switch (sub) {
+            0x00 => return .{ .operand_types = .{ op.val_i32, undefined }, .n_operands = 1, .result = op.val_i32, .align_log2 = 2 }, // notify
+            0x01 => return .{ .operand_types = .{ op.val_i32, op.val_i64 }, .n_operands = 2, .result = op.val_i32, .align_log2 = 2 }, // wait32
+            0x02 => return .{ .operand_types = @splat(op.val_i64), .n_operands = 2, .result = op.val_i32, .align_log2 = 3 }, // wait64
+            0x10...count - 1 => {},
+            else => return error.UnsupportedAtomicOp,
+        }
+        // Each does the same for i32, i64, i32 as 8 and 16 bits, and i64 as 8, 16 and 32.
+        const form = (sub - 0x10) % 7;
+        const value: u8 = if (([7]bool{ false, true, false, false, true, true, true })[form]) op.val_i64 else op.val_i32;
+        const n_operands: u2, const result: ?u8 = switch (sub) {
+            0x10...0x16 => .{ 0, value }, // load
+            0x17...0x1d => .{ 1, null }, // store
+            0x1e...0x47 => .{ 1, value }, // read, modify, write
+            else => .{ 2, value }, // cmpxchg
+        };
+        return .{
+            .operand_types = @splat(value),
+            .n_operands = n_operands,
+            .result = result,
+            .align_log2 = ([7]u2{ 2, 3, 0, 1, 0, 1, 2 })[form],
+        };
+    }
+
+    pub fn operands(t: *const AtomicType) []const u8 {
+        return t.operand_types[0..t.n_operands];
+    }
+
+    pub fn writes(sub: u32) bool {
+        return sub >= 0x17;
+    }
+};
+
 pub fn atomicEffect(sub: u32) !StackEffect {
-    return switch (sub) {
-        0x00 => .{ .pops = 2, .push = op.val_i32 }, // notify
-        0x01, 0x02 => .{ .pops = 3, .push = op.val_i32 }, // wait32/wait64
-        0x03 => .{}, // fence
-        0x10, 0x12, 0x13 => .{ .pops = 1, .push = op.val_i32 }, // i32 loads
-        0x11, 0x14, 0x15, 0x16 => .{ .pops = 1, .push = op.val_i64 }, // i64 loads
-        0x17...0x1d => .{ .pops = 2, .push = null }, // stores
-        0x1e, 0x20, 0x21, 0x25, 0x27, 0x28, 0x2c, 0x2e, 0x2f, 0x33, 0x35, 0x36, 0x3a, 0x3c, 0x3d, 0x41, 0x43, 0x44 => .{ .pops = 2, .push = op.val_i32 },
-        0x1f, 0x22, 0x23, 0x24, 0x26, 0x29, 0x2a, 0x2b, 0x2d, 0x30, 0x31, 0x32, 0x34, 0x37, 0x38, 0x39, 0x3b, 0x3e, 0x3f, 0x40, 0x42, 0x45, 0x46, 0x47 => .{ .pops = 2, .push = op.val_i64 },
-        0x48, 0x4a, 0x4b => .{ .pops = 3, .push = op.val_i32 }, // i32 cmpxchg
-        0x49, 0x4c, 0x4d, 0x4e => .{ .pops = 3, .push = op.val_i64 }, // i64 cmpxchg
-        else => error.UnsupportedAtomicOp,
-    };
+    if (sub == 0x03) return .{}; // fence
+    const t = try AtomicType.of(sub);
+    return .{ .pops = 1 + @as(u32, t.n_operands), .push = t.result };
 }
 
 pub fn simdEffect(sub: u32) StackEffect {

@@ -125,6 +125,7 @@ const BranchHintEntry = struct {
 
 const ParsedOp = wasm_ops.ParsedOp;
 const parseOps = wasm_ops.parseOps;
+const AtomicType = wasm_ops.AtomicType;
 
 fn scalarAccessSize(opcode: u8) u32 {
     return switch (opcode) {
@@ -136,14 +137,19 @@ fn scalarAccessSize(opcode: u8) u32 {
     };
 }
 
-fn natAlignLog2(size: u32) u32 {
-    return switch (size) {
-        1 => 0,
-        2 => 1,
-        4 => 2,
-        8 => 3,
-        16 => 4,
-        else => 0,
+/// Whether an access is a call of a helper in compact mode: they take offsets below 4 GiB.
+fn helperTakes(item: ParsedOp) bool {
+    return item.mem.offset < 0x1_0000_0000;
+}
+
+/// Whether the code for an instruction is written in its place, which takes locals.
+fn takesLocals(item: ParsedOp, compact: bool) bool {
+    return switch (item.opcode) {
+        0x28...0x3e => !compact or !helperTakes(item),
+        0xfc => item.subop == 8, // memory.init
+        0xfd => isSimdMemOp(item.subop),
+        0xfe => item.subop != 0x03 and (!compact or !helperTakes(item)),
+        else => false,
     };
 }
 
@@ -178,26 +184,6 @@ fn storeValTypeIndex(opcode: u8) usize {
         0x39 => 3, // f64
         else => 4, // v128
     };
-}
-
-fn isAtomicStoreOrRmw(subop: u32) bool {
-    return subop >= 0x17;
-}
-
-fn atomicValIsI64(subop: u32) bool {
-    if (subop == 0x02) return true; // wait64
-    if (subop >= 0x17 and subop <= 0x1d) {
-        return subop == 0x18 or subop == 0x1b or subop == 0x1c or subop == 0x1d;
-    }
-    if (subop >= 0x1e and subop <= 0x47) {
-        const rem = (subop - 0x1e) % 7;
-        return rem == 1 or rem == 4 or rem == 5 or rem == 6;
-    }
-    if (subop >= 0x48 and subop <= 0x4e) {
-        const rem = subop - 0x48;
-        return rem == 1 or rem == 4 or rem == 5 or rem == 6;
-    }
-    return false;
 }
 
 const Helpers = struct {
@@ -240,6 +226,8 @@ const Helpers = struct {
     f_store16_off_fast: u32,
     f_store32_off_fast: u32,
     f_store64_off_fast: u32,
+    /// Those of the atomic instructions that compact functions have, by their number.
+    f_atomic: [AtomicType.count]u32 = @splat(0),
     g_mmu_epoch: u32,
     t_clone: u32,
     t_sighandler: u32,
@@ -348,13 +336,18 @@ fn emitVaAddOffset(code: *Writer, loc_a: u32, offset: u64) !void {
         try code.uleb(loc_a);
         return;
     }
-    // Both offset < 4 GiB and base checked:
-    // If loc_a < 4 GiB, (loc_a + offset) cannot wrap 64-bit; if >= 4 GiB, bit 32 is set.
-    // If loc_a >= 4 GiB, hi_mask != 0 so ((loc_a + offset) | hi_mask) keeps high bits != 0.
     try code.byte(op.local_tee);
     try code.uleb(loc_a);
     try code.byte(op.i64_const);
     try code.sleb(@bitCast(offset));
+    try emitVaAdd(code, loc_a);
+}
+
+/// Pops an offset below 4 GiB and what is in `loc_a`, and stores the sum there, which is below 4 GiB
+/// only if what was there is.
+/// If loc_a < 4 GiB, (loc_a + offset) cannot wrap 64-bit; if >= 4 GiB, bit 32 is set.
+/// If loc_a >= 4 GiB, hi_mask != 0 so ((loc_a + offset) | hi_mask) keeps high bits != 0.
+fn emitVaAdd(code: *Writer, loc_a: u32) !void {
     try code.byte(op.i64_add);
     try code.byte(op.local_get);
     try code.uleb(loc_a);
@@ -603,7 +596,7 @@ fn emitSingleScalarOp(
     // (`i32.const off; call *_off_fast` for `0 < offset < 4 GiB`) to tiny (~42-76 byte),
     // branch-hinted, TurboFan-inlinable fast-path helpers.
     if (compact) {
-        if (item.mem.offset < 0x1_0000_0000) {
+        if (helperTakes(item)) {
             const has_off = item.mem.offset != 0;
             const off_i32: i32 = @bitCast(@as(u32, @intCast(item.mem.offset)));
             if (!is_store) {
@@ -1066,7 +1059,7 @@ fn opMayWriteMemory(item: ParsedOp) bool {
     if (item.opcode >= 0x36 and item.opcode <= 0x3e) return true;
     if (item.opcode == 0xfd and isSimdStore(item.subop)) return true;
     if (item.opcode == 0xfc and (item.subop == 8 or item.subop == 10 or item.subop == 11)) return true;
-    if (item.opcode == 0xfe and isAtomicStoreOrRmw(item.subop)) return true;
+    if (item.opcode == 0xfe and AtomicType.writes(item.subop)) return true;
     return false;
 }
 
@@ -1969,6 +1962,7 @@ fn emitMemoryInit(
 }
 
 /// Emit MMU-translated atomic op (0xfe). Atomics are naturally aligned per spec.
+/// `loc_i32` and `loc_i64` are for its operands, of which there are two at most.
 fn emitAtomicOp(
     code: *Writer,
     hints: *std.ArrayList(u32),
@@ -1977,96 +1971,44 @@ fn emitAtomicOp(
     item: ParsedOp,
     loc_a: u32,
     loc_p: u32,
-    loc_i32a: u32,
-    loc_i32b: u32,
-    loc_i64a: u32,
-    loc_i64b: u32,
+    loc_i32: [2]u32,
+    loc_i64: [2]u32,
     inval_locals: []const u32,
 ) !void {
-    const k = item.subop;
-    if (k == 0x03) { // atomic.fence
-        try code.bytes(&.{ 0xfe, 0x03, 0x00 });
-        return;
+    const t = try AtomicType.of(item.subop);
+    const operands = t.operands();
+    var locals: [2]u32 = undefined;
+    for (operands, 0..) |operand, i| locals[i] = if (operand == op.val_i64) loc_i64[i] else loc_i32[i];
+    var i = operands.len;
+    while (i > 0) {
+        i -= 1;
+        try code.byte(op.local_set);
+        try code.uleb(locals[i]);
     }
-    const is_write = isAtomicStoreOrRmw(k);
-    if (k == 0x00) { // memory.atomic.notify(addr: i64, count: i32) -> i32
-        try code.byte(op.local_set);
-        try code.uleb(loc_i32a);
-        try emitVaAddOffset(code, loc_a, item.mem.offset);
-        try emitTranslateSinglePage(code, hints, decls_len, h.f_fault_wrap, loc_a, loc_p, false, inval_locals);
+    try emitVaAddOffset(code, loc_a, item.mem.offset);
+    try emitAtomicAt(code, hints, decls_len, h, item.subop, loc_a, loc_p, locals[0..operands.len], inval_locals);
+}
+
+/// An atomic instruction at the address in `loc_a`, with its operands from locals.
+fn emitAtomicAt(
+    code: *Writer,
+    hints: *std.ArrayList(u32),
+    decls_len: usize,
+    h: *const Helpers,
+    subop: u32,
+    loc_a: u32,
+    loc_p: u32,
+    operands: []const u32,
+    inval_locals: []const u32,
+) !void {
+    try emitTranslateSinglePage(code, hints, decls_len, h.f_fault_wrap, loc_a, loc_p, AtomicType.writes(subop), inval_locals);
+    for (operands) |local| {
         try code.byte(op.local_get);
-        try code.uleb(loc_i32a);
-    } else if (k == 0x01) { // wait32(addr: i64, expected: i32, timeout: i64) -> i32
-        try code.byte(op.local_set);
-        try code.uleb(loc_i64a);
-        try code.byte(op.local_set);
-        try code.uleb(loc_i32a);
-        try emitVaAddOffset(code, loc_a, item.mem.offset);
-        try emitTranslateSinglePage(code, hints, decls_len, h.f_fault_wrap, loc_a, loc_p, false, inval_locals);
-        try code.byte(op.local_get);
-        try code.uleb(loc_i32a);
-        try code.byte(op.local_get);
-        try code.uleb(loc_i64a);
-    } else if (k == 0x02) { // wait64(addr: i64, expected: i64, timeout: i64) -> i32
-        try code.byte(op.local_set);
-        try code.uleb(loc_i64b);
-        try code.byte(op.local_set);
-        try code.uleb(loc_i64a);
-        try emitVaAddOffset(code, loc_a, item.mem.offset);
-        try emitTranslateSinglePage(code, hints, decls_len, h.f_fault_wrap, loc_a, loc_p, false, inval_locals);
-        try code.byte(op.local_get);
-        try code.uleb(loc_i64a);
-        try code.byte(op.local_get);
-        try code.uleb(loc_i64b);
-    } else if (k >= 0x10 and k <= 0x16) { // atomic loads (addr: i64) -> val
-        try emitVaAddOffset(code, loc_a, item.mem.offset);
-        try emitTranslateSinglePage(code, hints, decls_len, h.f_fault_wrap, loc_a, loc_p, false, inval_locals);
-    } else if (k >= 0x17 and k <= 0x47) { // atomic store / RMW (addr: i64, val)
-        if (atomicValIsI64(k)) {
-            try code.byte(op.local_set);
-            try code.uleb(loc_i64a);
-            try emitVaAddOffset(code, loc_a, item.mem.offset);
-            try emitTranslateSinglePage(code, hints, decls_len, h.f_fault_wrap, loc_a, loc_p, is_write, inval_locals);
-            try code.byte(op.local_get);
-            try code.uleb(loc_i64a);
-        } else {
-            try code.byte(op.local_set);
-            try code.uleb(loc_i32a);
-            try emitVaAddOffset(code, loc_a, item.mem.offset);
-            try emitTranslateSinglePage(code, hints, decls_len, h.f_fault_wrap, loc_a, loc_p, is_write, inval_locals);
-            try code.byte(op.local_get);
-            try code.uleb(loc_i32a);
-        }
-    } else if (k >= 0x48 and k <= 0x4e) { // cmpxchg (addr: i64, expected, replacement)
-        if (atomicValIsI64(k)) {
-            try code.byte(op.local_set);
-            try code.uleb(loc_i64b);
-            try code.byte(op.local_set);
-            try code.uleb(loc_i64a);
-            try emitVaAddOffset(code, loc_a, item.mem.offset);
-            try emitTranslateSinglePage(code, hints, decls_len, h.f_fault_wrap, loc_a, loc_p, true, inval_locals);
-            try code.byte(op.local_get);
-            try code.uleb(loc_i64a);
-            try code.byte(op.local_get);
-            try code.uleb(loc_i64b);
-        } else {
-            try code.byte(op.local_set);
-            try code.uleb(loc_i32b);
-            try code.byte(op.local_set);
-            try code.uleb(loc_i32a);
-            try emitVaAddOffset(code, loc_a, item.mem.offset);
-            try emitTranslateSinglePage(code, hints, decls_len, h.f_fault_wrap, loc_a, loc_p, true, inval_locals);
-            try code.byte(op.local_get);
-            try code.uleb(loc_i32a);
-            try code.byte(op.local_get);
-            try code.uleb(loc_i32b);
-        }
-    } else {
-        return error.UnknownWasmInstruction;
+        try code.uleb(local);
     }
     try code.byte(0xfe);
-    try code.uleb(k);
-    try code.memarg(item.mem.align_log2, 0, 0);
+    try code.uleb(subop);
+    try code.memarg((try AtomicType.of(subop)).align_log2, 0, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -2417,6 +2359,23 @@ fn buildCompactFastScalarHelper(
     try c.memarg(0, 0, 0);
     try c.byte(op.end);
     return buildHelperBody(arena, decls, c.out.items);
+}
+
+/// An atomic instruction for compact mode: its address, its operands, and its offset are the parameters.
+fn buildAtomicHelper(arena: std.mem.Allocator, h: *const Helpers, subop: u32, hints: *std.ArrayList(u32)) ![]u8 {
+    const t = try AtomicType.of(subop);
+    const loc_a = 0;
+    const operand_params = [2]u32{ 1, 2 };
+    const loc_offset: u32 = 1 + @as(u32, t.n_operands);
+    const loc_p = loc_offset + 1;
+    const decls = [_]u8{ 1, 1, op.val_i32 };
+    var c: Writer = .{ .gpa = arena };
+    try c.bytes(&.{ op.local_get, loc_a, op.local_get });
+    try c.uleb(loc_offset);
+    try c.byte(op.i64_extend_i32_u);
+    try emitVaAdd(&c, loc_a);
+    try emitAtomicAt(&c, hints, decls.len, h, subop, loc_a, loc_p, operand_params[0..t.n_operands], &.{});
+    return buildHelperBody(arena, &decls, c.out.items);
 }
 
 fn buildMemsetHelper(arena: std.mem.Allocator, f_fault_wrap: u32) ![]u8 {
@@ -2923,7 +2882,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8, import_module
     // Helper function indices (after all orig imports + 1 new fault import + all orig defs).
     const new_nimpf = orig_nimpf + 1;
     const hbase = new_nimpf + n_orig_defs;
-    const h: Helpers = .{
+    var h: Helpers = .{
         .f_fault = orig_nimpf,
         .f_fault_wrap = hbase + 0,
         .f_init_data = hbase + 1,
@@ -2965,7 +2924,8 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8, import_module
         .t_sighandler = t_sighandler,
         .t_sigaction = t_sigaction,
     };
-    const helper_types = [_]u32{
+    var helper_types: std.ArrayList(u32) = .empty;
+    try helper_types.appendSlice(arena, &.{
         t_fault,          t_void,          t_call_clone,    t_call_sighandler,
         t_call_sigaction, t_memcpy,        t_memset,        t_load_i32,
         t_load_i32,       t_load_i32,      t_load_i64,      t_load_v128,
@@ -2976,7 +2936,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8, import_module
         t_store_i32,      t_store_i32,     t_store_i32,     t_store_i64,
         t_load_off_i32,   t_load_off_i32,  t_load_off_i32,  t_load_off_i64,
         t_store_off_i32,  t_store_off_i32, t_store_off_i32, t_store_off_i64,
-    };
+    });
 
     // 4. Parse original code bodies & compute leaf-no-kernel fixed point.
     var orig_bodies_decls = try arena.alloc([]const u8, n_orig_defs);
@@ -3022,10 +2982,22 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8, import_module
     }
     if (!found_code and n_orig_defs > 0) return error.MalformedWasmCode;
 
+    var total_orig_code_bytes: usize = 0;
+    for (orig_bodies_code) |bc| total_orig_code_bytes += bc.len;
+    // Huge compiler/linker binaries (> 24 MiB of input code, e.g. self-hosted lld/zig)
+    // use compact out-of-line MMU helpers across the module so the output stays compact
+    // (well below V8/unkernel module cache budgets), and quick to verify.
+    const module_compact = total_orig_code_bytes > 24 * 1024 * 1024;
+    const compact_defs = try arena.alloc(bool, n_orig_defs);
+    for (compact_defs, orig_bodies_code, orig_bodies_nlocals) |*compact, code, nlocals| {
+        compact.* = module_compact or code.len >= compact_func_threshold or nlocals >= compact_locals_threshold;
+    }
+
     // Call-graph fixed point: `leaf_no_kernel_defs[fi]` is true iff function `fi`
     // (and everything it can call) performs NO memory ops, NO imported calls, and
     // NO indirect calls — hence cannot fault, preempt, or mutate `env.pt`.
     const leaf_no_kernel_defs = try arena.alloc(bool, n_orig_defs);
+    var atomic_helpers: std.StaticBitSet(AtomicType.count) = .empty;
     var callees = try arena.alloc(std.ArrayList(u32), n_orig_defs);
     var fn_arena_state = std.heap.ArenaAllocator.init(gpa);
     defer fn_arena_state.deinit();
@@ -3052,7 +3024,16 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8, import_module
                     try callees[fi].append(arena, item.imm_u32 - orig_nimpf);
                 }
             }
+            if (c == 0xfe and item.subop != 0x03 and compact_defs[fi]) atomic_helpers.set(item.subop);
         }
+    }
+    var atomic_iterator = atomic_helpers.iterator(.{});
+    while (atomic_iterator.next()) |subop| {
+        const t = try AtomicType.of(@intCast(subop));
+        const params = try std.mem.concat(arena, u8, &.{ &.{op.val_i64}, t.operands(), &.{op.val_i32} });
+        const results: []const u8 = if (t.result) |result| try arena.dupe(u8, &.{result}) else &.{};
+        h.f_atomic[subop] = hbase + @as(u32, @intCast(helper_types.items.len));
+        try helper_types.append(arena, try ensureType(arena, &types, params, results));
     }
     var changed = true;
     while (changed) {
@@ -3082,17 +3063,10 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8, import_module
     }
 
     // 6. Rewrite every original function body and collect branch hints!
-    var total_orig_code_bytes: usize = 0;
-    for (orig_bodies_code) |bc| total_orig_code_bytes += bc.len;
-    // Huge compiler/linker binaries (> 24 MiB of input code, e.g. self-hosted lld/zig)
-    // use compact out-of-line MMU helpers across the module so the output stays compact
-    // (well below V8/unkernel module cache budgets).
-    const module_compact = total_orig_code_bytes > 24 * 1024 * 1024;
-
     var stats: Stats = .{};
     var code_sec_w: Writer = .{ .gpa = gpa };
     defer code_sec_w.out.deinit(gpa);
-    try code_sec_w.uleb(n_orig_defs + helper_types.len);
+    try code_sec_w.uleb(n_orig_defs + helper_types.items.len);
     var all_hints: std.ArrayList(BranchHintEntry) = .empty;
     var resolved_inval: std.ArrayList(u32) = .empty;
     defer resolved_inval.deinit(gpa);
@@ -3114,10 +3088,13 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8, import_module
         const orig_code = orig_bodies_code[fi];
         const ops = try parseOps(fn_arena, orig_code);
         const nparams: u32 = @intCast(types.items[def_func_types.items[fi]].params.len);
-        const compact = module_compact or orig_code.len >= compact_func_threshold or orig_bodies_nlocals[fi] >= compact_locals_threshold;
+        const compact = compact_defs[fi];
 
-        // Check if this function has ANY memory op at all.
+        // Check if this function has ANY memory op at all, and whether one of them takes locals.
         var has_mem_op = false;
+        const takes_locals = for (ops) |item| {
+            if (takesLocals(item, compact)) break true;
+        } else false;
         for (ops) |item| {
             if ((item.opcode >= 0x28 and item.opcode <= 0x3e) or
                 (item.opcode == 0xfc and (item.subop == 8 or item.subop == 10 or item.subop == 11)) or
@@ -3185,7 +3162,8 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8, import_module
         } else 0;
 
         var decls_w: Writer = .{ .gpa = fn_arena };
-        if (has_mem_op) {
+        if (has_mem_op) stats.functions_rewritten += 1;
+        if (takes_locals) {
             const extra_groups: u32 = if (extra_i64 > 0) 6 else 5;
             try decls_w.uleb(orig_bodies_groups[fi] + extra_groups);
             try decls_w.bytes(orig_bodies_decls[fi]);
@@ -3194,7 +3172,6 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8, import_module
                 try decls_w.uleb(extra_i64);
                 try decls_w.byte(op.val_i64);
             }
-            stats.functions_rewritten += 1;
         } else {
             try decls_w.uleb(orig_bodies_groups[fi]);
             try decls_w.bytes(orig_bodies_decls[fi]);
@@ -3376,9 +3353,18 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8, import_module
             } else if (c == 0xfc and item.subop == 8) { // memory.init
                 stats.bulk_ops += 1;
                 try emitMemoryInit(&fcode, &fhints, decls_len, &h, item.imm_u32, loc_a, loc_p, loc_i32a, loc_i32b, loc_i32c, live_here);
+            } else if (c == 0xfe and item.subop == 0x03) { // atomic.fence
+                try fcode.bytes(&.{ 0xfe, 0x03, 0x00 });
             } else if (c == 0xfe) { // atomics
                 stats.atomic_ops += 1;
-                try emitAtomicOp(&fcode, &fhints, decls_len, &h, item, loc_a, loc_p, loc_i32a, loc_i32b, loc_i64a, loc_i64b, live_here);
+                if (compact and helperTakes(item)) {
+                    try fcode.byte(op.i32_const);
+                    try fcode.sleb(@as(i32, @bitCast(@as(u32, @intCast(item.mem.offset)))));
+                    try fcode.byte(op.call);
+                    try fcode.uleb(h.f_atomic[item.subop]);
+                } else {
+                    try emitAtomicOp(&fcode, &fhints, decls_len, &h, item, loc_a, loc_p, .{ loc_i32a, loc_i32b }, .{ loc_i64a, loc_i64b }, live_here);
+                }
             } else if (c == op.memory_size or c == op.memory_grow) {
                 // Not those of the memory that it has, which is the machine's: as in a window (wasm_window.zig), it has
                 // its whole address space from the beginning.
@@ -3499,6 +3485,15 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8, import_module
     for (fast_bodies) |fb| {
         try code_sec_w.uleb(fb.len);
         try code_sec_w.bytes(fb);
+    }
+    atomic_iterator = atomic_helpers.iterator(.{});
+    while (atomic_iterator.next()) |subop| {
+        var hints: std.ArrayList(u32) = .empty;
+        const body = try buildAtomicHelper(arena, &h, @intCast(subop), &hints);
+        try code_sec_w.uleb(body.len);
+        try code_sec_w.bytes(body);
+        stats.branch_hints += hints.items.len;
+        try all_hints.append(arena, .{ .func_idx = h.f_atomic[subop], .offsets = hints.items });
     }
 
     // 8. Assemble output module in valid Wasm section order!
@@ -3648,9 +3643,9 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8, import_module
             },
             .function => {
                 var fw: Writer = .{ .gpa = arena };
-                try fw.uleb(n_orig_defs + helper_types.len);
+                try fw.uleb(n_orig_defs + helper_types.items.len);
                 for (def_func_types.items) |ti| try fw.uleb(ti);
-                for (helper_types) |ti| try fw.uleb(ti);
+                for (helper_types.items) |ti| try fw.uleb(ti);
                 try out.section(.function, fw.out.items);
             },
             .table => {
