@@ -96,9 +96,9 @@ pub fn build(b: *std.Build) void {
     const fuzz_target_names = [_][]const u8{
         "fuzz spec manifest",
         "fuzz cpio reader",
-        "fuzz wasm binary",
+        "fuzz what reads a module",
         "fuzz relocatable wasm64",
-        "fuzz LZ4 differential",
+        "fuzz LZ4 codec",
         "fuzz host wire",
         "fuzz XFS template",
         "fuzz the messages between the nodes of a cluster",

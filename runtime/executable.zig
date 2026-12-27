@@ -171,11 +171,11 @@ fn run(arguments: []const [*:0]const u8) Error!c_int {
 
 fn refuseWhatTheImageCannot(options: *const Options) Error!void {
     if (options.replay != null and !cfg.has_fuel) {
-        report.say("the image cannot run the same way each time: it was not sealed with --deterministic", .{});
+        report.say("the image cannot run the same way each time: it was not sealed with --deterministic-fuel", .{});
         return error.Invalid;
     }
-    if (options.isIsolated() and cfg.has_programs) {
-        report.say("the image can have no --deterministic or --snapshot-out: its programs have address spaces of their own", .{});
+    if (options.replay != null and cfg.has_programs) {
+        report.say("the image can have no --deterministic: its programs have address spaces of their own", .{});
         return error.Invalid;
     }
 }

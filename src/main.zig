@@ -33,6 +33,7 @@ pub const control = @import("control.zig");
 pub const disk_image = @import("disk_image.zig");
 pub const guest_exec = @import("guest_exec.zig");
 pub const seal = @import("seal.zig");
+pub const snapshot = @import("snapshot.zig");
 pub const image_apps = @import("image_apps.zig");
 pub const image_programs = @import("image_programs.zig");
 pub const guest_compiler = @import("guest_compiler.zig");
@@ -380,7 +381,7 @@ pub fn main(init: std.process.Init) !void {
     var obj_cache_dir: ?[]const u8 = env_map.get("REKERNEL_OBJ_CACHE");
     var lib = false;
     var lto = false;
-    var snapshot = false;
+    var with_snapshot = false;
     var snapshot_dax_mib: u32 = 0;
     var pgo_generate: ?[]const u8 = null;
     var pgo_use: ?[]const u8 = null;
@@ -510,10 +511,10 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, a, "--no-lto")) {
             lto = false;
         } else if (std.mem.eql(u8, a, "--snapshot")) {
-            snapshot = true;
+            with_snapshot = true;
         } else if (std.mem.eql(u8, a, "--snapshot-dax-mib") and i + 1 < rest.len) {
             i += 1;
-            snapshot = true;
+            with_snapshot = true;
             snapshot_dax_mib = try std.fmt.parseInt(u32, rest[i], 10);
         } else if (std.mem.eql(u8, a, "--pgo-gen") and i + 1 < rest.len) {
             i += 1;
@@ -600,7 +601,7 @@ pub fn main(init: std.process.Init) !void {
         .obj_cache_dir = resolved_obj_cache,
         .lib = lib,
         .lto = lto,
-        .snapshot = snapshot,
+        .snapshot = with_snapshot,
         .snapshot_dax_mib = snapshot_dax_mib,
         .pgo_generate = pgo_generate,
         .pgo_use = pgo_use,

@@ -14,6 +14,7 @@ const image_apps = @import("image_apps.zig");
 const image_programs = @import("image_programs.zig");
 const kit_mod = @import("kit.zig");
 const native = @import("native.zig");
+const snapshot = @import("snapshot.zig");
 const spec_mod = @import("spec.zig");
 const unikernel = @import("unikernel.zig");
 const wasm_mod = @import("wasm.zig");
@@ -186,7 +187,6 @@ fn buildFinalOrAutoPgo(
 fn whyOnlyFused(opts: SealOptions) ?[]const u8 {
     if (opts.target == .web) return null;
     if (opts.lib) return "--lib";
-    if (opts.snapshot or opts.spec.snapshot) return "--snapshot";
     if (opts.deterministic_fuel or opts.spec.deterministic_fuel) return "--deterministic-fuel";
     if (std.mem.endsWith(u8, opts.output, ".wasm")) return "a .wasm file";
     if (builtin.os.tag == .macos and builtin.cpu.arch != .aarch64) return "a Mac without Apple silicon";
@@ -439,143 +439,7 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
         };
     }
 
-    const do_snapshot = opts.snapshot or spec.snapshot;
-    const snap_dax_mib = if (opts.snapshot_dax_mib > 0) opts.snapshot_dax_mib else spec.snapshot_dax_mib;
-
-    if (do_snapshot) {
-        var s_rand: [6]u8 = undefined;
-        io.random(&s_rand);
-        const s_hex = std.fmt.bytesToHex(s_rand, .lower);
-        const snap_tmp = try std.fmt.allocPrint(a, "{s}/rekernel-snap-{d}-{s}", .{ native.tempBase(), c.getpid(), s_hex });
-        try std.Io.Dir.cwd().createDirPath(io, snap_tmp);
-        defer std.Io.Dir.cwd().deleteTree(io, snap_tmp) catch {};
-
-        // 1. Build a fast -O1 capture binary to execute Linux boot + initrd + kwdax init.
-        const cap_bin = try std.fmt.allocPrint(a, "{s}/capture-bin", .{snap_tmp});
-        const cap_cmdline = try std.fmt.allocPrint(a, "mem={d}M maxcpus=1 {s} kw.snap=1", .{ spec.memory_mib, effective_cmdline });
-        const cap_built = try native.buildNative(gpa, io, .{
-            .wasm_path = wasm_to_seal,
-            .output_path = cap_bin,
-            .repo_root = opts.repo_root,
-            .initrd_bytes = if (initrd_bytes.len > 0) initrd_bytes else null,
-            .cmdline = cap_cmdline,
-            .ports = "",
-            .memory_mib = spec.memory_mib,
-            .opt = "O1",
-            .shards = opts.shards,
-            .lto = false,
-            .lib = false,
-            .strip = false,
-            .wasm2c_override = opts.wasm2c,
-            .cc_override = opts.cc,
-            .timings = opts.timings,
-            .obj_cache_dir = opts.obj_cache_dir,
-        });
-        gpa.free(cap_built.output_path);
-        if (cap_built.header_path) |h| gpa.free(h);
-
-        // 2. Run capture binary inside Seatbelt/seccomp-bpf until kw_park_snapshot() writes RKRAW001.
-        const raw_snap_path = try std.fmt.allocPrint(a, "{s}/raw.snap", .{snap_tmp});
-        const mem_str = try std.fmt.allocPrint(a, "{d}", .{spec.memory_mib});
-        var cap_argv: std.ArrayList([]const u8) = .empty;
-        try cap_argv.appendSlice(a, &.{
-            cap_bin,
-            "--mem",
-            mem_str,
-            "--cpus",
-            "32",
-            "--no-ports",
-            "--cmdline",
-            cap_cmdline,
-            "--snapshot-out",
-            raw_snap_path,
-        });
-
-        if (snap_dax_mib > 0) {
-            const dax_placeholder = try std.fmt.allocPrint(a, "{s}/dax-slot.img", .{snap_tmp});
-            const f = try std.Io.Dir.cwd().createFile(io, dax_placeholder, .{ .truncate = true });
-            defer f.close(io);
-            try f.setLength(io, @as(u64, snap_dax_mib) * 1024 * 1024);
-            try cap_argv.appendSlice(a, &.{ "--dax", dax_placeholder });
-        }
-
-        try native.runChecked(a, io, cap_argv.items);
-
-        // 3. Compress RKRAW001 -> sparse LZ4 RKSNAP01 blob.
-        const raw_bytes = try std.Io.Dir.cwd().readFileAlloc(io, raw_snap_path, a, .unlimited);
-        const parsed_raw = try wasm_mod.parseRawSnapshot(a, raw_bytes);
-        const enc = try wasm_mod.encodeSnapshotBlob(a, parsed_raw.memory, parsed_raw.monotonic_ns);
-
-        // 4. Rewrite Wasm module: strip start section, filter exports, optional wasm-opt --dce + data strip.
-        const orig_wasm = try std.Io.Dir.cwd().readFileAlloc(io, wasm_to_seal, a, .unlimited);
-        const stripped_start = try wasm_mod.rewriteWasmForSnapshotOpts(a, orig_wasm, false);
-        const snap_wasm_path = try std.fmt.allocPrint(a, "{s}/post-boot.wasm", .{snap_tmp});
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = snap_wasm_path, .data = stripped_start });
-
-        var final_wasm_path = snap_wasm_path;
-        if (native.findWasmOpt(a, io, null)) |wasm_opt_bin| {
-            const dce_path = try std.fmt.allocPrint(a, "{s}/post-boot-dce.wasm", .{snap_tmp});
-            const dce_res = native.runChecked(a, io, &.{
-                wasm_opt_bin,
-                "--enable-memory64",
-                "--enable-threads",
-                "--enable-bulk-memory",
-                "--enable-simd",
-                "--enable-relaxed-simd",
-                "--enable-tail-call",
-                "--enable-extended-const",
-                "--enable-sign-ext",
-                "--enable-nontrapping-float-to-int",
-                "--enable-mutable-globals",
-                "--remove-unused-module-elements",
-                "--dce",
-                "--strip-debug",
-                snap_wasm_path,
-                "-o",
-                dce_path,
-            });
-            if (dce_res) |_| {
-                final_wasm_path = dce_path;
-            } else |_| {}
-        } else |_| {}
-
-        // 5. Build final snapshot-baked native binary (enters kw_resume() directly!).
-        const built = try buildFinalOrAutoPgo(gpa, a, io, .{
-            .wasm_path = final_wasm_path,
-            .output_path = output_abs,
-            .repo_root = opts.repo_root,
-            .initrd_bytes = null,
-            .snapshot_blob = enc.blob,
-            .cmdline = spec.cmdline,
-            .ports = ports_str,
-            .memory_mib = spec.memory_mib,
-            .opt = opts.opt,
-            .shards = opts.shards,
-            .lto = opts.lto,
-            .pgo_generate = opts.pgo_generate,
-            .pgo_use = opts.pgo_use,
-            .deterministic_fuel = opts.deterministic_fuel or spec.deterministic_fuel,
-            .lib = opts.lib,
-            .strip = opts.strip,
-            .wasm2c_override = opts.wasm2c,
-            .cc_override = opts.cc,
-            .timings = opts.timings,
-            .obj_cache_dir = opts.obj_cache_dir,
-        }, opts.pgo_cmd);
-
-        return .{
-            .output_path = built.output_path,
-            .header_path = built.header_path,
-            .binary_bytes = built.binary_bytes,
-            .initrd_bytes = initrd_bytes.len,
-            .snapshot_bytes = enc.compressed_bytes,
-            .rootfs_entries = asset_overlay.count(),
-            .programs = program_count,
-            .elapsed_ms = monotonicMs(io) - t0,
-        };
-    }
-
-    const built = try buildFinalOrAutoPgo(gpa, a, io, .{
+    var image: native.NativeBuildOptions = .{
         .wasm_path = wasm_to_seal,
         .programs = programs.to_compile,
         .page_size = @backingInt(page_size),
@@ -597,14 +461,20 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
         .cc_override = opts.cc,
         .timings = opts.timings,
         .obj_cache_dir = opts.obj_cache_dir,
-    }, opts.pgo_cmd);
+    };
+    if (opts.snapshot or spec.snapshot) image = try snapshot.started(a, io, image, .{
+        .directory = work,
+        .dax_mib = if (opts.snapshot_dax_mib > 0) opts.snapshot_dax_mib else spec.snapshot_dax_mib,
+        .wasm_opt = if (opts.no_wasm_opt) null else native.findWasmOpt(a, io, opts.wasm_opt_bin) catch null,
+    });
+    const built = try buildFinalOrAutoPgo(gpa, a, io, image, opts.pgo_cmd);
 
     return .{
         .output_path = built.output_path,
         .header_path = built.header_path,
         .binary_bytes = built.binary_bytes,
         .initrd_bytes = initrd_bytes.len,
-        .snapshot_bytes = 0,
+        .snapshot_bytes = if (image.snapshot_blob) |it| it.len else 0,
         .rootfs_entries = asset_overlay.count(),
         .programs = program_count,
         .elapsed_ms = monotonicMs(io) - t0,

@@ -74,7 +74,7 @@ emulation, and zero Node.js dependency.
 - `src/cpio.zig` — reproducible SVR4 `newc` CPIO reader/writer & `RootfsOverlay`
 - `src/xfs.zig` — pure-Zig sparse XFS v5 materializer (embedded `src/xfs_template.bin` + UUID/label/CRC32C stamper; grown online in guest via `XFS_IOC_FSGROWFSDATA`)
 - `src/ext2.zig` — pure-Zig sparse Linux `ext2`/`ext4`-mountable disk formatter
-- `src/wasm.zig` — Wasm custom sections, LZ4 block codec, `RKSNAP01` snapshot encoder
+- `src/wasm.zig` — custom sections of a kernel for the browser: its files, its command line
 - `src/wasm_obj.zig` — pure-Zig relocatable Wasm64 `.o` localizer, symbol inspector, `main` arity/renamer, ctor deferrer
 - `src/wasm_codec.zig` — reader and writer of Wasm modules for the passes below
 - `src/program.zig` — runs those passes over a linked program, for the host that it is for
@@ -106,6 +106,7 @@ emulation, and zero Node.js dependency.
 - `src/vsock.zig` & `src/guest_exec.zig` — the host's end of `AF_VSOCK` (`kwvsock`), and the protocol of the guest's exec server
 - `src/disk_image.zig` — new disk images (`mkdisk`, roots of containers)
 - `src/seal.zig` — orchestrates asset packing, pure-Wasm64 unikernel linking, and `wasm2c` AOT sealing
+- `src/snapshot.zig` — images that start with the memory of a machine that started before (`--snapshot`)
 - `scripts/apply-kernel-patches.py` — applies guest kernel patches from `unkernel/kernel/patches/linux/` + downstream `--extra-patch` / `--extra-config`
 - `scripts/bench-selfhost.sh` — times a CMake + Ninja build in self-hosting images against each other and native toolchains
 - `test/modes.sh` — tests both modes, natively and in Node.js (`test/browser-boot.mjs`)

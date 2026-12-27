@@ -162,7 +162,7 @@ rekernel seal --kit "$KIT" --mode fused --app hello=hello.c -o hello.image
 rekernel seal --kit "$KIT" --mode separate --app server=server.o --app tool=tool.o -o server.image
 ```
 
-`--lib`, `--snapshot` and `--deterministic-fuel` are for `fused`. In a `separate` image, files
+`--lib` and `--deterministic-fuel` are for `fused`. In a `separate` image, files
 (`--asset`, `mkUnikernel`'s `assets`) that can be executed and are what `mkUnikernelPkgs` or `rekernel _toolchain cc` makes
 of a program are programs too. What the image starts with is an init of rekernel's own (`guest/init.c`), or yours:
 `--init init.c` (`mkUnikernel`'s `init`) is PID 1 then, and gets the command as its arguments.
@@ -291,9 +291,9 @@ per-process RAM duplication:
 Seal a compressed sparse-LZ4 `RKSNAP01` post-boot memory snapshot right inside
 the native binary so every invocation skips Linux `start_kernel()`, initcalls,
 rootfs/initrd setup, and (optionally) upfront `kwdax` `struct page` allocation
-— resuming directly into the pure-Wasm64 universal entry point
-(`kw_unikernel_entry`) with fresh runtime `argv`, `--env`, `--port`, and `--dax`
-images. The guest has as many CPUs as each start says (`--cpus`):
+— resuming where the kernel is about to run the image's command, with fresh
+runtime `argv`, `--env`, `--port`, and `--dax` images. The guest has as many CPUs
+as each start says (`--cpus`). It is the same for both modes:
 
 ```sh
 # CLI: bake a post-boot SMP snapshot (with optional pre-warmed 512 MiB DAX slot)

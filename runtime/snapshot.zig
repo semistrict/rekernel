@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
 //
-// Images that start with the memory of a machine that ran before. `rekernel seal --snapshot` boots an
+// Images that start with the memory of a machine that has started already. `rekernel seal --snapshot` boots an
 // image until its first program is ready, gets the memory with --snapshot-out, and seals another
-// image with it: src/seal.zig.
+// image with it: src/snapshot.zig.
 
 const std = @import("std");
 const c = std.c;
+const cfg = @import("uk_cfg");
 const clock = @import("clock.zig");
 const descriptors = @import("descriptors.zig");
 const Cpu = @import("machine.zig").Cpu;
@@ -16,7 +17,7 @@ const wasi = @import("wasi.zig");
 const wasm2c = @import("wasm2c.zig");
 const wire = @import("host_wire.zig");
 
-/// What such an image has: RKSNAP01, of src/wasm.zig.
+/// What such an image has: RKSNAP01, of src/snapshot.zig.
 pub const Image = struct {
     bytes: []const u8,
     header: wire.SnapHeader,
@@ -43,9 +44,7 @@ pub const Image = struct {
     }
 };
 
-const page_size = 4096;
-
-/// The guest's list of pages that nobody uses, which are saved as empty ones.
+/// The guest's list of pages, of the size that they have for its kernel, that nobody uses: they are saved as empty ones.
 const FreePages = struct {
     machine: *const Machine,
     address: u64,
@@ -77,10 +76,10 @@ export fn w2c_unkernel_wasm_snapshot_point(cpu: *Cpu, err: u32, blocker: u64, fr
 /// RKRAW001: the memory as it is.
 fn write(machine: *const Machine, fd: c.fd_t, free: FreePages) bool {
     const ram = machine.ram();
-    const pages = ram.len / page_size;
+    const pages = ram.len / cfg.page_size;
     var free_bytes: u64 = 0;
     for (0..pages) |page| if (free.has(page)) {
-        free_bytes += page_size;
+        free_bytes += cfg.page_size;
     };
     var header: [32]u8 = undefined;
     header[0..8].* = "RKRAW001".*;
@@ -89,14 +88,14 @@ fn write(machine: *const Machine, fd: c.fd_t, free: FreePages) bool {
     }
     if (!descriptors.writeAll(fd, &header)) return false;
 
-    const empty: [page_size]u8 = @splat(0);
+    const empty: [cfg.page_size]u8 = @splat(0);
     var page: usize = 0;
     while (page < pages) {
         const first = page;
         const is_free = free.has(first);
         page += 1;
         while (!is_free and page < pages and !free.has(page)) page += 1;
-        const bytes = if (is_free) &empty else ram[first * page_size .. page * page_size];
+        const bytes = if (is_free) &empty else ram[first * cfg.page_size .. page * cfg.page_size];
         if (!descriptors.writeAll(fd, bytes)) return false;
     }
     return c.fsync(fd) == 0 or std.posix.errno(@as(c_int, -1)) == .INVAL;

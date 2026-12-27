@@ -14,7 +14,9 @@
 const std = @import("std");
 const spec = @import("spec.zig");
 const cpio = @import("cpio.zig");
+const snapshot = @import("snapshot.zig");
 const wasm = @import("wasm.zig");
+const wasm_codec = @import("wasm_codec.zig");
 const wasm_obj = @import("wasm_obj.zig");
 const vsock = @import("vsock.zig");
 const xfs = @import("xfs.zig");
@@ -150,6 +152,16 @@ const minimal_wasm_seed = "\x00asm\x01\x00\x00\x00" ++
     "\x08\x01\x00" ++ // Start: func 0
     "\x0a\x04\x01\x02\x00\x0b"; // Code: empty body
 
+/// That `module` is one, as far as its sections go.
+fn expectSections(module: []const u8) !void {
+    try std.testing.expectStringStartsWith(module, wasm_codec.header);
+    var r: wasm_codec.Reader = .{ .buf = module, .pos = wasm_codec.header.len };
+    while (!r.atEnd()) {
+        _ = try r.byte();
+        _ = try r.name();
+    }
+}
+
 fn fuzzWasmOne(_: void, smith: *std.testing.Smith) !void {
     @disableInstrumentation();
     var buf: [4096]u8 = undefined;
@@ -159,31 +171,12 @@ fn fuzzWasmOne(_: void, smith: *std.testing.Smith) !void {
     defer arena_state.deinit();
     const a = arena_state.allocator();
 
-    _ = wasm.inspectWasm(input) catch {};
-
-    if (wasm.rewriteWasmForSnapshotOpts(a, input, false)) |rewritten| {
-        try std.testing.expect(rewritten.len >= 8);
-        try std.testing.expectEqualStrings("\x00asm", rewritten[0..4]);
-        _ = wasm.inspectWasm(rewritten) catch {};
-    } else |_| {}
-
-    if (wasm.rewriteWasmForSnapshotOpts(a, input, true)) |rewritten| {
-        try std.testing.expect(rewritten.len >= 8);
-        try std.testing.expectEqualStrings("\x00asm", rewritten[0..4]);
-        _ = wasm.inspectWasm(rewritten) catch {};
-    } else |_| {}
-
-    if (wasm.stripDataSections(a, input)) |stripped| {
-        try std.testing.expect(stripped.len >= 8);
-        _ = wasm.inspectWasm(stripped) catch {};
-    } else |_| {}
-
-    if (wasm.parseRawSnapshot(a, input)) |snap| {
-        try std.testing.expect(snap.memory.len <= input.len);
-    } else |_| {}
+    _ = wasm.readCustomSection(input, "unkernel.initrd");
+    if (snapshot.withoutStart(a, input)) |started| try expectSections(started) else |_| {}
+    if (snapshot.Raw.parse(input)) |raw| try std.testing.expect(raw.memory.len <= input.len) else |_| {}
 }
 
-test "fuzz wasm binary inspector, snapshot rewriter, and raw snapshot parser" {
+test "fuzz what reads a module, and the memory of a machine that started" {
     try std.testing.fuzz({}, fuzzWasmOne, .{
         .corpus = &.{
             seedSlice(minimal_wasm_seed),
@@ -225,10 +218,8 @@ fn fuzzWasmObjOne(_: void, smith: *std.testing.Smith) !void {
         .keep = &.{"kw_unikernel_entry"},
         .renames = &renames,
     })) |res| {
-        try std.testing.expect(res.bytes.len >= 8);
-        try std.testing.expectEqualStrings("\x00asm", res.bytes[0..4]);
         // Output must remain structurally parseable.
-        _ = try wasm.inspectWasm(res.bytes);
+        try expectSections(res.bytes);
         _ = try wasm_obj.inspectRelocatableObject(a, res.bytes);
     } else |_| {}
 }
@@ -244,7 +235,7 @@ test "fuzz relocatable wasm64 object localizer and inspector" {
     });
 }
 
-// ---- 5. LZ4 differential codec + RKSNAP01 encode/restore round-trip ----
+// ---- 5. LZ4 codec + RKSNAP01 encode/restore round-trip ----
 
 fn fuzzLz4AndSnapOne(_: void, smith: *std.testing.Smith) !void {
     @disableInstrumentation();
@@ -255,27 +246,21 @@ fn fuzzLz4AndSnapOne(_: void, smith: *std.testing.Smith) !void {
     defer arena_state.deinit();
     const a = arena_state.allocator();
 
-    // A) Untrusted compressed input into BOTH LZ4 decoders must never panic or OOB.
-    var dst_a: [4096]u8 = @splat(0);
-    var dst_b: [4096]u8 = @splat(0);
-    _ = wasm.lz4DecompressBlock(input, &dst_a) catch {};
-    _ = host_wire.lz4DecompressSafe(input, &dst_b);
+    // A) Untrusted compressed input into the host's LZ4 decoder must never panic or OOB.
+    var dst: [4096]u8 = @splat(0);
+    _ = host_wire.lz4DecompressSafe(input, &dst);
 
     // B) Untrusted RKSNAP01 blob into host runtime restore must never panic or OOB.
     var snap_mem: [8192]u8 = @splat(0);
     _ = host_wire.applyRksnap01ToBuf(input, &snap_mem);
 
-    // C) Differential round-trip: compress arbitrary input -> both decoders reproduce exact bytes!
-    if (try wasm.lz4CompressBlock(a, input)) |comp| {
-        const out_a = try a.alloc(u8, input.len);
-        const n_a = try wasm.lz4DecompressBlock(comp, out_a);
-        try std.testing.expectEqual(input.len, n_a);
-        try std.testing.expectEqualSlices(u8, input, out_a);
-
-        const out_b = try a.alloc(u8, input.len);
-        @memset(out_b, 0);
-        try std.testing.expect(host_wire.lz4DecompressSafe(comp, out_b));
-        try std.testing.expectEqualSlices(u8, input, out_b);
+    // C) Compress arbitrary input -> the decoder reproduces exact bytes!
+    if (try snapshot.compress(a, input)) |block| {
+        try std.testing.expect(block.len < input.len);
+        const out = try a.alloc(u8, input.len);
+        @memset(out, 0);
+        try std.testing.expect(host_wire.lz4DecompressSafe(block, out));
+        try std.testing.expectEqualSlices(u8, input, out);
     }
 
     // D) End-to-end RKSNAP01 encode (pack-time) -> applyRksnap01ToBuf (boot-time) round-trip!
@@ -285,17 +270,17 @@ fn fuzzLz4AndSnapOne(_: void, smith: *std.testing.Smith) !void {
         @memset(page_mem, 0);
         @memcpy(page_mem[0..input.len], input);
 
-        const encoded = try wasm.encodeSnapshotBlob(a, page_mem, 123456789);
+        const encoded = try snapshot.encode(a, .{ .memory = page_mem, .monotonic_ns = 123456789 });
         const restored = try a.alloc(u8, padded_len);
         @memset(restored, 0);
-        const hdr = host_wire.applyRksnap01ToBuf(encoded.blob, restored);
+        const hdr = host_wire.applyRksnap01ToBuf(encoded, restored);
         try std.testing.expect(hdr != null);
         try std.testing.expectEqual(@as(u64, 123456789), hdr.?.mono_ns);
         try std.testing.expectEqualSlices(u8, page_mem, restored);
     }
 }
 
-test "fuzz LZ4 differential codec and RKSNAP01 snapshot encode/restore" {
+test "fuzz LZ4 codec and RKSNAP01 snapshot encode/restore" {
     try std.testing.fuzz({}, fuzzLz4AndSnapOne, .{
         .corpus = &.{
             seedSlice("RKSNAP01\x01\x00\x00\x00\x01\x00\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"),

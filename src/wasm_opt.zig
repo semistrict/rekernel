@@ -272,6 +272,14 @@ pub fn optimizeWasmModule(
     };
 }
 
+/// `input` without what none of its exports needs, in `output`.
+pub fn removeUnused(arena: std.mem.Allocator, io: std.Io, program: []const u8, input: []const u8, output: []const u8) !void {
+    const passes = [_][]const u8{ "--remove-unused-module-elements", "--dce" };
+    try native.runChecked(arena, io, try std.mem.concat(arena, []const u8, &.{
+        &.{program}, &WASM_FEATURE_FLAGS, &passes, &.{ input, "-o", output },
+    }));
+}
+
 /// Emit a browser-compatible WebAssembly bundle:
 ///   - `<base>.wasm`: Wasm-IPO/PGO-optimized kernel with embedded `unkernel.initrd`,
 ///     `unkernel.cmdline`, and `unkernel.unikernel` custom sections.
