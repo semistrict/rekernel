@@ -87,7 +87,7 @@ let
           inherit name mode target cmdline;
           kitDir = kernelKit;
           opt = "O1";
-          apps = map (app: { name = app; path = "${../test/fixtures/modes}/${app}.c"; }) apps;
+          apps = map (app: { name = app; path = modePrograms.${app} or "${../test/fixtures/modes}/${app}.c"; }) apps;
         };
       in
       { name = file; path = "${image}/bin/${file}"; }) [ "native" "web" ]) {
@@ -96,7 +96,12 @@ let
     forks-separate = { mode = "separate"; apps = [ "forks" ]; };
     spawns-separate = { mode = "separate"; apps = [ "spawns" ]; };
     both-separate = { mode = "separate"; apps = [ "alone" "forks" ]; };
+    unforking-separate = { mode = "separate"; apps = [ "unforking" ]; };
   }));
+  # Those that are linked with more than `seal` would.
+  modePrograms.unforking = guestPkgs.runCommandCC "unforking" { } ''
+    $CC -Wall -O2 ${../test/fixtures/modes}/unforking.c -Wl,--wrap=fork -o "$out"
+  '';
 
   # For test/features.sh, by the names of their programs and their modes.
   featureImages = pkgs.linkFarm "rekernel-feature-images" (lib.concatMapAttrs (program: options:

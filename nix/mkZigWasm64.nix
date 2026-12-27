@@ -149,18 +149,11 @@ STUB_TARGET(Xtensa)
 }
 CEOF
 
-    cat > "$WORK/nofork.c" <<'CEOF'
-#include <errno.h>
-#include <unistd.h>
-pid_t __wrap_fork(void) { errno = ENOSYS; return -1; }
-CEOF
-
     CXX_FLAGS="-O2 -std=c++17 -fno-exceptions -fno-rtti -DCLANG_BUILD_STATIC -D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS -DNDEBUG -I${llvmWasm64.dev}/include"
     for f in zig_llvm.cpp zig_llvm-ar.cpp zig_clang_driver.cpp zig_clang_cc1_main.cpp zig_clang_cc1as_main.cpp; do
       "${driver}/bin/rekernel-toolchain" c++ $CXX_FLAGS -c "$PWD/src/$f" -o "$WORK/''${f%.cpp}.o" &
     done
     "${driver}/bin/rekernel-toolchain" c++ $CXX_FLAGS -c "$WORK/zig_wasm64_stubs.cpp" -o "$WORK/zig_wasm64_stubs.o" &
-    "${driver}/bin/rekernel-toolchain" cc -O2 -c "$WORK/nofork.c" -o "$WORK/nofork.o" &
 
     # 4. Compile Zig compiler main.zig to wasm64-linux-musl relocatable object.
     zig build-obj \
@@ -189,7 +182,6 @@ CEOF
       "$WORK/zig_clang_cc1_main.o" \
       "$WORK/zig_clang_cc1as_main.o" \
       "$WORK/zig_wasm64_stubs.o" \
-      "$WORK/nofork.o" \
       "${llvmWasm64.dev}/lib/"lib*.a \
       -o "$WORK/zig.raw"
 

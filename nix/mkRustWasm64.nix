@@ -36,6 +36,8 @@ in
   optLevel ? "s",
   lto ? "thin",
   linkMode ? "program",
+  # Whether it calls `fork()`, for which it has to have nearly all of its functions twice. Rust's `Command` does not.
+  forks ? false,
   # Applied to `src`, in this order.
   patches ? [ ],
   extraNativeBuildInputs ? [ ],
@@ -46,6 +48,12 @@ let
     inherit pname version src patches cargoRoot;
     hash = cargoHash;
   };
+  rustflags = [
+    # The musl of the sysroot is newer than what the libc crate assumes without being told. Its
+    # versions want to be told differently: from 0.2.190, 0.2.189, and older (RUST_LIBC_UNSTABLE_MUSL_V1_2_3).
+    "--cfg=libc_unstable_musl_v1_2"
+    "--cfg=libc_unstable_musl_v1_2_3"
+  ] ++ lib.optional (!forks) "-Clink-arg=-Wl,--wrap=fork";
 in
 pkgs.stdenv.mkDerivation {
   inherit pname version src patches env;
@@ -189,9 +197,7 @@ $(sed "s|@vendor@|$WORK/vendor|g" "$WORK/vendor/.cargo/config.toml")
 [target.wasm64-unknown-linux-musl]
 linker = "$WORK/bin/wasm64-cc"
 ar = "$WORK/bin/wasm64-ar"
-# The musl of the sysroot is newer than what the libc crate assumes without being told. Its
-# versions want to be told differently: from 0.2.190, 0.2.189, and older (below).
-rustflags = ["--cfg=libc_unstable_musl_v1_2", "--cfg=libc_unstable_musl_v1_2_3"]
+rustflags = ${builtins.toJSON rustflags}
 EOF
 
     export CC_wasm64_unknown_linux_musl="$WORK/bin/wasm64-cc"

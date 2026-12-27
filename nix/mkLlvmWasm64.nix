@@ -4,7 +4,7 @@
 # Hermetic Nix builder for self-hosted WebAssembly-only multicall LLVM 22
 # (`clang`, `clang++`, `wasm-ld`, `lld`, `llvm-ar`, `llvm-ranlib`, `llvm-nm`,
 # `llvm-strip`, `llvm-objcopy`, `llvm-objdump`, `llvm-readobj`, `llvm-readelf`,
-# `llvm-size`) compiled as one pure-Wasm64 program (zero `fork()`).
+# `llvm-size`) compiled as one pure-Wasm64 program.
 #
 # Installs:
 #   $out/libexec/llvm/llvm  (+ symlinks for clang, clang++, wasm-ld, llvm-ar, ...)
@@ -62,38 +62,12 @@ pkgs.stdenv.mkDerivation {
     WORK="$TMPDIR/llvm-work"
     mkdir -p "$WORK/tc" "$WORK/src" "$WORK/build"
 
-    # Symlink monorepo subtrees and copy only Program.inc so we can guard its
-    # unused fork() fallback (Clang/LLD use posix_spawn on Linux; avoiding fork()
-    # skips wasm_fork instrumentation completely on the compiler binary).
     cp -rs "$PWD/llvm" "$WORK/src/llvm"
     cp -rs "$PWD/clang" "$WORK/src/clang"
     cp -rs "$PWD/lld" "$WORK/src/lld"
     cp -rs "$PWD/cmake" "$WORK/src/cmake"
     cp -rs "$PWD/third-party" "$WORK/src/third-party"
     cp -rs "$PWD/libunwind" "$WORK/src/libunwind"
-
-    chmod u+w "$WORK/src/llvm/lib/Support/Unix"
-    rm -f "$WORK/src/llvm/lib/Support/Unix/Program.inc"
-    cp "$PWD/llvm/lib/Support/Unix/Program.inc" "$WORK/src/llvm/lib/Support/Unix/Program.inc"
-    chmod u+w "$WORK/src/llvm/lib/Support/Unix/Program.inc"
-    python3 - "$WORK/src/llvm/lib/Support/Unix/Program.inc" <<'PYEOF'
-import sys
-p = sys.argv[1]
-s = open(p).read()
-old = "  // Create a child process.\n  int child = fork();"
-assert old in s, "fork() site not found in Program.inc"
-new = """#ifdef __wasm__
-  MakeErrMsg(ErrMsg, "fork fallback unavailable on wasm64; use posix_spawn", ENOSYS);
-  return false;
-#else
-  // Create a child process.
-  int child = fork();"""
-s = s.replace(old, new, 1)
-idx = s.index("int child = fork();")
-end_idx = s.index("\n}\n", idx)
-s = s[:end_idx] + "\n#endif" + s[end_idx:]
-open(p, "w").write(s)
-PYEOF
 
     # Trim non-WebAssembly LLD backends (ELF/MachO/COFF/MinGW) from both the guest
     # multicall binary and $dev static libs so `wasm-ld` and self-hosted `zig` stay
@@ -138,6 +112,7 @@ EOF
       chmod +x "$WORK/tc/$mode"
     done
 
+    # LLVM has a fork() for what posix_spawn() cannot do, which its tools never ask for.
     cmake -G Ninja -S "$WORK/src/llvm" -B "$WORK/build" \
       -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_SYSTEM_NAME=Linux \
@@ -154,6 +129,7 @@ EOF
       -DCMAKE_CXX_FLAGS_RELEASE="${optFlag} -DNDEBUG" \
       -DCMAKE_C_FLAGS="${optFlag} -ffunction-sections -fdata-sections" \
       -DCMAKE_CXX_FLAGS="${optFlag} -ffunction-sections -fdata-sections -fno-exceptions -fno-rtti -DCLANG_BUILD_STATIC" \
+      -DCMAKE_EXE_LINKER_FLAGS="-Wl,--wrap=fork" \
       -DCMAKE_INSTALL_PREFIX="$out" \
       -DLLVM_HOST_TRIPLE=wasm64-unknown-linux-musl \
       -DLLVM_DEFAULT_TARGET_TRIPLE=wasm64-unknown-unknown \
