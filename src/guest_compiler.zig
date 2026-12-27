@@ -10,8 +10,9 @@ const Kit = @import("kit.zig").Kit;
 pub const GuestCompiler = struct {
     clang: []const u8,
     wasm_ld: []const u8,
-    /// Of the C library.
+    /// Of the C library, and of the kernel.
     include: []const u8,
+    kernel_include: []const u8,
     opt: []const u8,
     is_smp: bool,
     pgo_use: ?[]const u8,
@@ -44,6 +45,7 @@ pub const GuestCompiler = struct {
                 "wasm-ld",
             }) orelse return error.WasmLdNotFound,
             .include = try std.fmt.allocPrint(a, "{s}/include", .{kit.sysroot}),
+            .kernel_include = try std.fmt.allocPrint(a, "{s}/uapi-headers/include", .{kit.directory}),
             .opt = options.opt,
             .is_smp = kit.is_smp,
             .pgo_use = options.pgo_use,
@@ -81,6 +83,8 @@ pub const GuestCompiler = struct {
             "-D__unix__",
             "-isystem",
             compiler.include,
+            "-isystem",
+            compiler.kernel_include,
         });
         if (compiler.is_smp) try argv.appendSlice(a, &.{ "-matomics", "-pthread" });
         if (compiler.pgo_use) |profile| try argv.append(a, try std.fmt.allocPrint(a, "-fprofile-instr-use={s}", .{profile}));
