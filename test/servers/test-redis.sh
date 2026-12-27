@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
-# 4-CPU SMP pic-mmu integration test for unmodified multi-process Redis 8:
+# SMP integration test for unmodified multi-process Redis 8:
 # BGSAVE CoW fork(), concurrent heavy writes during BGSAVE testing CoW page
 # isolation across CPUs, SHUTDOWN NOSAVE, and RDB snapshot reload verification.
 set -euo pipefail
@@ -10,7 +10,7 @@ RLOG=/tmp/redis.log
 rm -rf "$RDIR" "$RLOG"
 mkdir -p "$RDIR"
 
-echo "=== Redis 8 4-CPU pic-mmu BGSAVE CoW test ==="
+echo "=== Redis 8 BGSAVE CoW test ==="
 CPUS=$(grep -c '^processor' /proc/cpuinfo || true)
 echo "online cpus: $CPUS"
 if [ "$CPUS" -lt 2 ]; then

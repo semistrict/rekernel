@@ -1,10 +1,10 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
-# 4-CPU SMP pic-mmu verification of fork-avoidance cleanup:
+# SMP verification of fork-avoidance cleanup:
 # git (with real mmap() and POSIX goodies / fork()) and GNU make -j4.
 set -euo pipefail
 
-echo "=== git (mmap + fork) & gnumake -j4 4-CPU pic-mmu test ==="
+echo "=== git (mmap + fork) & gnumake -j4 test ==="
 WORK=/tmp/git-make-test
 rm -rf "$WORK"
 mkdir -p "$WORK/repo"

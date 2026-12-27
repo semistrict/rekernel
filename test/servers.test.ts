@@ -6,7 +6,7 @@
 // Build artifacts first with scripts/build-server-test.sh, then run:
 //   REKERNEL_SERVER_TEST_KERNEL=build/server-test.wasm \
 //   REKERNEL_SERVER_TEST_DISK=build/server-test-tools.img \
-//   node --test test/pic-mmu-servers.test.ts
+//   node --test test/servers.test.ts
 
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";

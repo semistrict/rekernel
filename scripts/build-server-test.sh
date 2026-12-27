@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 rekernel contributors
 #
-# Build the --target web kernel and ext4 tools disk for test/pic-mmu-servers.test.ts:
+# Build the --target web kernel and ext4 tools disk for test/servers.test.ts:
 #   scripts/build-server-test.sh [OUT_DIR]
 #   REKERNEL_SERVER_TEST_KERNEL=OUT_DIR/server-test.wasm \
 #   REKERNEL_SERVER_TEST_DISK=OUT_DIR/server-test-tools.img \
-#   node --test test/pic-mmu-servers.test.ts
+#   node --test test/servers.test.ts
 #
 #   REKERNEL_KIT  kernel kit (default: ~/.rekernel/kits/unikernel-smp)
 set -euo pipefail
@@ -19,9 +19,9 @@ rekernel="$repo/zig-out/bin/rekernel"
 
 mkdir -p "$out_dir"
 
-# 1. Seal the --target web kernel with test/pic-mmu-servers/init.c as PID 1.
+# 1. Seal the --target web kernel with test/servers/init.c as PID 1.
 "$rekernel" seal --target web --fuse always --kit "$kit" \
-	--app "init=$repo/test/pic-mmu-servers/init.c" --cmd init \
+	--app "init=$repo/test/servers/init.c" --cmd init \
 	--mem 512 -o "$out_dir/server-test.wasm"
 
 # 2. Build a minimal ext4 tools disk containing pic-mmu PostgreSQL 17, Redis 8,
@@ -54,9 +54,9 @@ f.lib.\${system}.mkBrowserToolsDisk {
     d.redis
   ];
   extraFiles = {
-    "/share/server-tests/test-postgres.sh" = $repo/test/pic-mmu-servers/test-postgres.sh;
-    "/share/server-tests/test-redis.sh" = $repo/test/pic-mmu-servers/test-redis.sh;
-    "/share/server-tests/test-git-make.sh" = $repo/test/pic-mmu-servers/test-git-make.sh;
+    "/share/server-tests/test-postgres.sh" = $repo/test/servers/test-postgres.sh;
+    "/share/server-tests/test-redis.sh" = $repo/test/servers/test-redis.sh;
+    "/share/server-tests/test-git-make.sh" = $repo/test/servers/test-git-make.sh;
   };
   extraCommands = ''
     chmod 0755 "\$STAGE/share/server-tests/"*.sh

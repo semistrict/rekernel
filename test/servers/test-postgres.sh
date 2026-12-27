@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
-# 4-CPU SMP pic-mmu integration test for unmodified multi-process PostgreSQL 17:
+# SMP integration test for unmodified multi-process PostgreSQL 17:
 # initdb, postmaster + forked backends sharing shared_buffers over MAP_SHARED +
 # futexes/LWLocks, concurrent client transactions over TCP & Unix sockets,
 # CHECKPOINT, clean shutdown, and restart persistence.
@@ -10,7 +10,7 @@ PGDATA=/tmp/pgdata
 PGLOG=/tmp/pg.log
 rm -rf "$PGDATA" "$PGLOG"
 
-echo "=== PostgreSQL 17 4-CPU pic-mmu test ==="
+echo "=== PostgreSQL 17 test ==="
 CPUS=$(grep -c '^processor' /proc/cpuinfo || true)
 echo "online cpus: $CPUS"
 if [ "$CPUS" -lt 2 ]; then

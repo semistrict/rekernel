@@ -19,10 +19,10 @@ rekernel="$repo/zig-out/bin/rekernel"
 
 mkdir -p "$out_dir"
 
-# 1. Seal the --target web kernel with test/pic-mmu-servers/init.c as PID 1 and
+# 1. Seal the --target web kernel with test/servers/init.c as PID 1 and
 #    embed test/pic-mmu-selfhost/test-selfhost.sh in the initramfs at /test-selfhost.sh.
 "$rekernel" seal --target web --fuse always --kit "$kit" \
-	--app "init=$repo/test/pic-mmu-servers/init.c" \
+	--app "init=$repo/test/servers/init.c" \
 	--asset "$repo/test/pic-mmu-selfhost/test-selfhost.sh:/test-selfhost.sh" \
 	--cmd init \
 	--mem 2000 -o "$out_dir/selfhost-test.wasm"

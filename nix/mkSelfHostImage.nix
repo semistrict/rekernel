@@ -34,38 +34,26 @@ let
   # LLVM is one program, which the driver looks for in its own directory: `cc` and `ld` in
   # /usr/bin are the driver.
   llvmDir = "/usr/libexec/llvm";
-  binPrograms = programs ++ [ { pkg = guestToolchain; bins = [ "rekernel-toolchain" ]; } ];
-
-  rootfs = pkgs.runCommand "${name}-rootfs" { } ''
-    mkdir -p "$out"/{bin,tmp,usr/bin,usr/include,usr/lib/clang,usr/share,usr/libexec/llvm}
-
-    for bin in ${lib.concatMapStringsSep " " (p: "${lib.getBin p.pkg}/bin") binPrograms}; do
-      for link in "$bin"/*; do
-        [ ! -L "$link" ] || ln -sf "$(basename "$(readlink -f "$link")")" "$out/usr/bin/$(basename "$link")"
+  files = import ./programFiles.nix { inherit pkgs; } {
+    inherit name;
+    programs = programs ++ [ { pkg = guestToolchain; bins = [ "rekernel-toolchain" ]; } ];
+    script = ''
+      mkdir -p "$out"/usr/{include,lib/clang} "$out${llvmDir}"
+      for link in ${llvm}/libexec/llvm/*; do
+        [ ! -L "$link" ] || ln -s llvm "$out${llvmDir}/$(basename "$link")"
       done
-    done
-    ln -s /usr/bin/bash "$out/bin/sh"
-    ln -s /usr/bin/bash "$out/bin/bash"
-    ln -s /usr/bin/coreutils "$out/bin/env"
+      for link in ${llvm}/bin/*; do
+        ln -sf ../libexec/llvm/llvm "$out/usr/bin/$(basename "$link")"
+      done
+      cp -r --no-preserve=mode ${llvm}/lib/clang/. "$out/usr/lib/clang/"
 
-    for link in ${llvm}/libexec/llvm/*; do
-      [ ! -L "$link" ] || ln -s llvm "$out${llvmDir}/$(basename "$link")"
-    done
-    for link in ${llvm}/bin/*; do
-      ln -sf ../libexec/llvm/llvm "$out/usr/bin/$(basename "$link")"
-    done
-    cp -r --no-preserve=mode ${llvm}/lib/clang/. "$out/usr/lib/clang/"
-
-    for include in ${sysroot}/uapi-headers/include ${sysroot}/sysroot/include ${libcxx}/include; do
-      cp -r --no-preserve=mode "$include/." "$out/usr/include/"
-    done
-    cp -r --no-preserve=mode ${sysroot}/sysroot/lib/. ${libcxx}/lib/. "$out/usr/lib/"
-
-    for share in ${lib.concatMapStringsSep " " (p: "${lib.getBin p.pkg}/share") programs}; do
-      [ ! -d "$share" ] || cp -r --no-preserve=mode "$share/." "$out/usr/share/"
-    done
-    rm -rf "$out"/usr/share/{doc,info,man,locale,bash-completion,emacs,vim} "$out"/usr/share/cmake-*/Help
-  '';
+      for include in ${sysroot}/uapi-headers/include ${sysroot}/sysroot/include ${libcxx}/include; do
+        cp -r --no-preserve=mode "$include/." "$out/usr/include/"
+      done
+      cp -r --no-preserve=mode ${sysroot}/sysroot/lib/. ${libcxx}/lib/. "$out/usr/lib/"
+    '';
+  };
+  inherit (files) rootfs;
 in
 { inherit rootfs; } // mkUnikernel (
   {
@@ -97,10 +85,7 @@ in
   ]
   // {
     inherit name memoryMiB;
-    apps = lib.concatMap
-      (p: map (bin: { inherit (p) pkg; name = bin; }) p.bins)
-      binPrograms
-    ++ [ { name = "llvm"; guestPath = "${llvmDir}/llvm"; path = "${llvm}/libexec/llvm/llvm"; } ];
+    apps = files.apps ++ [ { name = "llvm"; guestPath = "${llvmDir}/llvm"; path = "${llvm}/libexec/llvm/llvm"; } ];
     assets = {
       "/bin" = "${rootfs}/bin";
       "/usr" = "${rootfs}/usr";

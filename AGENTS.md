@@ -56,8 +56,9 @@ emulation, and zero Node.js dependency.
 - `nix/mkGuestTools.nix` & `nix/kwbox.c` — `kwjs`/`node`, `kwwasi`, `kwexecd`, `kwbox` for browser and Node.js guests
 - `nix/overlay.nix` — self-contained Nixpkgs cross-overlay (multi-process `MAP_SHARED` `postgresql_17`, `redis`, `lua5_4`, `sqlite`, `jq`, `curl`, `openssl`, `python3Minimal`, `git`, GNU userland)
 - `nix/mkUnikernel.nix` — declarative Nix unikernel builder invoking `rekernel seal --spec`
+- `nix/programFiles.nix` — programs of a guest package set in an image, with the links and data of their packages
 - `nix/mkSelfHostImage.nix` — native image of fused LLVM 22, CMake, Ninja and GNU userland that builds wasm64 programs
-- `nix/checks.nix` — tests of native images (`nix build .#checks.<system>.{cow-fork,fuse,selfhost,programs,selfhost-programs}`)
+- `nix/checks.nix` — tests of native images (`nix build .#checks.<system>.{cow-fork,fuse,selfhost,programs,servers,selfhost-programs}`)
 - `nix/mkKernelKit.nix` — declarative Nix guest kernel builder with `extraPatches` / `extraConfig` / `extraConfigFragments`
 - `nix/mkBrowserToolsDisk.nix` — declarative Nix builder for sparse ext4/`.kwsparse.gz` browser tools disks (thin `wasm64` OS core + `kwwasi` `wasm32-wasip1` tools + `kwjs` JS tools)
 - `nix/mkWasiGoPackage.nix` — zero-patch `GOOS=wasip1 GOARCH=wasm` Go WASI CLI builder (e.g. `tsgo`)
@@ -102,6 +103,7 @@ emulation, and zero Node.js dependency.
 - `test/fuse.sh` — tests which programs are fused, natively and in Node.js (`test/browser-boot.mjs`)
 - `test/sockets.sh` — tests connections between programs of a native image and the host
 - `test/containers.sh` — tests the life of containers
+- `test/servers/` — tests of PostgreSQL, Redis, git and make, for native images (`nix/checks.nix`) and Node.js (`test/servers.test.ts`)
 - `scripts/build-program-test.sh` — builds the kernel of `unkernel/test/programs.test.ts` (programs run from files)
 - `SECURITY.md` — Wasm SFI + process-split SMP COW + Seatbelt/seccomp security model
 - `runtime/` — host runtimes (`rekernel_host.zig`, `rekernel-snapshot-host.c`)

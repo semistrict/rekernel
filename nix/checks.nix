@@ -15,6 +15,7 @@
 #                      those that a browser's guest runs (unkernel/test/programs) and of `cow-fork`,
 #                      their connections with this machine (test/sockets.sh), and the life of
 #                      containers that have them (test/containers.sh)
+#   servers            PostgreSQL, Redis, git and make, with the scripts of test/servers.test.ts
 #   selfhost-programs  as `selfhost`, by `selfHostProgramsImage`
 {
   pkgs,
@@ -115,6 +116,48 @@ let
     asked-separate = { apps = [ "alone" ]; fuse = "never"; };
     asked-fused = { apps = [ "alone" "forks" ]; fuse = "always"; };
   }));
+
+  serversFiles = import ./programFiles.nix { inherit pkgs; } {
+    name = "rekernel-servers";
+    programs = [
+      { pkg = guestPkgs.gnuBash; bins = [ "bash" ]; }
+      { pkg = guestPkgs.coreutils; bins = [ "coreutils" ]; }
+      { pkg = guestPkgs.gnugrep; bins = [ "grep" ]; }
+      { pkg = guestPkgs.gnused; bins = [ "sed" ]; }
+      { pkg = guestPkgs.gnumake; bins = [ "make" ]; }
+      { pkg = guestPkgs.git; bins = [ "git" ]; }
+      { pkg = guestPkgs.postgresql_17; bins = [ "postgres" "initdb" "pg_ctl" "pg_isready" "psql" ]; }
+      { pkg = guestPkgs.redis; bins = [ "redis-server" "redis-cli" ]; }
+    ];
+    script = ''
+      # PostgreSQL does not start without the directory of its libraries, though it has none.
+      mkdir -p "$out/etc" "$out/usr/lib" "$out/usr/libexec/git-core"
+      for name in ${guestPkgs.git}/libexec/git-core/*; do
+        [ "$(basename "$(readlink -f "$name")")" != git ] || ln -s /usr/bin/git "$out/usr/libexec/git-core/$(basename "$name")"
+      done
+      echo "root:x:0:0:root:/tmp:/bin/sh" > "$out/etc/passwd"
+      echo "root:x:0:" > "$out/etc/group"
+      echo "127.0.0.1 localhost" > "$out/etc/hosts"
+    '';
+  };
+  serversImage = mkUnikernel {
+    name = "rekernel-servers";
+    kitDir = kernelKit;
+    opt = "O2";
+    memoryMiB = 2048;
+    inherit cmdline;
+    inherit (serversFiles) apps;
+    assets = lib.genAttrs [ "/bin" "/etc" "/tmp" "/usr" ] (directory: "${serversFiles.rootfs}${directory}") // {
+      "/tests" = "${../test/servers}";
+    };
+    env = {
+      HOME = "/tmp";
+      TMPDIR = "/tmp";
+      USER = "root";
+      LC_ALL = "C";
+    };
+    entrypoint = [ "/usr/bin/bash" ];
+  };
 
   # The other end of the image's connections.
   sockets = pkgs.runCommandCC "rekernel-sockets" { } ''
@@ -266,8 +309,8 @@ in
 
     # The disk itself is what is mapped with DAX, and copies in memory otherwise.
     rekernel mkdisk files.img --size 512 --fs xfs
-    suite files-dax 2 "$image" --cpus 4 --dax "$PWD/files.img" --env REKERNEL_DAX_MOUNT=/data -- files suite /data
-    suite files-block 2 "$image" --cpus 4 --disk "$PWD/files.img" --env REKERNEL_DISK_MOUNT=/data -- files suite /data
+    suite files-dax 3 "$image" --cpus 4 --dax "$PWD/files.img" --env REKERNEL_DAX_MOUNT=/data -- files suite /data
+    suite files-block 3 "$image" --cpus 4 --disk "$PWD/files.img" --env REKERNEL_DISK_MOUNT=/data -- files suite /data
 
     mkdir logs
     LOGS="$PWD/logs" bash ${../test/sockets.sh} "$image" ${sockets} 1 4 32
@@ -281,6 +324,15 @@ in
     run calls "$image" --cpus 8 --disk "$PWD/disk.img" -- /usr/bin/cow-fork-stress calls /dev/wda
     rekernel mkdisk xfs.img --size 512 --fs xfs
     run files "$image" --cpus 16 --disk "$PWD/xfs.img" -- /usr/bin/cow-fork-stress files /dev/wda
+  '';
+
+  servers = mkCheck "servers" ''
+    for cpus in 2 4 32; do
+      for test in "postgres 9" "redis 6" "git-make 4"; do
+        read -r name count <<< "$test"
+        suite "$name-$cpus" "$count" ${serversImage}/bin/rekernel-servers --cpus "$cpus" -- "/tests/test-$name.sh"
+      done
+    done
   '';
 
   selfhost-programs = mkCheck "selfhost-programs" (buildAgain selfHostProgramsImage);
