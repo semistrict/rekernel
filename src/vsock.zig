@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
-// The host's end of a guest's AF_VSOCK (kwvsock): all connections, over the one descriptor that an image has for them
+// The host's end of a guest's AF_VSOCK (kwvsock): the connections to it, over the one descriptor that an image has for them
 // (--vsock-fd). What goes over it are packets of virtio-vsock, each after its length.
 //
 // The guest is not trusted: what it can make this process keep has bounds, and what breaks the rules of a connection
@@ -218,53 +218,6 @@ pub const Connection = struct {
     }
 };
 
-/// Takes the connections that the guest makes to a port of the host.
-pub const Listener = struct {
-    mux: *Mux,
-    port: u32,
-    pending: [16]*Connection = undefined,
-    pending_len: usize = 0,
-
-    /// Null: the guest is gone.
-    pub fn accept(self: *Listener) ?*Connection {
-        const mux = self.mux;
-        mux.lock();
-        defer mux.unlock();
-        while (self.pending_len == 0) {
-            if (mux.closed) return null;
-            mux.wait();
-        }
-        const connection = self.pending[0];
-        self.pending_len -= 1;
-        std.mem.copyForwards(*Connection, self.pending[0..self.pending_len], self.pending[1..][0..self.pending_len]);
-        return connection;
-    }
-
-    pub fn close(self: *Listener) void {
-        const mux = self.mux;
-        mux.lock();
-        defer mux.unlock();
-        _ = mux.listeners.remove(self.port);
-        for (self.pending[0..self.pending_len]) |connection| {
-            connection.end();
-            mux.forget(connection);
-        }
-        mux.gpa.destroy(self);
-    }
-
-    fn offer(self: *Listener, header: Header) void {
-        const mux = self.mux;
-        if (self.pending_len == self.pending.len) return mux.refuse(header);
-        const connection = mux.newConnection(self.port, header.src_port) catch return mux.refuse(header);
-        connection.state = .open;
-        connection.guest_buffer = header.buf_alloc;
-        connection.guest_took = header.fwd_cnt;
-        connection.send(.response, 0, "");
-        self.pending[self.pending_len] = connection;
-        self.pending_len += 1;
-    }
-};
-
 /// One thread reads the descriptor and one writes it. Neither waits for the other, for the guest may not read until it
 /// could write.
 pub const Mux = struct {
@@ -275,7 +228,6 @@ pub const Mux = struct {
     /// Anything of what the mutex is for.
     changed: std.Io.Condition = .init,
     connections: std.AutoHashMapUnmanaged(u64, *Connection) = .empty,
-    listeners: std.AutoHashMapUnmanaged(u32, *Listener) = .empty,
     next_port: u32 = first_port,
     /// Packets for the thread that writes.
     waiting: std.ArrayList(u8) = .empty,
@@ -299,7 +251,7 @@ pub const Mux = struct {
         return self;
     }
 
-    /// After all connections and listeners are closed.
+    /// After all connections are closed.
     pub fn destroy(self: *Mux) void {
         _ = c.shutdown(self.fd, c.SHUT.RDWR);
         self.lock();
@@ -309,20 +261,8 @@ pub const Mux = struct {
         self.writer.join();
         _ = c.close(self.fd);
         self.connections.deinit(self.gpa);
-        self.listeners.deinit(self.gpa);
         self.waiting.deinit(self.gpa);
         self.gpa.destroy(self);
-    }
-
-    pub fn listen(self: *Mux, port: u32) !*Listener {
-        self.lock();
-        defer self.unlock();
-        const entry = try self.listeners.getOrPut(self.gpa, port);
-        if (entry.found_existing) return error.AddressInUse;
-        errdefer _ = self.listeners.remove(port);
-        entry.value_ptr.* = try self.gpa.create(Listener);
-        entry.value_ptr.*.* = .{ .mux = self, .port = port };
-        return entry.value_ptr.*;
     }
 
     /// Who is to listen in the guest may only be about to: this tries for as long as `patience`.
@@ -411,8 +351,6 @@ pub const Mux = struct {
         const header = decodeHeader(packet[0..header_size]);
         if (self.connections.get(key(header.dst_port, header.src_port))) |connection| {
             connection.receive(header, packet[header_size..]);
-        } else if (header.op == .request and self.listeners.contains(header.dst_port)) {
-            self.listeners.get(header.dst_port).?.offer(header);
         } else if (header.op != .reset) {
             self.refuse(header);
         }
@@ -588,24 +526,10 @@ test "a guest that sends more than there is room for loses the connection" {
     try std.testing.expectError(error.ConnectionReset, connection.writeAll("x"));
 }
 
-test "a connection from the guest" {
+test "nobody listens to the guest" {
     const guest, const mux = try TestGuest.start();
     defer _ = c.close(guest.fd);
     defer mux.destroy();
-    const listener = try mux.listen(1023);
-    defer listener.close();
-
-    try guest.send(40001, 1023, .request, 0, "");
-    const connection = listener.accept().?;
-    defer connection.close();
-    const response, _ = try guest.receive(&.{});
-    try std.testing.expectEqual(Operation.response, response.op);
-    try std.testing.expectEqual(40001, response.dst_port);
-    try guest.send(40001, 1023, .data, 0, "text");
-    var data: [10]u8 = undefined;
-    try std.testing.expectEqualStrings("text", data[0..connection.read(&data)]);
-
-    // Nobody listens there.
     try guest.send(40002, 1024, .request, 0, "");
     const refusal, _ = try guest.receive(&.{});
     try std.testing.expectEqual(Operation.reset, refusal.op);
