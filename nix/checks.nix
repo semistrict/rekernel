@@ -95,6 +95,8 @@ let
     alone-separate = { mode = "separate"; apps = [ "alone" ]; };
     atomics-fused = { mode = "fused"; apps = [ "atomics" ]; };
     atomics-separate = { mode = "separate"; apps = [ "atomics" ]; };
+    vectors-fused = { mode = "fused"; apps = [ "vectors" ]; };
+    vectors-separate = { mode = "separate"; apps = [ "vectors" ]; };
     forks-separate = { mode = "separate"; apps = [ "forks" ]; };
     spawns-separate = { mode = "separate"; apps = [ "spawns" ]; };
     both-separate = { mode = "separate"; apps = [ "alone" "forks" ]; };

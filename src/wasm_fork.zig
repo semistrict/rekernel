@@ -35,10 +35,8 @@ pub const Result = struct {
     state_global: ?u32,
 };
 
-/// For each branch whether it is likely, as engines read it.
-const branch_hints_section = "metadata.code.branch_hint";
-/// The functions that are rarely called: an entry with no data at the beginning of each. Our `wasm2c` reads it.
-pub const cold_section = "metadata.code.cold";
+const branch_hints_section = wasm_codec.branch_hints_section;
+const cold_section = wasm_codec.cold_section;
 
 /// What `crt0_fork.c` imports to unwind the call stack and wind it up. The pass has functions for these.
 const Driver = enum {

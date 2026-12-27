@@ -26,6 +26,12 @@ pub const Section = enum(u8) {
     _,
 };
 
+/// For each branch whether it is likely, as engines read it.
+pub const branch_hints_section = "metadata.code.branch_hint";
+/// The functions that are rarely called: an entry with no data at the beginning of each. Our `wasm2c` reads it, and
+/// `wasm_mmu.zig`.
+pub const cold_section = "metadata.code.cold";
+
 pub const ExternalKind = enum(u8) { func = 0, table = 1, memory = 2, global = 3, tag = 4, _ };
 
 pub const Reader = struct {

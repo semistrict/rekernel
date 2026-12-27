@@ -22,6 +22,9 @@
 //   - Multiple accesses to the same base local within a single-page span are
 //     grouped into one translated physical base local (`PB`), hoisted across
 //     pure loops and preserved across MMU-pure callees.
+//   - Code that should rather be small is compact: it calls helpers for its accesses.
+//     That is all of a large program, functions that are large or have many variables,
+//     and those that are rarely called (`wasm_codec.cold_section`).
 //   - Function pointers live in a private internal `table 0` (CFI isolation +
 //     identical indices across `fork()`), with tiny exported trampolines for
 //     kernel callbacks (`_rk_call_clone`, `_rk_call_sighandler`, `_rk_call_sigaction`).
@@ -147,11 +150,51 @@ fn takesLocals(item: ParsedOp, compact: bool) bool {
     return switch (item.opcode) {
         0x28...0x3e => !compact or !helperTakes(item),
         0xfc => item.subop == 8, // memory.init
-        0xfd => isSimdMemOp(item.subop),
-        0xfe => item.subop != 0x03 and (!compact or !helperTakes(item)),
+        0xfd => isSimdMemOp(item.subop) and !(compact and helperTakes(item)),
+        0xfe => item.subop != 0x03 and !(compact and helperTakes(item)),
         else => false,
     };
 }
+
+/// An atomic instruction, or one that moves a vector: compact functions call a helper for it, which there is one of for
+/// each such instruction that the program's compact functions have.
+const SharedOp = struct {
+    /// 0xfd or 0xfe
+    opcode: u8,
+    subop: u32,
+    lane: u8,
+
+    fn of(item: ParsedOp) ?SharedOp {
+        const accesses = switch (item.opcode) {
+            0xfd => isSimdMemOp(item.subop),
+            0xfe => item.subop != 0x03,
+            else => false,
+        };
+        if (!accesses or !helperTakes(item)) return null;
+        return .{ .opcode = item.opcode, .subop = item.subop, .lane = item.lane };
+    }
+
+    fn isSimd(shared: SharedOp) bool {
+        return shared.opcode == 0xfd;
+    }
+
+    /// The type of its helper: its address, its operands, and its offset are the parameters.
+    fn signature(shared: SharedOp, arena: std.mem.Allocator) !FuncType {
+        var params: std.ArrayList(u8) = .empty;
+        try params.append(arena, op.val_i64);
+        var result: ?u8 = undefined;
+        if (shared.isSimd()) {
+            if (simdTakesVector(shared.subop)) try params.append(arena, op.val_v128);
+            result = if (isSimdStore(shared.subop)) null else op.val_v128;
+        } else {
+            const t = try AtomicType.of(shared.subop);
+            try params.appendSlice(arena, t.operands());
+            result = t.result;
+        }
+        try params.append(arena, op.val_i32);
+        return .{ .params = params.items, .results = if (result) |r| try arena.dupe(u8, &.{r}) else &.{} };
+    }
+};
 
 fn simdAccessSize(subop: u32) u32 {
     return switch (subop) {
@@ -174,6 +217,15 @@ fn isSimdMemOp(subop: u32) bool {
 
 fn isSimdStore(subop: u32) bool {
     return subop == 11 or (subop >= 88 and subop <= 91);
+}
+
+fn isSimdLaneOp(subop: u32) bool {
+    return subop >= 84 and subop <= 91;
+}
+
+/// Whether it has an operand besides its address.
+fn simdTakesVector(subop: u32) bool {
+    return isSimdStore(subop) or isSimdLaneOp(subop);
 }
 
 fn storeValTypeIndex(opcode: u8) usize {
@@ -226,8 +278,7 @@ const Helpers = struct {
     f_store16_off_fast: u32,
     f_store32_off_fast: u32,
     f_store64_off_fast: u32,
-    /// Those of the atomic instructions that compact functions have, by their number.
-    f_atomic: [AtomicType.count]u32 = @splat(0),
+    f_shared: std.array_hash_map.Auto(SharedOp, u32) = .empty,
     g_mmu_epoch: u32,
     t_clone: u32,
     t_sighandler: u32,
@@ -828,18 +879,34 @@ fn emitSingleSimdOp(
     inval_locals: []const u32,
     stats: *Stats,
 ) !void {
-    const k = item.subop;
-    const is_store = isSimdStore(k);
-    const is_lane = k >= 84 and k <= 91;
-    const size = simdAccessSize(k);
-    const need_cross = size > 1;
-    if (need_cross) stats.cross_page_guarded += 1;
-
-    if (is_store or is_lane) {
+    if (simdAccessSize(item.subop) > 1) stats.cross_page_guarded += 1;
+    if (simdTakesVector(item.subop)) {
         try code.byte(op.local_set);
         try code.uleb(loc_v128);
     }
     try emitVaAddOffset(code, loc_a, item.mem.offset);
+    try emitSimdAt(code, hints, decls_len, h, item, loc_a, loc_p, loc_va32, loc_off, loc_v128, inval_locals);
+}
+
+/// A SIMD load or store at the address in `loc_a`, with the vector from `loc_v128` if it takes one.
+fn emitSimdAt(
+    code: *Writer,
+    hints: *std.ArrayList(u32),
+    decls_len: usize,
+    h: *const Helpers,
+    item: ParsedOp,
+    loc_a: u32,
+    loc_p: u32,
+    loc_va32: u32,
+    loc_off: u32,
+    loc_v128: u32,
+    inval_locals: []const u32,
+) !void {
+    const k = item.subop;
+    const is_store = isSimdStore(k);
+    const is_lane = isSimdLaneOp(k);
+    const size = simdAccessSize(k);
+    const need_cross = size > 1;
 
     try code.byte(op.local_get);
     try code.uleb(loc_a);
@@ -2361,20 +2428,26 @@ fn buildCompactFastScalarHelper(
     return buildHelperBody(arena, decls, c.out.items);
 }
 
-/// An atomic instruction for compact mode: its address, its operands, and its offset are the parameters.
-fn buildAtomicHelper(arena: std.mem.Allocator, h: *const Helpers, subop: u32, hints: *std.ArrayList(u32)) ![]u8 {
-    const t = try AtomicType.of(subop);
+/// The helper of an instruction: see `SharedOp.signature`.
+fn buildSharedHelper(arena: std.mem.Allocator, h: *const Helpers, shared: SharedOp, hints: *std.ArrayList(u32)) ![]u8 {
     const loc_a = 0;
     const operand_params = [2]u32{ 1, 2 };
-    const loc_offset: u32 = 1 + @as(u32, t.n_operands);
-    const loc_p = loc_offset + 1;
-    const decls = [_]u8{ 1, 1, op.val_i32 };
+    const n_params: u32 = @intCast((try shared.signature(arena)).params.len);
+    const loc_offset = n_params - 1;
+    const loc_p = n_params;
+    const decls = [_]u8{ 1, if (shared.isSimd()) 3 else 1, op.val_i32 };
     var c: Writer = .{ .gpa = arena };
     try c.bytes(&.{ op.local_get, loc_a, op.local_get });
     try c.uleb(loc_offset);
     try c.byte(op.i64_extend_i32_u);
     try emitVaAdd(&c, loc_a);
-    try emitAtomicAt(&c, hints, decls.len, h, subop, loc_a, loc_p, operand_params[0..t.n_operands], &.{});
+    if (shared.isSimd()) {
+        const item: ParsedOp = .{ .opcode = shared.opcode, .subop = shared.subop, .lane = shared.lane, .start = 0, .end = 0 };
+        try emitSimdAt(&c, hints, decls.len, h, item, loc_a, loc_p, loc_p + 1, loc_p + 2, operand_params[0], &.{});
+    } else {
+        const operands = operand_params[0 .. n_params - 2];
+        try emitAtomicAt(&c, hints, decls.len, h, shared.subop, loc_a, loc_p, operands, &.{});
+    }
     return buildHelperBody(arena, &decls, c.out.items);
 }
 
@@ -2719,6 +2792,20 @@ fn parseIncomingBranchHints(
     return out;
 }
 
+/// Set those of the functions that the section `cold_section` names.
+fn readCold(section: []const u8, n_imported: u32, cold: []bool) !void {
+    var r: Reader = .{ .buf = section };
+    for (0..try r.uleb(u32)) |_| {
+        const function = try r.uleb(u32);
+        if (function < n_imported or function - n_imported >= cold.len) return error.MalformedWasmCode;
+        cold[function - n_imported] = true;
+        for (0..try r.uleb(u32)) |_| {
+            try r.skipLeb();
+            _ = try r.take(try r.uleb(usize));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Main entry point
 // ---------------------------------------------------------------------------
@@ -2947,12 +3034,17 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8, import_module
     var found_code = false;
     var in_hints: [][]u32 = try arena.alloc([]u32, n_orig_defs);
     @memset(in_hints, &.{});
+    // Those that call helpers for their accesses, for they should be small rather than fast: the cold ones to begin with.
+    const compact_defs = try arena.alloc(bool, n_orig_defs);
+    @memset(compact_defs, false);
 
     for (raw_secs.items) |rs| {
         if (rs.id == .custom) {
             if (rs.custom_name) |cn| {
-                if (std.mem.eql(u8, cn, "metadata.code.branch_hint")) {
+                if (std.mem.eql(u8, cn, wasm_codec.branch_hints_section)) {
                     in_hints = parseIncomingBranchHints(arena, rs.custom_body, orig_nimpf, n_orig_defs) catch in_hints;
+                } else if (std.mem.eql(u8, cn, wasm_codec.cold_section)) {
+                    try readCold(rs.custom_body, orig_nimpf, compact_defs);
                 }
             }
             continue;
@@ -2988,16 +3080,14 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8, import_module
     // use compact out-of-line MMU helpers across the module so the output stays compact
     // (well below V8/unkernel module cache budgets), and quick to verify.
     const module_compact = total_orig_code_bytes > 24 * 1024 * 1024;
-    const compact_defs = try arena.alloc(bool, n_orig_defs);
     for (compact_defs, orig_bodies_code, orig_bodies_nlocals) |*compact, code, nlocals| {
-        compact.* = module_compact or code.len >= compact_func_threshold or nlocals >= compact_locals_threshold;
+        compact.* = compact.* or module_compact or code.len >= compact_func_threshold or nlocals >= compact_locals_threshold;
     }
 
     // Call-graph fixed point: `leaf_no_kernel_defs[fi]` is true iff function `fi`
     // (and everything it can call) performs NO memory ops, NO imported calls, and
     // NO indirect calls — hence cannot fault, preempt, or mutate `env.pt`.
     const leaf_no_kernel_defs = try arena.alloc(bool, n_orig_defs);
-    var atomic_helpers: std.StaticBitSet(AtomicType.count) = .empty;
     var callees = try arena.alloc(std.ArrayList(u32), n_orig_defs);
     var fn_arena_state = std.heap.ArenaAllocator.init(gpa);
     defer fn_arena_state.deinit();
@@ -3024,16 +3114,14 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8, import_module
                     try callees[fi].append(arena, item.imm_u32 - orig_nimpf);
                 }
             }
-            if (c == 0xfe and item.subop != 0x03 and compact_defs[fi]) atomic_helpers.set(item.subop);
+            if (!compact_defs[fi]) continue;
+            const shared = SharedOp.of(item) orelse continue;
+            const helper = try h.f_shared.getOrPut(arena, shared);
+            if (helper.found_existing) continue;
+            helper.value_ptr.* = hbase + @as(u32, @intCast(helper_types.items.len));
+            const t = try shared.signature(arena);
+            try helper_types.append(arena, try ensureType(arena, &types, t.params, t.results));
         }
-    }
-    var atomic_iterator = atomic_helpers.iterator(.{});
-    while (atomic_iterator.next()) |subop| {
-        const t = try AtomicType.of(@intCast(subop));
-        const params = try std.mem.concat(arena, u8, &.{ &.{op.val_i64}, t.operands(), &.{op.val_i32} });
-        const results: []const u8 = if (t.result) |result| try arena.dupe(u8, &.{result}) else &.{};
-        h.f_atomic[subop] = hbase + @as(u32, @intCast(helper_types.items.len));
-        try helper_types.append(arena, try ensureType(arena, &types, params, results));
     }
     var changed = true;
     while (changed) {
@@ -3337,6 +3425,12 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8, import_module
                 // Compact mode scalar loads/stores (plan.sites is empty).
                 stats.single_accesses += 1;
                 try emitSingleScalarOp(&fcode, &fhints, decls_len, &h, item, loc_a, loc_i64b, loc_p, loc_i32b, loc_i32c, val_locs, &.{}, null, compact, &stats);
+            } else if (compact and SharedOp.of(item) != null) {
+                if (c == 0xfe) stats.atomic_ops += 1 else stats.single_accesses += 1;
+                try fcode.byte(op.i32_const);
+                try fcode.sleb(@as(i32, @bitCast(@as(u32, @intCast(item.mem.offset)))));
+                try fcode.byte(op.call);
+                try fcode.uleb(h.f_shared.get(SharedOp.of(item).?).?);
             } else if (c == 0xfd and isSimdMemOp(item.subop)) {
                 stats.single_accesses += 1;
                 try emitSingleSimdOp(&fcode, &fhints, decls_len, &h, item, loc_a, loc_p, loc_i32b, loc_i32c, loc_v128, live_here, &stats);
@@ -3357,14 +3451,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8, import_module
                 try fcode.bytes(&.{ 0xfe, 0x03, 0x00 });
             } else if (c == 0xfe) { // atomics
                 stats.atomic_ops += 1;
-                if (compact and helperTakes(item)) {
-                    try fcode.byte(op.i32_const);
-                    try fcode.sleb(@as(i32, @bitCast(@as(u32, @intCast(item.mem.offset)))));
-                    try fcode.byte(op.call);
-                    try fcode.uleb(h.f_atomic[item.subop]);
-                } else {
-                    try emitAtomicOp(&fcode, &fhints, decls_len, &h, item, loc_a, loc_p, .{ loc_i32a, loc_i32b }, .{ loc_i64a, loc_i64b }, live_here);
-                }
+                try emitAtomicOp(&fcode, &fhints, decls_len, &h, item, loc_a, loc_p, .{ loc_i32a, loc_i32b }, .{ loc_i64a, loc_i64b }, live_here);
             } else if (c == op.memory_size or c == op.memory_grow) {
                 // Not those of the memory that it has, which is the machine's: as in a window (wasm_window.zig), it has
                 // its whole address space from the beginning.
@@ -3486,14 +3573,13 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8, import_module
         try code_sec_w.uleb(fb.len);
         try code_sec_w.bytes(fb);
     }
-    atomic_iterator = atomic_helpers.iterator(.{});
-    while (atomic_iterator.next()) |subop| {
+    for (h.f_shared.keys(), h.f_shared.values()) |shared, function| {
         var hints: std.ArrayList(u32) = .empty;
-        const body = try buildAtomicHelper(arena, &h, @intCast(subop), &hints);
+        const body = try buildSharedHelper(arena, &h, shared, &hints);
         try code_sec_w.uleb(body.len);
         try code_sec_w.bytes(body);
         stats.branch_hints += hints.items.len;
-        try all_hints.append(arena, .{ .func_idx = h.f_atomic[subop], .offsets = hints.items });
+        try all_hints.append(arena, .{ .func_idx = function, .offsets = hints.items });
     }
 
     // 8. Assemble output module in valid Wasm section order!
@@ -3550,7 +3636,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8, import_module
         // Insert metadata.code.branch_hint IMMEDIATELY before Section 10 (code)!
         if (rs.id == .code and all_hints.items.len > 0) {
             const bh = try buildBranchHintSection(arena, all_hints.items);
-            try out.customSection("metadata.code.branch_hint", bh);
+            try out.customSection(wasm_codec.branch_hints_section, bh);
         }
 
         switch (rs.id) {
@@ -3724,6 +3810,17 @@ const testing = std.testing;
 /// A program with one function, which is exported, in its table, and of the type (i64) -> (i32). Function 0 is
 /// kw_uk_preempt.
 fn testProgram(gpa: std.mem.Allocator, body: []const u8) ![]u8 {
+    return testProgramOf(gpa, .{ .body = body });
+}
+
+const TestFunction = struct {
+    /// Groups of them
+    locals: []const u8 = "\x00",
+    body: []const u8,
+    cold: bool = false,
+};
+
+fn testProgramOf(gpa: std.mem.Allocator, function: TestFunction) ![]u8 {
     var w: Writer = .{ .gpa = gpa };
     errdefer w.out.deinit(gpa);
     try w.bytes(wasm_codec.header);
@@ -3739,9 +3836,10 @@ fn testProgram(gpa: std.mem.Allocator, body: []const u8) ![]u8 {
     var code: Writer = .{ .gpa = gpa };
     defer code.out.deinit(gpa);
     try code.uleb(1);
-    try code.uleb(body.len + 1);
-    try code.byte(0); // no locals
-    try code.bytes(body);
+    try code.uleb(function.locals.len + function.body.len);
+    try code.bytes(function.locals);
+    try code.bytes(function.body);
+    if (function.cold) try w.customSection(wasm_codec.cold_section, &.{ 1, 1, 1, 0, 0 });
     try w.section(.code, code.out.items);
     // At 0x100000
     try w.section(.data, "\x01\x00\x42\x80\x80\xc0\x00\x0b\x04ABCD");
@@ -4025,61 +4123,72 @@ test "instrumentProgram checks less where it knows the address" {
 
 test "instrumentProgram emits compact offset fast helpers without hi-mask bloat" {
     const gpa = testing.allocator;
-    // Build a function with >= compact_locals_threshold locals doing offset loads and stores
-    // so it uses compact mode with `f_load*_off_fast` / `f_store*_off_fast`.
-    var body: Writer = .{ .gpa = gpa };
-    defer body.out.deinit(gpa);
-    try body.bytes(&.{
-        op.local_get, 0, op.i32_load,  2, 16,
-        op.local_get, 0, op.i32_const, 42, op.i32_store, 2, 24,
-        op.end,
+    const mod = try testProgramOf(gpa, .{
+        .locals = &.{ 1, 0x84, 0x02, op.val_i32 }, // 260
+        .body = &.{
+            op.local_get, 0, op.i32_load,  2, 16,
+            op.local_get, 0, op.i32_const, 42, op.i32_store, 2, 24,
+            op.end,
+        },
     });
-    // A small program with 260 more locals in function 0.
-    var mod: Writer = .{ .gpa = gpa };
-    defer mod.out.deinit(gpa);
-    try mod.bytes("\x00asm\x01\x00\x00\x00");
-    // Type section: (i64) -> (i32)
-    try mod.section(.type, &.{ 1, 0x60, 1, op.val_i64, 1, op.val_i32 });
-    // Import section: env.memory (memory64)
-    try mod.section(.import, "\x01" ++ "\x03env\x06memory\x02\x04\x01");
-    // Function section: 1 func of type 0
-    try mod.section(.function, &.{ 1, 0 });
-    // Code section: 1 body with 260 i32 locals
-    var fb: Writer = .{ .gpa = gpa };
-    defer fb.out.deinit(gpa);
-    try fb.uleb(1); // 1 local group
-    try fb.uleb(260);
-    try fb.byte(op.val_i32);
-    try fb.bytes(body.out.items);
-    var cs: Writer = .{ .gpa = gpa };
-    defer cs.out.deinit(gpa);
-    try cs.uleb(1);
-    try cs.uleb(fb.out.items.len);
-    try cs.bytes(fb.out.items);
-    try mod.section(.code, cs.out.items);
-
-    const res = try instrumentProgram(gpa, mod.out.items, browser_module);
+    defer gpa.free(mod);
+    const res = try instrumentProgram(gpa, mod, browser_module);
     defer gpa.free(res.bytes);
 
     try testing.expectEqual(@as(usize, 1), res.stats.compact_funcs);
-    // Extract rewritten function 0 body and verify it has NO 0xFFFF_FFFF_0000_0000 hi_mask!
-    var r: Reader = .{ .buf = res.bytes, .pos = 8 };
-    var fn0: ?[]const u8 = null;
-    while (!r.atEnd()) {
-        const sid = try r.byte();
-        const slen = try r.uleb(usize);
-        const send = r.pos + slen;
-        if (sid == 10) {
-            _ = try r.uleb(u32);
-            const blen = try r.uleb(usize);
-            fn0 = try r.take(blen);
-            break;
-        }
-        r.pos = send;
-    }
-    const fn0_bytes = fn0 orelse return error.TestUnexpectedResult;
     const hi_mask_seq = [_]u8{ op.i64_const, 0x80, 0x80, 0x80, 0x80, 0x70 };
-    try testing.expect(std.mem.indexOf(u8, fn0_bytes, &hi_mask_seq) == null);
-    // All 16 fast-path helpers contribute 1 branch hint each (plus any in fn0).
+    try testing.expect(std.mem.indexOf(u8, (try testFunctions(res.bytes)).first, &hi_mask_seq) == null);
+    // All 16 fast-path helpers contribute 1 branch hint each (plus any in the function).
     try testing.expect(res.stats.branch_hints >= 16);
+}
+
+/// How many functions a module has, and the code of the first.
+fn testFunctions(module: []const u8) !struct { count: u32, first: []const u8 } {
+    var r: Reader = .{ .buf = module, .pos = wasm_codec.header.len };
+    while (true) {
+        const id = try r.byte();
+        const section = try r.take(try r.uleb(usize));
+        if (id != @backingInt(wasm_codec.Section.code)) continue;
+        var code: Reader = .{ .buf = section };
+        return .{ .count = try code.uleb(u32), .first = try code.take(try code.uleb(usize)) };
+    }
+}
+
+test "a function that is rarely called is small" {
+    const gpa = testing.allocator;
+    const load = [_]u8{ op.local_get, 0, op.i32_load, 2, 0, op.drop };
+    const loads = load ++ load ++ [_]u8{ op.i32_const, 0, op.end };
+    var sizes: [2]usize = undefined;
+    for (&sizes, [_]bool{ false, true }) |*size, cold| {
+        const mod = try testProgramOf(gpa, .{ .body = &loads, .cold = cold });
+        defer gpa.free(mod);
+        const res = try instrumentProgram(gpa, mod, browser_module);
+        defer gpa.free(res.bytes);
+        try testing.expectEqual(@intFromBool(cold), res.stats.compact_funcs);
+        size.* = (try testFunctions(res.bytes)).first.len;
+    }
+    try testing.expect(sizes[1] < sizes[0]);
+}
+
+test "compact functions share a helper for each atomic instruction and access of vectors" {
+    const gpa = testing.allocator;
+    const v128_load = [_]u8{ op.local_get, 0, 0xfd, 0, 4, 0, op.drop };
+    const lane_1 = [_]u8{ op.local_get, 0, op.local_get, 1, 0xfd, 86, 2, 0, 1, op.local_set, 1 };
+    const lane_2 = [_]u8{ op.local_get, 0, op.local_get, 1, 0xfd, 86, 2, 0, 2, op.local_set, 1 };
+    const v128_store = [_]u8{ op.local_get, 0, op.local_get, 1, 0xfd, 11, 4, 16 };
+    const add = [_]u8{ op.local_get, 0, op.i32_const, 1, 0xfe, 0x1e, 2, 0, op.drop };
+    var counts: [2]u32 = undefined;
+    for (&counts, [_][]const u8{ "", &(v128_load ++ lane_1 ++ add ++ lane_2 ++ v128_load ++ v128_store ++ lane_1 ++ add) }) |*count, body| {
+        const whole = try std.mem.concat(gpa, u8, &.{ body, &.{ op.i32_const, 0, op.end } });
+        defer gpa.free(whole);
+        const mod = try testProgramOf(gpa, .{ .locals = &.{ 1, 1, op.val_v128 }, .body = whole, .cold = true });
+        defer gpa.free(mod);
+        const res = try instrumentProgram(gpa, mod, browser_module);
+        defer gpa.free(res.bytes);
+        const functions = try testFunctions(res.bytes);
+        // Nothing accesses memory in its place.
+        try testing.expect(std.mem.indexOfAny(u8, functions.first, &.{ 0xfd, 0xfe }) == null);
+        count.* = functions.count;
+    }
+    try testing.expectEqual(@as(u32, 5), counts[1] - counts[0]);
 }
