@@ -493,7 +493,8 @@ export fn w2c_unkernel_wasm_mmu_map_range(cpu: *Cpu, window: u32, page: u32, cou
         error.BadRange, error.NoSuchWindow => error.BadHandle,
     });
 }
-/// All that the pages allow goes, even where the kernel would only take back that a program may write to them.
-export fn w2c_unkernel_wasm_mmu_clear_range(cpu: *Cpu, window: u32, page: u32, count: u32, _: u32) callconv(.c) void {
-    if (cfg.has_programs) cpu.vm.program_host.windows.clearPages(window, page, count) catch {};
+export fn w2c_unkernel_wasm_mmu_clear_range(cpu: *Cpu, window: u32, page: u32, count: u32, only_writes: u32) callconv(.c) void {
+    if (!cfg.has_programs) return;
+    const windows = &cpu.vm.program_host.windows;
+    (if (only_writes != 0) windows.protectPages(window, page, count) else windows.clearPages(window, page, count)) catch {};
 }

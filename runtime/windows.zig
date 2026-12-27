@@ -144,6 +144,18 @@ pub const Windows = struct {
         self.clear(window, range.start, range.len);
     }
 
+    /// The same pages can only be read from now on. More of them than those may go.
+    pub fn protectPages(self: *Windows, id: u32, at: u32, count: u32) Error!void {
+        const window = try self.get(id);
+        const range: Range = if (count == 0) .{ .start = 0, .len = len } else try rangeOf(at, count);
+        // On macOS that would let the program read zeros where the window has nothing.
+        if (builtin.os.tag == .linux) {
+            const address: *align(std.heap.page_size_min) anyopaque = @ptrFromInt(window.base.raw + range.start);
+            if (c.mprotect(address, range.len, .{ .READ = true }) == 0) return;
+        }
+        self.clear(window, range.start, range.len);
+    }
+
     /// The program must not see any more what was there, so this cannot fail.
     fn clear(self: *Windows, window: *Window, start: u64, length: u64) void {
         const base = window.base.raw;
@@ -275,6 +287,11 @@ const TestMachine = struct {
     fn has(self: *TestMachine, id: u32, address: u64) bool {
         return c.pwrite(self.regions[0].fd, @ptrCast(@volatileCast(self.at(id, address))), 1, ram_len - 1) == 1;
     }
+
+    /// Whether the program can write there. The byte becomes that at the end of the RAM.
+    fn writable(self: *TestMachine, id: u32, address: u64) bool {
+        return c.pread(self.regions[0].fd, @ptrCast(@volatileCast(self.at(id, address))), 1, ram_len - 1) == 1;
+    }
 };
 
 extern "c" fn mkstemp(template: [*:0]u8) c.fd_t;
@@ -317,6 +334,32 @@ test "programs see the RAM, each at addresses of its own" {
     try windows.destroy(a);
     try testing.expectEqual(a, try windows.create());
     try testing.expect(!machine.has(a, 8 * host_page));
+}
+
+test "a program loses only that it can write to its pages" {
+    var machine: TestMachine = undefined;
+    try machine.init();
+    defer machine.deinit();
+    const windows = &machine.windows;
+    const n = unit();
+    const host_page: u64 = std.heap.pageSize();
+    const id = try windows.create();
+    try windows.mapPages(id, n, 2 * n, n, true);
+    try testing.expect(machine.writable(id, host_page) and machine.writable(id, 2 * host_page));
+
+    try windows.protectPages(id, n, n);
+    try testing.expect(!machine.writable(id, host_page));
+    try testing.expect(machine.writable(id, 2 * host_page));
+    try windows.protectPages(id, 0, 0);
+    try testing.expect(!machine.writable(id, 2 * host_page));
+    // The others are there still, where the host can do that. Nothing is where nothing was.
+    if (builtin.os.tag == .linux) try testing.expect(machine.has(id, host_page) and machine.has(id, 2 * host_page));
+    try testing.expect(!machine.has(id, 0) and !machine.writable(id, 0));
+
+    try windows.mapPages(id, n, n, n, true);
+    try testing.expect(machine.writable(id, host_page));
+    try testing.expectError(error.BadRange, windows.protectPages(id, len / page_size, n));
+    try testing.expectError(error.NoSuchWindow, windows.protectPages(id + 1, 0, 0));
 }
 
 test "an address belongs to one window" {
