@@ -11,7 +11,7 @@
 #
 #   fuse               which programs `rekernel seal` makes a part of the kernel, and which not, in native
 #                      images and in those for a browser (test/fuse.sh)
-#   programs           memory, fork(), signals, interrupts and CPUs of such programs, by the tests of
+#   programs           memory, files, fork(), signals, interrupts and CPUs of such programs, by the tests of
 #                      those that a browser's guest runs (unkernel/test/programs) and of `cow-fork`,
 #                      their connections with this machine (test/sockets.sh), and the life of
 #                      containers that have them (test/containers.sh)
@@ -54,7 +54,7 @@ let
       ${cowForkLib}/lib/libcow-fork-stress.a -lm -lpthread -o "$out"
   '';
 
-  programs = lib.genAttrs [ "mmu" "forks" "interrupts" "cpus" "sockets" ] (name: "${testPrograms}/${name}.c") // {
+  programs = lib.genAttrs [ "mmu" "forks" "interrupts" "cpus" "files" "sockets" ] (name: "${testPrograms}/${name}.c") // {
     cow-fork-stress = "${../test/fixtures/cow-fork-stress.c}";
     contained = containedSource;
     other = containedSource;
@@ -263,6 +263,11 @@ in
 
     # All of the memory is for programs, but for the little that the kernel needs.
     suite small 17 "$image" --cpus 4 --mem 48 -- mmu suite 4
+
+    # The disk itself is what is mapped with DAX, and copies in memory otherwise.
+    rekernel mkdisk files.img --size 512 --fs xfs
+    suite files-dax 2 "$image" --cpus 4 --dax "$PWD/files.img" --env REKERNEL_DAX_MOUNT=/data -- files suite /data
+    suite files-block 2 "$image" --cpus 4 --disk "$PWD/files.img" --env REKERNEL_DISK_MOUNT=/data -- files suite /data
 
     mkdir logs
     LOGS="$PWD/logs" bash ${../test/sockets.sh} "$image" ${sockets} 1 4 32
