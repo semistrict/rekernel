@@ -27,9 +27,14 @@ extern "c" fn uk_signal_continue(context: *anyopaque, function: *const fn () cal
 pub const Handler = *const fn (cpu: *Cpu, signal: *const Signal, context: *anyopaque) Handled;
 pub const Handled = enum { done, not_ours };
 
+/// Before the sandbox.
+pub fn prepare() void {
+    shows_calls = c.getenv("REKERNEL_TRAP_BT") != null;
+    if (shows_calls) wasm2c.uk_meta_prepare_trap_backtrace();
+}
+
 /// Before the first CPU. Programs in windows have handlers of their own.
 pub fn install() void {
-    shows_calls = c.getenv("REKERNEL_TRAP_BT") != null;
     if (cfg.has_programs) return;
     handle(.SEGV, onFault, c.SA.ONSTACK);
     handle(.BUS, onFault, c.SA.ONSTACK);

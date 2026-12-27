@@ -89,6 +89,7 @@ pub const Machine = struct {
 
     fn createOrFail(options: Options) error{ Failed, OutOfMemory }!*Machine {
         wasm2c.wasm_rt_init();
+        signals.prepare();
         const image: ?snapshot.Image = if (cfg.is_snapshot) try snapshot.Image.embedded() else null;
         const mem_mib = @max(options.mem_mib, if (image) |i| i.memMib() else 0);
         const pages = @max(@as(u64, mem_mib) * 16, wasm2c.minMemoryPages());

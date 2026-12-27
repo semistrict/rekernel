@@ -116,6 +116,7 @@ pub const Waits = struct {
 };
 
 pub extern "c" fn uk_meta_hugepage_text() void;
+pub extern "c" fn uk_meta_prepare_trap_backtrace() void;
 pub extern "c" fn uk_meta_write_trap_backtrace() void;
 pub extern "c" fn uk_meta_format_backtrace(buf: [*]u8, cap: usize, stack_lo: usize, stack_hi: usize) usize;
 

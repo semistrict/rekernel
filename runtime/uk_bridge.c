@@ -67,6 +67,10 @@ static size_t uk_meta_append_fmt(char *buf, size_t cap, size_t off, const char *
   size_t next = off + (size_t)n;
   return next >= cap ? cap - 1 : next;
 }
+/*
+ * By name, or by the place in the image, and never by address: the guest may read this. It is not to know where the
+ * host's code is, and a machine that is replayed is to read the same again.
+ */
 size_t uk_meta_format_backtrace(char *buf, size_t cap, uintptr_t stack_lo, uintptr_t stack_hi) {
   if (!buf || cap == 0) return 0;
   buf[0] = '\0';
@@ -99,23 +103,24 @@ size_t uk_meta_format_backtrace(char *buf, size_t cap, uintptr_t stack_lo, uintp
     uintptr_t pc = pcs[i];
     Dl_info info;
     memset(&info, 0, sizeof(info));
-    if (dladdr((const void *)pc, &info) != 0 && info.dli_sname) {
-      char clean[256];
-      uk_meta_decode_wasm_sym(info.dli_sname, clean, sizeof(clean));
-      uintptr_t delta = pc >= (uintptr_t)info.dli_saddr ? pc - (uintptr_t)info.dli_saddr : 0;
-      off = uk_meta_append_fmt(buf, cap, off, "  #%02zu  0x%016lx  %s + 0x%lx\n",
-                               i, (unsigned long)pc, clean, (unsigned long)delta);
-    } else if (info.dli_fname && info.dli_fbase) {
-      const char *base = strrchr(info.dli_fname, '/');
-      base = base ? base + 1 : info.dli_fname;
-      uintptr_t delta = pc >= (uintptr_t)info.dli_fbase ? pc - (uintptr_t)info.dli_fbase : 0;
-      off = uk_meta_append_fmt(buf, cap, off, "  #%02zu  0x%016lx  %s (+0x%lx)\n",
-                               i, (unsigned long)pc, base, (unsigned long)delta);
-    } else {
-      off = uk_meta_append_fmt(buf, cap, off, "  #%02zu  0x%016lx\n", i, (unsigned long)pc);
+    char name[256] = "image";
+    uintptr_t from = 0;
+    if (dladdr((const void *)pc, &info) != 0) from = (uintptr_t)info.dli_fbase;
+    if (info.dli_sname) {
+      uk_meta_decode_wasm_sym(info.dli_sname, name, sizeof(name));
+      from = (uintptr_t)info.dli_saddr;
     }
+    if (from == 0 || from > pc) off = uk_meta_append_fmt(buf, cap, off, "  #%02zu  ?\n", i);
+    else off = uk_meta_append_fmt(buf, cap, off, "  #%02zu  %s + 0x%lx\n", i, name, (unsigned long)(pc - from));
   }
   return off;
+}
+/* For uk_meta_write_trap_backtrace(): glibc loads a library at the first backtrace(), which the sandbox does not allow. */
+void uk_meta_prepare_trap_backtrace(void) {
+#if defined(__APPLE__) || defined(__GLIBC__)
+  void *raw[1];
+  (void)backtrace(raw, 1);
+#endif
 }
 /* Not inlined: the trap handler runs on the signal stack, which has little room for this buffer. */
 __attribute__((noinline)) void uk_meta_write_trap_backtrace(void) {

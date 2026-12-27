@@ -72,6 +72,8 @@ By `hostile`, all in the host of native images:
 - In the few instructions after the host had caught an exception of a signal handler, another one went past the host. It
   counted that handler for ever, and so the program stayed on one CPU. Storms met this and the last once in some hundreds
   of times, on a busy machine. Now some of the programs' threads do little else than throw.
+- The kernel can ask where it is, for a report. The text had addresses in it: so the guest knew where the host's code is,
+  and a replayed machine did not have the same memory again.
 - The handler of traps called `getenv` while the program could still be interrupted, whose lock was then taken twice.
 
 By the others, before:
