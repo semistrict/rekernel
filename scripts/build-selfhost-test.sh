@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 rekernel contributors
 #
-# Build the --target web kernel and ext4 self-hosting disk for test/pic-mmu-selfhost.test.ts:
+# Build the --target web kernel and ext4 self-hosting disk for test/selfhost.test.ts:
 #   scripts/build-selfhost-test.sh [OUT_DIR]
 #   REKERNEL_SELFHOST_TEST_KERNEL=OUT_DIR/selfhost-test.wasm \
 #   REKERNEL_SELFHOST_TEST_DISK=OUT_DIR/selfhost-test-tools.img \
-#   node --test test/pic-mmu-selfhost.test.ts
+#   node --test test/selfhost.test.ts
 #
 #   REKERNEL_KIT  kernel kit (default: ~/.rekernel/kits/unikernel-smp)
 set -euo pipefail
@@ -20,10 +20,10 @@ rekernel="$repo/zig-out/bin/rekernel"
 mkdir -p "$out_dir"
 
 # 1. Seal the --target web kernel with test/servers/init.c as PID 1 and
-#    embed test/pic-mmu-selfhost/test-selfhost.sh in the initramfs at /test-selfhost.sh.
+#    embed test/selfhost/test-selfhost.sh in the initramfs at /test-selfhost.sh.
 "$rekernel" seal --target web --mode separate --kit "$kit" \
 	--init "$repo/test/servers/init.c" \
-	--asset "$repo/test/pic-mmu-selfhost/test-selfhost.sh:/test-selfhost.sh" \
+	--asset "$repo/test/selfhost/test-selfhost.sh:/test-selfhost.sh" \
 	--mem 2000 -o "$out_dir/selfhost-test.wasm"
 
 # 2. Build the declarative selfHostDisk from the flake.

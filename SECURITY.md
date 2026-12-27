@@ -188,13 +188,6 @@ failure to apply the sandbox aborts startup):
   within one container can observe cache/timing side channels against one
   another. Cross-container isolation uses separate host processes with no shared
   memory.
-- **Programs of `REKERNEL_LINK_MODE=pic` (`--target web` only):** In a browser
-  or Node.js, the kernel runs such position-independent `wasm64` programs from
-  its disks on its own linear memory, as a NOMMU system does. Nothing separates such programs
-  from each other, or the kernel from them: any of them can read and change the
-  whole guest, whatever its user ID. The boundary is around the guest: the
-  WebAssembly sandbox and the host interfaces the page gives the kernel.
-  Those of `pic-mmu`, the default, each have an address space in software.
 - **An image as a library (`--lib`):** the program that it is in decides whether
   there is a sandbox (`kw_w2c_apply_sandbox()`).
 - **Build-time inputs:** `rekernel seal` trusts who calls it: it compiles what it

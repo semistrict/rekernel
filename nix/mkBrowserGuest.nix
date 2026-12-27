@@ -106,7 +106,7 @@ in
   # List of wasm64 packages OR function `p: [ p.gnuBash p.python p.codex p.guestTools ... ]`
   # receiving `rekernel.legacyPackages.${system}` (every distroPkg + `python`, `codex`, `guestTools`).
   programs ? (p: p.gnuUserlandPackages ++ [ p.codex p.guestTools ]),
-  # Attrset of setuid-root programs (`{ sudo = ./sudo.c; }`). Compiled with `mkDistroPkgs` (`pic-mmu`)
+  # Attrset of setuid-root programs (`{ sudo = ./sudo.c; }`). Compiled with `mkDistroPkgs`
   # when given a `.c` file, installed to `/bin/<name>`, and stamped uid=0, gid=0, mode=04755 via debugfs.
   setuidPrograms ? { },
   # Attrset of regular (non-setuid) custom C/binary programs installed to `/bin/<name>`.

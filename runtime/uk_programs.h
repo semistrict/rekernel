@@ -23,7 +23,6 @@ struct w2c_kernel {
   _Atomic uint32_t in_kernel;
   u64 stack_pointer, thread_pointer; /* the program's */
   wasm_rt_shared_memory_t *memory;
-  u64 none;
   uintptr_t stack_limit;
 };
 
@@ -31,7 +30,7 @@ struct w2c_kernel {
 struct uk_program {
   const char *name;
   size_t instance_size;
-  u64 mem_size, mem_align;
+  u64 mem_size; /* of its data */
   void (*instantiate)(void *, struct w2c_kernel *);
   void (*deinit)(void *);
   u64 (*entry)(void *, u64 sp);

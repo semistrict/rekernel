@@ -50,8 +50,6 @@ pub const Imports = extern struct {
     thread_pointer: u64 = 0,
     /// The window, as wasm2c's runtime has memories.
     memory: *anyopaque,
-    /// The address of what is not there.
-    none: u64 = 0,
     /// Below this, the stack is the kernel's.
     stack_limit: usize,
 
@@ -82,7 +80,6 @@ pub const Program = extern struct {
     instance_size: usize,
     /// Of its data, from `memory_base` on.
     mem_size: u64,
-    mem_align: u64,
     instantiate: *const fn (*anyopaque, *Imports) callconv(.c) void,
     deinit: *const fn (*anyopaque) callconv(.c) void,
     entry: *const fn (*anyopaque, u64) callconv(.c) u64,
@@ -562,7 +559,6 @@ const TestProgram = extern struct {
             .name = name,
             .instance_size = @sizeOf(TestProgram),
             .mem_size = 4096,
-            .mem_align = 16,
             .instantiate = &instantiate,
             .deinit = &deinit,
             .entry = &start,
@@ -634,7 +630,7 @@ const TestMachine = struct {
 
     fn openFile(self: *TestMachine, name: []const u8) Error!u32 {
         var file: [128]u8 = undefined;
-        const bytes = wire.writeProgramFile(&file, name, 4096, 16) catch unreachable;
+        const bytes = wire.writeProgramFile(&file, name, 4096) catch unreachable;
         const id = try self.programs.open(bytes.len);
         errdefer self.programs.close(id) catch unreachable;
         // In pieces, as the kernel reads it.

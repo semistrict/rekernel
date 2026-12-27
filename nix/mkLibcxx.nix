@@ -17,11 +17,8 @@ let
   llvmVersion = llvmPkgs.llvm.version;
 in
 {
-  # With the same `pic`.
   sysroot,
-  # Position-independent, for programs that a browser's guest runs in the kernel's memory.
-  pic ? false,
-  name ? "rekernel-wasm64-libcxx" + pkgs.lib.optionalString pic "-pic",
+  name ? "rekernel-wasm64-libcxx",
 }:
 pkgs.stdenv.mkDerivation {
   pname = name;
@@ -44,8 +41,7 @@ pkgs.stdenv.mkDerivation {
     runHook preBuild
 
     RES_DIR="$("${clangBin}" --print-resource-dir)"
-    PIC_FLAGS="${if pic then "-fPIE -ftls-model=local-exec" else ""}"
-    COMMON_FLAGS="--target=wasm64-unknown-unknown -mbulk-memory -matomics -msimd128 -mextended-const -mexception-handling -mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh=false $PIC_FLAGS -D__unkernel__=1 -D__rekernel__=1 -D__linux__=1 -D__linux=1 -D__gnu_linux__=1 -D__unix__=1 -D__unix=1 -Dlinux=1 -Dunix=1 -nostdinc -isystem ${sysroot}/sysroot/include -isystem ${sysroot}/uapi-headers/include -isystem $RES_DIR/include -O2 -ffunction-sections -fdata-sections -Qunused-arguments"
+    COMMON_FLAGS="--target=wasm64-unknown-unknown -mbulk-memory -matomics -msimd128 -mextended-const -mexception-handling -mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh=false -D__unkernel__=1 -D__rekernel__=1 -D__linux__=1 -D__linux=1 -D__gnu_linux__=1 -D__unix__=1 -D__unix=1 -Dlinux=1 -Dunix=1 -nostdinc -isystem ${sysroot}/sysroot/include -isystem ${sysroot}/uapi-headers/include -isystem $RES_DIR/include -O2 -ffunction-sections -fdata-sections -Qunused-arguments"
 
     cmake -G Ninja -S "$PWD/runtimes" -B "$TMPDIR/build" \
       -DCMAKE_SYSTEM_NAME=Linux \

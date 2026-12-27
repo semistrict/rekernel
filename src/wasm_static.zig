@@ -2,8 +2,8 @@
 // Copyright (C) 2026 rekernel contributors
 //! Programs that `wasm-ld` links for one address, from the same objects that `rekernel seal` fuses into a kernel.
 //!
-//! A program with an address space of its own is always at `memory_base`, so its code need not be
-//! position-independent. It then differs from what the kernel runs (`wasm-ld -pie`) in its frame only, and `frame`
+//! A program has an address space of its own, where it is always at `memory_base`, so its code need not be
+//! position-independent. What `wasm-ld` makes then differs from what the kernel runs in its frame only, and `frame`
 //! puts that right:
 //!
 //!   - The section "dylink.0" comes first, by which the kernel knows a program and how much memory it wants.
@@ -12,7 +12,6 @@
 
 const std = @import("std");
 const wasm_codec = @import("wasm_codec.zig");
-const wasm_pic = @import("wasm_pic.zig");
 const ExternalKind = wasm_codec.ExternalKind;
 const Reader = wasm_codec.Reader;
 const Section = wasm_codec.Section;
@@ -21,7 +20,9 @@ const op = wasm_codec.op;
 
 /// The kernel's UK_MMU_DATA_BASE (asm/processor.h). Below it nothing is mapped: null, and small offsets from it.
 pub const memory_base = 0x0010_0000;
-pub const table_base = wasm_pic.first_function;
+/// Where its function table has its functions. Pointers to functions have meanings below that: null, SIG_IGN (1) and
+/// SIG_HOLD (2), and other small numbers in some programs.
+pub const table_base = 16;
 
 const stack_pointer = "__stack_pointer";
 /// Where the program's data ends, its zeroed memory too.
@@ -173,7 +174,7 @@ pub fn frame(gpa: std.mem.Allocator, linked: []const u8) ![]u8 {
     return out.out.toOwnedSlice(gpa);
 }
 
-/// The contents of "dylink.0". Nothing asks for an alignment, as the address is known.
+/// The contents of "dylink.0". It has no alignments, as the address is known.
 fn memoryInfo(arena: std.mem.Allocator, mem_size: u64, table_size: u64) ![]const u8 {
     var info: Writer = .{ .gpa = arena };
     for ([_]u64{ mem_size, 0, table_size, 0 }) |field| try info.uleb(field);

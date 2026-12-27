@@ -22,11 +22,7 @@ let
   };
 in
 {
-  # Position-independent, for programs that a browser's guest runs in the kernel's memory (link modes
-  # `pic` and `pic-fork`), instead of for those that `rekernel seal` fuses into the kernel or that have
-  # an address space of their own.
-  pic ? false,
-  name ? "rekernel-wasm64-sysroot" + pkgs.lib.optionalString pic "-pic",
+  name ? "rekernel-wasm64-sysroot",
   uapiHeaders ? null,
 }:
 pkgs.stdenv.mkDerivation {
@@ -53,7 +49,7 @@ pkgs.stdenv.mkDerivation {
     chmod -R u+w .
     # Guard musl's syscall() against 0-vararg calls (e.g. syscall(SYS_gettid) in
     # libc++abi / LLVM), where wasm64 passes a NULL va_list that would otherwise
-    # fault on the NULL guard page under pic-mmu.
+    # fault, where a program has an address space of its own.
     python3 - src/misc/syscall.c <<'PYEOF'
 import sys
 p = sys.argv[1]
@@ -83,7 +79,7 @@ open(p, "w").write(s.replace(old, new, 1))
 PYEOF
     export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-cache"
     export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local"
-    MUSL_SRC="$PWD" OBJ="$TMPDIR/build" SYSROOT="$out/sysroot" PIC=${if pic then "1" else "0"} \
+    MUSL_SRC="$PWD" OBJ="$TMPDIR/build" SYSROOT="$out/sysroot" \
       CLANG="${clangBin}" AR="${arBin}" RANLIB="${ranlibBin}" ZIG="${pkgs.zig}/bin/zig" \
       JOBS="$NIX_BUILD_CORES" \
       bash "${unikernel}/musl/build-sysroot.sh"

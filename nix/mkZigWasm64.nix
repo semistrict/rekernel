@@ -2,9 +2,8 @@
 # Copyright (C) 2026 rekernel contributors
 #
 # Hermetic Nix builder for self-hosted Zig 0.17.x (`$out/bin/zig` + patched
-# `$out/lib/zig/`) targeting pure-Wasm64 `pic-mmu` (with full 4 GiB virtual
-# memory via `wasm_mmu` compact mode, linked against WebAssembly-only
-# `llvmWasm64.dev` + `libcxx`).
+# `$out/lib/zig/`) for guests in the browser (with an address space of 4 GiB via
+# `wasm_mmu` compact mode, linked against WebAssembly-only `llvmWasm64.dev` + `libcxx`).
 {
   pkgs,
   # `rekernel-toolchain`, the compiler driver.
@@ -26,7 +25,7 @@ in
   sysroot,
   libcxx,
   llvmWasm64,
-  linkMode ? "pic-mmu",
+  linkMode ? "program",
   optFlag ? "-OReleaseFast",
   name ? "rekernel-wasm64-zig",
 }:
@@ -167,7 +166,6 @@ CEOF
     zig build-obj \
       -target wasm64-linux-musl \
       -mcpu mvp+atomics+bulk_memory+sign_ext+nontrapping_fptoint+mutable_globals+simd128+extended_const+exception_handling \
-      -fPIC \
       ${optFlag} \
       -fstrip \
       -lc \
@@ -181,7 +179,7 @@ CEOF
       -femit-bin="$WORK/zig.o"
     wait
 
-    # 5. Link with compact pic-mmu (full 4 GiB virtual memory, no wasm_fork bloat).
+    # 5. Link, without what `fork()` would cost.
     "${driver}/bin/rekernel-toolchain" c++ \
       -Wl,--gc-sections -Wl,--wrap=fork \
       "$WORK/zig.o" \

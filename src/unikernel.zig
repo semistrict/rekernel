@@ -31,8 +31,8 @@ pub const Options = struct {
     page_size: kit_mod.PageSize = .@"4k",
 };
 
-/// Kernel symbols that a position-independent program imports besides `kw_sys_*`
-/// (`toolchain.zig`, link mode `pic`), and those that only the host calls.
+/// Kernel symbols that a program from a file imports besides `kw_sys_*` (`program_link.zig`), and those that only the
+/// host calls.
 const PROGRAM_ABI = [_][]const u8{
     "__stack_pointer",
     "kw_uk_tls",

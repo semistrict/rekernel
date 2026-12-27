@@ -3,8 +3,8 @@
 // Pure-Zig wasm64-unknown-linux-musl SMP cross-toolchain driver invoked by
 // Nixpkgs `crossSystem` (`nix/pkgs.nix`) and by hand.
 // Zero Node.js dependency, sub-millisecond startup. Emits relocatable wasm64 .o
-// executables, which `rekernel seal` fuses into a unikernel, or programs that
-// the unikernel runs from files (`LinkMode`).
+// executables, which `rekernel seal` makes a part of an image, or programs that
+// a guest in the browser runs from files (`LinkMode`).
 
 const std = @import("std");
 const program = @import("program.zig");
@@ -25,38 +25,13 @@ const WASM_FEATURE_FLAGS = [_][]const u8{
     "-wasm-enable-sjlj",
 };
 
-/// For programs that the kernel loads at any address of its memory (link mode
-/// `pic`). Every symbol is the program's own, so no access needs a GOT, and its
-/// TLS block is at a fixed offset from the thread pointer (wasm_pic.zig).
-const PIC_FLAGS = [_][]const u8{ "-fPIE", "-ftls-model=local-exec" };
-
 /// What linking a program (no -r, no -nostdlib) produces.
 const LinkMode = enum {
     /// An object with its libraries but not libc.a, which `rekernel seal` links for an image: into the kernel, or as a
     /// program with an address space of its own.
     relocatable,
-    /// One that a guest in the browser runs from a file, in the kernel's memory (without `fork()`).
-    pic,
-    /// The same with `fork()`, whose child has the memory of its parent.
-    @"pic-fork",
-    /// One with an address space of its own from software (4 GiB) and copy-on-write `fork()`.
-    @"pic-mmu",
-    /// Alias for `pic-mmu` (kept for compatibility).
-    @"pic-fork-mmu",
-
-    /// Where a program has its memory. Null for objects.
-    fn memory(mode: LinkMode) ?program.Memory {
-        return switch (mode) {
-            .relocatable => null,
-            .pic, .@"pic-fork" => .kernel,
-            .@"pic-mmu", .@"pic-fork-mmu" => .mmu,
-        };
-    }
-
-    /// Whether the kernel loads its programs at any address of its own memory.
-    fn isPic(mode: LinkMode) bool {
-        return mode.memory() == .kernel;
-    }
+    /// What a guest in the browser runs from a file: a program that has an address space of its own, of software.
+    program,
 };
 
 /// Standard modern Wasm exception handling (`try_table`) in all modes: `wasm_fork` handles
@@ -137,7 +112,7 @@ fn resolveToolchainEnv(arena: std.mem.Allocator, io: tc_os.Io, env_map: *const t
         const bad = getEnvOpt(env_map, "REKERNEL_LINK_MODE") orelse "";
         const msg = try std.fmt.allocPrint(
             arena,
-            "wasm64-unknown-linux-musl-cc: error: invalid REKERNEL_LINK_MODE '{s}' (expected 'relocatable', 'pic', 'pic-fork', 'pic-mmu' or 'pic-fork-mmu')\n",
+            "wasm64-unknown-linux-musl-cc: error: invalid REKERNEL_LINK_MODE '{s}' (expected 'relocatable' or 'program')\n",
             .{bad},
         );
         try tc_os.writeStderr(io, msg);
@@ -449,7 +424,7 @@ fn linkRelocatableOutput(
     tc_os.randomBytes(io, &rand_buf);
     const hex = std.fmt.bytesToHex(rand_buf, .lower);
 
-    if (tc.link_mode.memory()) |memory| if (!relocatable and !nostdlib) {
+    if (tc.link_mode == .program and !relocatable and !nostdlib) {
         _ = nodefaultlibs;
         var program_args: std.ArrayList([]const u8) = .empty;
         try appendFilteredUserLdArgs(arena, tc, &program_args, ld_args, sysroot_lib_flag, false, false);
@@ -457,20 +432,18 @@ fn linkRelocatableOutput(
         const linker: program_link.Linker = .{ .wasm_ld = tc.wasm_ld, .sysroot = tc.sysroot_dir };
         const linked = linker.link(gpa, arena, io, .{
             .args = program_args.items,
-            .position = if (tc.link_mode.isPic()) .any else .own,
-            .allow_fork = tc.link_mode != .pic,
             .allow_undefined = allow_undefined,
             .path = out_path,
         }) catch |err| switch (err) {
             error.LinkFailed => return 1,
             else => return err,
         };
-        const finished = try program.finish(gpa, linked, memory);
+        const finished = try program.finish(gpa, linked, .mmu);
         defer gpa.free(finished);
         try tc_os.writeFile(arena, io, out_path, finished);
         tc_os.chmodExec(arena, io, out_path);
         return 0;
-    };
+    }
 
     // 1. Produce clean relocatable wasm64 .o containing app + its package static libs
     //    (e.g. -lz, -lssl, -lonig), WITHOUT baking libc.a into the executable so
@@ -775,7 +748,6 @@ fn handleCc(
     try base_flags.append(arena, "--target=" ++ CLANG_TARGET);
     try base_flags.appendSlice(arena, &WASM_FEATURE_FLAGS);
     try base_flags.appendSlice(arena, &.{ "-mllvm", EH_FLAG });
-    if (tc.link_mode.isPic()) try base_flags.appendSlice(arena, &PIC_FLAGS);
     try base_flags.appendSlice(arena, &.{
         "-D__unkernel__=1",
         "-D__rekernel__=1",
@@ -1085,7 +1057,6 @@ test "lacksMain sees through the adapter of libc.a" {
 test "parseLinkMode accepts valid modes and rejects typos" {
     try std.testing.expectEqual(LinkMode.relocatable, try parseLinkMode(null));
     try std.testing.expectEqual(LinkMode.relocatable, try parseLinkMode("relocatable"));
-    try std.testing.expectEqual(LinkMode.pic, try parseLinkMode("pic"));
-    try std.testing.expectEqual(LinkMode.@"pic-fork", try parseLinkMode("pic-fork"));
-    try std.testing.expectError(error.InvalidLinkMode, parseLinkMode("standalne"));
+    try std.testing.expectEqual(LinkMode.program, try parseLinkMode("program"));
+    try std.testing.expectError(error.InvalidLinkMode, parseLinkMode("programm"));
 }

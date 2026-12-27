@@ -48,11 +48,9 @@ sandboxed native binary (an **unkernel unikernel**) — using
   part of the guest's kernel, and those of a `separate` one are kept apart by the
   checks of compiled code. Run mutually untrusted tenants in separate `rekernel`
   instances.
-- **Software-MMU process isolation (`--target web`):** Programs built with
-  `REKERNEL_LINK_MODE=pic-mmu` (the `mkDistroPkgs` default) run in isolated
-  4 GiB software-MMU virtual address spaces with CoW `fork()`; plain `pic`
-  programs share linear memory without isolation (see
-  [below](#programs-from-files-in-a-browser-or-nodejs)).
+- **Software-MMU process isolation (`--target web`):** Programs that a guest in
+  a browser runs from files each have a 4 GiB address space of software, with
+  CoW `fork()` (see [below](#programs-from-files-in-a-browser-or-nodejs)).
 
 ## Declarative Unikernels with Nix
 
@@ -119,28 +117,27 @@ zig build test
 ## Programs from Files in a Browser or Node.js
 
 A kernel sealed with `--target web` also runs `wasm64` programs from its disks:
-`exec` has the host instantiate them on the kernel's own memory, function table
-and `kw_sys_*` exports, so a system call is a WebAssembly call, and starting a
-program that has run before takes a fraction of a millisecond.
+`exec` has the host instantiate them, with the kernel's `kw_sys_*` exports as
+imports, so a system call is a WebAssembly call, and starting a program that has
+run before takes a fraction of a millisecond.
 
-By default, `mkDistroPkgs` links programs with `REKERNEL_LINK_MODE=pic-mmu`,
-applying our pure-Zig software-MMU pass (`src/wasm_mmu.zig`) and automatic
-link-time `fork()` detection + unwind/rewind pass (`src/wasm_fork.zig`, zero
-Binaryen dependency). Each `pic-mmu` process runs in its own isolated 4 GiB
-virtual address space backed by Linux Sv48 page tables with real CoW `fork()`,
-`MAP_SHARED`, `mprotect()`, and SMP futexes across CPUs — running unmodified
-multi-process servers such as PostgreSQL 17 and Redis 8 (`BGSAVE` CoW `fork()`),
-GNU Bash, Python 3, Vim, and Git directly from files. Programs that don't call
-`fork()` automatically skip unwind instrumentation, and `REKERNEL_LINK_MODE=pic`
-is available for plain NOMMU position-independent programs. In the flake:
+`mkDistroPkgs` links programs for that, as the toolchain does with
+`REKERNEL_LINK_MODE=program`: with our pure-Zig software-MMU pass
+(`src/wasm_mmu.zig`), and with what `fork()` needs (`src/wasm_fork.zig`) if the
+program can call it. Each process has a 4 GiB virtual address space of its own,
+backed by Linux page tables with real CoW `fork()`, `MAP_SHARED`, `mprotect()`,
+and SMP futexes across CPUs, and so unmodified multi-process servers such as
+PostgreSQL 17 and Redis 8 (`BGSAVE`), GNU Bash, Python 3, Vim, and Git run
+directly from files. The host refuses a program whose memory accesses are not
+all checked. In the flake:
 
-- `lib.<system>.mkDistroPkgs { }`: Nixpkgs built as `pic-mmu` programs run from files.
+- `lib.<system>.mkDistroPkgs { }`: Nixpkgs built as programs run from files.
 - `lib.<system>.mkLibcxx`: LLVM 22 `libc++.a` + `libc++abi.a` with native Wasm EH (`-fwasm-exceptions`), pthreads, and `<filesystem>`.
 - `lib.<system>.mkLlvmWasm64`: WebAssembly-only multicall LLVM 22 (`clang`, `clang++`, `wasm-ld`, `llvm-ar`, …) plus `$dev` static libraries for Zig.
-- `lib.<system>.mkGuestToolchain`: standalone `rekernel-toolchain` guest driver (`cc`/`c++`/`ld`/`ar`/`pkg-config` running `wasm_pic`/`wasm_fork`/`wasm_mmu` natively in-guest).
+- `lib.<system>.mkGuestToolchain`: standalone `rekernel-toolchain` guest driver (`cc`/`c++`/`ld`/`ar`/`pkg-config` running `wasm_task`/`wasm_fork`/`wasm_mmu` natively in-guest).
 - `lib.<system>.mkZigWasm64`: self-hosted Zig 0.17.1 (`zig` + patched `lib/zig` for `wasm64-linux-musl`).
 - `lib.<system>.mkRustWasm64`: Rust programs, with a patched `std` and crates.
-- `packages.<system>.{gnuUserland,postgresql_17,redis,codex,guestTools,libcxx,llvmWasm64,guestToolchain,zigWasm64}`: built with these; `distroDisk` is the runtime ext4 image, and `selfHostDisk` is the complete self-hosting ext4 image (LLVM 22, Zig 0.17.1, `rekernel-toolchain`, CMake, Ninja, Perl, Bison, Flex, M4, GNU Make, `e2fsprogs`, dev libraries, and sysroots) capable of compiling PostgreSQL 17, Redis 8, `wabt`/`wasm2c`, musl, and `rekernel` itself inside a 4-CPU `pic-mmu` guest.
+- `packages.<system>.{gnuUserland,postgresql_17,redis,codex,guestTools,libcxx,llvmWasm64,guestToolchain,zigWasm64}`: built with these; `distroDisk` is the runtime ext4 image, and `selfHostDisk` is the complete self-hosting ext4 image (LLVM 22, Zig 0.17.1, `rekernel-toolchain`, CMake, Ninja, Perl, Bison, Flex, M4, GNU Make, `e2fsprogs`, dev libraries, and sysroots) capable of compiling PostgreSQL 17, Redis 8, `wabt`/`wasm2c`, musl, and `rekernel` itself inside a 4-CPU guest.
 
 `unkernel/guest/src/rk_browser_init.c` is an init for such a guest.
 

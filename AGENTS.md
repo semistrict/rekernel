@@ -47,9 +47,9 @@ emulation, and zero Node.js dependency.
 
 ## Layout
 
-- `flake.nix` — Nix flake (`packages.{rekernel,toolchain,compilerDriver,wasm2c,sysroot,libcxx,picSysroot,picLibcxx,llvmWasm64,guestToolchain,zigWasm64,gnuUserland,postgresql_17,redis,codex,guestTools,distroDisk,selfHostDisk,selfHostImage}`, `checks`, `overlays.wasm64`, `lib.{mkUnikernelPkgs,mkDistroPkgs,mkUnikernel,mkSelfHostImage,mkKernelKit,mkSysroot,mkLibcxx,mkLlvmWasm64,mkGuestToolchain,mkZigWasm64,mkRustWasm64,mkBrowserToolsDisk,mkWasiGoPackage,mkGuestTools}`, `devShells.default`)
+- `flake.nix` — Nix flake (`packages.{rekernel,toolchain,compilerDriver,wasm2c,sysroot,libcxx,llvmWasm64,guestToolchain,zigWasm64,gnuUserland,postgresql_17,redis,codex,guestTools,distroDisk,selfHostDisk,selfHostImage}`, `checks`, `overlays.wasm64`, `lib.{mkUnikernelPkgs,mkDistroPkgs,mkUnikernel,mkSelfHostImage,mkKernelKit,mkSysroot,mkLibcxx,mkLlvmWasm64,mkGuestToolchain,mkZigWasm64,mkRustWasm64,mkBrowserToolsDisk,mkWasiGoPackage,mkGuestTools}`, `devShells.default`)
 - `nix/pkgs.nix` — SMP `wasm64-unknown-linux-musl` Nixpkgs `crossSystem` powered by `rekernel _toolchain`
-- `nix/mkSysroot.nix` — musl + `compiler_rt` + `crt0` sysroot (`pic` only for link modes `pic` and `pic-fork`)
+- `nix/mkSysroot.nix` — musl + `compiler_rt` + `crt0` sysroot
 - `nix/mkLibcxx.nix` — LLVM 22 `libc++.a` + `libc++abi.a` with native Wasm EH + pthreads + `<filesystem>`
 - `nix/mkLlvmWasm64.nix` — WebAssembly-only multicall LLVM 22 (`clang`/`clang++`/`wasm-ld`/`llvm-ar`/...) + `$dev` libs for Zig
 - `nix/mkGuestToolchain.nix` — standalone guest `rekernel-toolchain` multicall driver (`cc`/`c++`/`ld`/`ar`/`pkg-config`)
@@ -78,11 +78,11 @@ emulation, and zero Node.js dependency.
 - `src/wasm_obj.zig` — pure-Zig relocatable Wasm64 `.o` localizer, symbol inspector, `main` arity/renamer, ctor deferrer
 - `src/wasm_codec.zig` — reader and writer of Wasm modules for the passes below
 - `src/program.zig` — runs those passes over a linked program, for the host that it is for
-- `src/wasm_pic.zig` — post-link pass over programs run from files (preemption polls in loops)
+- `src/wasm_task.zig` — pass over every linked program: its TLS, its catches, and polls in its loops where nothing else stops it
 - `src/wasm_fork.zig` — pass that gives a program `fork()`: its call stack can be unwound and wound up again
 - `src/wasm_fork_function.zig` — the two versions of a function that `fork()` may be behind: the usual one, and one to resume in
 - `src/wasm_liveness.zig` & `src/wasm_ops.zig` — which locals a call leaves needed; instructions and what they do to the operand stack
-- `src/wasm_mmu.zig` — pure-Zig 4 GiB software-MMU pass with CoW `fork()` and branch-hinting for `pic-mmu`
+- `src/wasm_mmu.zig` — pure-Zig 4 GiB software-MMU pass with CoW `fork()` and branch-hinting, for programs of a browser's guest
 - `src/program_link.zig` — links such programs, for the toolchain and for `rekernel seal`
 - `src/wasm_static.zig` — programs linked for the one address that they have in an address space of their own
 - `src/wasm_window.zig` — pass over programs of native images, whose address spaces are the host MMU's

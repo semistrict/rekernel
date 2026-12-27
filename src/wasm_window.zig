@@ -6,15 +6,12 @@
 //! It keeps the ABI of programs under the software MMU (`wasm_mmu.zig`), so the kernel is the same for both:
 //!
 //!   - Instantiating the program must not touch its memory, as the kernel can handle a page fault only once the
-//!     program runs. So the start function becomes the export `__rk_init_data`, which also relocates the data.
+//!     program runs. So the start function becomes the export `__rk_init_data`.
 //!   - Its function table is its own, not the kernel's. The kernel calls a thread's or a signal handler's
 //!     function through exports (`_rk_call_*`) that look it up there.
 //!
 //! All that it imports is from one module, `kernel`, for which `program_glue.zig` writes the functions that
-//! `wasm2c`'s code calls. An address that the linker left open (module `GOT.mem`) is `kernel`'s `GOT.mem.NAME`.
-//!
-//! Every program has the same address in its window, `memory_base`, so the table's contents are constant and
-//! `wasm2c` needs no copy of it for each instance. (`wasm_pic.zig` makes the addresses in the code constants.)
+//! `wasm2c`'s code calls.
 
 const std = @import("std");
 const wasm_codec = @import("wasm_codec.zig");
@@ -23,15 +20,10 @@ const Reader = wasm_codec.Reader;
 const Section = wasm_codec.Section;
 const Writer = wasm_codec.Writer;
 const op = wasm_codec.op;
-const skipImmediates = wasm_codec.skipImmediates;
-const wasm_pic = @import("wasm_pic.zig");
 const wasm_static = @import("wasm_static.zig");
+const wasm_task = @import("wasm_task.zig");
 
-pub const memory_base: i64 = wasm_static.memory_base;
-pub const table_base: i64 = wasm_static.table_base;
-pub const pic_options: wasm_pic.Options = .{
-    .memory_base = memory_base,
-    .table_base = table_base,
+pub const task_options: wasm_task.Options = .{
     // The host interrupts it with signals.
     .polls = false,
     .keep_dropped_loads = true,
@@ -43,7 +35,6 @@ const fork_state_export = "__rk_fork_state";
 
 pub const import_module = "kernel";
 const table_import = "__indirect_function_table";
-const apply_relocs = "__wasm_apply_data_relocs";
 
 const i32_t = 0x7f;
 const i64_t = 0x7e;
@@ -67,15 +58,11 @@ const added = [_]Added{
 const Module = struct {
     types: u32 = 0,
     imported_funcs: u32 = 0,
-    imported_globals: u32 = 0,
     defined_funcs: u32 = 0,
-    memory_base: ?u32 = null,
-    table_base: ?u32 = null,
     /// The table's element type and address type, as they are encoded.
     table_type: ?[2]u8 = null,
     table_size: u64 = 0,
     start: ?u32 = null,
-    relocate: ?u32 = null,
 
     fn scan(m: *Module, id: Section, payload: []const u8) !void {
         var r: Reader = .{ .buf = payload };
@@ -95,11 +82,6 @@ const Module = struct {
                 const import = try Import.read(&r);
                 switch (import.kind) {
                     .func => m.imported_funcs += 1,
-                    .global => {
-                        if (std.mem.eql(u8, import.field, wasm_pic.memory_base_import)) m.memory_base = m.imported_globals;
-                        if (std.mem.eql(u8, import.field, wasm_pic.table_base_import)) m.table_base = m.imported_globals;
-                        m.imported_globals += 1;
-                    },
                     .table => {
                         if (!import.isTable()) return error.UnsupportedWasmImport;
                         m.table_type = .{ import.desc[0], import.desc[1] & 0x04 | 0x01 };
@@ -108,37 +90,8 @@ const Module = struct {
                 }
             },
             .function => m.defined_funcs = try r.uleb(u32),
-            .@"export" => for (0..try r.uleb(usize)) |_| {
-                const field = try r.name();
-                _ = try r.byte();
-                const index = try r.uleb(u32);
-                if (std.mem.eql(u8, field, apply_relocs)) m.relocate = index;
-            },
             .start => m.start = try r.uleb(u32),
             else => {},
-        }
-    }
-
-    fn constantOf(m: *const Module, global: u32) ?i64 {
-        if (m.memory_base == global) return memory_base;
-        if (m.table_base == global) return table_base;
-        return null;
-    }
-
-    /// Copy a constant expression, with its `end`.
-    fn writeConstExpr(m: *const Module, r: *Reader, w: *Writer) !void {
-        while (true) {
-            const start = r.pos;
-            const opcode = try r.byte();
-            if (opcode == op.global_get) {
-                if (m.constantOf(try r.uleb(u32))) |value| {
-                    try w.bytes(&.{op.i64_const});
-                    try w.sleb(value);
-                    continue;
-                }
-            } else try skipImmediates(r, opcode);
-            try w.bytes(r.buf[start..r.pos]);
-            if (opcode == op.end) return;
         }
     }
 
@@ -152,8 +105,7 @@ const Module = struct {
             try w.bytes(&.{ op.local_get, 0, op.call_indirect });
             try w.uleb(callee_type);
             try w.uleb(0);
-        } else for ([_]?u32{ m.start, m.relocate }) |maybe| {
-            const func = maybe orelse continue;
+        } else if (m.start) |func| {
             try w.bytes(&.{op.call});
             try w.uleb(func);
         }
@@ -165,6 +117,7 @@ const Import = struct {
     module: []const u8,
     field: []const u8,
     kind: ExternalKind,
+    /// What follows the kind.
     desc: []const u8,
 
     fn read(r: *Reader) !Import {
@@ -191,12 +144,7 @@ const Import = struct {
     /// As an import from the kernel.
     fn write(import: Import, w: *Writer) !void {
         try w.name(import_module);
-        if (std.mem.startsWith(u8, import.module, "GOT.")) {
-            try w.uleb(import.module.len + 1 + import.field.len);
-            try w.bytes(import.module);
-            try w.bytes(".");
-            try w.bytes(import.field);
-        } else try w.name(import.field);
+        try w.name(import.field);
         try w.byte(@backingInt(import.kind));
         try w.bytes(import.desc);
     }
@@ -221,7 +169,7 @@ fn order(id: Section) u8 {
     };
 }
 
-/// Rewrite a program after `wasm_pic` (with `pic_options`) and, if it can fork(), `wasm_fork`, whose global
+/// Rewrite a program after `wasm_task` (with `task_options`) and, if it can fork(), `wasm_fork`, whose global
 /// `fork_state` is. The caller owns the result.
 pub fn finalizeProgram(gpa: std.mem.Allocator, wasm: []const u8, fork_state: ?u32) ![]u8 {
     if (wasm.len < 8 or !std.mem.eql(u8, wasm[0..8], "\x00asm\x01\x00\x00\x00")) return error.InvalidWasmMagic;
@@ -248,7 +196,7 @@ pub fn finalizeProgram(gpa: std.mem.Allocator, wasm: []const u8, fork_state: ?u3
             var w: Writer = .{ .gpa = arena };
             try w.uleb(1);
             try w.bytes(&t);
-            for (0..2) |_| try w.uleb(m.table_size + @as(u64, table_base));
+            for (0..2) |_| try w.uleb(m.table_size + wasm_static.table_base);
             try out.section(.table, w.out.items);
             table_type = null;
         };
@@ -278,14 +226,6 @@ pub fn finalizeProgram(gpa: std.mem.Allocator, wasm: []const u8, fork_state: ?u3
                 for (0..added.len) |i| try w.uleb(m.types + 2 * i);
             },
             .table => return error.ProgramHasTables,
-            .global => {
-                const count = try r.uleb(usize);
-                try w.uleb(count);
-                for (0..count) |_| {
-                    try w.bytes(try r.take(2));
-                    try m.writeConstExpr(&r, &w);
-                }
-            },
             .@"export" => {
                 try w.uleb(try r.uleb(usize) + added.len + @intFromBool(fork_state != null));
                 try w.bytes(payload[r.pos..]);
@@ -293,18 +233,6 @@ pub fn finalizeProgram(gpa: std.mem.Allocator, wasm: []const u8, fork_state: ?u3
                 if (fork_state) |global| try writeExport(&w, fork_state_export, .global, global);
             },
             .start => continue,
-            .element => {
-                const count = try r.uleb(usize);
-                try w.uleb(count);
-                for (0..count) |_| {
-                    if (try r.uleb(u32) != 0) return error.UnsupportedElementSegment;
-                    try w.uleb(0);
-                    try m.writeConstExpr(&r, &w);
-                    const start = r.pos;
-                    for (0..try r.uleb(usize)) |_| try r.skipLeb();
-                    try w.bytes(payload[start..r.pos]);
-                }
-            },
             .code => {
                 try out.bytes(&.{@backingInt(id)});
                 var tail: Writer = .{ .gpa = arena };
@@ -345,21 +273,22 @@ pub fn finalizeProgram(gpa: std.mem.Allocator, wasm: []const u8, fork_state: ?u3
 
 const testing = std.testing;
 
+const test_globals = &[_]u8{ 1, op.val_i64, 0, op.i64_const, 8, op.end };
+const test_elements = &[_]u8{ 1, 0, op.i64_const, wasm_static.table_base, op.end, 2, 0, 1 };
+
 fn testModule(gpa: std.mem.Allocator, data: []const u8) ![]u8 {
     var w: Writer = .{ .gpa = gpa };
     errdefer w.out.deinit(gpa);
     try w.bytes("\x00asm\x01\x00\x00\x00");
     // 16 bytes of memory, 2 table entries
-    try w.section(.custom, "\x08dylink.0" ++ "\x01\x04\x10\x02\x02\x00");
+    try w.section(.custom, "\x08dylink.0" ++ "\x01\x04\x10\x00\x02\x00");
     try w.section(.type, "\x01\x60\x00\x00");
-    try w.section(.import, "\x04" ++
-        "\x03env\x0d__memory_base\x03\x7e\x00" ++ "\x03env\x0c__table_base\x03\x7e\x00" ++
-        "\x03env\x19__indirect_function_table\x01\x70\x04\x02" ++ "\x07GOT.mem\x04weak\x03\x7e\x01");
+    try w.section(.import, "\x02" ++ "\x03env\x19__indirect_function_table\x01\x70\x04\x12" ++ "\x03env\x09kw_uk_tls\x03\x7e\x01");
     try w.section(.function, "\x02\x00\x00");
-    try w.section(.global, &.{ 1, i64_t, 0, op.global_get, 0, op.i64_const, 8, op.i64_add, op.end });
-    try w.section(.@"export", "\x01" ++ "\x18" ++ apply_relocs ++ "\x00\x01");
+    try w.section(.global, test_globals);
+    try w.section(.@"export", "\x01" ++ "\x09_rk_start\x00\x01");
     try w.section(.start, &.{0});
-    try w.section(.element, &.{ 1, 0, op.global_get, 1, op.end, 2, 0, 1 });
+    try w.section(.element, test_elements);
     try w.section(.code, &.{ 2, 2, 0, op.end, 2, 0, op.end });
     try w.section(.data, data);
     return w.out.toOwnedSlice(gpa);
@@ -389,14 +318,13 @@ test "a program's data, table and start wait for the kernel" {
 
     try testing.expectEqual(null, try sectionOf(res, .start));
     try testing.expectEqualSlices(u8, &.{ 1, 0x70, 0x05, 18, 18 }, (try sectionOf(res, .table)).?);
-    try testing.expectEqualSlices(u8, "\x03" ++ "\x06kernel\x0d__memory_base\x03\x7e\x00" ++ "\x06kernel\x0c__table_base\x03\x7e\x00" ++
-        "\x06kernel\x0cGOT.mem.weak\x03\x7e\x01", (try sectionOf(res, .import)).?);
-    try testing.expectEqualSlices(u8, &.{ 1, i64_t, 0, op.i64_const, 0x80, 0x80, 0xc0, 0x00, op.i64_const, 8, op.i64_add, op.end }, (try sectionOf(res, .global)).?);
-    try testing.expectEqualSlices(u8, &.{ 1, 0, op.i64_const, 16, op.end, 2, 0, 1 }, (try sectionOf(res, .element)).?);
+    try testing.expectEqualSlices(u8, "\x01" ++ "\x06kernel\x09kw_uk_tls\x03\x7e\x01", (try sectionOf(res, .import)).?);
+    try testing.expectEqualSlices(u8, test_globals, (try sectionOf(res, .global)).?);
+    try testing.expectEqualSlices(u8, test_elements, (try sectionOf(res, .element)).?);
     try testing.expect(std.mem.endsWith(u8, (try sectionOf(res, .@"export")).?, "\x0f" ++ fork_state_export ++ "\x03\x02"));
-    // The two functions, then: start and relocations; the calls through the table.
+    // The two functions, then: the start; the calls through the table.
     try testing.expectEqualSlices(u8, &([_]u8{ 6, 2, 0, op.end, 2, 0, op.end } ++
-        [_]u8{ 6, 0, op.call, 0, op.call, 1, op.end } ++
+        [_]u8{ 4, 0, op.call, 0, op.end } ++
         [_]u8{ 9, 0, op.local_get, 1, op.local_get, 0, op.call_indirect, 4, 0, op.end } ++
         [_]u8{ 9, 0, op.local_get, 1, op.local_get, 0, op.call_indirect, 6, 0, op.end } ++
         [_]u8{ 13, 0, op.local_get, 1, op.local_get, 2, op.local_get, 3, op.local_get, 0, op.call_indirect, 8, 0, op.end }), (try sectionOf(res, .code)).?);

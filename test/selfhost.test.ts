@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
-// Automated 4-CPU SMP pic-mmu integration test for self-hosted builds inside rekernel
+// Automated 4-CPU SMP integration test for self-hosted builds inside a browser's guest
 // (C + CoW fork, C++17 native Wasm EH + fork/exec, CMake + Ninja -j4, Perl/Bison/Flex/M4/Make,
-// e2fsprogs mke2fs, and self-hosted Zig 0.17.1 compiling a wasm64-linux-musl pic-mmu binary).
+// e2fsprogs mke2fs, and self-hosted Zig 0.17.1 compiling a wasm64-linux-musl program).
 //
 // Build artifacts first with scripts/build-selfhost-test.sh, then run:
 //   REKERNEL_SELFHOST_TEST_KERNEL=build/selfhost-test.wasm \
 //   REKERNEL_SELFHOST_TEST_DISK=build/selfhost-test-tools.img \
-//   node --test test/pic-mmu-selfhost.test.ts
+//   node --test test/selfhost.test.ts
 
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
@@ -41,7 +41,7 @@ async function bootSelfHostTest(cpus = 4, memoryMiB = 2000): Promise<string> {
 	return output.replaceAll("\r", "");
 }
 
-describe("4-CPU SMP pic-mmu self-hosting toolchain", { skip }, () => {
+describe("4-CPU SMP self-hosting toolchain", { skip }, () => {
 	it("C/C++17 native EH + fork, CMake + Ninja -j4, Perl/Bison/Flex/Make, mke2fs, and Zig 0.17.1", async () => {
 		const out = await bootSelfHostTest(4, 2000);
 		const lines = out.split("\n");

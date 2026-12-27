@@ -60,7 +60,7 @@ const guest_c_malloc = struct {
 };
 
 /// Real freeing backing allocator (C malloc/free on wasm64 guest, page_allocator on host)
-/// so multi-pass Wasm instrumentation (`wasm_pic` -> `wasm_fork` -> `wasm_mmu`) frees each
+/// so multi-pass Wasm instrumentation (`wasm_task` -> `wasm_fork` -> `wasm_mmu`) frees each
 /// pass's intermediate buffers and internal arenas immediately instead of retaining them.
 pub const backing_allocator: std.mem.Allocator = if (is_guest)
     .{ .ptr = undefined, .vtable = &guest_c_malloc.vtable }

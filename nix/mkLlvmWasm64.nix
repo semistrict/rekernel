@@ -4,7 +4,7 @@
 # Hermetic Nix builder for self-hosted WebAssembly-only multicall LLVM 22
 # (`clang`, `clang++`, `wasm-ld`, `lld`, `llvm-ar`, `llvm-ranlib`, `llvm-nm`,
 # `llvm-strip`, `llvm-objcopy`, `llvm-objdump`, `llvm-readobj`, `llvm-readelf`,
-# `llvm-size`) compiled as a pure-Wasm64 `pic-mmu` binary (zero `fork()`).
+# `llvm-size`) compiled as one pure-Wasm64 program (zero `fork()`).
 #
 # Installs:
 #   $out/libexec/llvm/llvm  (+ symlinks for clang, clang++, wasm-ld, llvm-ar, ...)
@@ -27,7 +27,6 @@ let
   llvmMajor = pkgs.lib.versions.major llvmVersion;
 in
 {
-  # Their `pic` must be that of the link mode.
   sysroot,
   libcxx,
   linkMode,
@@ -277,68 +276,19 @@ EOF
 
     mkdir -p "$out/libexec/llvm" "$out/lib/clang/${llvmMajor}" "$out/bin"
     ${if linkMode == "relocatable" then ''
-      # For `rekernel seal`, which needs the custom sections (do NOT strip-all). Its wasm-ld/lld are
-      # those of llvm-driver.
+      # `rekernel seal` needs the custom sections (do NOT strip-all).
       cp "$WORK/build/bin/llvm" "$out/libexec/llvm/llvm"
-      chmod 0755 "$out/libexec/llvm/llvm"
-      for t in clang clang++ wasm-ld lld llvm-ar llvm-ranlib llvm-nm llvm-strip llvm-objcopy llvm-objdump llvm-readobj llvm-readelf llvm-size; do
-        ln -sf llvm "$out/libexec/llvm/$t"
-      done
-      for t in wasm-ld lld llvm-ar llvm-ranlib llvm-nm llvm-strip llvm-objcopy llvm-objdump llvm-readobj llvm-readelf llvm-size; do
-        ln -sf ../libexec/llvm/llvm "$out/bin/$t"
-      done
     '' else ''
       "${llvmBin}/llvm-strip" --strip-all -o "$out/libexec/llvm/llvm" "$WORK/build/bin/llvm"
-      chmod 0755 "$out/libexec/llvm/llvm"
-
-      # Build a standalone `pic-mmu` `lld-mmu` (`wasm-ld`/`lld`) so linking huge binaries
-      # (e.g. debug `-g` builds or 30+ MiB servers) gets full 4 GiB virtual memory and
-      # never hits NOMMU contiguous page-order limits, while `clang`/`clang++` stays in
-      # fast `pic` mode (~2.3x native compile speed).
-      cat > "$WORK/wasm_ld_main.cpp" <<'CEOF'
-#include <lld/Common/Driver.h>
-#include <llvm/Support/InitLLVM.h>
-#include <llvm/Support/raw_ostream.h>
-#include <llvm/ADT/ArrayRef.h>
-
-LLD_HAS_DRIVER(wasm)
-
-int main(int argc, char **argv) {
-  llvm::InitLLVM X(argc, argv);
-  llvm::ArrayRef<const char *> args(argv, argv + argc);
-  auto res = lld::lldMain(args, llvm::outs(), llvm::errs(),
-                          {{lld::Wasm, &lld::wasm::link}});
-  return res.retCode;
-}
-CEOF
-      REKERNEL_LINK_MODE=pic-mmu "$WORK/tc/c++" -O2 -std=c++17 -fno-exceptions -fno-rtti -DNDEBUG \
-        -I"$WORK/src/llvm/include" -I"$WORK/build/include" \
-        -I"$WORK/src/lld/include" -I"$WORK/build/tools/lld/include" \
-        -c "$WORK/wasm_ld_main.cpp" -o "$WORK/wasm_ld_main.o"
-      REKERNEL_LINK_MODE=pic-mmu "$WORK/tc/c++" -Wl,--gc-sections \
-        "$WORK/wasm_ld_main.o" \
-        "$WORK/build/lib/liblldWasm.a" \
-        "$WORK/build/lib/liblldCommon.a" \
-        "$WORK/build/lib/"libLLVM*.a \
-        -o "$WORK/lld-mmu.raw"
-      "${llvmBin}/llvm-strip" --strip-all -o "$out/libexec/llvm/lld-mmu" "$WORK/lld-mmu.raw"
-      chmod 0755 "$out/libexec/llvm/lld-mmu"
-      grep -a -q "rekernel.mmu" "$out/libexec/llvm/lld-mmu" || {
-        echo "error: lld-mmu is missing rekernel.mmu software-MMU instrumentation" >&2
-        exit 1
-      }
-
-      for t in clang clang++ llvm-ar llvm-ranlib llvm-nm llvm-strip llvm-objcopy llvm-objdump llvm-readobj llvm-readelf llvm-size; do
-        ln -sf llvm "$out/libexec/llvm/$t"
-      done
-      for t in wasm-ld lld; do
-        ln -sf lld-mmu "$out/libexec/llvm/$t"
-        ln -sf ../libexec/llvm/lld-mmu "$out/bin/$t"
-      done
-      for t in llvm-ar llvm-ranlib llvm-nm llvm-strip llvm-objcopy llvm-objdump llvm-readobj llvm-readelf llvm-size; do
-        ln -sf ../libexec/llvm/llvm "$out/bin/$t"
-      done
     ''}
+    chmod 0755 "$out/libexec/llvm/llvm"
+    for t in clang clang++; do
+      ln -sf llvm "$out/libexec/llvm/$t"
+    done
+    for t in wasm-ld lld llvm-ar llvm-ranlib llvm-nm llvm-strip llvm-objcopy llvm-objdump llvm-readobj llvm-readelf llvm-size; do
+      ln -sf llvm "$out/libexec/llvm/$t"
+      ln -sf ../libexec/llvm/llvm "$out/bin/$t"
+    done
     cp -a "$WORK/build/lib/clang/${llvmMajor}/." "$out/lib/clang/${llvmMajor}/"
 
     ${pkgs.lib.optionalString buildDevLibs ''

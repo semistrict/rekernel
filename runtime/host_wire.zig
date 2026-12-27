@@ -251,12 +251,11 @@ const program_file_header = "\x00asm\x01\x00\x00\x00";
 const program_file_section = "rekernel.program";
 
 /// The file for the program `name`, whose data takes `mem_size` bytes, in `buf`.
-pub fn writeProgramFile(buf: []u8, name: []const u8, mem_size: u64, mem_align: u64) error{NoSpaceLeft}![]const u8 {
+pub fn writeProgramFile(buf: []u8, name: []const u8, mem_size: u64) error{NoSpaceLeft}![]const u8 {
     var info_buf: [32]u8 = undefined;
     var info: std.Io.Writer = .fixed(&info_buf);
     info.writeUleb128(mem_size) catch return error.NoSpaceLeft;
-    info.writeUleb128(std.math.log2_int(u64, @max(mem_align, 1))) catch return error.NoSpaceLeft;
-    info.writeAll("\x00\x00") catch return error.NoSpaceLeft; // no table
+    info.writeAll("\x00\x00\x00") catch return error.NoSpaceLeft; // no alignment, and no table
     var out: std.Io.Writer = .fixed(buf);
     writeProgramFileTo(&out, name, info.buffered()) catch return error.NoSpaceLeft;
     return out.buffered();
@@ -296,14 +295,14 @@ pub fn programFileName(file: []const u8) ?[]const u8 {
 
 test "a program's file has its name" {
     var buf: [128]u8 = undefined;
-    const file = try writeProgramFile(&buf, "clang", 5 << 20, 64);
+    const file = try writeProgramFile(&buf, "clang", 5 << 20);
     try std.testing.expectEqualStrings("clang", programFileName(file).?);
-    try std.testing.expectEqualStrings("\x00asm\x01\x00\x00\x00\x00\x12\x08dylink.0\x01\x07\x80\x80\xc0\x02\x06\x00\x00", file[0..28]);
+    try std.testing.expectEqualStrings("\x00asm\x01\x00\x00\x00\x00\x12\x08dylink.0\x01\x07\x80\x80\xc0\x02\x00\x00\x00", file[0..28]);
     for (0..file.len) |len| {
         const name = programFileName(file[0..len]) orelse continue;
         try std.testing.expect(name.len < 5);
     }
-    try std.testing.expectError(error.NoSpaceLeft, writeProgramFile(buf[0..40], "clang", 0, 1));
+    try std.testing.expectError(error.NoSpaceLeft, writeProgramFile(buf[0..40], "clang", 0));
     // A program that is there itself.
     try std.testing.expectEqual(null, programFileName(program_file_header ++ "\x00\x0a\x08dylink.0\x00\x01\x04\x01\x60\x00\x00"));
 }

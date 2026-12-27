@@ -13,7 +13,7 @@ pub const ext2 = @import("ext2.zig");
 pub const xfs = @import("xfs.zig");
 pub const wasm = @import("wasm.zig");
 pub const wasm_obj = @import("wasm_obj.zig");
-pub const wasm_pic = @import("wasm_pic.zig");
+pub const wasm_task = @import("wasm_task.zig");
 pub const wasm_fork = @import("wasm_fork.zig");
 pub const wasm_mmu = @import("wasm_mmu.zig");
 pub const wasm_window = @import("wasm_window.zig");
@@ -653,6 +653,6 @@ pub fn main(init: std.process.Init) !void {
 test {
     _ = @import("obj_cache.zig");
     _ = @import("wasm_opt.zig");
-    _ = @import("wasm_pic.zig");
+    _ = @import("wasm_task.zig");
     std.testing.refAllDecls(@This());
 }

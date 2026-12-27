@@ -61,7 +61,7 @@ fn detectPrefix(arena: std.mem.Allocator, argv0: []const u8) []const u8 {
 
 fn configureGuestDefaults(arena: std.mem.Allocator, env_map: *tc_os.GuestEnv, prefix: []const u8) !void {
     try env_map.setDefault(arena, "REKERNEL_KIT", prefix);
-    try env_map.setDefault(arena, "REKERNEL_LINK_MODE", "pic-mmu");
+    try env_map.setDefault(arena, "REKERNEL_LINK_MODE", "program");
 
     const sysroot = try std.fmt.allocPrint(arena, "{s}/sysroot", .{prefix});
     if (tc_os.fileExists({}, sysroot)) {

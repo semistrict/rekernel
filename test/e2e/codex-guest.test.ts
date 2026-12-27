@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
-// End-to-end 4-CPU SMP pic-mmu guest tests for pure-wasm64 Codex CLI,
+// End-to-end 4-CPU SMP guest tests for pure-wasm64 Codex CLI,
 // Codex app-server JSON-RPC, host-JS (kwjs) proxy-process socket stdio,
 // and T3 Code server provider probing against a deterministic local
 // fake OpenAI Responses API server (`test/e2e/fake-responses-server.py`).

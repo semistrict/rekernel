@@ -6,8 +6,8 @@
 const std = @import("std");
 const tc_os = @import("tc_os.zig");
 const wasm_fork = @import("wasm_fork.zig");
-const wasm_pic = @import("wasm_pic.zig");
 const wasm_static = @import("wasm_static.zig");
+const wasm_task = @import("wasm_task.zig");
 
 /// A program imports the kernel's memory, whose maximum must not be above the one that the
 /// import declares. The program uses what the kernel gives it, so declare the most there can be.
@@ -33,11 +33,9 @@ const kernel_symbols = [_][]const u8{
     "asyncify_start_rewind",
     "asyncify_stop_rewind",
     "asyncify_get_state",
-    wasm_pic.preempt_import,
+    wasm_task.preempt_import,
     "__stack_pointer",
     "__indirect_function_table",
-    "__memory_base",
-    "__table_base",
     "__tls_base",
     "__tls_size",
     "__tls_align",
@@ -57,20 +55,9 @@ pub fn isOfKernel(symbol: []const u8) bool {
     return false;
 }
 
-/// Where a program has its memory.
-pub const Position = enum {
-    /// At the one address that all have in an address space of their own.
-    own,
-    /// Wherever the kernel has room in its memory. All objects have to be position-independent.
-    any,
-};
-
 pub const Options = struct {
     /// The program's objects and libraries, and what else the linker is told. libc.a comes after them.
     args: []const []const u8,
-    position: Position = .own,
-    /// It can call `fork()`, which costs only a program that does.
-    allow_fork: bool = true,
     allow_undefined: bool = false,
     /// Where the linker writes to.
     path: []const u8,
@@ -96,15 +83,12 @@ pub const Linker = struct {
             // Function names stay, for stack traces: a trap in the program has no other trace.
             "--strip-debug",
             "--import-table",
-            // `wasm_pic.zig` drops these exports again.
-            "--export=" ++ wasm_pic.tls_base_export,
-            "--export=" ++ wasm_pic.tls_size_export,
-            "--export=" ++ wasm_pic.tls_align_export,
+            // `wasm_task.zig` drops these exports again.
+            "--export=" ++ wasm_task.tls_base_export,
+            "--export=" ++ wasm_task.tls_size_export,
+            "--export=" ++ wasm_task.tls_align_export,
         });
-        try argv.appendSlice(arena, switch (options.position) {
-            .own => &wasm_static.linker_args,
-            .any => &.{ "--experimental-pic", "-pie" },
-        });
+        try argv.appendSlice(arena, &wasm_static.linker_args);
 
         const undefined_symbols = try temporaryPath(arena, io);
         defer tc_os.deleteFile(arena, io, undefined_symbols);
@@ -116,10 +100,7 @@ pub const Linker = struct {
         }
 
         const start = argv.items.len;
-        const plain_start = try linker.library(arena, "crt0_program.o");
-        const fork_start = try linker.library(arena, "crt0_fork.o");
-        const try_fork = options.allow_fork and tc_os.fileExists(io, fork_start);
-        try argv.append(arena, if (try_fork) fork_start else plain_start);
+        try argv.append(arena, try linker.library(arena, "crt0_fork.o"));
         try argv.appendSlice(arena, options.args);
         for ([_][]const u8{ "libc.a", "libcompiler_rt.a" }) |name| {
             const path = try linker.library(arena, name);
@@ -128,21 +109,15 @@ pub const Linker = struct {
         try argv.appendSlice(arena, &.{ "-o", options.path });
 
         var linked = try runLinker(gpa, arena, io, argv.items, options.path);
-        if (try_fork) {
-            // With `--gc-sections`, the `fork()` of crt0_fork.o is still there only if the program can get to it.
-            // Without it, the program starts as others do, and does not pay for it.
-            const forks = wasm_fork.importsStartUnwind(linked) catch |err| {
-                gpa.free(linked);
-                return err;
-            };
-            if (!forks) {
-                gpa.free(linked);
-                argv.items[start] = plain_start;
-                linked = try runLinker(gpa, arena, io, argv.items, options.path);
-            }
-        }
-        if (options.position == .any) return linked;
         defer gpa.free(linked);
+        // With `--gc-sections`, the `fork()` of crt0_fork.o is still there only if the program can get to it.
+        // Without it, the program starts as others do, and does not pay for it.
+        if (!try wasm_fork.importsStartUnwind(linked)) {
+            gpa.free(linked);
+            linked = &.{};
+            argv.items[start] = try linker.library(arena, "crt0_program.o");
+            linked = try runLinker(gpa, arena, io, argv.items, options.path);
+        }
         return wasm_static.frame(gpa, linked);
     }
 

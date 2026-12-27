@@ -94,7 +94,7 @@ fn guestPath(a: std.mem.Allocator, path: []const u8) ![]const u8 {
 fn nameFile(a: std.mem.Allocator, job: *const Job) ![]const u8 {
     const name = try guestPath(a, job.path);
     const buf = try a.alloc(u8, name.len + 128);
-    return host_wire.writeProgramFile(buf, name, job.data.data.mem_size, job.data.data.mem_align);
+    return host_wire.writeProgramFile(buf, name, job.data.data.mem_size);
 }
 
 test "files that are no programs stay" {

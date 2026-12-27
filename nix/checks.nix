@@ -47,7 +47,7 @@ let
       mkdir -p "$out/bin"
     ''
     + lib.concatStrings (lib.mapAttrsToList (name: source: ''
-      $CC -Wall -O2 -DOWN_ADDRESSES ${source} -o "$out/bin/${name}"
+      $CC -Wall -O2 ${source} -o "$out/bin/${name}"
     '') programs)
   );
   programsImage = lib.makeOverridable mkUnikernel {

@@ -36,13 +36,9 @@ const fork_state = "0x5F_rk_fork_state";
 /// Imports that are not the kernel's export of the same name.
 const special = [_]struct { name: []const u8, type: []const u8, value: []const u8 }{
     .{ .name = "memory", .type = "wasm_rt_shared_memory_t*", .value = "k->memory" },
-    .{ .name = "0x5F_memory_base", .type = "u64*", .value = "&memory_base" },
-    .{ .name = "0x5F_table_base", .type = "u64*", .value = "&table_base" },
     .{ .name = "0x5F_stack_pointer", .type = "u64*", .value = "&k->stack_pointer" },
     .{ .name = "kw_uk_tls", .type = "u64*", .value = "&k->thread_pointer" },
 };
-/// Addresses of weak symbols that nothing defines.
-const got_prefix = "GOT0x2E";
 
 /// A function that `wasm2c` declares in a header, or the accessor of a global.
 const Declaration = struct {
@@ -102,7 +98,7 @@ const Glue = struct {
         try g.collect(p.header, try std.fmt.allocPrint(g.arena, "w2c_{s}_", .{p.module}), &exports);
         try w.writeAll("  {.name = ");
         try writeString(w, p.name);
-        try w.print(", .instance_size = sizeof(w2c_{s}), .mem_size = {d}, .mem_align = {d},\n", .{ p.module, p.data.mem_size, p.data.mem_align });
+        try w.print(", .instance_size = sizeof(w2c_{s}), .mem_size = {d},\n", .{ p.module, p.data.mem_size });
         // They take a pointer to the program's own type, where the table has any.
         try w.print("   .instantiate = (void *)wasm2c_{0s}_instantiate, .deinit = (void *)wasm2c_{0s}_free", .{p.module});
         for (entries) |entry| {
@@ -124,7 +120,6 @@ const Glue = struct {
             if (!std.mem.eql(u8, s.type, import.result)) return g.misfit("programs import {s} as {s}", .{ import.name, import.result });
             return w.print(" return {s}; }}\n", .{s.value});
         };
-        if (std.mem.startsWith(u8, import.name, got_prefix)) return w.writeAll(" return &k->none; }\n");
         if (std.mem.endsWith(u8, import.result, "*")) {
             return g.misfit("programs import the global {s}, which the kernel does not have", .{import.name});
         }
@@ -159,7 +154,6 @@ pub fn generate(arena: std.mem.Allocator, kernel_header: []const u8, programs: [
     const w = &out.writer;
     try w.writeAll("/* By rekernel's src/program_glue.zig. */\n#include \"uk_programs.h\"\n");
     for (programs) |p| try w.print("#include \"{s}.h\"\n", .{p.module});
-    try w.print("\nstatic u64 memory_base = {d}, table_base = {d};\n", .{ wasm_window.memory_base, wasm_window.table_base });
     try w.writeAll("\nconst struct uk_program uk_programs[] = {\n");
     for (programs) |p| try g.writeProgram(w, p);
     try w.print("}};\nconst size_t uk_program_count = {d};\n\n", .{programs.len});
@@ -201,7 +195,7 @@ const test_exports =
 ;
 
 fn testGenerate(arena: std.mem.Allocator, header: []const u8, problem: *[]const u8) ![]u8 {
-    return generate(arena, test_kernel, &.{.{ .name = "/bin/a\"?", .module = "prog_a", .header = header, .data = .{ .mem_size = 4096, .mem_align = 16 } }}, problem);
+    return generate(arena, test_kernel, &.{.{ .name = "/bin/a\"?", .module = "prog_a", .header = header, .data = .{ .mem_size = 4096 } }}, problem);
 }
 
 test "a program calls the kernel's exports" {
@@ -211,9 +205,7 @@ test "a program calls the kernel's exports" {
     errdefer std.debug.print("{s}\n", .{problem});
     const code = try testGenerate(arena_state.allocator(), test_exports ++
         \\extern wasm_rt_shared_memory_t* w2c_kernel_memory(struct w2c_kernel*);
-        \\extern u64* w2c_kernel_0x5F_table_base(struct w2c_kernel*);
         \\extern u64* w2c_kernel_kw_uk_tls(struct w2c_kernel*);
-        \\extern u64* w2c_kernel_GOT0x2Emem0x2Eweak(struct w2c_kernel*);
         \\u64 w2c_kernel_kw_sys_read(struct w2c_kernel*, u64, u64, u64);
         \\void wasm_tailcall_w2c_kernel_kw_sys_read(void **instance_ptr, void *tail_call_stack, wasm_rt_tailcallee_t *next);
         \\void w2c_kernel_kw_uk_tls_set(struct w2c_kernel*, u64);
@@ -224,10 +216,8 @@ test "a program calls the kernel's exports" {
         \\#include "uk_programs.h"
         \\#include "prog_a.h"
         \\
-        \\static u64 memory_base = 1048576, table_base = 16;
-        \\
         \\const struct uk_program uk_programs[] = {
-        \\  {.name = "/bin/a\"\077", .instance_size = sizeof(w2c_prog_a), .mem_size = 4096, .mem_align = 16,
+        \\  {.name = "/bin/a\"\077", .instance_size = sizeof(w2c_prog_a), .mem_size = 4096,
         \\   .instantiate = (void *)wasm2c_prog_a_instantiate, .deinit = (void *)wasm2c_prog_a_free,
         \\   .entry = (void *)w2c_prog_a_0x5Frk_start,
         \\   .init_data = (void *)w2c_prog_a_0x5F_rk_init_data,
@@ -238,9 +228,7 @@ test "a program calls the kernel's exports" {
         \\const size_t uk_program_count = 1;
         \\
         \\wasm_rt_shared_memory_t* w2c_kernel_memory(struct w2c_kernel *k) { return k->memory; }
-        \\u64* w2c_kernel_0x5F_table_base(struct w2c_kernel *k) { return &table_base; }
         \\u64* w2c_kernel_kw_uk_tls(struct w2c_kernel *k) { return &k->thread_pointer; }
-        \\u64* w2c_kernel_GOT0x2Emem0x2Eweak(struct w2c_kernel *k) { return &k->none; }
         \\u64 w2c_kernel_kw_sys_read(struct w2c_kernel *k, u64 a0, u64 a1, u64 a2) {
         \\  uk_enter_kernel(k);
         \\  u64 r = w2c_uk_kw_sys_read(k->cpu->kernel, a0, a1, a2);

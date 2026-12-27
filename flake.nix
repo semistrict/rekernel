@@ -68,7 +68,7 @@
                 ./src/tc_guest_posix.c
                 ./src/wasm_codec.zig
                 ./src/wasm_obj.zig
-                ./src/wasm_pic.zig
+                ./src/wasm_task.zig
                 ./src/wasm_fork.zig
                 ./src/wasm_fork_function.zig
                 ./src/wasm_liveness.zig
@@ -154,24 +154,12 @@
           # Standard Linux 7.4 SMP pure-wasm64 kernel kit (vmlinux.o + sysroot + patched wasm-ld).
           kernelKit = self.lib.${system}.mkKernelKit { };
 
-          # What the guest's programs are compiled with: those that are fused into the kernel, and
-          # those that have an address space of their own.
+          # What the guest's programs are compiled with.
           sysroot = self.lib.${system}.mkSysroot { };
           libcxx = self.lib.${system}.mkLibcxx { inherit sysroot; };
-          # The same for programs that a browser's guest runs in the kernel's memory, wherever there
-          # is room: link modes `pic` and `pic-fork`.
-          picSysroot = self.lib.${system}.mkSysroot { pic = true; };
-          picLibcxx = self.lib.${system}.mkLibcxx { sysroot = picSysroot; pic = true; };
 
-          llvmWasm64 = self.lib.${system}.mkLlvmWasm64 {
-            sysroot = picSysroot;
-            libcxx = picLibcxx;
-            linkMode = "pic";
-          };
-          guestToolchain = self.lib.${system}.mkGuestToolchain {
-            sysroot = picSysroot;
-            linkMode = "pic";
-          };
+          llvmWasm64 = self.lib.${system}.mkLlvmWasm64 { inherit sysroot libcxx; linkMode = "program"; };
+          guestToolchain = self.lib.${system}.mkGuestToolchain { inherit sysroot; linkMode = "program"; };
           zigWasm64 = self.lib.${system}.mkZigWasm64 { inherit sysroot libcxx llvmWasm64; };
 
           distroPkgs = self.lib.${system}.mkDistroPkgs { };
@@ -328,7 +316,7 @@
             };
         in
         {
-          inherit rekernel toolchain compilerDriver wasm2c kernelLld kernelKit sysroot libcxx picSysroot picLibcxx llvmWasm64 guestToolchain zigWasm64 python gnuUserland codex guestTools postgresql_17 redis distroDisk selfHostDisk selfHostImage;
+          inherit rekernel toolchain compilerDriver wasm2c kernelLld kernelKit sysroot libcxx llvmWasm64 guestToolchain zigWasm64 python gnuUserland codex guestTools postgresql_17 redis distroDisk selfHostDisk selfHostImage;
           default = rekernel;
         });
 
@@ -416,8 +404,7 @@
               kitDir = pkgSet.sysroot;
             } // args);
 
-          # The same, but with programs that the kernel runs from files
-          # (software-MMU isolated with automatic CoW fork() detection).
+          # The same, but with programs that a guest in the browser runs from files.
           mkDistroPkgs = args:
             import ./nix/pkgs.nix ({
               inherit nixpkgs;
@@ -425,7 +412,7 @@
               localSystem = system;
               kitDir = pkgSet.sysroot;
               cxxSysroot = pkgSet.libcxx;
-              linkMode = "pic-mmu";
+              linkMode = "program";
             } // args);
 
           mkUnikernel = import ./nix/mkUnikernel.nix {
@@ -472,7 +459,7 @@
           mkRustWasm64 = import ./nix/mkRustWasm64.nix {
             inherit pkgs;
             driver = pkgSet.compilerDriver;
-            inherit (pkgSet) sysroot picSysroot;
+            inherit (pkgSet) sysroot;
             targetSpec = ./examples/codex-wasm64/wasm64-unknown-linux-musl.json;
             patchesDir = ./examples/codex-wasm64/patches;
           };

@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
-// Post-link pass over a position-independent wasm64 program (`wasm-ld -pie`)
-// that the guest kernel runs in its own linear memory, as one of its tasks.
+// Post-link pass over a wasm64 program that the guest kernel runs from a file, as its tasks.
 //
-// Such a program differs from an ELF one in two ways the linker cannot fix:
+// Such a program differs from an ELF one in three ways the linker cannot fix:
 //
 //   - Nothing interrupts it. The kernel polls for its timer, IPIs and signals,
 //     so code without system calls would hold its CPU for as long as it runs
 //     and could not be killed. Each `loop` counts its iterations in a local
 //     and calls the kernel's `kw_uk_preempt` every `poll_interval` of them. For
 //     recursion, functions that call others count their calls in a global.
+//     (Native hosts interrupt it with signals, and it need not poll: `Options`.)
 //
 //   - wasm-ld keeps the thread's TLS block in `__tls_base`, one global of the
 //     instance, but all threads of the program share that instance. Under
@@ -18,19 +18,14 @@
 //     switches with the task (`kw_uk_tls`), so reads of `__tls_base` become
 //     `kw_uk_tls + offset`.
 //
-// A program that has an address space of its own is always at the same address
-// (`Options`), so its reads of `__memory_base` and `__table_base` become constants.
-// If a native host runs it there, signals interrupt it, and it need not poll.
+//   - Its `catch (...)` would stop exceptions of the kernel and the host, which
+//     end a task that way. It names the program's own exceptions instead.
 //
-// A program that uses fork() (link mode `pic-fork`) goes through Binaryen's
-// Asyncify after this. It imports the functions that unwind its call stack and
-// wind it up again, which Asyncify then puts in it. Here that means:
-//
-//   - A tail call becomes a call and a return, as Asyncify knows only those.
-//
-//   - The functions that call those imports do not poll. Whether the program
-//     unwinds is state of its instance, which it shares with its children, so
-//     no other task may run then. (All others do nothing but unwind meanwhile.)
+// A program that uses fork() goes through `wasm_fork.zig` after this. It imports
+// the functions that unwind its call stack and wind it up again, which that pass
+// then puts in it. The functions that call those do not poll: whether the program
+// unwinds is state of its instance, which its threads share, so no other task may
+// run then. (All others do nothing but unwind meanwhile.)
 
 const std = @import("std");
 const wasm_codec = @import("wasm_codec.zig");
@@ -43,18 +38,12 @@ const skipImmediates = wasm_codec.skipImmediates;
 
 pub const preempt_import = "kw_uk_preempt";
 pub const thread_pointer_import = "kw_uk_tls";
-pub const memory_base_import = "__memory_base";
-pub const table_base_import = "__table_base";
 pub const tls_base_export = "__tls_base";
 pub const tls_size_export = "__tls_size";
 pub const tls_align_export = "__tls_align";
 
-/// Where a function table of a program's own has its functions. Pointers to functions have meanings below that: null,
-/// SIG_IGN (1) and SIG_HOLD (2), and other small numbers in some programs.
-pub const first_function = 16;
-
-/// The module that Asyncify's functions are imported from.
-const asyncify_module = "asyncify";
+/// The module that the functions of `wasm_fork.zig` are imported from.
+const unwind_module = "asyncify";
 
 /// Between two polls: iterations of the loops of one call of a function, and
 /// calls of functions that call others (a power of two).
@@ -78,9 +67,6 @@ pub const Result = struct {
 
 /// What is known when it is linked about how the program will run.
 pub const Options = struct {
-    /// Where it is loaded.
-    memory_base: ?i64 = null,
-    table_base: ?i64 = null,
     /// Whether it must ask for interrupts, as nothing stops its code.
     polls: bool = true,
     /// A load whose value is dropped still has to fault. `wasm2c` leaves it to the C compiler, which removes a
@@ -119,20 +105,11 @@ const Module = struct {
     /// Constant initialiser of each global the module defines, if it is one.
     global_values: std.ArrayList(?i64) = .empty,
     preempt_func: ?u32 = null,
-    asyncify_funcs: std.ArrayList(u32) = .empty,
+    unwind_funcs: std.ArrayList(u32) = .empty,
     thread_pointer: ?u32 = null,
     tls_base: ?u32 = null,
     tls_align: ?u32 = null,
-    /// The imported globals that Options makes constants.
-    memory_base: ?u32 = null,
-    table_base: ?u32 = null,
     options: Options = .{},
-
-    fn constantOf(m: *const Module, global: u32) ?i64 {
-        if (m.memory_base == global) return m.options.memory_base;
-        if (m.table_base == global) return m.options.table_base;
-        return null;
-    }
 
     fn parseTypes(m: *Module, gpa: std.mem.Allocator, r: *Reader) !void {
         for (0..try r.uleb(usize)) |_| {
@@ -224,7 +201,7 @@ const Module = struct {
                 .func => {
                     try r.skipLeb();
                     if (std.mem.eql(u8, field, preempt_import)) m.preempt_func = funcs;
-                    if (std.mem.eql(u8, module, asyncify_module)) try m.asyncify_funcs.append(gpa, funcs);
+                    if (std.mem.eql(u8, module, unwind_module)) try m.unwind_funcs.append(gpa, funcs);
                     funcs += 1;
                 },
                 .table => {
@@ -236,8 +213,6 @@ const Module = struct {
                     try r.skipLeb();
                     _ = try r.byte();
                     if (std.mem.eql(u8, field, thread_pointer_import)) m.thread_pointer = m.imported_globals;
-                    if (std.mem.eql(u8, field, memory_base_import)) m.memory_base = m.imported_globals;
-                    if (std.mem.eql(u8, field, table_base_import)) m.table_base = m.imported_globals;
                     m.imported_globals += 1;
                 },
                 .tag => {
@@ -313,8 +288,9 @@ fn isLoad(opcode: u8) bool {
     return opcode >= 0x28 and opcode <= 0x35;
 }
 
-fn drivesAsyncify(m: *const Module, code: []const u8) !bool {
-    if (m.asyncify_funcs.items.len == 0) return false;
+/// Whether a function unwinds the call stack for fork(), or winds it up again.
+fn unwinds(m: *const Module, code: []const u8) !bool {
+    if (m.unwind_funcs.items.len == 0) return false;
     var r: Reader = .{ .buf = code };
     while (!r.atEnd()) {
         const opcode = try r.byte();
@@ -322,7 +298,7 @@ fn drivesAsyncify(m: *const Module, code: []const u8) !bool {
         try skipImmediates(&r, opcode);
         if (opcode != op.call) continue;
         var callee = immediates;
-        if (std.mem.indexOfScalar(u32, m.asyncify_funcs.items, try callee.uleb(u32)) != null) return true;
+        if (std.mem.indexOfScalar(u32, m.unwind_funcs.items, try callee.uleb(u32)) != null) return true;
     }
     return false;
 }
@@ -413,7 +389,7 @@ fn rewriteBody(gpa: std.mem.Allocator, m: *const Module, params: u32, body: []co
 
     var code: Writer = .{ .gpa = gpa };
     defer code.out.deinit(gpa);
-    const polls = m.options.polls and !try drivesAsyncify(m, body_code);
+    const polls = m.options.polls and !try unwinds(m, body_code);
     var has_loop = false;
     var has_call = false;
     while (!r.atEnd()) {
@@ -433,13 +409,6 @@ fn rewriteBody(gpa: std.mem.Allocator, m: *const Module, params: u32, body: []co
                 try code.sleb(try m.tlsOffset());
                 try code.bytes(&.{op.i64_add});
                 continue;
-            }
-            if (opcode == op.global_get) {
-                if (m.constantOf(index)) |value| {
-                    try code.bytes(&.{op.i64_const});
-                    try code.sleb(value);
-                    continue;
-                }
             }
             try code.bytes(body[start..r.pos]);
             continue;
@@ -644,12 +613,6 @@ fn rewriteBody(gpa: std.mem.Allocator, m: *const Module, params: u32, body: []co
             continue;
         }
         if (isCall(opcode)) has_call = true;
-        if (m.asyncify_funcs.items.len > 0 and (opcode == op.return_call or opcode == op.return_call_indirect)) {
-            try code.bytes(&.{if (opcode == op.return_call) op.call else op.call_indirect});
-            try code.bytes(body[start + 1 .. r.pos]);
-            try code.bytes(&.{op.@"return"});
-            continue;
-        }
         try code.bytes(body[start..r.pos]);
         if (opcode != op.loop or !polls) continue;
 
@@ -706,7 +669,7 @@ fn rewriteExports(gpa: std.mem.Allocator, payload: []const u8, out: *Writer) !vo
     try out.bytes(kept.out.items);
 }
 
-/// Rewrite a linked PIC program so that the kernel can preempt it and its
+/// Rewrite a linked program so that the kernel can preempt it and its
 /// threads each see their own TLS. The caller owns `bytes`.
 pub fn finalizeProgram(gpa: std.mem.Allocator, wasm: []const u8, options: Options) !Result {
     if (wasm.len < 8 or !std.mem.eql(u8, wasm[0..8], "\x00asm\x01\x00\x00\x00")) return error.InvalidWasmMagic;
@@ -866,22 +829,6 @@ test "finalizeProgram polls the kernel in functions that call others" {
     }, .{ .polled_functions = 1 });
 }
 
-test "finalizeProgram knows the address of a program that has a window of its own" {
-    const gpa = testing.allocator;
-    var w: Writer = .{ .gpa = gpa };
-    defer w.out.deinit(gpa);
-    try w.bytes("\x00asm\x01\x00\x00\x00");
-    try w.section(.type, "\x01\x60\x00\x00");
-    try w.section(.import, "\x02" ++ "\x03env\x0d__memory_base\x03\x7e\x00" ++ "\x03env\x0c__table_base\x03\x7e\x00");
-    try w.section(.function, "\x01\x00");
-    const code = [_]u8{ op.i64_add, op.drop, op.end };
-    try w.section(.code, &([_]u8{ 1, 8, 0, op.global_get, 0, op.global_get, 1 } ++ code));
-    const res = try finalizeProgram(gpa, w.out.items, .{ .memory_base = 0x100000, .table_base = 1 });
-    defer gpa.free(res.bytes);
-    const want = [_]u8{ 1, 11, 0, op.i64_const, 0x80, 0x80, 0xc0, 0x00, op.i64_const, 1 } ++ code;
-    try testing.expectEqualSlices(u8, &want, res.bytes[res.bytes.len - want.len ..]);
-}
-
 test "finalizeProgram leaves a program that is interrupted without polls, and its unused loads" {
     const gpa = testing.allocator;
     const module = try testModule(gpa, &.{
@@ -902,26 +849,17 @@ test "finalizeProgram leaves a program that is interrupted without polls, and it
     try testing.expectEqualSlices(u8, &want, res.bytes[res.bytes.len - want.len ..]);
 }
 
-/// Function 1 is Asyncify's start_unwind, 2 the module's own.
-fn expectForkingBody(body: []const u8, want: []const u8) !void {
+test "finalizeProgram has no poll in a function that unwinds the call stack" {
     const gpa = testing.allocator;
-    const module = try testModuleImporting(gpa, "\x03", "\x08asyncify\x0cstart_unwind\x00\x00", body, 1);
+    // Function 1 is start_unwind, 2 the module's own: loop call 1 call 2 br 0 end end
+    const body = [_]u8{ op.loop, op.void_block, op.call, 1, op.call, 2, 0x0c, 0, op.end, op.end };
+    const module = try testModuleImporting(gpa, "\x03", "\x08asyncify\x0cstart_unwind\x00\x00", &body, 1);
     defer gpa.free(module);
     const res = try finalizeProgram(gpa, module, .{});
     defer gpa.free(res.bytes);
-    try testing.expectEqualSlices(u8, want, res.bytes[res.bytes.len - want.len ..]);
-}
-
-test "finalizeProgram takes tail calls out of a program that uses fork()" {
-    // block return_call 2 end; return_call_indirect (type 0) (table 0); end
-    const body = [_]u8{ 0x02, op.void_block, op.return_call, 2, op.end, op.return_call_indirect, 0, 0, op.end };
-    try expectForkingBody(&body, &.{ 0x02, op.void_block, op.call, 2, op.@"return", op.end, op.call_indirect, 0, 0, op.@"return", op.end });
-}
-
-test "finalizeProgram has no poll in a function that drives Asyncify" {
-    // loop call 1 call 2 br 0 end end, after its one i64 local
-    const body = [_]u8{ op.loop, op.void_block, op.call, 1, op.call, 2, 0x0c, 0, op.end, op.end };
-    try expectForkingBody(&body, &([_]u8{ 1, 1, 0x7e } ++ body));
+    // After its one i64 local.
+    const want = [_]u8{ 1, 1, 0x7e } ++ body;
+    try testing.expectEqualSlices(u8, &want, res.bytes[res.bytes.len - want.len ..]);
 }
 
 test "finalizeProgram makes __tls_base relative to the thread pointer" {

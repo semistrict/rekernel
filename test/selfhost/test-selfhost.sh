@@ -1,10 +1,10 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 rekernel contributors
-# Automated 4-CPU SMP pic-mmu self-hosting integration test:
+# Automated 4-CPU SMP self-hosting integration test:
 # Verifies in-guest C (fork CoW), C++17 native Wasm EH + fork/exec, CMake + Ninja -j4,
 # Perl + Bison + Flex + M4 + GNU Make -j4, e2fsprogs (mke2fs), and Zig 0.17.1 compiling
-# a wasm64-linux-musl pic-mmu binary inside rekernel itself.
+# a wasm64-linux-musl program inside rekernel itself.
 set -euo pipefail
 
 export PATH=/opt/w64/bin:/usr/bin:/bin
@@ -22,7 +22,7 @@ if [ "${cpus:-0}" -ne 4 ]; then
 fi
 echo "ok selfhost_smp_cpus ($cpus)"
 
-# 1. C compiler (cc) + pic-mmu CoW fork() isolation
+# 1. C compiler (cc) + CoW fork() isolation
 mkdir -p /tmp/sh-c
 cat > /tmp/sh-c/cow_fork.c <<'EOF'
 #include <stdio.h>
@@ -205,7 +205,7 @@ mke2fs -t ext4 -L shdisk -O ^has_journal,^metadata_csum -b 4096 -F /tmp/sh-ext4.
 e2fsck -fn /tmp/sh-ext4.img >/dev/null
 echo "ok selfhost_mke2fs"
 
-# 6. Self-hosted Zig 0.17.1 compiling & linking a wasm64-linux-musl pic-mmu binary
+# 6. Self-hosted Zig 0.17.1 compiling & linking a wasm64-linux-musl program
 zig_ver="$(zig version)"
 [ "$zig_ver" = "0.17.1" ]
 mkdir -p /tmp/sh-zig /tmp/zig-cache /tmp/zig-local
@@ -223,9 +223,9 @@ EOF
 zig build-obj \
   -target wasm64-linux-musl \
   -mcpu mvp+atomics+bulk_memory+sign_ext+nontrapping_fptoint+mutable_globals+simd128+extended_const+exception_handling \
-  -fPIC -OReleaseSafe -fstrip -lc -fno-single-threaded \
+  -OReleaseSafe -fstrip -lc -fno-single-threaded \
   -femit-bin=/tmp/sh-zig/hello.o /tmp/sh-zig/hello.zig
-REKERNEL_LINK_MODE=pic-mmu cc /tmp/sh-zig/hello.o -o /tmp/sh-zig/hello
+REKERNEL_LINK_MODE=program cc /tmp/sh-zig/hello.o -o /tmp/sh-zig/hello
 out_zig="$(/tmp/sh-zig/hello)"
 [ "$out_zig" = "zig_selfhost_ok=0.17.1" ]
 echo "ok selfhost_zig"

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
-//! Reading and writing WebAssembly modules, for the passes over programs (`wasm_pic.zig`, `wasm_mmu.zig`,
+//! Reading and writing WebAssembly modules, for the passes over programs (`wasm_task.zig`, `wasm_mmu.zig`,
 //! `wasm_window.zig`).
 
 const std = @import("std");
@@ -345,9 +345,7 @@ pub fn skipImmediates(r: *Reader, opcode: u8) !void {
 /// How much memory and table a program needs, from its first section, "dylink.0".
 pub const DylinkInfo = struct {
     mem_size: u64 = 0,
-    mem_align: u64 = 1,
     table_size: u64 = 0,
-    table_align: u64 = 1,
 };
 
 /// `payload` begins after the name of the section.
@@ -361,11 +359,8 @@ pub fn parseDylink(payload: []const u8) !DylinkInfo {
         if (sub_end > payload.len) return error.TruncatedWasm;
         if (sub_type == 1) { // WASM_DYLINK_MEM_INFO
             info.mem_size = try r.uleb(u64);
-            const ma = try r.uleb(u6);
-            info.mem_align = @as(u64, 1) << ma;
+            _ = try r.uleb(u6); // alignment of the memory
             info.table_size = try r.uleb(u64);
-            const ta = try r.uleb(u6);
-            info.table_align = @as(u64, 1) << ta;
         }
         r.pos = sub_end;
     }

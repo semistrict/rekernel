@@ -2,7 +2,7 @@
 # Copyright (C) 2026 rekernel contributors
 #
 # Hermetic Nix builder for the self-hosted guest `rekernel-toolchain` multicall
-# driver (compiled from the exact same `src/toolchain.zig` + `wasm_obj`/`wasm_pic`/
+# driver (compiled from the exact same `src/toolchain.zig` + `wasm_obj`/`wasm_task`/
 # `wasm_fork`/`wasm_mmu` passes as host `rekernel`, with zero shell wrappers and
 # zero `fork()` overhead).
 {
@@ -18,7 +18,6 @@ let
   wasmLdBin = "${llvmPkgs.lld}/bin/wasm-ld";
 in
 {
-  # Its `pic` must be that of the link mode.
   sysroot,
   linkMode,
   name ? "rekernel-wasm64-guest-toolchain",
@@ -49,7 +48,7 @@ pkgs.stdenv.mkDerivation {
     zig build-obj \
       -target wasm64-freestanding \
       -mcpu mvp+atomics+bulk_memory+sign_ext+nontrapping_fptoint+mutable_globals+simd128+extended_const+exception_handling \
-      ${pkgs.lib.optionalString (linkMode == "pic" || linkMode == "pic-fork") "-fPIC"} -OReleaseFast \
+      -OReleaseFast \
       -femit-bin="$TMPDIR/toolchain_zig.o" \
       src/toolchain_guest_main.zig
 

@@ -4,8 +4,8 @@
 # Construct a full Nixpkgs `crossSystem` package set for SMP
 # `wasm64-unknown-linux-musl` using rekernel's pure-Zig `_toolchain` driver
 # (zero Node.js dependency). Its executables are relocatable wasm64 `.o` files to
-# fuse into multi-app unikernels via `mkUnikernel` / `rekernel seal`, or programs
-# that the kernel runs from files (`linkMode`).
+# make images of via `mkUnikernel` / `rekernel seal`, or programs that a guest in the
+# browser runs from files (`linkMode`).
 {
   nixpkgs,
   # `rekernel-toolchain`, the compiler driver.
@@ -16,11 +16,8 @@
   wasmLd ? null,
   clang ? null,
   llvmBin ? null,
-  # "relocatable": objects to fuse into a unikernel.
-  # "pic": plain position-independent programs without fork() instrumentation (`kitDir` and
-  # `cxxSysroot` have to be `pic` ones then, as for "pic-fork").
-  # "pic-fork" / "pic-mmu" / "pic-fork-mmu": auto-detect and instrument `fork()` at link time;
-  # "pic-mmu" / "pic-fork-mmu" also add software-MMU isolation + CoW fork().
+  # "relocatable": objects for `rekernel seal`.
+  # "program": programs with an address space of software each, for a guest in the browser.
   linkMode ? "relocatable",
   extraOverlays ? [ ],
 }:

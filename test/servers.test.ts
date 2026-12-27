@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
-// Automated 4-CPU SMP pic-mmu integration tests for unmodified multi-process
+// Automated 4-CPU SMP integration tests for unmodified multi-process
 // servers (PostgreSQL 17, Redis 8) and fork-avoidance cleanup (git, GNU make).
 //
 // Build artifacts first with scripts/build-server-test.sh, then run:
@@ -40,7 +40,7 @@ async function bootServerTest(script: string, cpus = 4, memoryMiB = 512): Promis
 	return output.replaceAll("\r", "");
 }
 
-describe("4-CPU SMP pic-mmu multi-process servers", { skip }, () => {
+describe("4-CPU SMP multi-process servers", { skip }, () => {
 	it("PostgreSQL 17: initdb, postmaster, 8 concurrent backends, shared_buffers, LWLocks, parallel DSM, restart", async () => {
 		const out = await bootServerTest("test-postgres.sh", 4, 512);
 		const lines = out.split("\n");
@@ -68,7 +68,7 @@ describe("4-CPU SMP pic-mmu multi-process servers", { skip }, () => {
 		assert.match(out, /^init: status 0 signal 0$/m, out);
 	});
 
-	it("git (real mmap + fork) and GNU make -j4 on 4-CPU pic-mmu", async () => {
+	it("git (real mmap + fork) and GNU make -j4 on 4 CPUs", async () => {
 		const out = await bootServerTest("test-git-make.sh", 4, 512);
 		const lines = out.split("\n");
 		assert.deepEqual(lines.filter((l) => l.startsWith("not ok")), [], out);

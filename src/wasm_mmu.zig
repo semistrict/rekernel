@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
-// Post-link software MMU pass over a wasm64 program (`wasm_static.zig`'s, or
-// one of `wasm-ld -pie`; after `wasm_pic.zig` and `wasm_fork.zig`).
+// Post-link software MMU pass over a wasm64 program (`wasm_static.zig`'s, after
+// `wasm_task.zig` and `wasm_fork.zig`).
 //
 // Each MMU-protected process runs in its own isolated 4 GiB virtual address
 // space (4 KiB pages, matching Linux PAGE_SHIFT=12) backed by a host-allocated
@@ -30,7 +30,7 @@
 
 const std = @import("std");
 const wasm_codec = @import("wasm_codec.zig");
-const wasm_pic = @import("wasm_pic.zig");
+const wasm_static = @import("wasm_static.zig");
 const ExternalKind = wasm_codec.ExternalKind;
 const Reader = wasm_codec.Reader;
 const Section = wasm_codec.Section;
@@ -55,9 +55,8 @@ const pt_mem_pages: u32 = 128; // 128 * 64 KiB = 8 MiB
 const max_group_span: u32 = 2048;
 const max_live_pbs: usize = 32;
 const max_hoisted_per_loop: usize = 3;
-/// Functions larger than this (or `__wasm_apply_data_relocs`) use compact helper
-/// calls so huge generated functions (e.g. Rust/codex reloc tables, PostgreSQL
-/// parsers/executors) stay well below V8's per-function limit and `mmu-verify.ts`'s
+/// Functions larger than this use compact helper calls so huge generated
+/// functions (e.g. PostgreSQL parsers/executors) stay well below V8's per-function limit and `mmu-verify.ts`'s
 /// live snapshot/work budgets.
 const compact_func_threshold: usize = 64 * 1024;
 /// Functions with at least this many original locals also use compact helper
@@ -67,12 +66,12 @@ const compact_locals_threshold: u32 = 256;
 /// Pad cold helpers past V8's default `--wasm-inlining-max-size=500` so TurboFan
 /// never inlines cold fault/cross-page loops into hot functions.
 const noinline_pad_nops: usize = 520;
-/// The base of what is at a constant offset from `__memory_base`, or from 0 in a program that is linked for the address
-/// that it has (`wasm_static.zig`) and so does not import that.
-const mem_base_sentinel: u32 = std.math.maxInt(u32) - 1;
+/// The base of an address that is known: the offset is all of it.
+const known_sentinel: u32 = std.math.maxInt(u32) - 1;
+/// A constant on the stack, which may become an address.
 const const_sentinel: u32 = std.math.maxInt(u32);
-/// Upper bound on constant offset K from page-aligned `__memory_base` (<= 256 MiB)
-/// so `(__memory_base + K + size) < 4 GiB` is guaranteed without a runtime >> 32 check.
+/// Known addresses from here on are treated as others are. (mmu-verify.ts has the same limit.) What a program has at
+/// known addresses is its data, which is far below it.
 const max_static_fast_offset: u64 = 0xE000_0000;
 
 pub const Stats = struct {
@@ -344,7 +343,6 @@ const Helpers = struct {
     f_store32_off_fast: u32,
     f_store64_off_fast: u32,
     g_mmu_epoch: u32,
-    g_memory_base: ?u32,
     t_clone: u32,
     t_sighandler: u32,
     t_sigaction: u32,
@@ -680,9 +678,8 @@ fn scalarLoadResultType(opcode: u8) u8 {
 /// Emit a complete single scalar load/store using a single combined fast-path
 /// branch (combining `pfn == 0`, `va >= 4 GiB`, and cross-page checks into one
 /// `if (unlikely)` with a compact non-inlineable cold helper call).
-/// When `static_page_off` is non-null, `va` (`mem_base_sentinel` + K) is statically
-/// proven `< 4 GiB` and single-page at offset `K & 0xfff`, eliding both the
-/// upper-32-bit check and the cross-page check!
+/// When `static_page_off` is non-null, `va` is known to be `< 4 GiB`, and the
+/// access to be in the one page, at that offset: neither needs a check.
 fn emitSingleScalarOp(
     code: *Writer,
     hints: *std.ArrayList(u32),
@@ -704,8 +701,7 @@ fn emitSingleScalarOp(
     const size = scalarAccessSize(item.opcode);
     const loc_val = if (is_store) val_locs[storeValTypeIndex(item.opcode)] else 0;
 
-    // Compact mode (for giant functions like __wasm_apply_data_relocs and huge >24 MiB modules
-    // like self-hosted zig/lld): emit a zero-spill 3-byte call (offset == 0) or 5-byte call
+    // Compact mode (for giant functions and huge >24 MiB modules like self-hosted zig/lld): emit a zero-spill 3-byte call (offset == 0) or 5-byte call
     // (`i32.const off; call *_off_fast` for `0 < offset < 4 GiB`) to tiny (~42-76 byte),
     // branch-hinted, TurboFan-inlinable fast-path helpers.
     if (compact) {
@@ -783,9 +779,8 @@ fn emitSingleScalarOp(
 
     const blk_type: u8 = if (is_store) op.void_block else scalarLoadResultType(item.opcode);
 
-    // Sound static fast-path: `va = __memory_base + K` with `0 <= K < 3.5 GiB`,
-    // page-aligned `__memory_base <= 256 MiB`, and `(K & 0xfff) + size <= 4096`.
-    // Provably `< 4 GiB` and single-page: elides `va >> 32`, `va & 0xfff`, and cross-page checks!
+    // A known address K, with `0 <= K < 3.5 GiB` and `(K & 0xfff) + size <= 4096`:
+    // `< 4 GiB` and in one page, so there is no check of `va >> 32`, nor one for a second page.
     if (static_page_off) |page_off| {
         stats.static_fast_accesses += 1;
         if (item.mem.offset != 0) {
@@ -1108,15 +1103,14 @@ const BaseExpr = struct {
     from_sp: bool = false,
 };
 
-/// The address of an access: what is known of its operand, and the offset that the instruction adds. A constant is one
-/// only in a program that is `linked_for_address`; elsewhere it is no address of the program's.
-fn addressOf(operand: ?BaseExpr, offset: u64, linked_for_address: bool) ?BaseExpr {
+/// The address of an access: what is known of its operand, and the offset that the instruction adds.
+fn addressOf(operand: ?BaseExpr, offset: u64) ?BaseExpr {
     const base = operand orelse return null;
     if (!base.ok or (base.offset < 0 and offset != 0)) return null;
     const address = std.math.add(i64, base.offset, std.math.cast(i64, offset) orelse return null) catch return null;
     if (base.local != const_sentinel) return .{ .local = base.local, .offset = address };
-    if (!linked_for_address or address < 0 or address >= max_static_fast_offset) return null;
-    return .{ .local = mem_base_sentinel, .offset = address };
+    if (address < 0 or address >= max_static_fast_offset) return null;
+    return .{ .local = known_sentinel, .offset = address };
 }
 
 const Group = struct {
@@ -1193,7 +1187,7 @@ const FuncPlan = struct {
     sites: []?SitePlan,
     groups: []Group,
     before_loop_groups: std.AutoHashMapUnmanaged(usize, std.ArrayList(u32)) = .empty,
-    /// `if` indices belonging to `wasm_pic`'s 1-in-4096 `kw_uk_preempt` poll (hint unlikely).
+    /// `if` indices belonging to `wasm_task`'s 1-in-4096 `kw_uk_preempt` poll (hint unlikely).
     poll_ifs: []bool,
     /// Live caches to zero on cold fault (at memory op) or right after `kw_uk_preempt` / impure call / catch / try_table exit.
     inval_at: []LiveCaches,
@@ -1237,7 +1231,6 @@ fn planFunction(
     all_types: []const FuncType,
     leaf_no_kernel_defs: []const bool,
     f_preempt: ?u32,
-    g_memory_base: ?u32,
     g_stack_pointer: ?u32,
     nparams: u32,
 ) !FuncPlan {
@@ -1248,7 +1241,7 @@ fn planFunction(
     @memset(poll_ifs, false);
 
     // 1. Abstract-interpret value stack to find (base_local + const_offset),
-    //    static (__memory_base + const_offset), and dedicated stack-frame locals.
+    //    known addresses, and dedicated stack-frame locals.
     //    A local is only eligible for stack-frame RW auto-upgrade if it is NOT a
     //    function parameter AND every assignment to it in the function is SP-derived
     //    (so LLVM local reuse for read-only/CoW pointers never triggers a spurious write fault).
@@ -1301,9 +1294,7 @@ fn planFunction(
                 }
             },
             0x23 => { // global.get
-                if (g_memory_base != null and item.imm_u32 == g_memory_base.?) {
-                    try vstk.append(arena, .{ .local = mem_base_sentinel, .offset = 0, .ok = true });
-                } else if (g_stack_pointer != null and item.imm_u32 == g_stack_pointer.?) {
+                if (g_stack_pointer != null and item.imm_u32 == g_stack_pointer.?) {
                     try vstk.append(arena, .{ .local = const_sentinel, .offset = 0, .ok = false, .from_sp = true });
                 } else {
                     try vstk.append(arena, null);
@@ -1318,19 +1309,7 @@ fn planFunction(
                     if (a_expr != null and b_expr != null) {
                         const ae = a_expr.?;
                         const be = b_expr.?;
-                        if (ae.local == mem_base_sentinel) {
-                            // Match mmu-verify.ts: only `mem_base_plus + non_neg_const < max_static_fast_offset`
-                            // (with `__memory_base` on the left and non-negative constant on the right).
-                            if (c == 0x7c and be.local == const_sentinel and be.offset >= 0) {
-                                const sum = @addWithOverflow(ae.offset, be.offset);
-                                if (sum[1] == 0 and sum[0] >= 0 and @as(u64, @intCast(sum[0])) < max_static_fast_offset) {
-                                    res = .{ .local = mem_base_sentinel, .offset = sum[0], .ok = ae.ok, .from_sp = ae.from_sp };
-                                }
-                            }
-                        } else if (be.local == mem_base_sentinel) {
-                            // `const + __memory_base` is not tracked as `mem_base_plus` by mmu-verify.ts.
-                            res = null;
-                        } else if (ae.local != const_sentinel and be.local == const_sentinel) {
+                        if (ae.local != const_sentinel and be.local == const_sentinel) {
                             const sum = if (c == 0x7c) @addWithOverflow(ae.offset, be.offset) else @subWithOverflow(ae.offset, be.offset);
                             if (sum[1] == 0) res = .{ .local = ae.local, .offset = sum[0], .ok = ae.ok, .from_sp = ae.from_sp };
                         } else if (c == 0x7c and ae.local == const_sentinel and be.local != const_sentinel) {
@@ -1345,7 +1324,7 @@ fn planFunction(
             },
             0x28...0x35 => { // scalar load
                 const top = if (vstk.items.len > 0) vstk.pop().? else null;
-                exprs[idx] = addressOf(top, item.mem.offset, g_memory_base == null);
+                exprs[idx] = addressOf(top, item.mem.offset);
                 try vstk.append(arena, null);
             },
             0x36...0x3e => { // scalar store: stack is [addr, val]
@@ -1353,20 +1332,20 @@ fn planFunction(
                     _ = vstk.pop();
                     const addr_e = vstk.pop().?;
                     if (addr_e) |be| if (sp_locals.contains(be.local)) try sp_has_write.put(arena, be.local, {});
-                    exprs[idx] = addressOf(addr_e, item.mem.offset, g_memory_base == null);
+                    exprs[idx] = addressOf(addr_e, item.mem.offset);
                 } else vstk.clearRetainingCapacity();
             },
             0xfd => {
                 if (item.subop == 0) { // v128.load
                     const top = if (vstk.items.len > 0) vstk.pop().? else null;
-                    exprs[idx] = addressOf(top, item.mem.offset, g_memory_base == null);
+                    exprs[idx] = addressOf(top, item.mem.offset);
                     try vstk.append(arena, null);
                 } else if (item.subop == 11) { // v128.store
                     if (vstk.items.len >= 2) {
                         _ = vstk.pop();
                         const addr_e = vstk.pop().?;
                         if (addr_e) |be| if (sp_locals.contains(be.local)) try sp_has_write.put(arena, be.local, {});
-                        exprs[idx] = addressOf(addr_e, item.mem.offset, g_memory_base == null);
+                        exprs[idx] = addressOf(addr_e, item.mem.offset);
                     } else vstk.clearRetainingCapacity();
                 } else {
                     vstk.clearRetainingCapacity();
@@ -1418,7 +1397,7 @@ fn planFunction(
         }
     }
 
-    // Detect wasm_pic's 1-in-4096 poll `if`: `if void; call f_preempt; [drop]; end`
+    // Detect wasm_task's 1-in-4096 poll `if`: `if void; call f_preempt; [drop]; end`
     if (f_preempt) |fp| {
         for (ops, 0..) |item, idx| {
             if (item.opcode != op.@"if") continue;
@@ -1560,10 +1539,10 @@ fn planFunction(
             const sz: u32 = opSize(item);
             inval_at[idx] = try collectLiveCaches(arena, &avail, fstk.items);
 
-            // Check if statically provable `mem_base_sentinel + K` single-page offset
+            // A known address, with all of the access in one page.
             var static_off: ?u32 = null;
             if (exprs[idx]) |be| {
-                if (be.local == mem_base_sentinel and be.offset >= 0 and
+                if (be.local == known_sentinel and be.offset >= 0 and
                     @as(u64, @intCast(be.offset)) < max_static_fast_offset and
                     ((@as(u64, @intCast(be.offset)) & page_mask) + sz) <= page_size)
                 {
@@ -1793,25 +1772,12 @@ fn planFunction(
     };
 }
 
-/// Push the address of what is `offset` bytes from `mem_base_sentinel`.
-fn emitStaticAddress(code: *Writer, h: *const Helpers, offset: i64) !void {
-    if (h.g_memory_base) |memory_base| {
-        try code.byte(op.global_get);
-        try code.uleb(memory_base);
-        if (offset == 0) return;
-    }
-    try code.byte(op.i64_const);
-    try code.sleb(offset);
-    if (h.g_memory_base != null) try code.byte(op.i64_add);
-}
-
 /// Emit speculative, non-faulting group initialization: sets `g.pb_local` (i64)
 /// to `(i64(pfn) << 12) | (va32 & 0xfff)` if the entire `[base + lo, base + hi)`
 /// span is already mapped in `pt` within a single 4 KiB page and `< 4 GiB`, or
 /// `0` otherwise (never faults speculatively on unexecuted paths or cold pages).
 fn emitGroupInit(
     code: *Writer,
-    h: *const Helpers,
     g: Group,
     loc_a: u32,
     loc_p: u32,
@@ -1819,16 +1785,16 @@ fn emitGroupInit(
     loc_off: u32,
 ) !void {
     const span: u32 = @intCast(g.hi - g.lo);
-    const static_same_page = g.base_local == mem_base_sentinel and
+    const static_same_page = g.base_local == known_sentinel and
         g.lo >= 0 and g.hi > g.lo and
         @as(u64, @intCast(g.hi)) <= max_static_fast_offset and
         ((@as(u64, @intCast(g.lo)) & page_mask) + span) <= page_size;
 
     if (static_same_page) {
-        // Sound static group fast-path: __memory_base is page-aligned <= 256 MiB,
-        // so [__memory_base + g.lo, __memory_base + g.hi) is provably < 4 GiB and single-page!
+        // All of [g.lo, g.hi) is < 4 GiB and in one page.
         const page_off: u32 = @intCast(@as(u64, @intCast(g.lo)) & page_mask);
-        try emitStaticAddress(code, h, g.lo);
+        try code.byte(op.i64_const);
+        try code.sleb(g.lo);
         try code.bytes(&.{ op.i32_wrap_i64, op.i32_const });
         try code.sleb(page_shift);
         try code.bytes(&.{ op.i32_shr_u, op.i32_const, 2, op.i32_shl, op.i32_load });
@@ -1855,13 +1821,14 @@ fn emitGroupInit(
         return;
     }
 
-    if (g.base_local == mem_base_sentinel) {
-        try emitStaticAddress(code, h, g.lo);
+    if (g.base_local == known_sentinel) {
+        try code.byte(op.i64_const);
+        try code.sleb(g.lo);
     } else {
         try code.byte(op.local_get);
         try code.uleb(g.base_local);
     }
-    if (g.base_local == mem_base_sentinel or g.lo == 0) {
+    if (g.base_local == known_sentinel or g.lo == 0) {
         try code.byte(op.local_set);
         try code.uleb(loc_a);
     } else if (g.lo > 0) {
@@ -1996,7 +1963,7 @@ fn emitGroupedOp(
     }
     if (refill_pb) {
         // Stack-neutral speculative refill: re-warms PB after cold page fault or kw_uk_preempt!
-        try emitGroupInit(code, h, g, loc_a, loc_p, loc_va32, loc_off);
+        try emitGroupInit(code, g, loc_a, loc_p, loc_va32, loc_off);
     }
     try code.byte(op.@"else");
     try code.byte(op.local_get);
@@ -2221,7 +2188,6 @@ fn buildInitDataHelper(
     arena: std.mem.Allocator,
     h: *const Helpers,
     orig_start_shifted: ?u32,
-    apply_relocs_shifted: ?u32,
     active_segs: []const ActiveDataSeg,
     hints_out: *std.ArrayList(u32),
 ) ![]u8 {
@@ -2229,8 +2195,7 @@ fn buildInitDataHelper(
     const decls: []const u8 = if (active_segs.len > 0) &.{ 2, 1, op.val_i64, 4, op.val_i32 } else &.{0};
     var code: Writer = .{ .gpa = arena };
     // Per Wasm instantiation semantics, initialize active data segments and drop
-    // them BEFORE invoking the original start function (e.g. __wasm_apply_global_relocs),
-    // and then invoke __wasm_apply_data_relocs (which reads GOT globals set by start).
+    // them BEFORE invoking the original start function.
     for (active_segs) |seg| {
         try code.bytes(seg.offset_expr); // pushes i64 dst
         try code.bytes(&.{ op.i32_const, 0 }); // src_off = 0
@@ -2244,10 +2209,6 @@ fn buildInitDataHelper(
     if (orig_start_shifted) |sf| {
         try code.byte(op.call);
         try code.uleb(sf);
-    }
-    if (apply_relocs_shifted) |rf| {
-        try code.byte(op.call);
-        try code.uleb(rf);
     }
     return buildHelperBody(arena, decls, code.out.items);
 }
@@ -2905,7 +2866,7 @@ fn parseIncomingBranchHints(
 // Main entry point
 // ---------------------------------------------------------------------------
 
-/// Rewrite a linked PIC wasm64 program (after `wasm_pic` and optional Asyncify)
+/// Rewrite a linked wasm64 program (after `wasm_task` and, if it can fork(), `wasm_fork`)
 /// to run inside an isolated 4 GiB software-MMU virtual address space.
 /// The caller owns `Result.bytes`.
 pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
@@ -2938,9 +2899,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
     var imp_func_types: std.ArrayList(u32) = .empty;
     var def_func_types: std.ArrayList(u32) = .empty;
     var orig_start: ?u32 = null;
-    var apply_relocs_orig: ?u32 = null;
     var f_preempt: ?u32 = null;
-    var g_memory_base: ?u32 = null;
     var g_stack_pointer: ?u32 = null;
     var orig_nimp_globals: u32 = 0;
     var orig_ndef_globals: u32 = 0;
@@ -2999,13 +2958,9 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
                             const gidx = orig_nimp_globals;
                             orig_nimp_globals += 1;
                             const gval = try r.byte();
-                            const gmut = try r.byte();
-                            if (std.mem.eql(u8, mod, "env") and gval == op.val_i64) {
-                                if (gmut == 0 and std.mem.eql(u8, field, "__memory_base")) {
-                                    g_memory_base = gidx;
-                                } else if (std.mem.eql(u8, field, "__stack_pointer")) {
-                                    g_stack_pointer = gidx;
-                                }
+                            _ = try r.byte(); // mutability
+                            if (std.mem.eql(u8, mod, "env") and gval == op.val_i64 and std.mem.eql(u8, field, "__stack_pointer")) {
+                                g_stack_pointer = gidx;
                             }
                         },
                         .tag => {
@@ -3022,17 +2977,6 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
             },
             .global => {
                 orig_ndef_globals = try r.uleb(u32);
-            },
-            .@"export" => {
-                const n = try r.uleb(u32);
-                for (0..n) |_| {
-                    const nm = try r.name();
-                    const kind: ExternalKind = @fromBackingInt(@intCast(try r.byte()));
-                    const idx = try r.uleb(u32);
-                    if (kind == .func and std.mem.eql(u8, nm, "__wasm_apply_data_relocs")) {
-                        apply_relocs_orig = idx;
-                    }
-                }
             },
             .start => orig_start = try r.uleb(u32),
             .datacount => orig_data_count = try r.uleb(u32),
@@ -3118,7 +3062,6 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
         .f_store32_off_fast = hbase + 33,
         .f_store64_off_fast = hbase + 34,
         .g_mmu_epoch = g_mmu_epoch,
-        .g_memory_base = g_memory_base,
         .t_clone = t_clone,
         .t_sighandler = t_sighandler,
         .t_sigaction = t_sigaction,
@@ -3272,8 +3215,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
         const orig_code = orig_bodies_code[fi];
         const ops = try parseOps(fn_arena, orig_code);
         const nparams: u32 = @intCast(types.items[def_func_types.items[fi]].params.len);
-        const is_apply_relocs = apply_relocs_orig != null and (orig_nimpf + @as(u32, @intCast(fi))) == apply_relocs_orig.?;
-        const compact = module_compact or is_apply_relocs or orig_code.len >= compact_func_threshold or orig_bodies_nlocals[fi] >= compact_locals_threshold;
+        const compact = module_compact or orig_code.len >= compact_func_threshold or orig_bodies_nlocals[fi] >= compact_locals_threshold;
 
         // Check if this function has ANY memory op at all.
         var has_mem_op = false;
@@ -3290,7 +3232,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
         if (compact and has_mem_op) stats.compact_funcs += 1;
 
         var plan: FuncPlan = if (has_mem_op and !compact)
-            try planFunction(fn_arena, ops, orig_code, imp_func_types.items, def_func_types.items, types.items, leaf_no_kernel_defs, f_preempt, g_memory_base, g_stack_pointer, nparams)
+            try planFunction(fn_arena, ops, orig_code, imp_func_types.items, def_func_types.items, types.items, leaf_no_kernel_defs, f_preempt, g_stack_pointer, nparams)
         else .{
             .sites = &.{},
             .groups = &.{},
@@ -3378,7 +3320,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
             if (plan.before_loop_groups.get(idx)) |glist| {
                 for (glist.items) |gidx| {
                     if (plan.groups[gidx].pb_local != 0) {
-                        try emitGroupInit(&fcode, &h, plan.groups[gidx], loc_a, loc_p, loc_i32b, loc_i32c);
+                        try emitGroupInit(&fcode, plan.groups[gidx], loc_a, loc_p, loc_i32b, loc_i32c);
                     }
                 }
             }
@@ -3395,7 +3337,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
                     in_hi += 1;
                 }
             }
-            // Annotate wasm_pic's 1-in-4096 preempt poll `if` as unlikely (0) if not already hinted.
+            // Annotate wasm_task's 1-in-4096 preempt poll `if` as unlikely (0) if not already hinted.
             if (!emitted_hint_here and plan.poll_ifs.len > idx and plan.poll_ifs[idx]) {
                 try fhints.append(fn_arena, @intCast(decls_len + fcode.out.items.len));
             }
@@ -3424,7 +3366,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
                             const g = plan.groups[gidx];
                             if (g.pb_local == 0 or g.last_use_idx <= idx) continue;
                             if (g.hoisted) {
-                                try emitGroupInit(&fcode, &h, g, loc_a, loc_p, loc_i32b, loc_i32c);
+                                try emitGroupInit(&fcode, g, loc_a, loc_p, loc_i32b, loc_i32c);
                             } else {
                                 try fcode.bytes(&.{ op.i64_const, 0, op.local_set });
                                 try fcode.uleb(g.pb_local);
@@ -3449,7 +3391,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
                             const g = plan.groups[gidx];
                             if (g.pb_local == 0 or g.last_use_idx <= idx) continue;
                             if (g.hoisted) {
-                                try emitGroupInit(&fcode, &h, g, loc_a, loc_p, loc_i32b, loc_i32c);
+                                try emitGroupInit(&fcode, g, loc_a, loc_p, loc_i32b, loc_i32c);
                             } else {
                                 try fcode.bytes(&.{ op.i64_const, 0, op.local_set });
                                 try fcode.uleb(g.pb_local);
@@ -3478,7 +3420,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
                             const g = plan.groups[gidx];
                             if (g.pb_local == 0 or g.last_use_idx <= idx) continue;
                             if (g.hoisted) {
-                                try emitGroupInit(&fcode, &h, g, loc_a, loc_p, loc_i32b, loc_i32c);
+                                try emitGroupInit(&fcode, g, loc_a, loc_p, loc_i32b, loc_i32c);
                             } else {
                                 try fcode.bytes(&.{ op.i64_const, 0, op.local_set });
                                 try fcode.uleb(g.pb_local);
@@ -3505,7 +3447,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
                     .group_first => {
                         stats.grouped_accesses += 1;
                         const g = plan.groups[sp.group_idx];
-                        try emitGroupInit(&fcode, &h, g, loc_a, loc_p, loc_i32b, loc_i32c);
+                        try emitGroupInit(&fcode, g, loc_a, loc_p, loc_i32b, loc_i32c);
                         try emitGroupedOp(&fcode, &fhints, decls_len, &h, item, g, sp.offset, loc_a, loc_p, loc_i32b, loc_i32c, val_locs, live_here, false, &stats);
                     },
                     .group_next => {
@@ -3563,8 +3505,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
     // 7. Append helper function bodies!
     var init_hints: std.ArrayList(u32) = .empty;
     const orig_start_shifted = if (orig_start) |sf| shiftFuncIdx(sf, orig_nimpf) else null;
-    const apply_relocs_shifted = if (apply_relocs_orig) |rf| shiftFuncIdx(rf, orig_nimpf) else null;
-    const b_init_data = try buildInitDataHelper(arena, &h, orig_start_shifted, apply_relocs_shifted, active_segs.items, &init_hints);
+    const b_init_data = try buildInitDataHelper(arena, &h, orig_start_shifted, active_segs.items, &init_hints);
     if (init_hints.items.len > 0) {
         stats.branch_hints += init_hints.items.len;
         try all_hints.append(arena, .{ .func_idx = h.f_init_data, .offsets = try init_hints.toOwnedSlice(arena) });
@@ -3669,8 +3610,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
     const emitPrivateTable = struct {
         fn f(a: std.mem.Allocator, o: *Writer, dl: DylinkInfo, tflags: u8, existing_payload: ?[]const u8) !void {
             var tw: Writer = .{ .gpa = a };
-            const tbase: u64 = @max(dl.table_align, wasm_pic.first_function);
-            const tsize: u64 = tbase + dl.table_size;
+            const tsize: u64 = wasm_static.table_base + dl.table_size;
             if (existing_payload) |ep| {
                 var tr: Reader = .{ .buf = ep };
                 const old_n = try tr.uleb(u32);
@@ -3830,8 +3770,6 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
                     const nm = try r.name();
                     const kind: ExternalKind = @fromBackingInt(@intCast(try r.byte()));
                     const idx = try r.uleb(u32);
-                    // Drop __wasm_apply_data_relocs export: __rk_init_data calls it!
-                    if (kind == .func and std.mem.eql(u8, nm, "__wasm_apply_data_relocs")) continue;
                     try entries.name(nm);
                     try entries.byte(@backingInt(kind));
                     try entries.uleb(if (kind == .func) shiftFuncIdx(idx, orig_nimpf) else idx);
@@ -3882,51 +3820,30 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
 
 const testing = std.testing;
 
-fn buildMinimalPicModule(gpa: std.mem.Allocator, body: []const u8) ![]u8 {
+/// A program with one function, which is exported, in its table, and of the type (i64) -> (i32). Function 0 is
+/// kw_uk_preempt.
+fn testProgram(gpa: std.mem.Allocator, body: []const u8) ![]u8 {
     var w: Writer = .{ .gpa = gpa };
     errdefer w.out.deinit(gpa);
-    try w.bytes("\x00asm\x01\x00\x00\x00");
-    // dylink.0: mem_size=64, mem_align=16(4), table_size=2, table_align=1(0)
-    try w.customSection("dylink.0", &.{ 1, 4, 64, 4, 2, 0 });
-    // type 0: (i64) -> (i32), type 1: () -> ()
+    try w.bytes(wasm_codec.header);
+    // 64 bytes of data, and a table of 2
+    try w.customSection("dylink.0", &.{ 1, 4, 64, 0, 2, 0 });
     try w.section(.type, "\x02\x60\x01\x7e\x01\x7f\x60\x00\x00");
-    // imports: env.memory (mem64 shared), env.__indirect_function_table (table64), env.__memory_base, env.__table_base, env.kw_uk_preempt
-    var imp: Writer = .{ .gpa = gpa };
-    defer imp.out.deinit(gpa);
-    try imp.uleb(5);
-    try imp.name("env");
-    try imp.name("memory");
-    try imp.bytes(&.{ 2, 0x07, 1, 16 }); // shared + has_max + mem64
-    try imp.name("env");
-    try imp.name("__indirect_function_table");
-    try imp.bytes(&.{ 1, 0x70, 0x04, 0 }); // table64
-    try imp.name("env");
-    try imp.name("__memory_base");
-    try imp.bytes(&.{ 3, 0x7e, 0 });
-    try imp.name("env");
-    try imp.name("__table_base");
-    try imp.bytes(&.{ 3, 0x7e, 0 });
-    try imp.name("env");
-    try imp.name("kw_uk_preempt");
-    try imp.bytes(&.{ 0, 1 });
-    try w.section(.import, imp.out.items);
-
-    // 1 defined func (idx 1): type 0
+    // The memory is shared and has 64-bit addresses, which the table has too.
+    try w.section(.import, "\x03" ++ "\x03env\x06memory\x02\x07\x01\x10" ++
+        "\x03env\x19__indirect_function_table\x01\x70\x04\x12" ++ "\x03env\x0dkw_uk_preempt\x00\x01");
     try w.section(.function, "\x01\x00");
-    // export _rk_start = func 1
     try w.section(.@"export", "\x01\x09_rk_start\x00\x01");
-    // elem: active table 0 at global.get 1 (__table_base), func [1]
-    try w.section(.element, "\x01\x00\x23\x01\x0b\x01\x01");
-    // code: 1 body
-    var cw: Writer = .{ .gpa = gpa };
-    defer cw.out.deinit(gpa);
-    try cw.uleb(1);
-    try cw.uleb(body.len + 1);
-    try cw.byte(0); // 0 local decls
-    try cw.bytes(body);
-    try w.section(.code, cw.out.items);
-    // data: 1 active segment at global.get 0 (__memory_base) with 4 bytes
-    try w.section(.data, "\x01\x00\x23\x00\x0b\x04ABCD");
+    try w.section(.element, "\x01\x00\x42\x10\x0b\x01\x01");
+    var code: Writer = .{ .gpa = gpa };
+    defer code.out.deinit(gpa);
+    try code.uleb(1);
+    try code.uleb(body.len + 1);
+    try code.byte(0); // no locals
+    try code.bytes(body);
+    try w.section(.code, code.out.items);
+    // At 0x100000
+    try w.section(.data, "\x01\x00\x42\x80\x80\xc0\x00\x0b\x04ABCD");
     return w.out.toOwnedSlice(gpa);
 }
 
@@ -3938,7 +3855,7 @@ test "instrumentProgram adds pt memory, fault import, private table, branch hint
         op.local_get, 0, op.i32_load, 2, 4,
         op.i32_add,   op.end,
     };
-    const mod = try buildMinimalPicModule(gpa, &body);
+    const mod = try testProgram(gpa, &body);
     defer gpa.free(mod);
 
     const res = try instrumentProgram(gpa, mod);
@@ -3967,7 +3884,7 @@ test "instrumentProgram handles unaligned loads, bulk memory, and atomics" {
         op.local_get, 0, 0xfe, 0x10, 2, 0,
         op.end,
     };
-    const mod = try buildMinimalPicModule(gpa, &body);
+    const mod = try testProgram(gpa, &body);
     defer gpa.free(mod);
 
     const res = try instrumentProgram(gpa, mod);
@@ -3993,7 +3910,7 @@ test "planFunction resets base offset after self-updating local.tee" {
         op.end,
     };
     const ops = try parseOps(arena, &body);
-    const plan = try planFunction(arena, ops, &body, &.{}, &.{}, &.{}, &.{}, null, null, null, 1);
+    const plan = try planFunction(arena, ops, &body, &.{}, &.{}, &.{}, &.{}, null, null, 1);
     try testing.expectEqual(@as(usize, 1), plan.groups.len);
     try testing.expectEqual(@as(u32, 0), plan.groups[0].base_local);
     try testing.expectEqual(@as(i64, 50), plan.groups[0].lo);
@@ -4016,7 +3933,7 @@ test "planFunction invalidates live read groups on cold write fault (CoW safety)
         op.end,
     };
     const ops = try parseOps(arena, &body);
-    const plan = try planFunction(arena, ops, &body, &.{}, &.{}, &.{}, &.{}, null, null, null, 2);
+    const plan = try planFunction(arena, ops, &body, &.{}, &.{}, &.{}, &.{}, null, null, 2);
     // Find the store op index and verify the read group (group 0) is recorded for cold invalidation.
     var store_idx: ?usize = null;
     for (ops, 0..) |item, i| {
@@ -4033,7 +3950,7 @@ test "instrumentProgram guards naturally-aligned single multi-byte loads against
     const body = [_]u8{
         op.local_get, 0, op.i32_load, 2, 0, op.end,
     };
-    const mod = try buildMinimalPicModule(gpa, &body);
+    const mod = try testProgram(gpa, &body);
     defer gpa.free(mod);
 
     const res = try instrumentProgram(gpa, mod);
@@ -4054,7 +3971,7 @@ test "planFunction does not fold negative base offset with non-zero memarg offse
         op.end,
     };
     const ops = try parseOps(arena, &body);
-    const plan = try planFunction(arena, ops, &body, &.{}, &.{}, &.{}, &.{}, null, null, null, 1);
+    const plan = try planFunction(arena, ops, &body, &.{}, &.{}, &.{}, &.{}, null, null, 1);
     try testing.expectEqual(@as(usize, 0), plan.groups.len);
 }
 
@@ -4065,7 +3982,7 @@ test "instrumentProgram emits rekernel.mmu v2 PFN marker and i64 grouped PB loca
         op.local_get, 0, op.i32_load, 2, 4,
         op.i32_add,   op.end,
     };
-    const mod = try buildMinimalPicModule(gpa, &body);
+    const mod = try testProgram(gpa, &body);
     defer gpa.free(mod);
 
     const res = try instrumentProgram(gpa, mod);
@@ -4112,7 +4029,7 @@ test "planFunction does not wrap or crash on extreme i64 offsets" {
     try w.sleb(std.math.maxInt(i64));
     try w.bytes(&.{ op.i64_add, op.i32_load, 2, 0, op.end });
     const ops = try parseOps(arena, w.out.items);
-    const plan = try planFunction(arena, ops, w.out.items, &.{}, &.{}, &.{}, &.{}, null, null, null, 1);
+    const plan = try planFunction(arena, ops, w.out.items, &.{}, &.{}, &.{}, &.{}, null, null, 1);
     for (plan.groups) |g| {
         try testing.expect(g.count < 2);
     }
@@ -4134,7 +4051,7 @@ test "planFunction only upgrades dedicated non-reused stack-frame locals to RW" 
         op.end,
     };
     const ops1 = try parseOps(arena, &reused_body);
-    const plan1 = try planFunction(arena, ops1, &reused_body, &.{}, &.{}, &.{}, &.{}, null, null, 1, 1);
+    const plan1 = try planFunction(arena, ops1, &reused_body, &.{}, &.{}, &.{}, &.{}, null, 1, 1);
     // Group 0 is the single store before local.set 1; Group 1 is the two loads after reuse,
     // which must stay read-only (`write == false`).
     try testing.expectEqual(@as(usize, 2), plan1.groups.len);
@@ -4150,18 +4067,18 @@ test "planFunction only upgrades dedicated non-reused stack-frame locals to RW" 
         op.end,
     };
     const ops2 = try parseOps(arena, &dedicated_body);
-    const plan2 = try planFunction(arena, ops2, &dedicated_body, &.{}, &.{}, &.{}, &.{}, null, null, 1, 1);
+    const plan2 = try planFunction(arena, ops2, &dedicated_body, &.{}, &.{}, &.{}, &.{}, null, 1, 1);
     try testing.expectEqual(@as(usize, 1), plan2.groups.len);
     try testing.expect(plan2.groups[0].write);
 }
 
 test "instrumentProgram hoists invariant loops across kw_uk_preempt" {
     const gpa = testing.allocator;
-    // Loop with kw_uk_preempt poll `if` and invariant static base (`__memory_base`).
+    // Loop with kw_uk_preempt poll `if` and a known address, 0x100000 + 16.
     const body = [_]u8{
         op.loop,      op.void_block,
         op.i32_const, 0,             op.@"if",        op.void_block, op.call, 0, op.end,
-        op.global_get, 0,            op.i32_load,     2,             16,      op.drop,
+        op.i64_const, 0x80,          0x80, 0xc0, 0x00, op.i32_load, 2,       16, op.drop,
         op.local_get,  0,            op.i64_const,    4,             op.i64_add, op.local_tee, 0,
         op.i32_load,   2,            0,               op.drop,
         op.br,         0,
@@ -4169,7 +4086,7 @@ test "instrumentProgram hoists invariant loops across kw_uk_preempt" {
         op.i32_const,  0,
         op.end,
     };
-    const mod = try buildMinimalPicModule(gpa, &body);
+    const mod = try testProgram(gpa, &body);
     defer gpa.free(mod);
 
     const res = try instrumentProgram(gpa, mod);
@@ -4178,74 +4095,21 @@ test "instrumentProgram hoists invariant loops across kw_uk_preempt" {
     try testing.expectEqual(@as(usize, 1), res.stats.hoisted_groups);
 }
 
-test "instrumentProgram uses static fast path for single __memory_base + K access" {
+test "instrumentProgram checks less where it knows the address" {
     const gpa = testing.allocator;
-    // Single static load: global.get 0 (__memory_base); i32.load align=2 offset=16; end
-    const body = [_]u8{
-        op.global_get, 0, op.i32_load, 2, 16, op.end,
-    };
-    const mod = try buildMinimalPicModule(gpa, &body);
-    defer gpa.free(mod);
-
-    const res = try instrumentProgram(gpa, mod);
-    defer gpa.free(res.bytes);
-
-    try testing.expectEqual(@as(usize, 1), res.stats.static_fast_accesses);
-    // Static single-page access elides cross-page guard completely!
-    try testing.expectEqual(@as(usize, 0), res.stats.cross_page_guarded);
-}
-
-test "instrumentProgram uses static fast path for constant addresses of a program linked for its address" {
-    const gpa = testing.allocator;
-    // i64.const 0x100000; i32.load offset=16 (as LLVM writes &table[4]), twice: one group, then in the last bytes of a page
+    // i64.const 0x100000; i32.load offset=16 (as LLVM writes &table[4]), and then one that crosses into another page
     const body = [_]u8{
         op.i64_const, 0x80, 0x80, 0xc0, 0x00, op.i32_load, 2, 16,
-        op.i64_const, 0,    op.i32_load, 2, 0xfe, 0xff, 0x40, // 0x103ffe: crosses into the next page
+        op.i64_const, 0,    op.i32_load, 2, 0xfe, 0xff, 0x40, // 0x103ffe
         op.i32_add,
         op.end,
     };
-    // The same module, without env.__memory_base (and with nothing else that has a global's index).
-    var mod: Writer = .{ .gpa = gpa };
-    defer mod.out.deinit(gpa);
-    try mod.bytes(wasm_codec.header);
-    try mod.customSection("dylink.0", &.{ 1, 4, 64, 4, 1, 0 });
-    try mod.section(.type, "\x02\x60\x01\x7e\x01\x7f\x60\x00\x00");
-    try mod.section(.import, "\x03" ++ "\x03env\x06memory\x02\x07\x01\x10" ++
-        "\x03env\x19__indirect_function_table\x01\x70\x04\x11" ++ "\x03env\x0dkw_uk_preempt\x00\x01");
-    try mod.section(.function, "\x01\x00");
-    try mod.section(.@"export", "\x01\x09_rk_start\x00\x01");
-    try mod.section(.element, "\x01\x00\x42\x10\x0b\x01\x01");
-    try mod.section(.code, &([_]u8{ 1, body.len + 1, 0 } ++ body));
-    const res = try instrumentProgram(gpa, mod.out.items);
+    const mod = try testProgram(gpa, &body);
+    defer gpa.free(mod);
+    const res = try instrumentProgram(gpa, mod);
     defer gpa.free(res.bytes);
     try testing.expectEqual(@as(usize, 1), res.stats.static_fast_accesses);
     try testing.expectEqual(@as(usize, 1), res.stats.cross_page_guarded);
-}
-
-test "instrumentProgram skips static fast path for const + __memory_base and __memory_base - const" {
-    const gpa = testing.allocator;
-    // Commuted add: `i64.const 16; global.get 0 (__memory_base); i64.add; i32.load 0`
-    // Must NOT use static_page_off because mmu-verify.ts only tracks `mem_base_plus + const`.
-    const commuted_body = [_]u8{
-        op.i64_const, 16, op.global_get, 0, op.i64_add, op.i32_load, 2, 0, op.end,
-    };
-    const mod1 = try buildMinimalPicModule(gpa, &commuted_body);
-    defer gpa.free(mod1);
-    const res1 = try instrumentProgram(gpa, mod1);
-    defer gpa.free(res1.bytes);
-    try testing.expectEqual(@as(usize, 0), res1.stats.static_fast_accesses);
-    try testing.expectEqual(@as(usize, 1), res1.stats.cross_page_guarded);
-
-    // Subtraction: `global.get 0 (__memory_base); i64.const 16; i64.sub; i32.load 0`
-    const sub_body = [_]u8{
-        op.global_get, 0, op.i64_const, 16, op.i64_sub, op.i32_load, 2, 0, op.end,
-    };
-    const mod2 = try buildMinimalPicModule(gpa, &sub_body);
-    defer gpa.free(mod2);
-    const res2 = try instrumentProgram(gpa, mod2);
-    defer gpa.free(res2.bytes);
-    try testing.expectEqual(@as(usize, 0), res2.stats.static_fast_accesses);
-    try testing.expectEqual(@as(usize, 1), res2.stats.cross_page_guarded);
 }
 
 test "instrumentProgram emits compact offset fast helpers without hi-mask bloat" {
@@ -4259,19 +4123,14 @@ test "instrumentProgram emits compact offset fast helpers without hi-mask bloat"
         op.local_get, 0, op.i32_const, 42, op.i32_store, 2, 24,
         op.end,
     });
-    // Build a minimal PIC module with 260 extra locals on function 0.
+    // A small program with 260 more locals in function 0.
     var mod: Writer = .{ .gpa = gpa };
     defer mod.out.deinit(gpa);
     try mod.bytes("\x00asm\x01\x00\x00\x00");
     // Type section: (i64) -> (i32)
     try mod.section(.type, &.{ 1, 0x60, 1, op.val_i64, 1, op.val_i32 });
-    // Import section: env.memory (memory64) + env.__memory_base (i64 immut)
-    var imp: Writer = .{ .gpa = gpa };
-    defer imp.out.deinit(gpa);
-    try imp.uleb(2);
-    try imp.bytes(&.{ 3, 'e', 'n', 'v', 6, 'm', 'e', 'm', 'o', 'r', 'y', 2, 0x04, 1 });
-    try imp.bytes(&.{ 3, 'e', 'n', 'v', 13, '_', '_', 'm', 'e', 'm', 'o', 'r', 'y', '_', 'b', 'a', 's', 'e', 3, op.val_i64, 0 });
-    try mod.section(.import, imp.out.items);
+    // Import section: env.memory (memory64)
+    try mod.section(.import, "\x01" ++ "\x03env\x06memory\x02\x04\x01");
     // Function section: 1 func of type 0
     try mod.section(.function, &.{ 1, 0 });
     // Code section: 1 body with 260 i32 locals

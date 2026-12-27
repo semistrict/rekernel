@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
-// Minimal PID 1 init for 4-CPU pic-mmu multi-process server tests (PostgreSQL 17, Redis 8, git, make).
+// Minimal PID 1 init for 4-CPU multi-process server tests (PostgreSQL 17, Redis 8, git, make).
 
 #define _GNU_SOURCE
 #include <arpa/inet.h>

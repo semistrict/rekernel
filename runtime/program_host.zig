@@ -401,7 +401,7 @@ export fn w2c_unkernel_wasm_program_compile(cpu: *Cpu, handle_id: u32, info: u64
     if (!cfg.has_programs) return -abi.errno.NOSYS;
     const program = cpu.programs.programs.identify(handle_id) catch |err| return errno(err);
     cpu.machine.write(u64, info, program.mem_size);
-    cpu.machine.write(u64, info + 8, program.mem_align);
+    cpu.machine.write(u64, info + 8, 1);
     cpu.machine.write(u32, info + 16, 1); // no more to load
     cpu.machine.write(u32, info + 20, flag_mmu | flag_window);
     return 0;

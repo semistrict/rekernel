@@ -24,7 +24,7 @@ mkdir -p "$out_dir"
 	--init "$repo/test/servers/init.c" \
 	--mem 512 -o "$out_dir/server-test.wasm"
 
-# 2. Build a minimal ext4 tools disk containing pic-mmu PostgreSQL 17, Redis 8,
+# 2. Build a minimal ext4 tools disk containing PostgreSQL 17, Redis 8,
 #    git, GNU make, and core GNU shell utilities plus the test scripts.
 tmp_nix="$(mktemp "${TMPDIR:-/tmp}/rekernel-server-test-disk.XXXXXX.nix")"
 trap 'rm -f "$tmp_nix"' EXIT
