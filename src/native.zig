@@ -673,6 +673,8 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
             wasm2c_bin,
             wasm_path,
             "--enable-threads",
+            // What `wasm_fork.zig` says of branches and functions that are rarely taken and called.
+            "--enable-code-metadata",
             "--no-debug-names",
             try std.fmt.allocPrint(a, "--module-name={s}", .{module.*}),
             try std.fmt.allocPrint(a, "--num-outputs={d}", .{defaultShards(p.wasm.len)}),

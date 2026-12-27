@@ -70,6 +70,9 @@
                 ./src/wasm_obj.zig
                 ./src/wasm_pic.zig
                 ./src/wasm_fork.zig
+                ./src/wasm_fork_function.zig
+                ./src/wasm_liveness.zig
+                ./src/wasm_ops.zig
                 ./src/wasm_mmu.zig
                 ./src/wasm_static.zig
                 ./src/wasm_window.zig

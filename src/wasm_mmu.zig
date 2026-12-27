@@ -3716,7 +3716,8 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
         switch (rs.id) {
             .custom => {
                 if (rs.custom_name) |cn| {
-                    if (std.mem.eql(u8, cn, "metadata.code.branch_hint")) continue;
+                    // Of functions that are no longer the same.
+                    if (std.mem.startsWith(u8, cn, "metadata.code.")) continue;
                     if (std.mem.eql(u8, cn, "name")) {
                         const nb = try rewriteNameSection(arena, rs.custom_body, orig_nimpf);
                         try out.customSection("name", nb);

@@ -76,7 +76,9 @@ emulation, and zero Node.js dependency.
 - `src/wasm_codec.zig` — reader and writer of Wasm modules for the passes below
 - `src/program.zig` — runs those passes over a linked program, for the host that it is for
 - `src/wasm_pic.zig` — post-link pass over programs run from files (preemption polls in loops)
-- `src/wasm_fork.zig` — pure-Zig streaming unwind/rewind pass with native `try_table` EH for `fork()` in `pic-fork` / `pic-mmu`
+- `src/wasm_fork.zig` — pass that gives a program `fork()`: its call stack can be unwound and wound up again
+- `src/wasm_fork_function.zig` — the two versions of a function that `fork()` may be behind: the usual one, and one to resume in
+- `src/wasm_liveness.zig` & `src/wasm_ops.zig` — which locals a call leaves needed; instructions and what they do to the operand stack
 - `src/wasm_mmu.zig` — pure-Zig 4 GiB software-MMU pass with CoW `fork()` and branch-hinting for `pic-mmu`
 - `src/program_link.zig` — links such programs, for the toolchain and for `rekernel seal`
 - `src/wasm_static.zig` — programs linked for the one address that they have in an address space of their own
