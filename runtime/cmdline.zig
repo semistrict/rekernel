@@ -50,6 +50,17 @@ pub const Cmdline = struct {
         try self.push('"');
     }
 
+    /// One word for the kernel, whatever is in it: in front of the program's arguments.
+    pub fn addOption(self: *Cmdline, option: []const u8) Error!void {
+        const place = self.argumentsStart() orelse return self.appendArg(option);
+        const arguments = self.len - place + 1;
+        try self.appendArg(option);
+        try self.push(' ');
+        std.mem.rotate(u8, self.buf[place..self.len], arguments);
+        self.len -= 1;
+        self.buf[self.len] = 0;
+    }
+
     pub fn words(self: *const Cmdline) Words {
         return .{ .line = self.slice() };
     }
@@ -67,12 +78,18 @@ pub const Cmdline = struct {
 
     /// Whether what is appended is an argument of the program.
     pub fn hasArguments(self: *const Cmdline) bool {
+        return self.argumentsStart() != null;
+    }
+
+    /// Where `--` is.
+    fn argumentsStart(self: *const Cmdline) ?usize {
         var start: [3]u8 = undefined;
         var it = self.words();
-        while (it.next(&start)) |word| {
-            if (std.mem.eql(u8, word, "--")) return true;
+        while (true) {
+            const before = it.pos;
+            const word = it.next(&start) orelse return null;
+            if (std.mem.eql(u8, word, "--")) return std.mem.indexOfScalarPos(u8, self.slice(), before, '-').?;
         }
-        return false;
     }
 
     /// Give Linux the first `mib` MiB of linear memory, unless a `mem=` says otherwise.
@@ -165,6 +182,22 @@ test "a word is not what another one has in it" {
     line.startAllCpus();
     line.startAllCpus();
     try std.testing.expect(std.mem.startsWith(u8, line.slice(), "kw.smp=boot mem=64M console="));
+}
+
+test "an option comes before the arguments" {
+    var line: Cmdline = .{};
+    try line.addOption("a");
+    try line.append("-- x \"y -- z\"");
+    try line.addOption("b c");
+    try line.addOption("d");
+    try std.testing.expectEqualStrings(
+        \\a "b c" d -- x "y -- z"
+    , line.slice());
+    try std.testing.expectEqual(0, line.buf[line.len]);
+    line = .{};
+    try line.append("-- x");
+    try line.addOption("a");
+    try std.testing.expectEqualStrings("a -- x", line.slice());
 }
 
 test "a command line refuses what does not fit, and always has room for what the host adds" {

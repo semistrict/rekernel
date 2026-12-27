@@ -1,9 +1,9 @@
 # Security Model
 
-`rekernel` runs Linux 7.3 unikernels and persistent containers on macOS and Linux
+`rekernel` runs Linux 7.4 unikernels and persistent containers on macOS and Linux
 without a VM or Docker daemon by combining **WebAssembly AOT Software Fault
-Isolation (`wasm2c`)**, **process-split SMP with hardware copy-on-write
-(`fork`)**, and **host OS sandboxing** (macOS Seatbelt / Linux `seccomp-bpf`).
+Isolation (`wasm2c`)** and **host OS sandboxing** (macOS Seatbelt / Linux
+`seccomp-bpf`). An image is one process, whose threads are the guest's CPUs.
 
 There is **one** execution model — every binary and container runs inside the
 Wasm sandbox. There is no unsandboxed native execution mode.
@@ -14,9 +14,9 @@ Wasm sandbox. There is no unsandboxed native execution mode.
 
 | Boundary | Guarantee |
 | --- | --- |
-| **Container → Host** *(primary boundary)* | Untrusted guest userland **and** a compromised guest Linux 7.3 kernel (e.g., an ext4/XFS/syscall 0-day) cannot read or write host memory, execute host code, open host files, or open host network sockets outside explicitly attached capabilities (`kwblk` disk FDs and `kwvsock` socket FDs). |
-| **Container A ↔ Container B** | Separate host process trees, separate `mmap` arenas (zero shared memory), separate persistent disk images (`~/.rekernel/containers/<name>/root.img`), and separate OS sandboxes. |
-| **Guest Process A ↔ Guest Process B (same container)** | Private userland memory is hardware-isolated by host `MAP_PRIVATE` COW page tables, or, for programs with address spaces of their own, isolated by the bounds checks of compiled code and the mappings of the host's MMU. Shared Linux 7.3 kernel state lives in `MAP_SHARED` linear memory (identical to a standard Linux kernel/VM: a guest kernel compromise affects processes within that same container, but still cannot escape to the host or other containers). |
+| **Container → Host** *(primary boundary)* | Untrusted guest userland **and** a compromised guest Linux 7.4 kernel (e.g., an ext4/XFS/syscall 0-day) cannot read or write host memory, execute host code, open host files, or open host network sockets outside explicitly attached capabilities (`kwblk` disk FDs and `kwvsock` socket FDs). |
+| **Container A ↔ Container B** | Separate host processes without shared memory, separate persistent disk images (`~/.rekernel/containers/<name>/root.img`), and separate OS sandboxes. |
+| **Guest Process A ↔ Guest Process B (same container)** | In a `separate` image each process has an address space of its own: the bounds checks of compiled code and the mappings of the host's MMU keep it in there. (A `fused` image has one process, which is a part of the guest's kernel.) The guest kernel is one for all of them, as in a VM: who takes it over has all processes of the container, and still neither the host nor another container. |
 
 ---
 
@@ -24,36 +24,34 @@ Wasm sandbox. There is no unsandboxed native execution mode.
 
 ```text
 +-------------------------------------------------------------------------+
-| Host OS Sandbox (always-on): macOS Seatbelt / Linux seccomp-bpf           |
-| (irreversibly inherited by every forked host process; no exec/FS/net)   |
+| Host OS Sandbox (always-on): macOS Seatbelt / Linux seccomp-bpf         |
 |                                                                         |
-|  +-----------------------------+   +-----------------------------+      |
-|  | Host Process 0 (CPU 0)      |   | Host Process N (fork child) |      |
-|  |  Host-Private Control Plane |   |  Host-Private Control Plane |      |
-|  |  (PIDs, FDs, C stack)  <----+---+-- NOT in Wasm linear memory |      |
-|  |                             |   |                             |      |
-|  |  +-----------------------+  |   |  +-----------------------+  |      |
-|  |  | wasm2c AOT Code (RX)  |  |   |  | wasm2c AOT Code (RX)  |  |      |
-|  |  |  - SFI bounds checks  |  |   |  |  - SFI bounds checks  |  |      |
-|  |  |  - Typed CFI tables   |  |   |  |  - Typed CFI tables   |  |      |
-|  |  |  - Zero JIT / no W+X  |  |   |  |  - Zero JIT / no W+X  |  |      |
-|  |  +-----------+-----------+  |   |  +-----------+-----------+  |      |
-|  |              |              |   |              |              |      |
-|  |  +-----------v-----------+  |   |  +-----------v-----------+  |      |
-|  |  | Wasm Linear Memory    |  |   |  | Wasm Linear Memory    |  |      |
-|  |  | [MAP_SHARED: Kernel]  <==+===+==> [MAP_SHARED: Kernel]  |  |      |
-|  |  | [MAP_PRIVATE: User]   |  |   |  | [MAP_PRIVATE: User]   |  |      |
-|  |  |  (Hardware COW)       |  |   |  |  (Hardware COW)       |  |      |
-|  |  +-----------------------+  |   |  +-----------------------+  |      |
-|  +-----------------------------+   +-----------------------------+      |
+|  +-------------------------------------------------------------------+  |
+|  | One host process                                                  |  |
+|  |                                                                   |  |
+|  |  Host-private state: descriptors, C stacks, handles of programs   |  |
+|  |  and windows. NOT in Wasm linear memory                           |  |
+|  |                                                                   |  |
+|  |  Threads: CPU 0 | CPU 1 | ... | CPU N                             |  |
+|  |      |                                                            |  |
+|  |      v  wasm2c AOT code (RX): SFI bounds checks, typed CFI        |  |
+|  |         tables, no JIT, no W+X                                    |  |
+|  |      |                                 |                          |  |
+|  |      v                                 v                          |  |
+|  |  +---------------------------+   +-----------------------------+  |  |
+|  |  | Wasm linear memory:       |   | Windows (`separate`): one   |  |  |
+|  |  | the guest's RAM, with its |==>| for each guest process, of  |  |  |
+|  |  | kernel, and DAX disks     |   | pages that its kernel gave  |  |  |
+|  |  +---------------------------+   +-----------------------------+  |  |
+|  +-------------------------------------------------------------------+  |
 |                 |                                                       |
-|        Capability-only FDs: --disk / --blk-fd (kwblk), --vsock-fd       |
+|        Capability-only FDs: --disk / --blk-fd, --dax, --vsock-fd        |
 +-------------------------------------------------------------------------+
 ```
 
 ### Layer 1 — WebAssembly AOT SFI & Typed CFI (`wasm2c`)
 
-Linux 7.3 (and any bitcode-fused userland) is compiled to WebAssembly 64-bit
+Linux 7.4 (and any bitcode-fused userland) is compiled to WebAssembly 64-bit
 (`wasm64`) and ahead-of-time transpiled to C via `wasm2c`:
 
 - **Linear-memory confinement (SFI):** Every memory load, store, and atomic RMW
@@ -73,59 +71,19 @@ Linux 7.3 (and any bitcode-fused userland) is compiled to WebAssembly 64-bit
 - **Only what was compiled when the image was sealed runs:** a program that is
   written later, Wasm or any other, fails to start (`ENOEXEC`).
 
-### Layer 2 — Process-Split SMP & Hardware COW (`fork`) Extension
+### Layer 2 — CPUs Are Threads, and Address Spaces Windows
 
-Standard WebAssembly threads (`SharedArrayBuffer` + worker threads) share one
-flat address space across all threads, which prevents true POSIX `fork()`
-hardware copy-on-write (COW) for userland processes.
-
-`rekernel` extends the `wasm2c` host runtime with **one host OS process per
-guest process** while keeping every Wasm SFI and CFI guarantee intact:
-
-1. **Split Linear Memory (`MAP_SHARED` + `MAP_PRIVATE`):**
-   - The **kernel region** of Wasm linear memory is mapped
-     `MAP_SHARED | MAP_ANONYMOUS` so all vCPU threads and forked host processes
-     share the live Linux 7.3 kernel (scheduler, VFS, tmpfs, pipes, sockets,
-     block cache) using standard Wasm atomic instructions (`memory.atomic.*` →
-     C11 atomics) and cross-process futexes (`os_sync_wait_on_address` shared on
-     macOS, shared `FUTEX_WAIT`/`FUTEX_WAKE` on Linux).
-   - The **userland region** of Wasm linear memory is mapped
-     `MAP_PRIVATE | MAP_ANONYMOUS`. When the guest invokes `fork()`, the host
-     calls real OS `fork()`, giving the child instant hardware COW semantics
-     over userland pages with zero eager copying and hardware page-table
-     isolation from sibling processes.
-2. **Why this extension does NOT weaken Wasm SFI:**
-   - **All code still executes as `wasm2c` AOT:** Forked children run the exact
-     same bounds-checked, CFI-enforced `wasm2c` functions over the same
-     `[mem.data, mem.data + mem.size)` bounds.
-   - **Host-private control plane:** Host PIDs (`cpu_host_pid[]`), open file
-     descriptors (`kwblk`, `kwvsock`), fiber contexts, and sandbox state live in
-     host memory **outside** Wasm linear memory. Compromised guest/kernel code
-     cannot read or corrupt host PIDs (preventing arbitrary `kill()`) or forge
-     file descriptors.
-   - **Validated narrow host-import boundary:**
-     - `wasm_cpu_start` / `wasm_host_fork` accept only a bounded integer CPU
-       slot (`0 < cpu < max_cpus <= MAX_CPUS`) and guest state offsets — never
-       host pointers or function addresses. The spawned thread/process always
-       enters a fixed, compile-time-known `wasm2c` entrypoint.
-     - `wasm_atomic_wait` / `wasm_atomic_notify` validate alignment and
-       `addr + width <= kernel_shared_size` before translating to a host futex
-       address inside the `MAP_SHARED` linear-memory window.
-     - `MAX_CPUS` (hard cap, default ≤ 64) bounds host process/thread creation
-       against fork bombs inside the guest.
-   - **Containment on exit/crash:** The host supervisor tracks child PIDs in
-     host-private memory and reaps/terminates its own children on shutdown or
-     fatal trap (using `PR_SET_PDEATHSIG` on Linux and a pipe-EOF watchdog on
-     macOS so no orphaned child processes survive).
-
-### Layer 2, Other Form — Programs in Address Spaces of the Host's MMU
-
-A native image made with `--mode separate` has no host process per guest
-process: the guest's CPUs are threads of **one** host process, and nothing of
-it is `MAP_PRIVATE`.
-
-- **Each guest address space is a range of the host's (its *window*,
-  `runtime/windows.zig`):** the program's memory accesses are compiled as the
+- **CPUs:** each CPU of the guest is a thread that runs only `wasm2c` code and
+  the host's functions that this calls. The guest's kernel starts each of them
+  once, and no more than the image was given (`--cpus`, 64 at most). Nothing else
+  that the guest does makes a thread of the host, and nothing a process.
+- **What a CPU calls** (`runtime/`): each host function gets numbers, never
+  addresses of the host. Offsets into the guest's memory are checked with their
+  lengths, handles and the numbers of CPUs and tasks at each call, and against
+  other CPUs that call at the same time. What the host reads of the guest's
+  memory it reads once, since another CPU may change it meanwhile.
+- **Each address space is a range of the host's (its *window*,
+  `runtime/windows.zig`):** a program's memory accesses are compiled as the
   kernel's are, with the window's base instead. They are compared with the
   window's size (16 GiB), behind which inaccessible pages catch the rest. A page
   is in the window only once the guest kernel gave it one of the guest's RAM or
@@ -133,15 +91,13 @@ it is `MAP_PRIVATE`.
 - **Programs run as Wasm of their own:** a program's module imports the guest
   kernel's system calls and nothing of the host's, and calls through its own
   typed function table.
-- **The guest kernel is as untrusted as in the other form:** what it can call for
-  this (mapping pages, switching tasks, starting programs) takes page numbers and
-  handles that the host checks each time, also against other CPUs that call at the
-  same time.
-- **What is weaker:** one process of a container is kept from another one's
-  memory by these checks alone, not by the host's process boundary. A
-  transient-execution attack (Spectre) of one program on another in the same
-  container, or on the memory of its host process, meets no address space switch.
-  The boundary around the container is the same.
+- **The guest kernel is not trusted:** what it can call for this (mapping pages,
+  switching tasks, starting programs) takes page numbers and handles that the
+  host checks.
+- **What keeps processes of one container apart** are these checks alone, not a
+  process boundary of the host. A transient-execution attack (Spectre) of one
+  program on another in the same container, or on the memory of its host process,
+  meets no address space switch. Around the container there is one.
 
 ### Layer 3 — Unconditional Host OS Sandbox
 
@@ -154,25 +110,20 @@ failure to apply the sandbox aborts startup):
 
 - **macOS (Seatbelt):**
   - Default-deny policy (`(version 1)(deny default)`).
-  - Allows only what the AOT runtime needs: `process-fork` (for process-split
-    SMP COW; child processes irreversibly inherit the identical Seatbelt
-    profile), `signal (target same-sandbox)`, `sysctl-read` (CPU/page info),
-    and already-opened FDs.
-  - Strictly denies `process-exec*`, `file-read*`, `file-write*`, `network*`,
-    `mach-lookup`, and `iokit*`.
+  - Allows only `sysctl-read` (CPU and page info), what a process may know of
+    itself, and already-opened FDs.
+  - Strictly denies `process-fork`, `process-exec*`, `file-read*`,
+    `file-write*`, `network*`, `mach-lookup`, and `iokit*`.
 - **Linux (`seccomp-bpf` + `PR_SET_NO_NEW_PRIVS`):**
   - Strict BPF allowlist (`runtime/sandbox.zig`) permitting memory management
     (`mmap`/`munmap`/`madvise`, with `PROT_EXEC` rejected), synchronization
     (`futex`), `read`/`write`/`pread64`/`pwrite64`/`fdatasync`/`fsync` on
-    pre-opened FDs, `poll`/`clock_gettime`/`getrandom`, restricted `clone`
-    (without namespace/ptrace flags; only threads where the guest's CPUs are
-    threads, whose `tgkill` reaches no other process either), and
-    `exit`/`exit_group`.
+    pre-opened FDs, `poll`/`clock_gettime`/`getrandom`, `clone` for threads only,
+    `tgkill` within the process only, and `exit`/`exit_group`.
   - Strictly denies `execve`/`execveat`, `open`/`openat`, `socket`/`connect`,
     `ptrace`, `ioctl`, and `mprotect(..., PROT_EXEC)`.
   - The filter holds for all threads of the process, those started before it too
-    (`SECCOMP_FILTER_FLAG_TSYNC`), and every forked child irreversibly inherits
-    it.
+    (`SECCOMP_FILTER_FLAG_TSYNC`).
 
 ### Layer 4 — Capability-Only I/O (`kwblk` & `kwvsock`)
 
@@ -190,38 +141,31 @@ failure to apply the sandbox aborts startup):
   guest can make it keep has bounds (`src/vsock.zig`), and it passes the data of a
   connection on without looking at it. The guest's exec server accepts connections
   from the host only.
-- **Outbound Networking (Pre-Sandbox `SCM_RIGHTS` Egress & `kwnet` Ethernet Brokers):**
-  - Unless `--no-net` is passed (or during Wizer `--snapshot` capture, where
-    egress is unconditionally disabled), the host spawns two minimal pre-sandbox
-    broker processes connected over private `AF_UNIX` `socketpair`s before
-    entering Seatbelt / `seccomp-bpf`:
-    - **Direct-socket Egress Broker (`wasm_hnet_*`):** receives outbound
-      TCP/UDP/DNS requests over its pre-opened `socketpair`, enforces policy
-      (default: allow outbound; `--no-net`: deny all; `--allow-host HOST[:PORT]`
-      repeatable IP/CIDR/hostname allowlist, fail-closed), and passes connected
-      FDs back via `SCM_RIGHTS` (`sendmsg`/`recvmsg` on pre-opened FDs only).
-    - **Virtual Ethernet NAT Broker (`kwnet`, `10.0.2.0/24`):** exchanges raw
-      length-prefixed Ethernet frames with guest Linux `eth0` (`kw_net`),
-      providing ARP/DHCP/ICMP/DNS/TCP/UDP NAT while enforcing the exact same
-      `--allow-host` policy (preserving port restrictions on resolved domains)
-      and unconditionally blocking `10.0.2.0/24`, `127.0.0.0/8`, and `0.0.0.0/8`.
-      The gateway, `10.0.2.2`, is the host's loopback interface, but only for the
-      ports that a rule names: `--allow-host 10.0.2.2:PORT`.
-  - A guest whose programs have address spaces of their own uses only the second
-    broker. Its TCP connections are sockets of the host (`runtime/host_tcp.zig`):
-    the broker looks at the same rules, connects, and passes the socket to the
-    sandboxed process, which only sends and receives with it. Handles that the
-    guest's kernel names are checked at each call.
-  - The sandboxed Wasm host process itself still holds **zero** `socket()`,
-    `bind()`, or `connect()` syscall authority. Nor can it have a connected
-    socket connect anew: `seccomp-bpf` refuses `sendto` and `sendmsg` with
-    `MSG_FASTOPEN`.
+- **Outbound Networking (`runtime/kwnet_broker.zig`):**
+  - Unless `--no-net` is passed, the host starts one small process before it
+    enters the sandbox, the broker, and is connected to it by a private
+    `AF_UNIX` `socketpair` for each of the two things that this does:
+    - **Ethernet frames (`kwnet`, `10.0.2.0/24`)** of the guest's `eth0`, for
+      which it answers ARP, DHCP, ICMP and DNS, and passes on UDP. What the guest can
+      make it keep has bounds.
+    - **TCP connections:** the guest's are sockets of the host
+      (`runtime/host_tcp.zig`). The broker connects them and passes them to the
+      sandboxed process (`SCM_RIGHTS`), which only sends and receives. Handles
+      that the guest's kernel names are checked at each call.
+  - Both follow the same policy: outbound is allowed by default, `--allow-host
+    HOST[:PORT]` (repeatable: IP, CIDR, or host name) allows only what it names
+    and fails closed, and `10.0.2.0/24`, `127.0.0.0/8` and `0.0.0.0/8` are always
+    blocked. The gateway, `10.0.2.2`, is the host's loopback interface, but only
+    for the ports that a rule names: `--allow-host 10.0.2.2:PORT`.
+  - The sandboxed process itself still holds **zero** `socket()`, `bind()`, or
+    `connect()` syscall authority. Nor can it have a connected socket connect
+    anew: `seccomp-bpf` refuses `sendto` and `sendmsg` with `MSG_FASTOPEN`.
 - **Display & Input (`--display` / `--display-headless` — `kwfb` & `kwinput`):**
   - Disabled by default (guests receive `-ENODEV` for `kwfb`/`kwinput` unless
     explicitly enabled).
   - On macOS `--display [WxH]`, the native Cocoa/CoreGraphics display window
-    runs in the **pre-sandbox parent process**, while the guest VM runs in a
-    forked child under the exact same strict Seatbelt profile (zero AppKit,
+    runs in the **pre-sandbox parent process**, while the image runs in a
+    child under the exact same strict Seatbelt profile (zero AppKit,
     WindowServer, Mach, or IOKit permissions inside the VM!).
   - The two processes share only a bounded 4 MiB `MAP_SHARED` seqlock
     framebuffer region (with integer-overflow-checked header bounds on the
@@ -229,19 +173,15 @@ failure to apply the sandbox aborts startup):
     `kwinput` evdev events. The parent closes all guest disk/DAX file
     descriptors immediately after `fork()`.
 - **Snapshots (`--snapshot`):** Post-boot snapshots (`RKSNAP01`) are captured at
-  build time with outbound networking and interactive stdin strictly disabled
-  (blocking any non-deterministic external I/O boundary while allowing
-  deterministic clock reads), and restored into bounds-checked Wasm linear
-  memory before OS sandbox activation and before any secondary CPU / forked
-  process starts.
+  build time without a network and without input, and restored into Wasm linear
+  memory before any CPU of the guest runs.
 
 ---
 
 ## 3. Explicit Limitations & Non-Goals
 
 - **Intra-container privilege escalation:** Because processes inside a single
-  container share one Linux 7.3 kernel instance (`MAP_SHARED` kernel region), a
-  guest kernel exploit compromises that container — just as in a VM or Linux
+  container share one Linux 7.4 kernel, a guest kernel exploit compromises that container — just as in a VM or Linux
   namespace container. Run mutually untrusted tenants in separate `rekernel`
   containers.
 - **Transient-execution / timing side channels:** Shared-memory SMP processes
@@ -255,9 +195,10 @@ failure to apply the sandbox aborts startup):
   whole guest, whatever its user ID. The boundary is around the guest: the
   WebAssembly sandbox and the host interfaces the page gives the kernel.
   Those of `pic-mmu`, the default, each have an address space in software.
-- **Build-time inputs:** `rekernel build` reads local files referenced by `COPY`
-  from the build context and executes `RUN` layers inside a sandboxed Linux 7.3
-  builder binary.
+- **An image as a library (`--lib`):** the program that it is in decides whether
+  there is a sandbox (`kw_w2c_apply_sandbox()`).
+- **Build-time inputs:** `rekernel seal` trusts who calls it: it compiles what it
+  is given with this machine's compilers, and reads the files that it names.
 
 ---
 
@@ -273,7 +214,8 @@ Every change to `runtime/` or `src/` must preserve these invariants:
    never inside `mem.data`.
 3. **Bounds-check every Wasm offset:** Every host import taking a guest address
    and length must check overflow-safe `offset <= mem.size && len <= mem.size - offset`
-   (and restrict shared futex waits to the `MAP_SHARED` region).
+   (`Machine.slice` and its likes do), and read what it uses once. No lock of the
+   host may be held while touching the guest's memory, which can fault.
 4. **Drop privileges before running guest code:** Open all `--disk` / `--vsock-fd`
    descriptors and install Seatbelt / `seccomp-bpf` before invoking guest
    entrypoints.

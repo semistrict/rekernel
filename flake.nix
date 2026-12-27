@@ -122,7 +122,6 @@
               cp -r "${wabt}/wasm2c/"* "$out/share/rekernel/wabt/wasm2c/"
               cp -r "${wabt}/third_party/simde" "$out/share/rekernel/wabt/third_party/simde"
               cp -r "${unkernelDir "unikernel/include"}" "$out/share/rekernel/unkernel/unikernel/include"
-              install -Dm644 "${unkernelDir "guest/src/kw_net_up.h"}" "$out/share/rekernel/unkernel/guest/src/kw_net_up.h"
               install -Dm644 "${unkernelDir "guest/src/kw_exec_server.h"}" "$out/share/rekernel/unkernel/guest/src/kw_exec_server.h"
             '';
             meta = {
@@ -297,10 +296,7 @@
 
           # The same tools, but in a native image with its kernel, which builds what goes into the
           # next one: LLVM runs at native speed, on as many CPUs as there are.
-          selfHostImage = mkSelfHost "fused";
-          # The same of programs that each have an address space of their own.
-          selfHostProgramsImage = mkSelfHost "separate";
-          mkSelfHost = mode:
+          selfHostImage =
             let
               packageSet = self.lib.${system}.mkUnikernelPkgs { cxxSysroot = libcxx; };
               linkMode = "relocatable";
@@ -308,7 +304,7 @@
             pkgs.lib.makeOverridable self.lib.${system}.mkSelfHostImage {
               name = "rekernel-selfhost";
               kitDir = kernelKit;
-              inherit sysroot libcxx mode;
+              inherit sysroot libcxx;
               llvm = self.lib.${system}.mkLlvmWasm64 {
                 inherit sysroot libcxx linkMode;
                 buildDevLibs = false;
@@ -332,14 +328,14 @@
             };
         in
         {
-          inherit rekernel toolchain compilerDriver wasm2c kernelLld kernelKit sysroot libcxx picSysroot picLibcxx llvmWasm64 guestToolchain zigWasm64 python gnuUserland codex guestTools postgresql_17 redis distroDisk selfHostDisk selfHostImage selfHostProgramsImage;
+          inherit rekernel toolchain compilerDriver wasm2c kernelLld kernelKit sysroot libcxx picSysroot picLibcxx llvmWasm64 guestToolchain zigWasm64 python gnuUserland codex guestTools postgresql_17 redis distroDisk selfHostDisk selfHostImage;
           default = rekernel;
         });
 
       checks = forAllSystems (system: import ./nix/checks.nix {
         pkgs = import nixpkgs { inherit system; };
-        inherit (self.lib.${system}) mkUnikernel;
-        inherit (self.packages.${system}) rekernel kernelKit selfHostImage selfHostProgramsImage;
+        inherit (self.lib.${system}) mkUnikernel mkKernelKit;
+        inherit (self.packages.${system}) rekernel kernelKit selfHostImage;
         guestPkgs = self.lib.${system}.mkUnikernelPkgs { };
         testPrograms = unkernelDir "test/programs";
         browserHost = unkernelDir "js";

@@ -90,7 +90,7 @@ in
   mode,
   # For "separate": the source or object of PID 1, in place of guest/init.c.
   init ? null,
-  # Output target: "native" (wasm2c AOT executable/lib) or "web" (browser .wasm bundle, omits __uk_cow_start for browser SMP).
+  # "native": an executable or a library for this host. "web": a module for a browser.
   target ? "native",
   emitWasmOnly ? false,
   emitLib ? false,

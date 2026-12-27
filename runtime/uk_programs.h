@@ -50,6 +50,8 @@ extern const size_t uk_program_count;
 _Noreturn void uk_program_stack_ended(void);
 /* The kernel lets other tasks run, before the program goes on: maybe on another CPU, and so in another thread. */
 void uk_program_yield(struct w2c_kernel *k);
+/* An exception left the kernel for the program, which goes on. */
+void uk_program_passed_kernel(struct w2c_kernel *k);
 
 #if WASM_RT_USE_SEGUE && WASM_RT_SEGUE_FREE_SEGMENT
 /* The register that has the address of a program's memory (src/native.zig). The kernel does without, but may go on with

@@ -14,12 +14,12 @@ emulation, and zero Node.js dependency.
      cross-toolchain driver (`rekernel _toolchain <cc|c++|ld|ar|...>`). Builds
      real upstream source packages (`postgresql_17`, `lua5_4`, `sqlite`, `jq`,
      `curl`, `openssl`, `python3Minimal`, etc.) as validated relocatable Wasm64
-     objects ready to fuse into multi-app unikernels.
+     objects ready for images.
    - `lib.<system>.mkUnikernel`: declarative Nix builder (`name`, `kitDir`,
      `apps`, `assets`, `env`, `ports`, `entrypoint`, `cmd`, `memoryMiB`, `opt`)
-     that writes a JSON manifest and invokes `rekernel seal` to fuse apps +
-     Linux 7.4 SMP COW-fork kernel + `wasm2c` AOT into a standalone native
-     Mach-O/ELF binary (or static `.a` library).
+     that writes a JSON manifest and invokes `rekernel seal` to make apps +
+     Linux 7.4 SMP kernel + `wasm2c` AOT a standalone native Mach-O/ELF binary
+     (or static `.a` library).
    - `lib.<system>.mkKernelKit`: declarative Nix guest kernel builder accepting
      `linuxSrc`, optional `baseKitDir`, `extraPatches` (files or directories
      with `series`), `extraConfig`, and `extraConfigFragments` so downstream
@@ -35,16 +35,19 @@ emulation, and zero Node.js dependency.
    - A container is one run of the image's command. Its supervisor connects the
      control socket (`control.sock`) with `AF_VSOCK` (`--vsock-fd`) so that
      `rekernel exec` runs programs beside the command.
-3. **Single Security Model: Wasm SFI + Process-Split SMP COW `fork()` + OS Sandbox:**
-   - Compiles Linux 7.4 + pure-Wasm64 userspace via `wasm2c` AOT (Wasm
-     linear-memory SFI + typed CFI + zero JIT) with one host OS process per
-     vCPU/guest process over `MAP_SHARED` linear memory + `MAP_PRIVATE` COW
-     userland globals, unconditionally wrapped in macOS Seatbelt or Linux
-     `seccomp-bpf` on every boot (zero unsandboxed mode or opt-out flag).
+3. **Two modes, always said (`mode`, `--mode`), native and in a browser:** `fused`: one
+   program, which is a part of the kernel and cannot `fork()`. `separate`: programs that each
+   have an address space of their own, of the host's MMU or of software in a browser, and
+   `fork()`. Both share all code that they can.
+4. **Single Security Model: Wasm SFI + OS Sandbox:**
+   - Linux 7.4 + pure-Wasm64 userspace via `wasm2c` AOT (Wasm linear-memory SFI + typed
+     CFI + zero JIT) in one host process, whose threads are the guest's CPUs, unconditionally
+     wrapped in macOS Seatbelt or Linux `seccomp-bpf` on every boot (zero unsandboxed mode or
+     opt-out flag). The guest's kernel is not trusted: see [SECURITY.md](SECURITY.md).
 
 ## Layout
 
-- `flake.nix` — Nix flake (`packages.{rekernel,toolchain,compilerDriver,wasm2c,sysroot,libcxx,picSysroot,picLibcxx,llvmWasm64,guestToolchain,zigWasm64,gnuUserland,postgresql_17,redis,codex,guestTools,distroDisk,selfHostDisk,selfHostImage,selfHostProgramsImage}`, `checks`, `overlays.wasm64`, `lib.{mkUnikernelPkgs,mkDistroPkgs,mkUnikernel,mkSelfHostImage,mkKernelKit,mkSysroot,mkLibcxx,mkLlvmWasm64,mkGuestToolchain,mkZigWasm64,mkRustWasm64,mkBrowserToolsDisk,mkWasiGoPackage,mkGuestTools}`, `devShells.default`)
+- `flake.nix` — Nix flake (`packages.{rekernel,toolchain,compilerDriver,wasm2c,sysroot,libcxx,picSysroot,picLibcxx,llvmWasm64,guestToolchain,zigWasm64,gnuUserland,postgresql_17,redis,codex,guestTools,distroDisk,selfHostDisk,selfHostImage}`, `checks`, `overlays.wasm64`, `lib.{mkUnikernelPkgs,mkDistroPkgs,mkUnikernel,mkSelfHostImage,mkKernelKit,mkSysroot,mkLibcxx,mkLlvmWasm64,mkGuestToolchain,mkZigWasm64,mkRustWasm64,mkBrowserToolsDisk,mkWasiGoPackage,mkGuestTools}`, `devShells.default`)
 - `nix/pkgs.nix` — SMP `wasm64-unknown-linux-musl` Nixpkgs `crossSystem` powered by `rekernel _toolchain`
 - `nix/mkSysroot.nix` — musl + `compiler_rt` + `crt0` sysroot (`pic` only for link modes `pic` and `pic-fork`)
 - `nix/mkLibcxx.nix` — LLVM 22 `libc++.a` + `libc++abi.a` with native Wasm EH + pthreads + `<filesystem>`
@@ -57,8 +60,8 @@ emulation, and zero Node.js dependency.
 - `nix/overlay.nix` — self-contained Nixpkgs cross-overlay (multi-process `MAP_SHARED` `postgresql_17`, `redis`, `lua5_4`, `sqlite`, `jq`, `curl`, `openssl`, `python3Minimal`, `git`, GNU userland)
 - `nix/mkUnikernel.nix` — declarative Nix unikernel builder invoking `rekernel seal --spec`
 - `nix/programFiles.nix` — programs of a guest package set in an image, with the links and data of their packages
-- `nix/mkSelfHostImage.nix` — native image of fused LLVM 22, CMake, Ninja and GNU userland that builds wasm64 programs
-- `nix/checks.nix` — tests of native images (`nix build .#checks.<system>.{cow-fork,modes,selfhost,programs,servers,selfhost-programs}`)
+- `nix/mkSelfHostImage.nix` — native image of LLVM 22, CMake, Ninja and GNU userland that builds wasm64 programs
+- `nix/checks.nix` — tests of native images (`nix build .#checks.<system>.{modes,features,programs,servers,selfhost}`)
 - `nix/mkKernelKit.nix` — declarative Nix guest kernel builder with `extraPatches` / `extraConfig` / `extraConfigFragments`
 - `nix/mkBrowserToolsDisk.nix` — declarative Nix builder for sparse ext4/`.kwsparse.gz` browser tools disks (thin `wasm64` OS core + `kwwasi` `wasm32-wasip1` tools + `kwjs` JS tools)
 - `nix/mkWasiGoPackage.nix` — zero-patch `GOOS=wasip1 GOARCH=wasm` Go WASI CLI builder (e.g. `tsgo`)
@@ -72,7 +75,7 @@ emulation, and zero Node.js dependency.
 - `src/xfs.zig` — pure-Zig sparse XFS v5 materializer (embedded `src/xfs_template.bin` + UUID/label/CRC32C stamper; grown online in guest via `XFS_IOC_FSGROWFSDATA`)
 - `src/ext2.zig` — pure-Zig sparse Linux `ext2`/`ext4`-mountable disk formatter
 - `src/wasm.zig` — Wasm custom sections, LZ4 block codec, `RKSNAP01` snapshot encoder
-- `src/wasm_obj.zig` — pure-Zig relocatable Wasm64 `.o` localizer, symbol inspector, `main` arity/renamer, ctor deferrer, `.uk.user.*` COW segment tagger
+- `src/wasm_obj.zig` — pure-Zig relocatable Wasm64 `.o` localizer, symbol inspector, `main` arity/renamer, ctor deferrer
 - `src/wasm_codec.zig` — reader and writer of Wasm modules for the passes below
 - `src/program.zig` — runs those passes over a linked program, for the host that it is for
 - `src/wasm_pic.zig` — post-link pass over programs run from files (preemption polls in loops)
@@ -87,12 +90,15 @@ emulation, and zero Node.js dependency.
 - `src/image_programs.zig` — finishes the latter; the guest's file for one only names it
 - `src/program_glue.zig` — C code between the compiled programs and the compiled kernel
 - `guest/init.c` — PID 1 of an image whose command is a program from a file; `rekernel exec` runs programs by its exec server
+- `guest/entry.c` & `guest/program.c` — where the kernel calls its image, as PID 1, and the program of a `fused` one
+- `guest/net.c` — the guest's network device, brought up before its first program runs
 - `guest/disks.c` — mounts an image's disks before its first program runs
-- `src/multicall.zig` — native Wasm64 C multicall dispatcher + forked SMP `AF_VSOCK` `PORT` forwarder (`rk_netd`)
 - `src/kit.zig` — what `mkKernelKit` makes: kernels, headers, the C library
+- `src/image_source.zig` — C code that is a part of an image: `guest/image.h` for what it was sealed with
 - `src/guest_compiler.zig` — compiles the apps of an image, and what is linked to its kernel
 - `src/unikernel.zig` — pure-Wasm64 `CONFIG_KW_UNIKERNEL` linker driver (`--kit`, `--app`, `wasm-ld --shared-memory`)
-- `src/native.zig` — pure-Zig parallel `wasm2c` + C shard compiler driver
+- `src/native.zig` — pure-Zig parallel `wasm2c` + C shard compiler driver, and what of `runtime/` goes into an image
+- `src/cluster.zig` & `src/cluster_switch.zig` — `rekernel cluster`: machines that run the same way each time, and the switch between them
 - `src/container.zig` & `src/container_cli.zig` — container lifecycle, and its command line
 - `src/container_state.zig` — a container's directory: state, lock, names
 - `src/supervisor.zig` — the process that runs a container, and connects `rekernel exec` to it
@@ -103,19 +109,25 @@ emulation, and zero Node.js dependency.
 - `scripts/apply-kernel-patches.py` — applies guest kernel patches from `unkernel/kernel/patches/linux/` + downstream `--extra-patch` / `--extra-config`
 - `scripts/bench-selfhost.sh` — times a CMake + Ninja build in self-hosting images against each other and native toolchains
 - `test/modes.sh` — tests both modes, natively and in Node.js (`test/browser-boot.mjs`)
+- `test/features.sh` & `test/fixtures/features/` — tests snapshots, deterministic runs, clusters, the display and libraries
 - `test/sockets.sh` — tests connections between programs of a native image and the host
 - `test/containers.sh` — tests the life of containers
 - `test/servers/` — tests of PostgreSQL, Redis, git and make, for native images (`nix/checks.nix`) and Node.js (`test/servers.test.ts`)
 - `scripts/build-program-test.sh` — builds the kernel of `unkernel/test/programs.test.ts` (programs run from files)
-- `SECURITY.md` — Wasm SFI + process-split SMP COW + Seatbelt/seccomp security model
-- `runtime/rekernel_host.zig` — the host runtime of native images
-- `runtime/sandbox.zig` — the host's sandbox (Seatbelt, seccomp-bpf)
-- `runtime/fibers.zig` — a native stack for each of the guest's tasks
-- `runtime/power_button.zig` — SIGTERM and SIGINT, by which the image's command ends in good order
-- `runtime/kwnet_broker.zig` & `runtime/udp_flows.zig` — the other end of the guest's Ethernet device, outside of the sandbox
+- `SECURITY.md` — what is trusted and what is not, and what keeps a guest in its place
+- `runtime/rekernel_host.zig` — the host of native images: all of the files below, each with what it is for at its top
+- `runtime/{executable,options,cmdline,library}.zig` — an image as a program, or as a library (`unkernel_w2c.h`)
+- `runtime/{machine,cpu_threads,fibers,waits,futex,clock,ticker,signals,wasm2c}.zig` — the machine, its CPUs as threads, a
+  native stack for each of the guest's tasks, waiting, interrupts, and what is compiled C
+- `runtime/{program_host,programs,windows}.zig` & `runtime/{uk_programs.{c,h},uk_catch.h}` — programs with address spaces of their own:
+  what the kernel asks for them, their instances, and the address spaces
+- `runtime/{storage,block,dax,ethernet,vsock,display,wasi,absent_devices}.zig` — the guest's devices
+- `runtime/{kwnet_broker,udp_flows}.zig` — the other end of the guest's Ethernet device, outside of the sandbox
 - `runtime/{host_tcp,tcp_calls,fd_passing}.zig` — TCP connections of the guest that are sockets of the host
-- `runtime/{program_host,programs,windows,cpu_threads,ticker}.zig` & `runtime/uk_programs.{c,h}` — programs with address
-  spaces of their own: what the kernel asks for them, their instances, the address spaces, CPUs as threads, interrupts
+- `runtime/{schedule,replay,snapshot,cluster_node}.zig` — runs that are the same each time, and snapshots
+- `runtime/sandbox.zig` — the host's sandbox (Seatbelt, seccomp-bpf)
+- `runtime/power_button.zig` — SIGTERM and SIGINT, by which the image's command ends in good order
+- `runtime/shared.zig` — what the `rekernel` tool uses of these too
 - `wabt/` — git submodule (`semistrict/wabt`, `wasm2c` compiler & C Wasm runtime)
 - `unkernel/` — git submodule (`semistrict/unkernel`)
 

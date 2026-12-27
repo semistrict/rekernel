@@ -10,7 +10,7 @@
 // (`cc -### <-m flags>`, so `-mcpu=native` keys by the actual CPU and SDK),
 // the tools that generated the sources (wasm2c), and every file under the
 // include directories rekernel controls (wasm2c runtime, simde, unkernel
-// headers). Local headers are every `#include "x"` reachable from the source
+// headers). Local headers are those of `-include` and every `#include "x"` reachable from the source
 // through its own directory and `-I` directories outside those trees (wasm2c's
 // `uk-impl.h` -> `uk.h`, which defines the instance layout). Temp-directory
 // paths are normalized out of argv; `-fprofile-use=PATH` is replaced by the
@@ -118,6 +118,7 @@ pub const ObjCache = struct {
         hashField(&h, if (cwd) |d| try normalizeTmp(a, d, tmp_dir) else "");
         var src: ?[]const u8 = null;
         var inc_dirs: std.ArrayList([]const u8) = .empty;
+        var forced: std.ArrayList([]const u8) = .empty;
         var i: usize = 0;
         while (i < argv.len) : (i += 1) {
             const arg = argv[i];
@@ -126,6 +127,7 @@ pub const ObjCache = struct {
                 continue;
             }
             if (std.mem.eql(u8, arg, "-c") and i + 1 < argv.len) src = argv[i + 1];
+            if (std.mem.eql(u8, arg, "-include") and i + 1 < argv.len) try forced.append(a, try resolveIn(a, cwd, argv[i + 1]));
             if (std.mem.startsWith(u8, arg, "-I") and arg.len > 2) try inc_dirs.append(a, try resolveIn(a, cwd, arg[2..]));
             if (std.mem.startsWith(u8, arg, "-fprofile-use=")) {
                 const ph = try self.profileDigest(a, io, arg["-fprofile-use=".len..]);
@@ -143,6 +145,11 @@ pub const ObjCache = struct {
         // Local headers reachable by `#include "x"` (wasm2c's `uk-impl.h` ->
         // `uk.h`) are not part of `context`, so hash them here, transitively.
         var visited: std.StringHashMapUnmanaged(void) = .empty;
+        for (forced.items) |path| {
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited);
+            hashField(&h, bytes);
+            try self.hashLocalIncludes(a, io, &h, path, bytes, inc_dirs.items, &visited);
+        }
         try self.hashLocalIncludes(a, io, &h, src_path, src_bytes, inc_dirs.items, &visited);
         var out: Key = undefined;
         h.final(&out);
@@ -419,4 +426,11 @@ test "key tracks headers reached transitively (shard -> uk-impl.h -> uk.h)" {
     try put(a, root, "uk.h", "#define Y 2\n");
     const k2 = try cache.key(a, io, argv, root, root);
     try std.testing.expect(!std.mem.eql(u8, &k1, &k2));
+
+    try put(a, root, "first.h", "#define Z 1\n");
+    const with_first: []const []const u8 = &.{ "cc", "-include", "first.h", "-c", "uk_0.c", "-o", "x.o" };
+    const k3 = try cache.key(a, io, with_first, root, root);
+    try put(a, root, "first.h", "#define Z 2\n");
+    const k4 = try cache.key(a, io, with_first, root, root);
+    try std.testing.expect(!std.mem.eql(u8, &k3, &k4));
 }

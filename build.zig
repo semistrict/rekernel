@@ -8,10 +8,12 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const tsan = b.option(bool, "tsan", "Enable ThreadSanitizer race detection") orelse false;
 
-    const host_wire_mod = b.createModule(.{
-        .root_source_file = b.path("runtime/host_wire.zig"),
+    // What the images' host and this program have in common.
+    const host_mod = b.createModule(.{
+        .root_source_file = b.path("runtime/shared.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -20,7 +22,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .sanitize_thread = tsan,
         .imports = &.{
-            .{ .name = "host_wire", .module = host_wire_mod },
+            .{ .name = "host", .module = host_mod },
         },
     });
 
@@ -35,18 +37,6 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the rekernel CLI");
     run_step.dependOn(&run_cmd.step);
 
-    const display_wire_mod = b.createModule(.{
-        .root_source_file = b.path("runtime/display_wire.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    const kwnet_mod = b.createModule(.{
-        .root_source_file = b.path("runtime/kwnet_broker.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
     const unit_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
@@ -55,7 +45,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
             .sanitize_thread = tsan,
             .imports = &.{
-                .{ .name = "host_wire", .module = host_wire_mod },
+                .{ .name = "host", .module = host_mod },
             },
         }),
     });
@@ -68,8 +58,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .sanitize_thread = tsan,
         .imports = &.{
-            .{ .name = "display_wire", .module = display_wire_mod },
-            .{ .name = "kwnet_broker", .module = kwnet_mod },
+            .{ .name = "host", .module = host_mod },
         },
     });
 
@@ -82,7 +71,12 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_fuzz_tests.step);
     // What the host is made of.
-    for ([_][]const u8{ "cmdline", "fd_passing", "fibers", "futex", "host_tcp", "host_wire", "kwnet_broker", "large_pages", "power_button", "programs", "sandbox", "ticker", "udp_flows", "windows" }) |name| {
+    for ([_][]const u8{
+        "cluster_node", "cluster_wire", "cmdline",      "descriptors", "fd_passing", "fibers",       "futex",
+        "host_tcp",     "host_wire",    "kwnet_broker", "large_pages", "options",    "packet_queue", "packet_socket",
+        "power_button", "programs",     "sandbox",      "schedule",    "storage",    "ticker",       "udp_flows",
+        "windows",
+    }) |name| {
         const tests = b.addTest(.{
             .name = name,
             .root_module = b.createModule(.{
@@ -135,7 +129,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
             .sanitize_thread = true,
             .imports = &.{
-                .{ .name = "host_wire", .module = host_wire_mod },
+                .{ .name = "host", .module = host_mod },
             },
         }),
     });

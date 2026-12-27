@@ -117,7 +117,6 @@ let
   linkKit = pkgs.writeText "link-kit.json" (builtins.toJSON {
     version = 1;
     lds = "vmlinux.lds";
-    cow_fork = true;
     flags = [
       "-no-gc-sections"
       "--no-merge-data-segments"

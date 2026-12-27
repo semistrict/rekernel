@@ -134,26 +134,6 @@ fn monotonicMs() u64 {
     return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(@divTrunc(ts.nsec, 1_000_000)));
 }
 
-fn writeAllFd(fd: c_int, buf: []const u8) bool {
-    var off: usize = 0;
-    while (off < buf.len) {
-        const n = c.write(fd, buf.ptr + off, buf.len - off);
-        if (n < 0) {
-            const e = c._errno().*;
-            if (e == @backingInt(c.E.INTR)) continue;
-            if (e == @backingInt(c.E.AGAIN)) {
-                var pfd = [_]c.pollfd{.{ .fd = fd, .events = c.POLL.OUT, .revents = 0 }};
-                _ = c.poll(&pfd, 1, 100);
-                continue;
-            }
-            return false;
-        }
-        if (n == 0) return false;
-        off += @intCast(n);
-    }
-    return true;
-}
-
 fn readExactFd(fd: c_int, buf: []u8) bool {
     var off: usize = 0;
     while (off < buf.len) {
@@ -179,8 +159,8 @@ fn sendFrame(vm_fd: c_int, frame: []const u8) void {
     if (frame.len < 14 or frame.len > MAX_FRAME_LEN) return;
     var hdr: [4]u8 = undefined;
     std.mem.writeInt(u32, &hdr, @intCast(frame.len), .little);
-    if (!writeAllFd(vm_fd, &hdr)) return;
-    _ = writeAllFd(vm_fd, frame);
+    if (!descriptors.writeAll(vm_fd, &hdr)) return;
+    _ = descriptors.writeAll(vm_fd, frame);
 }
 
 // ---- Policy ----
@@ -604,7 +584,7 @@ const DnsQuery = struct {
             }
         }
         const pointer = @intFromPtr(self);
-        _ = writeAllFd(self.done, std.mem.asBytes(&pointer));
+        _ = descriptors.writeAll(self.done, std.mem.asBytes(&pointer));
         return null;
     }
 

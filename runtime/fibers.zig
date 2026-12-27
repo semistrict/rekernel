@@ -39,7 +39,7 @@ pub const Stack = struct {
     /// Of the reserve, which the guard and the stack follow.
     base: usize,
 
-    /// The one that `address` is on. Only for those that `map` made.
+    /// The one that `address` is on. Only for those that `map` made, as are all that a CPU runs on.
     pub fn at(address: usize) Stack {
         return .{ .base = std.mem.alignBackward(usize, address, span) };
     }
@@ -75,6 +75,11 @@ pub const Stack = struct {
     /// Of the pages that nobody can touch, and the end of the room for a task that did.
     pub fn guard(self: Stack) usize {
         return self.base + reserve_size;
+    }
+
+    /// Whether code that touched `address` overflowed the stack.
+    pub fn overflowsAt(self: Stack, address: usize) bool {
+        return address >= self.guard() and address < self.bottom();
     }
 
     fn reset(self: Stack) void {
@@ -173,6 +178,7 @@ pub fn Fibers(comptime State: type) type {
         /// Run `next` in place of `prev`, the current task, until something switches back to that,
         /// and return the task that ran right before. `start` is for a task that starts now, or
         /// starts over, as in execve(). For one that waits in its program, the kernel's part starts over.
+        /// `prev_ends`: it never runs again.
         pub fn switchTo(self: *Self, prev: u64, next: u64, start: ?Start, prev_ends: bool) Error!u64 {
             const from = self.current orelse blk: {
                 // The thread itself becomes the first task.
@@ -182,6 +188,10 @@ pub fn Fibers(comptime State: type) type {
                 break :blk first;
             };
             if (from.task != prev) return error.UnknownTask;
+            if (next == prev and start == null) {
+                // It can neither end nor wait for another CPU, as it goes on here.
+                return if (prev_ends) error.UnknownTask else prev;
+            }
 
             const to = if (start) |entry| blk: {
                 // What had the address of this task here before is gone.
@@ -229,16 +239,20 @@ pub fn Fibers(comptime State: type) type {
         }
 
         /// The current task is in its program, with nothing of the kernel below, and calls `part`, which never returns.
-        /// This returns once something calls `enterProgram` for the task: on any CPU, so in any thread.
+        /// This returns once something calls `enterProgram` for the task: on any CPU, so in any thread. The task has a stack
+        /// of its own.
         pub fn leaveProgram(self: *Self, part: Start) void {
             const fiber = self.current.?;
+            // A task that could still go on where it was in its program before would be in two places. This looks in the
+            // images that fuzzers run (test/fuzz), and is nothing in others.
+            if (std.debug.runtime_safety and fiber.program != null) @panic("a task leaves its program, which it has left");
             fiber.program = @as(Context, .{});
             rekernel_fiber_call(&fiber.program.?, part);
         }
 
         /// Go on where the current task called `leaveProgram`, and forget what is above that in the stack.
         pub fn enterProgram(self: *Self) error{NotInProgram}!noreturn {
-            const fiber = self.current.?;
+            const fiber = self.current orelse return error.NotInProgram;
             const program = fiber.program orelse return error.NotInProgram;
             fiber.program = null;
             var gone: Context = undefined;
@@ -279,12 +293,6 @@ pub fn Fibers(comptime State: type) type {
         /// The stack in use, unless that is the thread's.
         pub fn stack(self: *const Self) ?Stack {
             return (self.current orelse return null).stack;
-        }
-
-        /// Whether the current task overflowed its stack at `address`.
-        pub fn overflows(self: *const Self, address: usize) bool {
-            const in_use = self.stack() orelse return false;
-            return address >= in_use.guard() and address < in_use.bottom();
         }
 
         fn takeMovable(self: *Self, task: u64) ?*Fiber {
@@ -351,6 +359,23 @@ const Context = switch (builtin.cpu.arch) {
         }
     },
     else => @compileError("no context switch for this architecture"),
+};
+
+/// Where a thread can go back to from any of its stacks.
+pub const Base = struct {
+    context: Context = .{},
+
+    /// Call `function`, which does not return, but goes back here.
+    pub fn call(self: *Base, function: Start) void {
+        rekernel_fiber_call(&self.context, function);
+    }
+
+    /// Return from `call`. Nothing of what the thread has on its stacks since then is needed again.
+    pub fn goBack(self: *const Base) noreturn {
+        var gone: Context = undefined;
+        rekernel_fiber_swap(&gone, &self.context);
+        unreachable;
+    }
 };
 
 /// Keep the context of the caller in `from`, and go on with the one in `to`.
@@ -553,10 +578,32 @@ test "an address below the stack is an overflow" {
     @as(*volatile u8, @ptrFromInt(stack.bottom())).* = 1;
     try testing.expectEqual(stack, Stack.at(stack.bottom()));
     try testing.expectEqual(stack, Stack.at(stack.top()));
-    try testing.expect(!tasks.overflows(stack.bottom()));
-    try testing.expect(tasks.overflows(stack.bottom() - 1));
-    try testing.expect(tasks.overflows(stack.guard()));
-    try testing.expect(!tasks.overflows(stack.guard() - 1));
+    try testing.expect(!stack.overflowsAt(stack.bottom()));
+    try testing.expect(stack.overflowsAt(stack.bottom() - 1));
+    try testing.expect(stack.overflowsAt(stack.guard()));
+    try testing.expect(!stack.overflowsAt(stack.guard() - 1));
+}
+
+test "a thread is back where it was, whatever it did since then" {
+    const cpu = TestCpu;
+    const Thread = struct {
+        var base: Base = .{};
+        var done: u32 = 0;
+
+        fn run() callconv(.c) void {
+            done += 1;
+            _ = cpu.tasks.switchTo(1, 100, &task, false) catch unreachable;
+            unreachable;
+        }
+        fn task() callconv(.c) void {
+            cpu.tasks.arrived();
+            done += 1;
+            base.goBack();
+        }
+    };
+    Thread.base.call(&Thread.run);
+    try testing.expectEqual(2, Thread.done);
+    cpu.reset();
 }
 
 /// Two CPUs, which hand a task to each other.
@@ -640,4 +687,42 @@ test "only the CPU that has the kernel's part of a task goes on with that" {
     movable.insert(fiber);
     try testing.expectError(error.UnknownTask, cpus[1].switchTo(1, 5, null, false));
     fiber.free();
+}
+
+test "a task that switches to itself goes on" {
+    const cpu = TestCpu;
+    defer cpu.reset();
+    try testing.expectEqual(1, try cpu.tasks.switchTo(1, 1, null, false));
+    // Its stack would be gone.
+    try testing.expectError(error.UnknownTask, cpu.tasks.switchTo(1, 1, null, true));
+    try testing.expectEqual(100, try cpu.tasks.switchTo(1, 100, &cpu.run, false));
+}
+
+/// One CPU, whose task looks for itself among those that others could go on with.
+const TestPrograms = struct {
+    var movable: Fibers(TestState).Movable = .{};
+    var tasks: Fibers(TestState) = .{ .movable = &movable };
+    var goes_on: bool = false;
+
+    fn start() callconv(.c) void {
+        tasks.arrived();
+        tasks.leaveProgram(&kernelPart);
+        goes_on = true;
+        _ = tasks.switchTo(2, 1, null, true) catch unreachable;
+        unreachable;
+    }
+    fn kernelPart() callconv(.c) void {
+        std.debug.assert(2 == tasks.switchTo(2, 2, null, false) catch unreachable);
+        std.debug.assert(movable.take(2) == null);
+        tasks.enterProgram() catch unreachable;
+    }
+};
+
+test "no other CPU goes on with a task that runs" {
+    const cpu = TestPrograms;
+    defer cpu.tasks.deinit();
+    try testing.expectError(error.NotInProgram, cpu.tasks.enterProgram());
+    _ = try cpu.tasks.switchTo(1, 2, &cpu.start, false);
+    try testing.expect(cpu.goes_on);
+    try testing.expectError(error.NotInProgram, cpu.tasks.enterProgram());
 }

@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const c = std.c;
+const descriptors = @import("descriptors.zig");
 
 pub const DISPLAY_SHM_MAGIC: u32 = 0x524b4642; // "RKFB"
 pub const DISPLAY_SHM_VERSION: u32 = 1;
@@ -46,8 +47,7 @@ pub const DisplayShmHdr = extern struct {
     format: u32 = FOURCC_XRGB8888,
     seq: u32 = 0,
     input_mask: u32 = 0,
-    want_close: u32 = 0,
-    _pad: [3]u32 = .{ 0, 0, 0 },
+    _pad: [4]u32 = @splat(0),
 };
 
 comptime {
@@ -235,20 +235,6 @@ pub fn macKeyCodeToLinux(vk: u16) u16 {
     };
 }
 
-fn writeAllFd(fd: c_int, buf: []const u8) bool {
-    var off: usize = 0;
-    while (off < buf.len) {
-        const n = c.write(fd, buf.ptr + off, buf.len - off);
-        if (n < 0) {
-            if (c._errno().* == @intFromEnum(c.E.INTR)) continue;
-            return false;
-        }
-        if (n == 0) return false;
-        off += @intCast(n);
-    }
-    return true;
-}
-
 fn crc32Update(crc_in: u32, data: []const u8) u32 {
     var crc = crc_in;
     for (data) |b| {
@@ -268,16 +254,16 @@ fn crc32Update(crc_in: u32, data: []const u8) u32 {
 fn writePngChunk(fd: c_int, chunk_type: *const [4]u8, payload: []const u8) bool {
     var len_be: [4]u8 = undefined;
     std.mem.writeInt(u32, &len_be, @intCast(payload.len), .big);
-    if (!writeAllFd(fd, &len_be)) return false;
-    if (!writeAllFd(fd, chunk_type)) return false;
-    if (payload.len > 0 and !writeAllFd(fd, payload)) return false;
+    if (!descriptors.writeAll(fd, &len_be)) return false;
+    if (!descriptors.writeAll(fd, chunk_type)) return false;
+    if (payload.len > 0 and !descriptors.writeAll(fd, payload)) return false;
     var crc: u32 = 0xffff_ffff;
     crc = crc32Update(crc, chunk_type);
     crc = crc32Update(crc, payload);
     crc ^= 0xffff_ffff;
     var crc_be: [4]u8 = undefined;
     std.mem.writeInt(u32, &crc_be, crc, .big);
-    return writeAllFd(fd, &crc_be);
+    return descriptors.writeAll(fd, &crc_be);
 }
 
 /// Write an XRGB8888/ARGB8888 (little-endian BGRX) framebuffer as a valid uncompressed
@@ -288,7 +274,7 @@ pub fn writeFramebufferPngFd(fd: c_int, pixels: []const u8, width: u32, height: 
     if (@as(u64, stride) * @as(u64, height) > pixels.len) return false;
 
     const sig = [_]u8{ 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a };
-    if (!writeAllFd(fd, &sig)) return false;
+    if (!descriptors.writeAll(fd, &sig)) return false;
 
     // IHDR: width, height, bit_depth=8, color_type=2 (RGB), compression=0, filter=0, interlace=0
     var ihdr: [13]u8 = undefined;
@@ -309,13 +295,13 @@ pub fn writeFramebufferPngFd(fd: c_int, pixels: []const u8, width: u32, height: 
 
     var len_be: [4]u8 = undefined;
     std.mem.writeInt(u32, &len_be, @intCast(idat_payload_len), .big);
-    if (!writeAllFd(fd, &len_be)) return false;
-    if (!writeAllFd(fd, "IDAT")) return false;
+    if (!descriptors.writeAll(fd, &len_be)) return false;
+    if (!descriptors.writeAll(fd, "IDAT")) return false;
     var idat_crc: u32 = crc32Update(0xffff_ffff, "IDAT");
 
     // zlib header: CMF=0x78, FLG=0x01
     const zhdr = [_]u8{ 0x78, 0x01 };
-    if (!writeAllFd(fd, &zhdr)) return false;
+    if (!descriptors.writeAll(fd, &zhdr)) return false;
     idat_crc = crc32Update(idat_crc, &zhdr);
 
     var s1: u32 = 1;
@@ -330,7 +316,7 @@ pub fn writeFramebufferPngFd(fd: c_int, pixels: []const u8, width: u32, height: 
         bhdr[0] = is_last; // BFINAL=is_last, BTYPE=00 (stored)
         std.mem.writeInt(u16, bhdr[1..3], blen, .little);
         std.mem.writeInt(u16, bhdr[3..5], nlen, .little);
-        if (!writeAllFd(fd, &bhdr)) return false;
+        if (!descriptors.writeAll(fd, &bhdr)) return false;
         idat_crc = crc32Update(idat_crc, &bhdr);
 
         row_buf[0] = 0; // filter None
@@ -343,7 +329,7 @@ pub fn writeFramebufferPngFd(fd: c_int, pixels: []const u8, width: u32, height: 
             row_buf[1 + x * 3 + 2] = src_row[x * 4 + 0]; // B
         }
         const row_slice = row_buf[0..row_len];
-        if (!writeAllFd(fd, row_slice)) return false;
+        if (!descriptors.writeAll(fd, row_slice)) return false;
         idat_crc = crc32Update(idat_crc, row_slice);
         for (row_slice) |b| {
             s1 += b;
@@ -356,12 +342,12 @@ pub fn writeFramebufferPngFd(fd: c_int, pixels: []const u8, width: u32, height: 
     const adler: u32 = (s2 << 16) | s1;
     var adler_be: [4]u8 = undefined;
     std.mem.writeInt(u32, &adler_be, adler, .big);
-    if (!writeAllFd(fd, &adler_be)) return false;
+    if (!descriptors.writeAll(fd, &adler_be)) return false;
     idat_crc = crc32Update(idat_crc, &adler_be) ^ 0xffff_ffff;
 
     var crc_be: [4]u8 = undefined;
     std.mem.writeInt(u32, &crc_be, idat_crc, .big);
-    if (!writeAllFd(fd, &crc_be)) return false;
+    if (!descriptors.writeAll(fd, &crc_be)) return false;
 
     return writePngChunk(fd, "IEND", &.{});
 }

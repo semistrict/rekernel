@@ -26,7 +26,6 @@ pub const Kernel = struct {
     lds: []const u8,
     flags: []const []const u8,
     inputs: []const []const u8,
-    cow_fork: ?bool,
 
     fn read(a: std.mem.Allocator, io: std.Io, directory: []const u8) !?Kernel {
         const path = try std.fmt.allocPrint(a, "{s}/link-kit.json", .{directory});
@@ -35,16 +34,15 @@ pub const Kernel = struct {
             lds: []const u8,
             flags: []const []const u8,
             inputs: []const []const u8,
-            cow_fork: ?bool = null,
         };
         const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited);
         const json = (try std.json.parseFromSlice(Json, a, bytes, .{ .ignore_unknown_fields = true })).value;
-        return .{ .directory = directory, .lds = json.lds, .flags = json.flags, .inputs = json.inputs, .cow_fork = json.cow_fork };
+        return .{ .directory = directory, .lds = json.lds, .flags = json.flags, .inputs = json.inputs };
     }
 
-    pub fn isSmp(kernel: Kernel) bool {
-        for (kernel.flags) |flag| if (std.mem.eql(u8, flag, "--shared-memory")) return true;
-        return false;
+    /// `a` is an arena.
+    pub fn file(kernel: Kernel, a: std.mem.Allocator, name: []const u8) ![]const u8 {
+        return std.fs.path.resolve(a, &.{ kernel.directory, name });
     }
 };
 
@@ -52,17 +50,14 @@ pub const Kit = struct {
     directory: []const u8,
     /// `include/` and `lib/` of the C library.
     sysroot: []const u8,
-    /// Of all its kernels, which differ in the size of their pages.
-    is_smp: bool,
 
     /// `a` is an arena.
     pub fn open(a: std.mem.Allocator, io: std.Io, directory: []const u8) !Kit {
-        var kit: Kit = .{ .directory = try std.fs.path.resolve(a, &.{directory}), .sysroot = undefined, .is_smp = undefined };
+        var kit: Kit = .{ .directory = try std.fs.path.resolve(a, &.{directory}), .sysroot = undefined };
         kit.sysroot = try std.fmt.allocPrint(a, "{s}/sysroot", .{kit.directory});
-        const any = for (std.enums.values(PageSize)) |size| {
-            if (try kit.kernel(a, io, size)) |found| break found;
+        for (std.enums.values(PageSize)) |size| {
+            if (try kit.kernel(a, io, size) != null) break;
         } else return error.UnikernelKitNotFound;
-        kit.is_smp = any.isSmp();
         if (!native.fileExists(io, try kit.library(a, "libc.a"))) return error.UnikernelSysrootNotFound;
         return kit;
     }

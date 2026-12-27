@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
 //
-// Pure, zero-OS-dependency parsers and policy evaluators shared between
-// runtime/rekernel_host.zig (inside every sealed native unikernel) and
-// src/fuzz_tests.zig (coverage-guided Zig fuzzing & unit tests).
+// What the host of an image reads that comes from elsewhere, and who it lets the guest connect to:
+// functions that use nothing of the system, which src/fuzz_tests.zig tests with anything.
 
 const std = @import("std");
 
@@ -40,15 +39,6 @@ pub const MAX_PORT_MAPPINGS: usize = 16;
 pub const PortMapping = struct {
     host_port: u16 = 0,
     guest_port: u16 = 0,
-};
-
-pub const HostDnsInfo = struct {
-    guest_ips: [3][4]u8 = @splat(.{ 0, 0, 0, 0 }),
-    num_guest_ips: usize = 0,
-    has_loopback_map: bool = false,
-    loopback_target: [4]u8 = .{ 127, 0, 0, 53 },
-    cmdline_buf: [128]u8 = @splat(0),
-    cmdline_len: usize = 0,
 };
 
 pub fn parseRksnap01Header(blob: []const u8) ?SnapHeader {
@@ -201,53 +191,6 @@ pub fn egressAllowed(has_allowlist: bool, rules: []const EgressRule, req: *const
     return false;
 }
 
-pub fn parseResolvConfText(text: []const u8) HostDnsInfo {
-    var info: HostDnsInfo = .{};
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |raw_line| {
-        if (info.num_guest_ips >= 3) break;
-        const line = std.mem.trim(u8, raw_line, " \t\r");
-        if (!std.mem.startsWith(u8, line, "nameserver")) continue;
-        const after = std.mem.trim(u8, line["nameserver".len..], " \t\r");
-        if (after.len == 0) continue;
-        const tok_end = std.mem.indexOfAny(u8, after, " \t\r#") orelse after.len;
-        const ip_str = after[0..tok_end];
-        if (parseIpv4Bytes(ip_str)) |ip4| {
-            if (ip4[0] == 127) {
-                if (!info.has_loopback_map) {
-                    info.has_loopback_map = true;
-                    info.loopback_target = ip4;
-                    info.guest_ips[info.num_guest_ips] = .{ 169, 254, 169, 53 };
-                    info.num_guest_ips += 1;
-                }
-            } else if (ip4[0] != 0) {
-                info.guest_ips[info.num_guest_ips] = ip4;
-                info.num_guest_ips += 1;
-            }
-        }
-    }
-    if (info.num_guest_ips == 0) {
-        info.guest_ips[0] = .{ 1, 1, 1, 1 };
-        info.guest_ips[1] = .{ 8, 8, 8, 8 };
-        info.num_guest_ips = 2;
-    }
-    var pos: usize = 0;
-    const prefix = "kw.dns=";
-    @memcpy(info.cmdline_buf[0..prefix.len], prefix);
-    pos = prefix.len;
-    for (0..info.num_guest_ips) |i| {
-        if (i > 0 and pos < info.cmdline_buf.len) {
-            info.cmdline_buf[pos] = ',';
-            pos += 1;
-        }
-        const ip = info.guest_ips[i];
-        const s = std.fmt.bufPrint(info.cmdline_buf[pos..], "{d}.{d}.{d}.{d}", .{ ip[0], ip[1], ip[2], ip[3] }) catch "";
-        pos += s.len;
-    }
-    info.cmdline_len = pos;
-    return info;
-}
-
 pub fn parsePortSpec(spec: []const u8) ?PortMapping {
     var trimmed = std.mem.trim(u8, spec, " \t\r\n");
     if (std.mem.endsWith(u8, trimmed, "/tcp")) {
@@ -363,103 +306,4 @@ test "a program's file has its name" {
     try std.testing.expectError(error.NoSpaceLeft, writeProgramFile(buf[0..40], "clang", 0, 1));
     // A program that is there itself.
     try std.testing.expectEqual(null, programFileName(program_file_header ++ "\x00\x0a\x08dylink.0\x00\x01\x04\x01\x60\x00\x00"));
-}
-
-// ---- Parallel Deterministic Cluster Mode Wire Protocol (CMB Lookahead) ----
-
-pub const CLUSTER_MAGIC: u32 = 0x524B434C; // "RKCL"
-pub const CLUSTER_VERSION: u32 = 1;
-pub const CLUSTER_MAX_NODES: usize = 64;
-pub const CLUSTER_MAX_PAYLOAD: usize = 16384;
-pub const CLUSTER_MAX_BATCH_EVENTS: usize = 256;
-
-pub const CLUSTER_SYNC_FLAG_BLOCKED: u32 = 1 << 0;
-pub const CLUSTER_SYNC_FLAG_EXITING: u32 = 1 << 1;
-
-pub const CLUSTER_RESP_FLAG_SHUTDOWN: u32 = 1 << 0;
-
-pub const CLUSTER_EV_CONNECT: u8 = 1;
-pub const CLUSTER_EV_CONN_ACK: u8 = 2;
-pub const CLUSTER_EV_DATA: u8 = 3;
-pub const CLUSTER_EV_FIN: u8 = 4;
-pub const CLUSTER_EV_RST: u8 = 5;
-
-pub const ClusterHello = extern struct {
-    magic: u32 = CLUSTER_MAGIC,
-    version: u32 = CLUSTER_VERSION,
-    node_id: u32 = 0,
-    num_nodes: u32 = 1,
-    seed: u64 = 1,
-    epoch_sec: u64 = 1_704_067_200,
-    lookahead_ns: u64 = 1_000_000,
-    fuel_quantum: u64 = 100_000,
-    fuel_ns_per_unit: u64 = 10,
-    schedule: u64 = 0,
-    verify_hash: u32 = 0,
-    _pad: u32 = 0,
-};
-
-pub const ClusterSyncReq = extern struct {
-    vtime_ns: u64 = 0,
-    want_vtime_ns: u64 = 0,
-    flags: u32 = 0,
-    exit_code: i32 = 0,
-    num_tx: u32 = 0,
-    _pad: u32 = 0,
-};
-
-pub const ClusterSyncResp = extern struct {
-    horizon_ns: u64 = 0,
-    jump_vtime_ns: u64 = 0,
-    flags: u32 = 0,
-    num_rx: u32 = 0,
-};
-
-pub const ClusterNetEvent = extern struct {
-    emit_vtime_ns: u64 = 0,
-    deliver_vtime_ns: u64 = 0,
-    conn_id: u64 = 0,
-    src_node: u32 = 0,
-    dst_node: u32 = 0,
-    src_seq: u64 = 0,
-    src_port: u16 = 0,
-    dst_port: u16 = 0,
-    kind: u8 = 0,
-    dir: u8 = 0, // 0 = client->server, 1 = server->client
-    status: i16 = 0,
-    payload_len: u32 = 0,
-};
-
-pub fn clusterNodeToIpv4(node_id: u32) [4]u8 {
-    return .{ 10, 0, 0, @intCast((node_id % 250) + 1) };
-}
-
-pub fn clusterIpv4ToNode(addr: [4]u8, num_nodes: u32) ?u32 {
-    if (addr[0] != 10 or addr[1] != 0 or addr[2] != 0) return null;
-    if (addr[3] == 0) return null;
-    const id: u32 = @as(u32, addr[3]) - 1;
-    if (id >= num_nodes or id >= CLUSTER_MAX_NODES) return null;
-    return id;
-}
-
-pub fn validateClusterHello(h: *const ClusterHello) bool {
-    if (h.magic != CLUSTER_MAGIC or h.version != CLUSTER_VERSION) return false;
-    if (h.num_nodes == 0 or h.num_nodes > CLUSTER_MAX_NODES) return false;
-    if (h.node_id >= h.num_nodes) return false;
-    if (h.lookahead_ns == 0) return false;
-    return true;
-}
-
-pub fn validateClusterNetEvent(ev: *const ClusterNetEvent, num_nodes: u32) bool {
-    if (ev.kind < CLUSTER_EV_CONNECT or ev.kind > CLUSTER_EV_RST) return false;
-    if (ev.src_node >= num_nodes or ev.dst_node >= num_nodes) return false;
-    if (ev.payload_len > CLUSTER_MAX_PAYLOAD) return false;
-    if (ev.kind != CLUSTER_EV_DATA and ev.payload_len != 0) return false;
-    return true;
-}
-
-pub fn clusterEventLessThan(a: *const ClusterNetEvent, b: *const ClusterNetEvent) bool {
-    if (a.deliver_vtime_ns != b.deliver_vtime_ns) return a.deliver_vtime_ns < b.deliver_vtime_ns;
-    if (a.src_node != b.src_node) return a.src_node < b.src_node;
-    return a.src_seq < b.src_seq;
 }

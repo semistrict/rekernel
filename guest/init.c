@@ -2,9 +2,9 @@
 // Copyright (C) 2026 rekernel contributors
 //
 // PID 1 of an image whose command is a program from a file. It is part of the kernel's image, and does what a
-// container's runtime would: the file systems that programs expect, the network, a terminal that a shell can
-// control. Then it runs the command, and beside it what the host asks for (`rekernel exec`), reaps the orphans,
-// passes SIGTERM on, and ends as the command did, with that the machine.
+// container's runtime would: the file systems that programs expect, a terminal that a shell can control. Then it runs
+// the command, and beside it what the host asks for (`rekernel exec`), reaps the orphans, passes SIGTERM on, and ends
+// as the command did, with that the machine.
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -22,13 +22,16 @@
 #include <unistd.h>
 
 #include "../unkernel/guest/src/kw_exec_server.h"
-#include "../unkernel/guest/src/kw_net_up.h"
+#include "image.h"
 
 /* In no header of a C library. */
 #define IOCTL_VM_SOCKETS_GET_LOCAL_CID _IO(7, 0xb9)
 #ifndef __WNOTHREAD
 #define __WNOTHREAD 0x20000000
 #endif
+
+/* The kernel sets no memory aside for a program that is linked to it (setup_arch()). */
+const char kw_uk_only_init[1] = { 1 };
 
 /* The process of the command, once there is one. */
 static volatile pid_t command_pid;
@@ -77,9 +80,7 @@ static void set_defaults(void)
 	(void)setenv("HOME", "/", 0);
 }
 
-/* Whether @command is one: what follows the options of the image is either a command or the arguments of the
- * image's own. */
-int rk_init_finds(const char *command)
+int rk_finds(const char *command)
 {
 	char path[PATH_MAX];
 
@@ -184,12 +185,11 @@ static void end_everyone(void)
 		;
 }
 
-int rk_init_main(char **argv)
+int rk_run(char **argv)
 {
 	int status, error;
 
 	mount_all();
-	(void)kw_net_up();
 	set_defaults();
 	/* Its session is the command's too, whose signals from the terminal do not end PID 1. */
 	(void)setsid();

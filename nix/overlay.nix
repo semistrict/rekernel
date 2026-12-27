@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 rekernel contributors
 #
-# Self-contained Nixpkgs cross-overlay for SMP wasm64-unknown-linux-musl
-# unikernels (Process-Split COW fork() + Wasm SFI + zero ARM).
+# Self-contained Nixpkgs cross-overlay for wasm64-unknown-linux-musl: what programs of
+# images need changed to be built for it, and to run there.
 final: prev:
 let
   lib = final.lib;

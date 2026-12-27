@@ -55,8 +55,7 @@ struct rk_display_shm_hdr {
     uint32_t format;
     uint32_t seq;
     uint32_t input_mask;
-    uint32_t want_close;
-    uint32_t _pad[3];
+    uint32_t _pad[4];
 };
 
 #ifdef __APPLE__

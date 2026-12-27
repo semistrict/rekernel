@@ -14,7 +14,6 @@ pub const GuestCompiler = struct {
     include: []const u8,
     kernel_include: []const u8,
     opt: []const u8,
-    is_smp: bool,
     pgo_use: ?[]const u8,
 
     pub const Options = struct {
@@ -47,7 +46,6 @@ pub const GuestCompiler = struct {
             .include = try std.fmt.allocPrint(a, "{s}/include", .{kit.sysroot}),
             .kernel_include = try std.fmt.allocPrint(a, "{s}/uapi-headers/include", .{kit.directory}),
             .opt = options.opt,
-            .is_smp = kit.is_smp,
             .pgo_use = options.pgo_use,
         };
     }
@@ -65,6 +63,8 @@ pub const GuestCompiler = struct {
             compiler.clang,
             "--target=wasm64-unknown-unknown",
             try std.fmt.allocPrint(a, "-{s}", .{compiler.opt}),
+            "-matomics",
+            "-pthread",
             "-mbulk-memory",
             "-msimd128",
             "-mtail-call",
@@ -86,29 +86,23 @@ pub const GuestCompiler = struct {
             "-isystem",
             compiler.kernel_include,
         });
-        if (compiler.is_smp) try argv.appendSlice(a, &.{ "-matomics", "-pthread" });
         if (compiler.pgo_use) |profile| try argv.append(a, try std.fmt.allocPrint(a, "-fprofile-instr-use={s}", .{profile}));
         try argv.appendSlice(a, &.{ "-c", source, "-o", object });
         try native.runChecked(a, io, argv.items);
     }
 
     pub fn assemble(compiler: GuestCompiler, a: std.mem.Allocator, io: std.Io, source: []const u8, object: []const u8) !void {
-        var argv: std.ArrayList([]const u8) = .empty;
-        try argv.appendSlice(a, &.{ compiler.clang, "--target=wasm64-unknown-unknown", "-mbulk-memory" });
-        if (compiler.is_smp) try argv.append(a, "-matomics");
-        try argv.appendSlice(a, &.{ "-c", source, "-o", object });
-        try native.runChecked(a, io, argv.items);
+        try native.runChecked(a, io, &.{ compiler.clang, "--target=wasm64-unknown-unknown", "-mbulk-memory", "-matomics", "-c", source, "-o", object });
     }
 
-    fn compileZig(compiler: GuestCompiler, a: std.mem.Allocator, io: std.Io, source: []const u8, object: []const u8) !void {
-        const features = "mvp+bulk_memory+sign_ext+nontrapping_fptoint+mutable_globals";
+    fn compileZig(a: std.mem.Allocator, io: std.Io, source: []const u8, object: []const u8) !void {
         try native.runChecked(a, io, &.{
             try native.findZig(a, io),
             "build-obj",
             "-target",
             "wasm64-freestanding",
             "-mcpu",
-            if (compiler.is_smp) features ++ "+atomics" else features,
+            "mvp+bulk_memory+sign_ext+nontrapping_fptoint+mutable_globals+atomics",
             "-OReleaseFast",
             try std.fmt.allocPrint(a, "-femit-bin={s}", .{object}),
             source,
@@ -119,17 +113,13 @@ pub const GuestCompiler = struct {
     /// of a Nix package (link mode `relocatable` of the toolchain).
     pub fn compileApp(compiler: GuestCompiler, a: std.mem.Allocator, io: std.Io, path: []const u8, object: []const u8) !void {
         if (std.mem.endsWith(u8, path, ".c")) return compiler.compileC(a, io, path, object);
-        if (std.mem.endsWith(u8, path, ".zig")) return compiler.compileZig(a, io, path, object);
+        if (std.mem.endsWith(u8, path, ".zig")) return compileZig(a, io, path, object);
         const cwd = std.Io.Dir.cwd();
         // An object stays as it is. It is mostly one of `wasm-ld -r` already, which writes a bad name section if it gets
         // those again: "function named more than once".
         if (try startsWith(io, path, "\x00asm")) return cwd.copyFile(path, cwd, object, io, .{});
         if (!try startsWith(io, path, "!<arch>\n")) return error.UnsupportedAppInput;
-        var argv: std.ArrayList([]const u8) = .empty;
-        try argv.appendSlice(a, &.{ compiler.wasm_ld, "-mwasm64", "-r" });
-        if (compiler.is_smp) try argv.append(a, "--no-check-features");
-        try argv.appendSlice(a, &.{ path, "-o", object });
-        try native.runChecked(a, io, argv.items);
+        try native.runChecked(a, io, &.{ compiler.wasm_ld, "-mwasm64", "-r", "--no-check-features", path, "-o", object });
     }
 };
 

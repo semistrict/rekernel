@@ -27,7 +27,7 @@ in
   # Files and directories to add, as in `mkUnikernel`: { "/src/wabt" = ...; }
   assets ? { },
   memoryMiB ? 4096,
-  # The rest goes to `mkUnikernel` (`mode`, `lto`, `pgoWorkload`, `opt`, ...).
+  # The rest goes to `mkUnikernel` (`lto`, `pgoWorkload`, `opt`, ...).
   ...
 }@args:
 let
@@ -85,6 +85,8 @@ in
   ]
   // {
     inherit name memoryMiB;
+    # Its programs run each other.
+    mode = "separate";
     apps = files.apps ++ [ { name = "llvm"; guestPath = "${llvmDir}/llvm"; path = "${llvm}/libexec/llvm/llvm"; } ];
     assets = {
       "/bin" = "${rootfs}/bin";

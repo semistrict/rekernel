@@ -21,7 +21,7 @@ pub const wasm_static = @import("wasm_static.zig");
 pub const program = @import("program.zig");
 pub const program_link = @import("program_link.zig");
 pub const program_glue = @import("program_glue.zig");
-pub const multicall = @import("multicall.zig");
+pub const image_source = @import("image_source.zig");
 pub const unikernel = @import("unikernel.zig");
 pub const toolchain = @import("toolchain.zig");
 pub const native = @import("native.zig");
@@ -624,13 +624,11 @@ pub fn main(init: std.process.Init) !void {
         "";
     const summary = try std.fmt.allocPrint(
         arena,
-        "rekernel: sealed {s} ({d:.2} MiB, {d} app(s){s}{s}{s}, initrd {d:.2} MiB / {d} entries, {d} ms)\n",
+        "rekernel: sealed {s} ({d:.2} MiB, {d} program(s){s}, initrd {d:.2} MiB / {d} entries, {d} ms)\n",
         .{
             res.output_path,
             bin_mib,
-            res.apps_linked,
-            if (res.programs > 0) try std.fmt.allocPrint(arena, " + {d} program(s)", .{res.programs}) else "",
-            if (res.is_smp) " SMP" else "",
+            res.programs,
             snap_str,
             initrd_mib,
             res.rootfs_entries,

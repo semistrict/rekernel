@@ -10,11 +10,6 @@ const builtin = @import("builtin");
 const linux = std.os.linux;
 const c = std.c;
 
-pub const Options = struct {
-    /// The host makes other processes of itself, for the guest's CPUs, and signals them.
-    processes: bool,
-};
-
 pub const Error = error{
     /// errno has the reason.
     Refused,
@@ -22,25 +17,24 @@ pub const Error = error{
     Unsupported,
 };
 
-pub fn enter(options: Options) Error!void {
-    if (builtin.os.tag == .macos) return seatbelt.enter(options);
+pub fn enter() Error!void {
+    if (builtin.os.tag == .macos) return seatbelt.enter();
     if (builtin.os.tag == .linux) switch (builtin.cpu.arch) {
-        .x86_64, .aarch64 => return seccomp.enter(options),
+        .x86_64, .aarch64 => return seccomp.enter(),
         else => {},
     };
     return error.Unsupported;
 }
 
 const seatbelt = struct {
-    extern "c" fn sandbox_init(profile: [*:0]const u8, flags: u64, message: *?[*:0]u8) c_int;
+    extern "c" fn sandbox_init(rules: [*:0]const u8, flags: u64, message: *?[*:0]u8) c_int;
     extern "c" fn sandbox_free_error(message: [*:0]u8) void;
 
-    const always = "(version 1)\n(deny default)\n(allow process-info* (target self))\n(allow sysctl-read)\n";
-    const processes = "(allow process-fork)\n(allow signal (target same-sandbox))\n";
+    const profile = "(version 1)\n(deny default)\n(allow process-info* (target self))\n(allow sysctl-read)\n";
 
-    fn enter(options: Options) Error!void {
+    fn enter() Error!void {
         var message: ?[*:0]u8 = null;
-        if (sandbox_init(if (options.processes) always ++ processes else always, 0, &message) == 0) return;
+        if (sandbox_init(profile, 0, &message) == 0) return;
         if (message) |text| {
             _ = c.write(2, text, std.mem.len(text));
             _ = c.write(2, "\n", 1);
@@ -61,8 +55,8 @@ const seccomp = struct {
         _,
     };
 
-    fn enter(options: Options) Error!void {
-        const filter: Filter = .init(linux.SYS, @field(Arch, @tagName(builtin.cpu.arch)), options, @intCast(c.getpid()));
+    fn enter() Error!void {
+        const filter: Filter = .init(linux.SYS, @field(Arch, @tagName(builtin.cpu.arch)), @intCast(c.getpid()));
         const program: extern struct { len: u16, code: [*]const Instruction } = .{
             .len = @intCast(filter.len),
             .code = &filter.code,
@@ -99,25 +93,22 @@ const seccomp = struct {
     /// What needs no look at its arguments: a descriptor is one that the process has, and none of these makes one
     /// of something else. The kernel itself makes a process call restart_syscall(), when it was stopped in a wait.
     const always_allowed = [_][]const u8{
-        "read",            "write",           "pread64",     "pwrite64",     "lseek",           "fsync",         "fdatasync",
-        "fallocate",       "close",           "fstat",       "poll",         "ppoll",           "fcntl",         "epoll_create1",
-        "epoll_ctl",       "epoll_wait",      "epoll_pwait", "epoll_pwait2", "accept",          "accept4",       "recvfrom",
-        "recvmsg",         "getsockname",     "getpeername", "shutdown",     "setsockopt",      "getsockopt",    "munmap",
-        "msync",           "mincore",         "madvise",     "brk",          "arch_prctl",      "clock_gettime", "nanosleep",
-        "clock_nanosleep", "getrandom",       "futex",       "rt_sigaction", "rt_sigprocmask",  "rt_sigreturn",  "sched_yield",
-        "sigaltstack",     "wait4",           "getpid",      "gettid",       "set_robust_list", "rseq",          "exit",
-        "exit_group",      "restart_syscall", "rt_sigtimedwait",
+        "read",          "write",           "writev",          "pread64",         "pwrite64",       "lseek",          "fsync",
+        "fdatasync",     "fallocate",       "ftruncate",       "close",           "fstat",          "poll",           "ppoll",
+        "fcntl",         "epoll_create1",   "epoll_ctl",       "epoll_wait",      "epoll_pwait",    "epoll_pwait2",   "accept",
+        "accept4",       "recvfrom",        "recvmsg",         "getsockname",     "getpeername",    "shutdown",       "setsockopt",
+        "getsockopt",    "munmap",          "msync",           "mincore",         "madvise",        "brk",            "arch_prctl",
+        "clock_gettime", "nanosleep",       "clock_nanosleep", "getrandom",       "futex",          "rt_sigaction",   "rt_sigprocmask",
+        "rt_sigreturn",  "rt_sigtimedwait", "sched_yield",     "sigaltstack",     "getpid",         "gettid",         "set_robust_list",
+        "rseq",          "exit",            "exit_group",      "restart_syscall",
     };
-
-    const no_child_of_these = linux.CLONE.PTRACE | linux.CLONE.NEWNS | linux.CLONE.NEWCGROUP | linux.CLONE.NEWUTS |
-        linux.CLONE.NEWIPC | linux.CLONE.NEWUSER | linux.CLONE.NEWPID | linux.CLONE.NEWNET;
 
     const Filter = struct {
         code: [160]Instruction = undefined,
         len: usize = 0,
 
         /// `Call` are the system calls of `arch`, those that it has.
-        fn init(comptime Call: type, arch: Arch, options: Options, pid: u32) Filter {
+        fn init(comptime Call: type, arch: Arch, pid: u32) Filter {
             @setEvalBranchQuota(100_000);
             var f: Filter = .{};
             f.load(@offsetOf(SECCOMP.data, "arch"));
@@ -134,14 +125,9 @@ const seccomp = struct {
             // Which connects a socket whose connection has failed anew, to anywhere.
             f.callUnlessAny(Call.sendto, 3, linux.MSG.FASTOPEN);
             f.callUnlessAny(Call.sendmsg, 2, linux.MSG.FASTOPEN);
-            if (options.processes) {
-                f.callUnlessAny(Call.clone, 0, no_child_of_these);
-                f.call(Call.kill, &.{.{ .k = allow, .code = Instruction.@"return" }});
-                f.call(Call.tgkill, &.{.{ .k = allow, .code = Instruction.@"return" }});
-            } else {
-                f.callIf(Call.clone, 0, .{ .code = Instruction.jump_any_bit, .if_true = 1, .k = linux.CLONE.THREAD });
-                f.callIf(Call.tgkill, 0, .{ .code = Instruction.jump_equal, .if_true = 1, .k = pid });
-            }
+            // Threads, and signals for them.
+            f.callIf(Call.clone, 0, .{ .code = Instruction.jump_any_bit, .if_true = 1, .k = linux.CLONE.THREAD });
+            f.callIf(Call.tgkill, 0, .{ .code = Instruction.jump_equal, .if_true = 1, .k = pid });
             // Its arguments are in memory, where a filter cannot look. The C library uses clone() then.
             f.call(Call.clone3, &.{.{
                 .k = SECCOMP.RET.ERRNO | @as(u32, @backingInt(linux.E.NOSYS)),
@@ -231,53 +217,48 @@ test "the filter allows what the host does, and looks at arguments" {
         .{ linux.syscalls.Arm64, seccomp.Arch.aarch64 },
     }) |system| {
         const Call, const arch = system;
-        for ([_]bool{ false, true }) |processes| {
-            const filter: seccomp.Filter = .init(Call, arch, .{ .processes = processes }, 1234);
-            const allow = seccomp.allow;
-            const refuse = seccomp.refuse;
-            const of_processes = if (processes) allow else refuse;
-            const cases = [_]struct { Call, [4]u64, u32 }{
-                .{ .read, .{ 0, 0, 0, 0 }, allow },
-                .{ .exit_group, .{ 0, 0, 0, 0 }, allow },
-                .{ .mmap, .{ 0, 4096, read_write, 0 }, allow },
-                .{ .mmap, .{ 0, 4096, executable, 0 }, refuse },
-                .{ .mprotect, .{ 0, 4096, read_write, 0 }, allow },
-                .{ .mprotect, .{ 0, 4096, executable, 0 }, refuse },
-                .{ .clone, .{ thread, 0, 0, 0 }, allow },
-                .{ .clone, .{ fork, 0, 0, 0 }, of_processes },
-                .{ .clone, .{ fork | CLONE.NEWUSER, 0, 0, 0 }, refuse },
-                .{ .clone, .{ fork | CLONE.PTRACE, 0, 0, 0 }, refuse },
-                .{ .clone3, .{ 0, 0, 0, 0 }, 0x00050026 }, // ENOSYS
-                .{ .tgkill, .{ 1234, 1235, 10, 0 }, allow },
-                .{ .tgkill, .{ 1, 1, 9, 0 }, of_processes },
-                .{ .kill, .{ 1, 9, 0, 0 }, of_processes },
-                .{ .execve, .{ 0, 0, 0, 0 }, refuse },
-                .{ .openat, .{ 0, 0, 0, 0 }, refuse },
-                // Connections come from listeners and from the broker (host_tcp.zig).
-                .{ .accept4, .{ 0, 0, 0, 0 }, allow },
-                .{ .epoll_pwait2, .{ 0, 0, 0, 0 }, allow },
-                .{ .setsockopt, .{ 0, 0, 0, 0 }, allow },
-                .{ .getsockopt, .{ 0, 0, 0, 0 }, allow },
-                .{ .shutdown, .{ 0, 0, 0, 0 }, allow },
-                .{ .recvmsg, .{ 0, 0, 0, 0 }, allow },
-                .{ .sendmsg, .{ 0, 0, linux.MSG.NOSIGNAL, 0 }, allow },
-                .{ .sendmsg, .{ 0, 0, linux.MSG.FASTOPEN, 0 }, refuse },
-                .{ .sendto, .{ 0, 0, 0, linux.MSG.NOSIGNAL }, allow },
-                .{ .sendto, .{ 0, 0, 0, linux.MSG.NOSIGNAL | linux.MSG.FASTOPEN }, refuse },
-                .{ .socket, .{ 0, 0, 0, 0 }, refuse },
-                .{ .connect, .{ 0, 0, 0, 0 }, refuse },
-                .{ .ptrace, .{ 0, 0, 0, 0 }, refuse },
-                .{ .ioctl, .{ 0, 0, 0, 0 }, refuse },
+        const filter: seccomp.Filter = .init(Call, arch, 1234);
+        const allow = seccomp.allow;
+        const refuse = seccomp.refuse;
+        const cases = [_]struct { Call, [4]u64, u32 }{
+            .{ .read, .{ 0, 0, 0, 0 }, allow },
+            .{ .exit_group, .{ 0, 0, 0, 0 }, allow },
+            .{ .mmap, .{ 0, 4096, read_write, 0 }, allow },
+            .{ .mmap, .{ 0, 4096, executable, 0 }, refuse },
+            .{ .mprotect, .{ 0, 4096, read_write, 0 }, allow },
+            .{ .mprotect, .{ 0, 4096, executable, 0 }, refuse },
+            .{ .clone, .{ thread, 0, 0, 0 }, allow },
+            .{ .clone, .{ fork, 0, 0, 0 }, refuse },
+            .{ .clone3, .{ 0, 0, 0, 0 }, 0x00050026 }, // ENOSYS
+            .{ .tgkill, .{ 1234, 1235, 10, 0 }, allow },
+            .{ .tgkill, .{ 1, 1, 9, 0 }, refuse },
+            .{ .kill, .{ 1, 9, 0, 0 }, refuse },
+            .{ .execve, .{ 0, 0, 0, 0 }, refuse },
+            .{ .openat, .{ 0, 0, 0, 0 }, refuse },
+            // Connections come from listeners and from the broker (host_tcp.zig).
+            .{ .accept4, .{ 0, 0, 0, 0 }, allow },
+            .{ .epoll_pwait2, .{ 0, 0, 0, 0 }, allow },
+            .{ .setsockopt, .{ 0, 0, 0, 0 }, allow },
+            .{ .getsockopt, .{ 0, 0, 0, 0 }, allow },
+            .{ .shutdown, .{ 0, 0, 0, 0 }, allow },
+            .{ .recvmsg, .{ 0, 0, 0, 0 }, allow },
+            .{ .sendmsg, .{ 0, 0, linux.MSG.NOSIGNAL, 0 }, allow },
+            .{ .sendmsg, .{ 0, 0, linux.MSG.FASTOPEN, 0 }, refuse },
+            .{ .sendto, .{ 0, 0, 0, linux.MSG.NOSIGNAL }, allow },
+            .{ .sendto, .{ 0, 0, 0, linux.MSG.NOSIGNAL | linux.MSG.FASTOPEN }, refuse },
+            .{ .socket, .{ 0, 0, 0, 0 }, refuse },
+            .{ .connect, .{ 0, 0, 0, 0 }, refuse },
+            .{ .ptrace, .{ 0, 0, 0, 0 }, refuse },
+            .{ .ioctl, .{ 0, 0, 0, 0 }, refuse },
+        };
+        for (cases) |case| {
+            testing.expectEqual(case[2], verdictOf(&filter, arch, @backingInt(case[0]), case[1])) catch |err| {
+                std.debug.print("{t} of {t}\n", .{ case[0], arch });
+                return err;
             };
-            for (cases) |case| {
-                testing.expectEqual(case[2], verdictOf(&filter, arch, @backingInt(case[0]), case[1])) catch |err| {
-                    std.debug.print("{t} of {t}, processes: {}\n", .{ case[0], arch, processes });
-                    return err;
-                };
-            }
-            // Numbers mean something else to another architecture, such as that of 32-bit programs.
-            try testing.expectEqual(0x80000000, verdictOf(&filter, @fromBackingInt(@intCast(0x4000_0003)), @backingInt(Call.read), .{ 0, 0, 0, 0 }));
         }
+        // Numbers mean something else to another architecture, such as that of 32-bit programs.
+        try testing.expectEqual(0x80000000, verdictOf(&filter, @fromBackingInt(@intCast(0x4000_0003)), @backingInt(Call.read), .{ 0, 0, 0, 0 }));
     }
 }
 
@@ -302,7 +283,7 @@ test "a thread that was there before is in it as well" {
         var before: Before = .{};
         const thread = std.Thread.spawn(.{}, Before.run, .{&before}) catch c._exit(10);
         thread.detach();
-        enter(.{ .processes = false }) catch c._exit(11);
+        enter() catch c._exit(11);
         before.go.store(true, .release);
         while (before.refused.load(.acquire) == 0) std.atomic.spinLoopHint();
         if (before.refused.load(.acquire) != 1) c._exit(12);

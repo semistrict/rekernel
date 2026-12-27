@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
-// Pure-Wasm64 unikernel sealer: links one or more wasm64 apps (e.g. built by
-// Nix `pkgsCross.wasm64-unknown-linux-musl`) + musl + built-in wasm64 AF_VSOCK
-// port forwarder directly into Linux 7.3 `vmlinux.o`, packs declarative assets
-// into a lean CPIO initrd, and compiles via `wasm2c` AOT + `rekernel_host.zig`
+// Pure-Wasm64 unikernel sealer: links Linux, with a wasm64 program (e.g. built by
+// Nix `pkgsCross.wasm64-unknown-linux-musl`) or for programs from files, packs those and
+// declarative assets into a lean CPIO initrd, and compiles all via `wasm2c` AOT + `rekernel_host.zig`
 // into a standalone sandboxed native Mach-O/ELF executable (or `.a` library).
 
 const std = @import("std");
@@ -59,10 +58,8 @@ pub const SealResult = struct {
     initrd_bytes: usize,
     snapshot_bytes: usize = 0,
     rootfs_entries: usize,
-    apps_linked: usize,
-    /// Files that are programs with address spaces of their own.
-    programs: usize = 0,
-    is_smp: bool,
+    /// The one in the kernel, or files with address spaces of their own.
+    programs: usize,
     wasm_opt_applied: bool = false,
     elapsed_ms: i64,
 };
@@ -204,6 +201,22 @@ fn hostPageSize() !kit_mod.PageSize {
     };
 }
 
+/// What an image runs, unless its own arguments say otherwise.
+fn imageCommand(a: std.mem.Allocator, spec: spec_mod.UnikernelSpec, mode: spec_mod.Mode, kernel_program: ?spec_mod.AppSpec) ![]const []const u8 {
+    const command = try std.mem.concat(a, []const u8, &.{ spec.entrypoint, spec.cmd });
+    // An init of the image's own is what the kernel starts, and gets the command as its arguments.
+    if (spec.init != null) return std.mem.concat(a, []const u8, &.{ &.{kernel_program.?.guest_path}, command });
+    if (command.len == 0) return if (spec.apps.items.len > 0) a.dupe([]const u8, &.{spec.apps.items[0].guest_path}) else &.{};
+    if (mode == .fused) {
+        const program = kernel_program.?;
+        if (!std.mem.eql(u8, command[0], program.guest_path) and !std.mem.eql(u8, std.fs.path.basename(command[0]), program.name)) {
+            std.debug.print("rekernel seal: the image cannot run {s}: its only program is {s}\n", .{ command[0], program.guest_path });
+            return error.NotTheProgramOfFusedImage;
+        }
+    }
+    return command;
+}
+
 pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !SealResult {
     const t0 = monotonicMs(io);
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -284,18 +297,16 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
         const src_abs = try std.fs.path.resolve(a, &.{asset.src});
         try asset_overlay.copyHostPath(io, src_abs, asset.dest);
     }
-    const kernel_apps = try image_apps.place(a, io, spec.apps.items, &asset_overlay, .{
+    const kernel_program = try image_apps.place(a, io, spec.apps.items, &asset_overlay, .{
         .kit = kit,
         .compiler = compiler,
         .mode = mode,
         .init = spec.init,
         .directory = work,
     });
-    if (mode == .fused) for (kernel_apps) |app| {
-        if (!asset_overlay.has(app.guest_path)) {
-            try asset_overlay.addFile(app.guest_path, "#!rekernel-wasm64\n", 0o100755);
-        }
-    };
+    // Programs look for their own files next to it.
+    if (mode == .fused) if (kernel_program) |program| if (!asset_overlay.has(program.guest_path))
+        try asset_overlay.addFile(program.guest_path, "#!rekernel-wasm64\n", 0o100755);
     // Those of a guest in the browser may all be on its disks.
     const programs: image_programs.Finished = switch (mode) {
         .fused => .{ .files = 0, .to_compile = &.{} },
@@ -324,16 +335,11 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
         break :blk &.{};
     };
 
-    var is_smp = false;
+    const program_count = if (mode == .fused) @intFromBool(kernel_program != null) else programs.files;
     var wasm_to_seal: []const u8 = "";
 
-    if (kernel_apps.len > 0 or (programs.files > 0 and spec.kernel_wasm == null)) {
-        var default_cmd: std.ArrayList([]const u8) = .empty;
-        for (spec.entrypoint) |arg| try default_cmd.append(a, arg);
-        for (spec.cmd) |arg| try default_cmd.append(a, arg);
-        // An init of the image's own is what the kernel starts, and gets the command as its arguments.
-        if (spec.init != null) try default_cmd.insert(a, 0, kernel_apps[0].guest_path);
-        if (default_cmd.items.len == 0 and spec.apps.items.len > 0) try default_cmd.append(a, spec.apps.items[0].guest_path);
+    if (kernel_program != null or (programs.files > 0 and spec.kernel_wasm == null)) {
+        const command = try imageCommand(a, spec, mode, kernel_program);
 
         const kernel_wasm = if (opts.emit_wasm) |path|
             try std.fs.path.resolve(a, &.{path})
@@ -342,23 +348,19 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
         else
             try std.fmt.allocPrint(a, "{s}/kernel.wasm", .{work});
 
-        const linked = try unikernel.linkWasmUnikernel(gpa, io, .{
+        try unikernel.link(gpa, io, .{
             .kit = kit orelse return error.MissingUnikernelKit,
             .compiler = compiler orelse return error.MissingUnikernelKit,
             .repo_root = opts.repo_root,
-            .apps = kernel_apps,
-            .binary_name = binary_name,
-            .default_cmd = default_cmd.items,
-            .env = spec.env.items,
-            .ports = spec.ports.items,
+            .program = kernel_program,
+            .runs_files = mode == .separate,
+            .name = binary_name,
+            .command = command,
+            .environment = spec.env.items,
             .output_wasm = kernel_wasm,
             .lto = opts.lto,
-            .runs_programs = opts.target == .web or mode == .separate,
             .page_size = page_size,
-            .has_init = mode == .separate and spec.init == null,
         });
-        defer gpa.free(linked.wasm_path);
-        is_smp = linked.is_smp;
         wasm_to_seal = kernel_wasm;
     } else {
         const kw = spec.kernel_wasm orelse return error.MissingAppsOrKernelWasm;
@@ -402,9 +404,7 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
             .binary_bytes = st.size,
             .initrd_bytes = initrd_bytes.len,
             .rootfs_entries = asset_overlay.count(),
-            .apps_linked = kernel_apps.len,
-            .programs = programs.files,
-            .is_smp = is_smp,
+            .programs = program_count,
             .wasm_opt_applied = wasm_opt_applied,
             .elapsed_ms = monotonicMs(io) - t0,
         };
@@ -422,7 +422,6 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
             .cmdline = effective_cmdline,
             .ports = ports_str,
             .memory_mib = spec.memory_mib,
-            .is_smp = is_smp,
             .opt_passes = wasm_opt_passes,
             .pgo_applied = (opts.wasm_pgo_profile != null or opts.pgo_use != null),
             .lto_applied = opts.lto,
@@ -434,15 +433,12 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
             .binary_bytes = web_res.wasm_bytes,
             .initrd_bytes = initrd_bytes.len,
             .rootfs_entries = asset_overlay.count(),
-            .apps_linked = kernel_apps.len,
-            .programs = programs.files,
-            .is_smp = is_smp,
+            .programs = program_count,
             .wasm_opt_applied = wasm_opt_applied,
             .elapsed_ms = monotonicMs(io) - t0,
         };
     }
 
-    const host_src = try std.fmt.allocPrint(a, "{s}/runtime/rekernel_host.zig", .{opts.repo_root});
     const do_snapshot = opts.snapshot or spec.snapshot;
     const snap_dax_mib = if (opts.snapshot_dax_mib > 0) opts.snapshot_dax_mib else spec.snapshot_dax_mib;
 
@@ -456,17 +452,15 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
 
         // 1. Build a fast -O1 capture binary to execute Linux boot + initrd + kwdax init.
         const cap_bin = try std.fmt.allocPrint(a, "{s}/capture-bin", .{snap_tmp});
-        const cap_cmdline = try std.fmt.allocPrint(a, "mem={d}M {s} kw.snap=1", .{ spec.memory_mib, effective_cmdline });
+        const cap_cmdline = try std.fmt.allocPrint(a, "mem={d}M maxcpus=1 {s} kw.snap=1", .{ spec.memory_mib, effective_cmdline });
         const cap_built = try native.buildNative(gpa, io, .{
             .wasm_path = wasm_to_seal,
             .output_path = cap_bin,
             .repo_root = opts.repo_root,
-            .host_src = host_src,
             .initrd_bytes = if (initrd_bytes.len > 0) initrd_bytes else null,
             .cmdline = cap_cmdline,
             .ports = "",
             .memory_mib = spec.memory_mib,
-            .binary_name = binary_name,
             .opt = "O1",
             .shards = opts.shards,
             .lto = false,
@@ -550,13 +544,11 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
             .wasm_path = final_wasm_path,
             .output_path = output_abs,
             .repo_root = opts.repo_root,
-            .host_src = host_src,
             .initrd_bytes = null,
             .snapshot_blob = enc.blob,
             .cmdline = spec.cmdline,
             .ports = ports_str,
             .memory_mib = spec.memory_mib,
-            .binary_name = binary_name,
             .opt = opts.opt,
             .shards = opts.shards,
             .lto = opts.lto,
@@ -578,9 +570,7 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
             .initrd_bytes = initrd_bytes.len,
             .snapshot_bytes = enc.compressed_bytes,
             .rootfs_entries = asset_overlay.count(),
-            .apps_linked = kernel_apps.len,
-            .programs = programs.files,
-            .is_smp = is_smp,
+            .programs = program_count,
             .elapsed_ms = monotonicMs(io) - t0,
         };
     }
@@ -591,12 +581,10 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
         .page_size = @backingInt(page_size),
         .output_path = output_abs,
         .repo_root = opts.repo_root,
-        .host_src = host_src,
         .initrd_bytes = if (initrd_bytes.len > 0) initrd_bytes else null,
         .cmdline = effective_cmdline,
         .ports = ports_str,
         .memory_mib = spec.memory_mib,
-        .binary_name = binary_name,
         .opt = opts.opt,
         .shards = opts.shards,
         .lto = opts.lto,
@@ -618,9 +606,7 @@ pub fn sealUnikernel(gpa: std.mem.Allocator, io: std.Io, opts: SealOptions) !Sea
         .initrd_bytes = initrd_bytes.len,
         .snapshot_bytes = 0,
         .rootfs_entries = asset_overlay.count(),
-        .apps_linked = kernel_apps.len,
-        .programs = programs.files,
-        .is_smp = is_smp,
+        .programs = program_count,
         .elapsed_ms = monotonicMs(io) - t0,
     };
 }

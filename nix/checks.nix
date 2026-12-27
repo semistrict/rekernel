@@ -3,27 +3,24 @@
 #
 # `nix build .#checks.<system>.<name>`: tests of native images, which run in the build sandbox.
 #
-#   cow-fork   fork(), exec, threads, signals and sockets of processes that are host processes
-#              (test/fixtures/cow-fork-stress.c)
+#   modes      programs that are a part of the kernel, and those that have address spaces of their own, in native
+#              images and in those for a browser (test/modes.sh)
+#   features   snapshots, deterministic runs, clusters, the display, and images that are libraries (test/features.sh)
+#   programs   memory, files, fork(), signals, interrupts and CPUs of programs with address spaces of their own, by
+#              the tests of those that a browser's guest runs (unkernel/test/programs) and by
+#              test/fixtures/cow-fork-stress.c, their connections with this machine (test/sockets.sh), and the life
+#              of containers that have them (test/containers.sh)
+#   servers    PostgreSQL, Redis, git and make, with the scripts of test/servers.test.ts
 #   selfhost   `selfHostImage` builds a CMake project of C++ programs on 16 jobs, again and again
 #
-# and where programs can have address spaces of their own (Linux, and Macs with Apple silicon):
-#
-#   modes              programs that are a part of the kernel, and those that have address spaces of their own,
-#                      in native images and in those for a browser (test/modes.sh)
-#   programs           memory, files, fork(), signals, interrupts and CPUs of such programs, by the tests of
-#                      those that a browser's guest runs (unkernel/test/programs) and of `cow-fork`,
-#                      their connections with this machine (test/sockets.sh), and the life of
-#                      containers that have them (test/containers.sh)
-#   servers            PostgreSQL, Redis, git and make, with the scripts of test/servers.test.ts
-#   selfhost-programs  as `selfhost`, by `selfHostProgramsImage`
+# There are none for Macs without Apple silicon, where programs cannot have address spaces of their own.
 {
   pkgs,
   mkUnikernel,
+  mkKernelKit,
   rekernel,
   kernelKit,
   selfHostImage,
-  selfHostProgramsImage,
   # Nixpkgs for the guest.
   guestPkgs,
   # unkernel's `test/programs` and `js`.
@@ -36,24 +33,6 @@ let
 
   # With the kernel's warnings.
   cmdline = "console=hvc0 loglevel=5";
-
-  cowForkImage = lib.makeOverridable mkUnikernel {
-    name = "cow-fork-stress";
-    kitDir = kernelKit;
-    opt = "O2";
-    memoryMiB = 2048;
-    inherit cmdline;
-    mode = "fused";
-    apps = [ { name = "cow-fork-stress"; path = "${../test/fixtures/cow-fork-stress.c}"; } ];
-    entrypoint = [ "/usr/bin/cow-fork-stress" ];
-  };
-
-  # The same as a library, and a program around it.
-  cowForkLib = cowForkImage.override { emitLib = true; };
-  embedded = pkgs.runCommandCC "rekernel-embedded" { } ''
-    $CC -Wall -Werror -I${cowForkLib}/include ${../test/fixtures/embed.c} \
-      ${cowForkLib}/lib/libcow-fork-stress.a -lm -lpthread -o "$out"
-  '';
 
   programs = lib.genAttrs [ "mmu" "forks" "interrupts" "cpus" "files" "sockets" ] (name: "${testPrograms}/${name}.c") // {
     cow-fork-stress = "${../test/fixtures/cow-fork-stress.c}";
@@ -83,7 +62,7 @@ let
   };
   programFiles = [ "cow-fork-stress" "other" "sockets" ];
 
-  # Optimised as a whole, as `selfHostProgramsImage` is: the compiler looks from a program into the kernel, and back.
+  # Optimised as a whole, as `selfHostImage` is: the compiler looks from a program into the kernel, and back.
   programsLtoImage = programsImage.override { name = "rekernel-programs-lto"; lto = true; };
 
   # A container whose image has the program in the kernel.
@@ -116,6 +95,41 @@ let
     spawns-separate = { mode = "separate"; apps = [ "spawns" ]; };
     both-separate = { mode = "separate"; apps = [ "alone" "forks" ]; };
   }));
+
+  # For test/features.sh, by the names that it has for them.
+  featureImages = pkgs.linkFarm "rekernel-feature-images" (lib.mapAttrs (name: image: "${image}/bin/${name}") {
+    replay = featureImage "replay" { deterministicFuel = true; };
+    node = featureImage "node" { deterministicFuel = true; };
+    picture = featureImage "picture" { kitDir = displayKit; };
+    mapped = featureImage "picture" { name = "mapped"; mode = "separate"; kitDir = displayKit; };
+    resumed = featureImage "resumed" {
+      snapshot = true;
+      snapshotDaxMiB = 512;
+      env = { DISK = "/disk/runs"; REKERNEL_DAX_MOUNT = "/disk"; };
+    };
+    embedded = featureImage "embedded" { };
+    library = pkgs.runCommandCC "library" { } ''
+      mkdir -p "$out/bin"
+      $CC -Wall -Werror -I${embeddedLibrary}/include ${../test/fixtures/features/embed.c} \
+        ${embeddedLibrary}/lib/libembedded.a -lm -lpthread -o "$out/bin/library"
+    '';
+  });
+  embeddedLibrary = featureImage "embedded" { emitLib = true; };
+  featureImage = program: options: mkUnikernel ({
+    name = program;
+    kitDir = kernelKit;
+    opt = "O2";
+    memoryMiB = 512;
+    inherit cmdline;
+    mode = "fused";
+    apps = [ { name = program; path = "${../test/fixtures/features}/${program}.c"; } ];
+  } // options);
+  displayKit = mkKernelKit {
+    name = "rekernel-kernel-kit-display";
+    extraConfig = lib.genAttrs [
+      "CONFIG_FB" "CONFIG_FB_KWFB" "CONFIG_INPUT" "CONFIG_INPUT_EVDEV" "CONFIG_INPUT_KWINPUT"
+    ] (_: "y");
+  };
 
   serversFiles = import ./programFiles.nix { inherit pkgs; } {
     name = "rekernel-servers";
@@ -169,7 +183,7 @@ let
   # and nothing that a kernel in trouble does. `suite` is for the programs that print "ok TEST" or
   # "not ok TEST" for each of COUNT tests.
   mkCheck = name: script: pkgs.runCommand "rekernel-check-${name}" {
-    nativeBuildInputs = [ pkgs.e2fsprogs pkgs.procps rekernel ] ++ lib.optional isLinux pkgs.util-linux; # unshare
+    nativeBuildInputs = [ pkgs.procps rekernel ];
   } ''
     export HOME="$TMPDIR"
     finish() { # NAME STATUS PASSED
@@ -201,88 +215,16 @@ let
     }
     ${script}
   '';
-
-  buildAgain = image: ''
-    for round in 1 2 3; do
-      run "round-$round" ${image}/bin/rekernel-selfhost --cmdline '${cmdline}' --cpus 32 -- \
-        -c "$(cat ${../test/fixtures/selfhost-build.sh})"
-    done
-  '';
 in
-{
-  cow-fork = mkCheck "cow-fork" ''
-    image=${cowForkImage}/bin/cow-fork-stress
-    # Few CPUs run out, and many are more than the host has.
-    run cpus-8 "$image" --cpus 8
-    run cpus-32 "$image" --cpus 32
-    # As a library, with the CPUs that it has when nobody says how many, and without a sandbox.
-    run library ${embedded} rescue killed threads deep exec execlive state spawn orphan twice busy
-
-    truncate -s 64M disk.img
-    mke2fs -q -t ext4 disk.img
-    run calls "$image" --cpus 8 --disk "$PWD/disk.img" -- calls /dev/wda
-    rekernel mkdisk xfs.img --size 512 --fs xfs
-    run files "$image" --cpus 16 --disk "$PWD/xfs.img" -- files /dev/wda
-
-    ${lib.optionalString isLinux ''
-      # The host makes no more processes, though the guest has CPUs for them: counted in a user
-      # namespace of its own, where the limit is not one of the builder's other processes too.
-      run refused unshare --user bash -c 'ulimit -u 30; exec "$@"' bash \
-        "$image" --cpus 32 -- refused 31
-    ''}
-
-    # A process that traps ends the image, and whoever ran that gets to know it, once.
-    traps() { # NAME STATUS MESSAGE COMMAND...
-      local name="$1" want="$2" message="$3" status=0
-      shift 3
-      timeout -s KILL 60 "$@" > "$name.log" 2>&1 < /dev/null || status=$?
-      cat "$name.log"
-      if [ "$status" -ne "$want" ] || [ "$(grep -c 'wasm trap' "$name.log")" -ne 1 ] ||
-        ! grep "$message" "$name.log"; then
-        echo "not ok $name (status $status)" >&2
-        exit 1
-      fi
-      echo "ok $name" | tee -a "$out"
-    }
-    traps trap 254 'cpu [0-9]* wasm trap 5' "$image" --cpus 4 -- trap
-    traps trap-network 254 'cpu [0-9]* wasm trap 5' "$image" --cpus 4 -p 17070:7070 -- trap 7070
-    traps trap-library 1 'boot 1 ended with -2, trap 5' ${embedded} trap
-
-    run args "$image" -- args 1000 $(seq -f argument-%g 1000)
-    refuses() { # NAME MESSAGE COUNT: neither the host nor the guest takes COUNT arguments
-      if "$image" -- args "$3" $(seq -f argument-%g "$3") > "$1.log" 2>&1; then
-        echo "not ok $1: more arguments than fit were taken" >&2
-        exit 1
-      fi
-      grep "$2" "$1.log"
-    }
-    refuses too-long 'arguments and environment of more than' 5000
-    refuses too-many 'Too many boot init vars' 1100
-
-    timeout -s KILL 600 "$image" --cpus 4 -p 17070:7070 -- inetd 7070 8 > sockets.log 2>&1 < /dev/null &
-    server=$!
-    until grep -q '^listening' sockets.log; do
-      kill -0 "$server"
-      sleep 0.1
-    done
-    for i in $(seq 8); do
-      exec 3<>/dev/tcp/127.0.0.1/17070
-      echo "hello $i" >&3
-      read -r -t 60 reply <&3
-      exec 3>&-
-      [ "$reply" = "exec: hello $i" ] || { cat sockets.log; echo "got '$reply'" >&2; exit 1; }
-    done
-    status=0
-    wait "$server" || status=$?
-    finish sockets "$status" "$(grep -c '^PASS' sockets.log)"
-  '';
-
-  selfhost = mkCheck "selfhost" (buildAgain selfHostImage);
-}
-// lib.optionalAttrs (isLinux || pkgs.stdenv.hostPlatform.isAarch64) {
+lib.optionalAttrs (isLinux || pkgs.stdenv.hostPlatform.isAarch64) {
   modes = mkCheck "modes" ''
     PATH="$PATH:${lib.makeBinPath [ pkgs.nodejs_24 ]}" LOGS="$PWD/logs" \
       bash ${../test}/modes.sh ${modeImages} ${browserHost} | tee -a "$out"
+  '';
+
+  features = mkCheck "features" ''
+    PATH="$PATH:${lib.makeBinPath [ pkgs.nodejs_24 ]}" LOGS="$PWD/logs" \
+      bash ${../test}/features.sh ${featureImages} ${rekernel}/bin/rekernel | tee -a "$out"
   '';
 
   programs = mkCheck "programs" ''
@@ -325,6 +267,34 @@ in
     run calls "$image" --cpus 8 --disk "$PWD/disk.img" -- /usr/bin/cow-fork-stress calls /dev/wda
     rekernel mkdisk xfs.img --size 512 --fs xfs
     run files "$image" --cpus 16 --disk "$PWD/xfs.img" -- /usr/bin/cow-fork-stress files /dev/wda
+
+    run args "$image" -- /usr/bin/cow-fork-stress args 1000 $(seq -f argument-%g 1000)
+    refuses() { # NAME MESSAGE COUNT: neither the host nor the guest takes COUNT arguments
+      if "$image" -- /usr/bin/cow-fork-stress args "$3" $(seq -f argument-%g "$3") > "$1.log" 2>&1; then
+        echo "not ok $1: more arguments than fit were taken" >&2
+        exit 1
+      fi
+      grep "$2" "$1.log"
+    }
+    refuses too-long 'arguments and environment of more than' 5000
+    refuses too-many 'Too many boot init vars' 1100
+
+    timeout -s KILL 600 "$image" --cpus 4 -p 17070:7070 -- /usr/bin/cow-fork-stress inetd 7070 8 > inetd.log 2>&1 < /dev/null &
+    server=$!
+    until grep -q '^listening' inetd.log; do
+      kill -0 "$server"
+      sleep 0.1
+    done
+    for i in $(seq 8); do
+      exec 3<>/dev/tcp/127.0.0.1/17070
+      echo "hello $i" >&3
+      read -r -t 60 reply <&3
+      exec 3>&-
+      [ "$reply" = "exec: hello $i" ] || { cat inetd.log; echo "got '$reply'" >&2; exit 1; }
+    done
+    status=0
+    wait "$server" || status=$?
+    finish inetd "$status" "$(grep -c '^PASS' inetd.log)"
   '';
 
   servers = mkCheck "servers" ''
@@ -336,5 +306,10 @@ in
     done
   '';
 
-  selfhost-programs = mkCheck "selfhost-programs" (buildAgain selfHostProgramsImage);
+  selfhost = mkCheck "selfhost" ''
+    for round in 1 2 3; do
+      run "round-$round" ${selfHostImage}/bin/rekernel-selfhost --cmdline '${cmdline}' --cpus 32 -- \
+        -c "$(cat ${../test/fixtures/selfhost-build.sh})"
+    done
+  '';
 }

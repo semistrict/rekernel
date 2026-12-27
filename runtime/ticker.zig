@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const c = std.c;
+const clock = @import("clock.zig");
 const futex = @import("futex.zig");
 
 pub const Activity = enum(u8) {
@@ -65,15 +66,15 @@ pub fn Ticker(comptime Cpu: type) type {
                     while (self.state.load(.seq_cst) == asleep) _ = futex.wait(&self.state.raw, asleep, null, .process);
                 },
                 .kernel, .program => self.pause(),
-                .missed => sleep(@min(self.interval_ns, retry_ns)),
+                .missed => clock.sleep(@min(self.interval_ns, retry_ns)),
             };
         }
 
         fn pause(self: *Self) void {
-            const watch = self.watch orelse return sleep(self.interval_ns);
-            const start_ns = now();
+            const watch = self.watch orelse return clock.sleep(self.interval_ns);
+            const start_ns = clock.now(.MONOTONIC);
             while (true) {
-                const passed = now() - start_ns;
+                const passed = clock.now(.MONOTONIC) - start_ns;
                 if (passed >= self.interval_ns) return;
                 watch.wait(watch.context, self.interval_ns - passed);
             }
@@ -106,17 +107,6 @@ pub const default_interval_ns = 4 * std.time.ns_per_ms;
 /// Until a program has room on its stack again, or is no longer between two states of fork().
 const retry_ns = 50 * std.time.ns_per_us;
 
-pub fn sleep(ns: u64) void {
-    const time: c.timespec = .{ .sec = @intCast(ns / std.time.ns_per_s), .nsec = @intCast(ns % std.time.ns_per_s) };
-    _ = c.nanosleep(&time, null);
-}
-
-fn now() u64 {
-    var time: c.timespec = undefined;
-    _ = c.clock_gettime(.MONOTONIC, &time);
-    return @as(u64, @intCast(time.sec)) * std.time.ns_per_s + @as(u64, @intCast(time.nsec));
-}
-
 // ---- Tests ----
 
 const testing = std.testing;
@@ -133,14 +123,14 @@ const TestCpu = struct {
     }
     fn waitForInterrupts(self: *TestCpu, count: u32) void {
         const from = self.interrupts.load(.seq_cst);
-        while (self.interrupts.load(.seq_cst) -% from < count) sleep(std.time.ns_per_ms / 10);
+        while (self.interrupts.load(.seq_cst) -% from < count) clock.sleep(std.time.ns_per_ms / 10);
     }
 
     /// As something that comes all the time.
     fn watch(context: *anyopaque, ns: u64) void {
         const count: *std.atomic.Value(u32) = @ptrCast(@alignCast(context));
         _ = count.fetchAdd(1, .seq_cst);
-        sleep(@min(ns, std.time.ns_per_us));
+        clock.sleep(@min(ns, std.time.ns_per_us));
     }
 
     // A ticker never ends, nor what it looks at.
@@ -161,7 +151,7 @@ test "a program is interrupted, and nobody else" {
     try ticker.start();
 
     // It sleeps while nothing runs, and has to be told when something does.
-    while (ticker.state.load(.seq_cst) != 1) sleep(std.time.ns_per_ms / 10);
+    while (ticker.state.load(.seq_cst) != 1) clock.sleep(std.time.ns_per_ms / 10);
     for (0..20) |_| {
         cpus[1].does.store(.kernel, .seq_cst);
         cpus[2].does.store(.program, .seq_cst);
@@ -171,7 +161,7 @@ test "a program is interrupted, and nobody else" {
         cpus[2].waitForInterrupts(3);
         cpus[1].does.store(.idle, .seq_cst);
         cpus[2].does.store(.idle, .seq_cst);
-        while (ticker.state.load(.seq_cst) != 1) sleep(std.time.ns_per_ms / 10);
+        while (ticker.state.load(.seq_cst) != 1) clock.sleep(std.time.ns_per_ms / 10);
     }
     try testing.expectEqual(0, cpus[0].interrupts.load(.seq_cst));
     try testing.expectEqual(0, cpus[1].interrupts.load(.seq_cst));

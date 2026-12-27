@@ -43,7 +43,6 @@ pub const WebBundleOptions = struct {
     cmdline: []const u8,
     ports: []const u8,
     memory_mib: u32,
-    is_smp: bool,
     opt_passes: []const u8,
     pgo_applied: bool,
     lto_applied: bool,
@@ -323,7 +322,6 @@ pub fn emitWebBundle(
         \\export const KERNEL_WASM_URL = new URL("./{s}", import.meta.url);
         \\export const DEFAULT_MEMORY_MIB = {d};
         \\export const DEFAULT_PORTS = "{s}";
-        \\export const IS_SMP = {s};
         \\export const STORAGE_BACKEND = "opfs";
         \\
         \\export {{ registerSqliteWasmBackend, opfsAvailable, OpfsUnavailableError }};
@@ -390,7 +388,6 @@ pub fn emitWebBundle(
             wasm_filename,
             opts.memory_mib,
             opts.ports,
-            if (opts.is_smp) "true" else "false",
             opts.binary_name,
         },
     );
@@ -406,7 +403,6 @@ pub fn emitWebBundle(
         \\  "wasmBytes": {d},
         \\  "initrdBytes": {d},
         \\  "memoryMiB": {d},
-        \\  "smp": {s},
         \\  "storage": "opfs",
         \\  "hostJsPort": 1023,
         \\  "optimization": {{
@@ -424,7 +420,6 @@ pub fn emitWebBundle(
             bundled_wasm.len,
             opts.initrd_bytes.len,
             opts.memory_mib,
-            if (opts.is_smp) "true" else "false",
             opts.opt_passes,
             if (opts.lto_applied) "true" else "false",
             if (opts.pgo_applied) "true" else "false",
@@ -501,7 +496,6 @@ test "emitWebBundle embeds unkernel custom sections and emits browser ES loader"
         .cmdline = "console=hvc0 quiet",
         .ports = "3000:3000",
         .memory_mib = 256,
-        .is_smp = true,
         .opt_passes = "-O3,inlining-optimizing,gufa-optimizing,converge",
         .pgo_applied = true,
         .lto_applied = true,

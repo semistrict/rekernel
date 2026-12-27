@@ -18,9 +18,11 @@ const wasm = @import("wasm.zig");
 const wasm_obj = @import("wasm_obj.zig");
 const vsock = @import("vsock.zig");
 const xfs = @import("xfs.zig");
-const display_wire = @import("display_wire");
-const kwnet_broker = @import("kwnet_broker");
-const host_wire = kwnet_broker.wire;
+const host = @import("host");
+const cluster_wire = host.cluster_wire;
+const display_wire = host.display_wire;
+const host_wire = host.host_wire;
+const kwnet_broker = host.kwnet_broker;
 
 fn seedSlice(comptime data: []const u8) []const u8 {
     return comptime blk: {
@@ -219,19 +221,16 @@ fn fuzzWasmObjOne(_: void, smith: *std.testing.Smith) !void {
     _ = wasm_obj.inspectRelocatableObject(a, input) catch {};
 
     const renames = [_]wasm_obj.RenamePair{.{ .from = "main", .to = "kw_prog_fuzz_main" }};
-    inline for (.{ false, true }) |tag_cow| {
-        if (wasm_obj.localizeWasmObject(a, input, .{
-            .keep = &.{"kw_unikernel_entry"},
-            .renames = &renames,
-            .tag_user_cow_segments = tag_cow,
-        })) |res| {
-            try std.testing.expect(res.bytes.len >= 8);
-            try std.testing.expectEqualStrings("\x00asm", res.bytes[0..4]);
-            // Output must remain structurally parseable.
-            _ = try wasm.inspectWasm(res.bytes);
-            _ = try wasm_obj.inspectRelocatableObject(a, res.bytes);
-        } else |_| {}
-    }
+    if (wasm_obj.localizeWasmObject(a, input, .{
+        .keep = &.{"kw_unikernel_entry"},
+        .renames = &renames,
+    })) |res| {
+        try std.testing.expect(res.bytes.len >= 8);
+        try std.testing.expectEqualStrings("\x00asm", res.bytes[0..4]);
+        // Output must remain structurally parseable.
+        _ = try wasm.inspectWasm(res.bytes);
+        _ = try wasm_obj.inspectRelocatableObject(a, res.bytes);
+    } else |_| {}
 }
 
 test "fuzz relocatable wasm64 object localizer and inspector" {
@@ -308,7 +307,7 @@ test "fuzz LZ4 differential codec and RKSNAP01 snapshot encode/restore" {
     });
 }
 
-// ---- 6. Host runtime wire parsers: vsock header, egress policy, resolv.conf, ports ----
+// ---- 6. Host runtime wire parsers: vsock header, egress policy, ports ----
 
 fn fuzzHostWireOne(_: void, smith: *std.testing.Smith) !void {
     @disableInstrumentation();
@@ -330,13 +329,7 @@ fn fuzzHostWireOne(_: void, smith: *std.testing.Smith) !void {
         try std.testing.expect(!host_wire.validateVsockFrame(input));
     }
 
-    // B) Host DNS /etc/resolv.conf parser invariants.
-    const dns = host_wire.parseResolvConfText(input);
-    try std.testing.expect(dns.num_guest_ips >= 1 and dns.num_guest_ips <= 3);
-    try std.testing.expect(dns.cmdline_len <= dns.cmdline_buf.len);
-    try std.testing.expect(std.mem.startsWith(u8, dns.cmdline_buf[0..dns.cmdline_len], "kw.dns="));
-
-    // C) Port mapping parsers.
+    // B) Port mapping parsers.
     if (host_wire.parsePortSpec(input)) |pm| {
         try std.testing.expect(pm.host_port > 0 and pm.guest_port > 0);
     }
@@ -345,10 +338,10 @@ fn fuzzHostWireOne(_: void, smith: *std.testing.Smith) !void {
     host_wire.parseEmbeddedPorts(input, &ports, &pcount);
     try std.testing.expect(pcount <= host_wire.MAX_PORT_MAPPINGS);
 
-    // D) IPv4 parser.
+    // C) IPv4 parser.
     _ = host_wire.parseIpv4Bytes(input);
 
-    // E) Egress broker policy invariants (CRITICAL SECURITY BOUNDARY!).
+    // D) Egress broker policy invariants (CRITICAL SECURITY BOUNDARY!).
     if (input.len >= 41) {
         var req: host_wire.EgressReq = .{
             .af = if ((input[0] & 1) == 0) 2 else 10,
@@ -390,10 +383,9 @@ fn fuzzHostWireOne(_: void, smith: *std.testing.Smith) !void {
     }
 }
 
-test "fuzz host wire parsers, vsock header, resolv.conf, and egress policy" {
+test "fuzz host wire parsers, vsock header, and egress policy" {
     try std.testing.fuzz({}, fuzzHostWireOne, .{
         .corpus = &.{
-            seedSlice("nameserver 127.0.0.53\nnameserver 10.0.2.1 # local\n"),
             seedSlice("8080:80/tcp,5432,12345:5432"),
             seedSlice("192.168.1.1"),
             seedSlice("\x02\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\xfe\x03\x00\x00\x00\x00\x00\x00\x01\x00\x01\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\x00"),
@@ -487,30 +479,29 @@ fn fuzzClusterOne(_: void, smith: *std.testing.Smith) !void {
     var buf: [4096]u8 = undefined;
     const input = buf[0..smith.slice(&buf)];
 
-    if (input.len >= @sizeOf(host_wire.ClusterHello)) {
-        var ch: host_wire.ClusterHello = undefined;
-        @memcpy(std.mem.asBytes(&ch), input[0..@sizeOf(host_wire.ClusterHello)]);
-        if (host_wire.validateClusterHello(&ch)) {
-            try std.testing.expect(ch.num_nodes > 0 and ch.num_nodes <= host_wire.CLUSTER_MAX_NODES);
-            try std.testing.expect(ch.node_id < ch.num_nodes);
-            try std.testing.expect(ch.lookahead_ns > 0);
-        }
+    if (input.len >= @sizeOf(cluster_wire.Hello)) {
+        const hello = std.mem.bytesToValue(cluster_wire.Hello, input[0..@sizeOf(cluster_wire.Hello)]);
+        if (hello.isValid()) try std.testing.expect(hello.nodes <= cluster_wire.max_nodes and hello.node < hello.nodes);
     }
-    if (input.len >= @sizeOf(host_wire.ClusterNetEvent)) {
-        var ev: host_wire.ClusterNetEvent = undefined;
-        @memcpy(std.mem.asBytes(&ev), input[0..@sizeOf(host_wire.ClusterNetEvent)]);
-        if (host_wire.validateClusterNetEvent(&ev, 8)) {
-            try std.testing.expect(ev.src_node < 8 and ev.dst_node < 8);
-            try std.testing.expect(ev.payload_len <= host_wire.CLUSTER_MAX_PAYLOAD);
-        }
+    if (input.len >= @sizeOf(cluster_wire.FrameHeader)) {
+        const header = std.mem.bytesToValue(cluster_wire.FrameHeader, input[0..@sizeOf(cluster_wire.FrameHeader)]);
+        if (header.isValid()) try std.testing.expect(header.len <= cluster_wire.max_frame);
     }
+    if (input.len >= cluster_wire.ethernet_header) switch (cluster_wire.destination(input[0..cluster_wire.ethernet_header], 8)) {
+        .node => |node| {
+            try std.testing.expect(node < 8);
+            try std.testing.expectEqualSlices(u8, input[0..6], &cluster_wire.deviceAddress(node));
+        },
+        .all, .nobody => {},
+    };
 }
 
 test "fuzz the messages between the nodes of a cluster" {
     try std.testing.fuzz({}, fuzzClusterOne, .{
         .corpus = &.{
-            seedSlice(std.mem.asBytes(&host_wire.ClusterHello{ .num_nodes = 3 })),
-            seedSlice(std.mem.asBytes(&host_wire.ClusterNetEvent{ .kind = host_wire.CLUSTER_EV_DATA, .payload_len = 5 })),
+            seedSlice(std.mem.asBytes(&cluster_wire.Hello{ .nodes = 3 })),
+            seedSlice(std.mem.asBytes(&cluster_wire.FrameHeader{ .len = 60 })),
+            seedSlice(&cluster_wire.deviceAddress(2) ++ cluster_wire.deviceAddress(1) ++ [2]u8{ 8, 0 }),
             seedSlice(""),
         },
     });

@@ -399,9 +399,6 @@ static void send_events_nb(int fd, const struct rk_input_event *evs, size_t coun
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
     [_view releaseAllInputs];
-    if (_hdr) {
-        atomic_store_explicit((_Atomic uint32_t *)&_hdr->want_close, 1u, memory_order_release);
-    }
     if (_childPid > 0 && !_childExited) {
         kill(_childPid, SIGTERM);
         for (int i = 0; i < 25; i++) {

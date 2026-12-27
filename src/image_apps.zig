@@ -24,12 +24,18 @@ pub const Options = struct {
     directory: []const u8,
 };
 
-/// What becomes a part of the kernel of `apps` and `Options.init`, with the paths of relocatable objects. Others become
-/// files of `rootfs`, and with its own programs are as the linker left them, for `image_programs.zig` to finish. `a` is
-/// an arena.
-pub fn place(a: std.mem.Allocator, io: std.Io, apps: []const spec.AppSpec, rootfs: *cpio.RootfsOverlay, options: Options) ![]const spec.AppSpec {
+/// What becomes a part of the kernel, if one of `apps` or `Options.init` does, with the path of a relocatable object.
+/// Others become files of `rootfs`, and with its own programs are as the linker left them, for `image_programs.zig` to
+/// finish. `a` is an arena.
+pub fn place(a: std.mem.Allocator, io: std.Io, apps: []const spec.AppSpec, rootfs: *cpio.RootfsOverlay, options: Options) !?spec.AppSpec {
     var jobs: std.ArrayList(Job) = .empty;
-    if (options.mode == .fused) if (try programFile(a, rootfs, apps)) |path| return refuse(path);
+    if (options.mode == .fused) {
+        if (apps.len > 1) {
+            std.debug.print("rekernel seal: --mode fused is for one program, and there are {d}. With --mode separate they can start each other.\n", .{apps.len});
+            return error.ProgramsInFusedImage;
+        }
+        if (try programFile(a, rootfs, apps)) |path| return refuse(path);
+    }
     if (options.init) |path| try jobs.append(a, .{ .source = .{ .init = path }, .index = 0 });
     for (apps) |app| {
         const file = try readIfWasm(a, io, app.path);
@@ -42,7 +48,7 @@ pub fn place(a: std.mem.Allocator, io: std.Io, apps: []const spec.AppSpec, rootf
     if (options.mode == .separate and options.kit != null) {
         for (try executables(a, rootfs, apps)) |file| try jobs.append(a, .{ .source = .{ .file = file }, .index = jobs.items.len });
     }
-    if (jobs.items.len == 0) return &.{};
+    if (jobs.items.len == 0) return null;
 
     const build: Build = .{
         .io = io,
@@ -53,22 +59,20 @@ pub fn place(a: std.mem.Allocator, io: std.Io, apps: []const spec.AppSpec, rootf
     };
     try build.all(a, jobs.items);
 
-    var of_kernel: std.ArrayList(spec.AppSpec) = .empty;
+    var of_kernel: ?spec.AppSpec = null;
     for (jobs.items) |job| switch (job.source) {
-        .init => try of_kernel.append(a, .{ .name = "init", .guest_path = "/init", .path = job.object }),
+        .init => of_kernel = .{ .name = "init", .guest_path = "/init", .path = job.object },
         .app => |app| if (job.linked) |linked| {
             try rootfs.addFile(app.guest_path, linked, 0o755);
         } else {
-            var object = app;
-            object.path = job.object;
-            try of_kernel.append(a, object);
+            of_kernel = .{ .name = app.name, .guest_path = app.guest_path, .path = job.object };
         },
         // With the owner and the mode that they have.
         .file => |file| for (file.paths) |path| {
             rootfs.map.getPtr(path).?.data = job.linked.?;
         },
     };
-    return of_kernel.items;
+    return of_kernel;
 }
 
 /// A file of `rootfs`, not in the place of one of `apps`, that is a program, linked or not.
@@ -81,9 +85,9 @@ fn programFile(a: std.mem.Allocator, rootfs: *const cpio.RootfsOverlay, apps: []
 }
 
 /// A fused image runs what is in its kernel, and nothing else.
-fn refuse(path: []const u8) error{ProgramInFusedImage} {
+fn refuse(path: []const u8) error{ProgramsInFusedImage} {
     std.debug.print("rekernel seal: {s} is a program from a file, which an image cannot run with --mode fused, but with --mode separate\n", .{path});
-    return error.ProgramInFusedImage;
+    return error.ProgramsInFusedImage;
 }
 
 /// A file of the image that is what the toolchain makes of a program, an object without its C library.

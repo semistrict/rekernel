@@ -8,8 +8,8 @@ and our patched [`wabt` (`wasm2c`)](https://github.com/semistrict/wabt).
 While upstream [unkernel](https://github.com/pithings/unkernel) compiles Linux
 7.x to WebAssembly and emulates unmodified `aarch64` userspace binaries inside
 it, `rekernel` fuses **unkernel's Linux 7.4 `arch/wasm` kernel** together with
-**pure-Wasm64 userspace applications** into a single AOT-compiled,
-multi-process SMP, sandboxed native binary (an **unkernel unikernel**) — using
+**pure-Wasm64 userspace applications** into a single AOT-compiled, SMP,
+sandboxed native binary (an **unkernel unikernel**) — using
 **Nix** as the declarative build interface and a native **Zig 0.17.1** CLI
 (`rekernel`) as the sealer and persistent real-disk container runtime.
 
@@ -17,7 +17,7 @@ multi-process SMP, sandboxed native binary (an **unkernel unikernel**) — using
 
 - **Full macOS & Linux support:** Native first-class support for both **macOS
   (`arm64`)** and **Linux (`amd64` and `arm64`)** — same Linux 7.4 guest, same
-  persistent real-disk & FS-DAX storage, same multi-process SMP, and same
+  persistent real-disk & FS-DAX storage, same SMP, and same
   unconditional sandboxing (macOS Seatbelt / Linux `seccomp-bpf`) across both
   platforms.
 - **VM-grade (or stronger) sandboxing:** Every instruction runs under strict
@@ -31,7 +31,7 @@ multi-process SMP, sandboxed native binary (an **unkernel unikernel**) — using
 - **No KVM, hypervisor, or VM daemon required:** Runs as a plain unprivileged
   executable on macOS and Linux — including nested cloud VMs and containers
   where `/dev/kvm` or virtualization extensions are unavailable — with full
-  multi-process SMP (`--cpus`, process-split COW `fork()`), zero ARM emulation,
+  SMP (`--cpus`, each CPU a thread of the host), zero ARM emulation,
   and zero Node.js dependency.
 
 ### Limitations
@@ -42,14 +42,12 @@ multi-process SMP, sandboxed native binary (an **unkernel unikernel**) — using
   running container after sealing. Include every required binary declaratively
   at build time (`apps = [ ... ]` in Nix or `--app` in `rekernel seal`), or run
   scripts through an included interpreter (`lua`, `python3`, SQL, etc.).
-- **Unikernel-level isolation boundary:** Programs that are
-  [fused into the kernel](#the-two-modes-fused-and-separate)
-  share its Wasm64 linear memory (with COW userland globals per forked process),
-  and others are kept apart by the checks of compiled code; the
-  hard isolation boundary is around the unikernel itself (Wasm64 SFI + CFI +
-  host Seatbelt/`seccomp-bpf`). Run mutually untrusted tenants in separate
-  `rekernel` instances.
-
+- **Unikernel-level isolation boundary:** The hard isolation boundary is around
+  the unikernel itself (Wasm64 SFI + CFI + host Seatbelt/`seccomp-bpf`). Within
+  it, the program of a [`fused` image](#the-two-modes-fused-and-separate) is a
+  part of the guest's kernel, and those of a `separate` one are kept apart by the
+  checks of compiled code. Run mutually untrusted tenants in separate `rekernel`
+  instances.
 - **Software-MMU process isolation (`--target web`):** Programs built with
   `REKERNEL_LINK_MODE=pic-mmu` (the `mkDistroPkgs` default) run in isolated
   4 GiB software-MMU virtual address spaces with CoW `fork()`; plain `pic`
@@ -95,7 +93,7 @@ multi-process SMP, sandboxed native binary (an **unkernel unikernel**) — using
 
 Build with `nix build` (or `rekernel build`) and run directly — the host OS
 sandbox (macOS Seatbelt / Linux `seccomp-bpf`) is unconditionally enforced on
-every boot, with full multi-process SMP (`--cpus`):
+every boot, on as many CPUs as you say (`--cpus`):
 
 ```sh
 ./result/bin/postgres-unikernel --cpus 16
@@ -157,7 +155,7 @@ An image has its programs in one of two ways, and you say which: `rekernel seal 
 | The program | is a part of the kernel, and the compiler optimises both as one | is a module of its own, started from its file |
 | A system call | is a function call | is a function call |
 | Its memory | is a part of the kernel's | is an address space from the host's MMU, or from software in a browser |
-| `fork()` | in native images only, with a host process and a CPU for each process | everywhere, with as many processes as there is memory for |
+| `fork()` | fails (`ENOSYS`): there is one process, with as many threads as it likes | makes as many processes as there is memory for |
 
 Choose `fused` for one program that starts no others, and `separate` for everything else: whatever gets to `fork()`,
 `posix_spawn()`, `system()` or the like, and all that is made of several programs.
@@ -176,28 +174,19 @@ Native `separate` images are for Linux and for Macs with Apple silicon. The gues
 the machine that seals the image: 4 KiB, or 16 KiB on a Mac. The kit has a kernel for each
 (`mkKernelKit { pageSizes = [ 4 16 ]; }`, the default where hosts can have either).
 
-All of the guest's CPUs are threads of one host process then. In comparison with fused programs that `fork()`, where each
-process is a host process:
+In a `separate` image:
 
-- there can be more processes than CPUs, and `fork()` and `execve()` take a fraction of the time;
-- a trap ends the process by a signal, as an access outside of its memory does, and not the image;
-- `fork()` fails in a signal handler (`ENOSYS`), as in a browser's guest;
+- a trap ends the process by a signal, as an access outside of its memory does. In a `fused` one it ends the image;
+- `fork()` fails in a signal handler (`ENOSYS`);
 - memory costs more when it is touched for the first time;
-- programs use Linux's own sockets, `epoll` among them, and see an Ethernet device `eth0` (`10.0.2.15/24`, gateway
-  `10.0.2.2`, name server `10.0.2.3`). TCP connections to outside, and to published ports (`-p`), are sockets of the
-  host, at its speed; UDP and ICMP go through `eth0`. The options are those of
-  [Outbound Networking](#outbound-networking---no-net----allow-host);
-- one process is kept from another's memory by the bounds checks of compiled code and by the guest kernel, not by the
-  host's process boundary. Around the image are the same sandbox and the same checks (see [SECURITY.md](SECURITY.md)).
-
-`selfHostProgramsImage` is the image below with such programs.
+- one process is kept from another's memory by the bounds checks of compiled code and by the guest kernel, not by a
+  process boundary of the host (see [SECURITY.md](SECURITY.md)).
 
 ## A Native Image That Builds Software (`selfHostImage`)
 
 `packages.<system>.selfHostImage` is bash, the GNU userland, CMake, Ninja, LLVM 22 and
-`rekernel-toolchain` fused into one native unikernel, with the sysroot and libc++ they compile
-against. Every compiler that Ninja starts is a `fork()` and an `execve()` on a guest CPU of its own,
-so give it more CPUs than jobs. It builds relocatable wasm64 programs, for the next image:
+`rekernel-toolchain` in one native image, with the sysroot and libc++ they compile
+against. It builds relocatable wasm64 programs, for the next image:
 
 ```sh
 nix build .#selfHostImage
@@ -261,12 +250,13 @@ Apple silicon, whose pages have 16 KiB, the guest's page cache holds copies: slo
 
 ## Outbound Networking (`--no-net` / `--allow-host`)
 
-Outbound TCP, UDP, and DNS (`/etc/resolv.conf` auto-seeded if absent) are
-**allowed by default** through a pre-sandbox `SCM_RIGHTS` egress broker —
-keeping the sandboxed Wasm process itself free of raw `socket()`/`bind()`/
-`connect()` syscalls under macOS Seatbelt and Linux `seccomp-bpf` while
-delivering 1-hop native socket speed on subsequent `send`/`recv`/`kqueue`/`epoll`
-calls (including across `fork()`ed SMP worker processes):
+The guest has an Ethernet device, `eth0` (`10.0.2.15/24`, gateway `10.0.2.2`, name
+server `10.0.2.3`), and Linux's own sockets. Outbound TCP, UDP, and DNS
+(`/etc/resolv.conf` auto-seeded if absent) are **allowed by default**. TCP
+connections, those to published ports (`-p`) too, are sockets of the host and as
+fast: a small process outside of the sandbox connects them and passes them in, so
+that the sandboxed process itself has no `socket()`, `bind()` or `connect()`. UDP
+and ICMP go through `eth0`:
 
 ```sh
 # Default: outbound TCP/UDP/DNS allowed
@@ -275,7 +265,7 @@ calls (including across `fork()`ed SMP worker processes):
 # Restrict outbound traffic to an explicit allowlist (IP, CIDR, or hostname, optional :PORT)
 ./result/bin/my-unikernel --cpus 4 --allow-host api.example.com:443 --allow-host 10.0.0.0/8
 
-# A server on the host itself, on its loopback interface: only for who names it (programs with address spaces of their own)
+# A server on the host itself, on its loopback interface: only for who names it
 ./result/bin/my-unikernel --cpus 4 --allow-host 10.0.2.2:5432
 
 # Deny all outbound networking completely
@@ -283,10 +273,8 @@ calls (including across `fork()`ed SMP worker processes):
 rekernel run -d --name isolated --no-net ./result/bin/my-unikernel
 ```
 
-During Wizer-style `--snapshot` capture, outbound networking and interactive
-stdin are unconditionally disabled so partial evaluation never crosses into
-non-deterministic external I/O (deterministic `clock_gettime` reads continue
-normally and resume smoothly via `RKSNAP01`).
+While a `--snapshot` is made there is no network and no input, so that it does not depend on either. An image that
+starts from one has both.
 
 ## Host-File FS-DAX (`--dax` + XFS/ext4 `-o dax=always`)
 
@@ -308,7 +296,7 @@ the native binary so every invocation skips Linux `start_kernel()`, initcalls,
 rootfs/initrd setup, and (optionally) upfront `kwdax` `struct page` allocation
 — resuming directly into the pure-Wasm64 universal entry point
 (`kw_unikernel_entry`) with fresh runtime `argv`, `--env`, `--port`, and `--dax`
-images:
+images. The guest has as many CPUs as each start says (`--cpus`):
 
 ```sh
 # CLI: bake a post-boot SMP snapshot (with optional pre-warmed 512 MiB DAX slot)
@@ -318,6 +306,7 @@ rekernel seal --kit "$KIT" --mode fused --app myapp=myapp.o --snapshot --snapsho
 rekernel.lib.${system}.mkUnikernel {
   name = "myapp";
   inherit kitDir;
+  mode = "fused";
   apps = [ { name = "myapp"; pkg = pkgsWasm64.myapp; } ];
   snapshot = true;
   snapshotDaxMiB = 512;
@@ -329,9 +318,9 @@ rekernel.lib.${system}.mkUnikernel {
 Seal any unikernel with `--deterministic-fuel` (or `deterministicFuel = true` in
 `mkUnikernel`) to emit an exact Wasm64 instruction-fuel counter at every
 function entry and loop header in `wasm2c`. At runtime, `--deterministic`
-replaces host clocks, entropy, timers, `memory.atomic.wait`/`notify`, and
-multi-process `fork()` scheduling with a virtual clock, SplitMix64 PRNG, instant
-sleep fast-forwarding, and a single-CPU execution baton:
+replaces host clocks, entropy, timers, `memory.atomic.wait`/`notify`, and the
+order in which CPUs run with a virtual clock, SplitMix64 PRNG, instant sleep
+fast-forwarding, and a baton that one CPU has at a time:
 
 ```sh
 # Seal with exact wasm2c fuel instrumentation
@@ -340,7 +329,7 @@ rekernel seal --kit "$KIT" --mode fused --app myapp=myapp.o --deterministic-fuel
 # Bit-exact replay with whole-machine SHA-256 verification (128 MiB guest RAM + clock + PRNG + exit)
 ./build/myapp --deterministic --seed 42 --epoch 1704067200 --verify-hash
 
-# Explore alternative deterministic multi-process / SMP interleavings
+# Explore other orders in which CPUs run, each as deterministic
 ./build/myapp --deterministic --seed 42 --schedule 1 --keyframe-every 5 --verify-hash
 ```
 
@@ -348,13 +337,13 @@ Because execution fuel, virtual time, PRNG, and 4 KiB memory hashing are
 100% independent of host CPU silicon, host page size, and OS timers, sealing the
 same `.wasm` binary on **macOS Apple Silicon (`arm64`)** and **Linux (`amd64`)**
 produces the **exact same 256-bit `REKERNEL_DET_HASH`**, virtual timestamp,
-random bytes, and `fork()` interleaving trace.
+random bytes, and order of threads. Such an image has no network and no display.
 
 ### Parallel Deterministic Multi-Node Clusters (`rekernel cluster`)
 
 Run `N` sandboxed unikernel nodes in **true parallel** across host OS processes
-and CPU cores with Chandy–Misra–Bryant (CMB) bounded-lookahead barriers over
-virtual `hnet` TCP sockets (`10.0.0.1` .. `10.0.0.N`):
+and CPU cores with Chandy–Misra–Bryant (CMB) bounded-lookahead barriers over a
+virtual Ethernet switch (`10.0.0.1` .. `10.0.0.N`):
 
 ```sh
 # Run an 8-node parallel deterministic cluster with 1 ms virtual link latency
@@ -362,8 +351,8 @@ rekernel cluster --nodes 8 --seed 42 --epoch 1704067200 --lookahead-ns 1000000 -
 ```
 
 Each node receives `REKERNEL_NODE_ID`, `REKERNEL_CLUSTER_NODES`, and
-`REKERNEL_NODE_IP` automatically, uses standard POSIX TCP sockets
-(`bind`/`listen`/`accept`/`connect`/`send`/`recv`/`poll`), runs concurrently up
+`REKERNEL_NODE_IP` automatically, has an Ethernet device (`eth0`) with Linux's
+own TCP and UDP, runs concurrently up
 to the safe horizon `GVT + lookahead_ns`, and produces identical per-node
 `REKERNEL_DET_HASH` and combined `REKERNEL_CLUSTER_HASH` digests across runs,
 core counts, and host ISAs (**macOS `arm64` ↔ Linux `amd64`**).
@@ -408,8 +397,7 @@ rekernel patch-kernel /path/to/linux-7.4-wasm \
 ## Profile-Guided Optimization (PGO)
 
 `rekernel` supports two-stage LLVM PGO (including indirect-call value profiling
-for `CALL_INDIRECT` dispatch and multi-process SMP profile merging under the
-always-on Seatbelt/`seccomp-bpf` sandbox).
+for `CALL_INDIRECT` dispatch) under the always-on Seatbelt/`seccomp-bpf` sandbox.
 
 ### Declarative PGO in Nix (`mkUnikernel`)
 
@@ -465,8 +453,8 @@ hot/cold block splitting on Linux `x86_64`).
 rekernel seal --kit "$KIT" --mode separate --app postgres=postgres_smp.o --lto --opt O3 \
   --pgo-gen /tmp/pgo-raw -o build/app-pgo-gen
 
-# 2. Run your representative workload (REKERNEL_PGO_DIR pre-opens rk.profraw
-#    before entering Seatbelt/seccomp-bpf so forked SMP workers merge cleanly)
+# 2. Run your representative workload. Each run leaves a file in $REKERNEL_PGO_DIR, which it opens before it enters
+#    the sandbox
 REKERNEL_PGO_DIR=/tmp/pgo-raw ./build/app-pgo-gen --cpus 8 -- ...
 
 # 3. Merge raw profile data with LLVM
@@ -493,9 +481,10 @@ See [test/FUZZING.md](test/FUZZING.md):
 ```sh
 zig build test                                            # unit tests + fuzz corpus replay
 zig build fuzz --fuzz=50K                                 # coverage-guided Zig parser/codec/wire fuzzers
-nix build .#checks.x86_64-linux.cow-fork                  # fork, exec, threads, signals, sockets of a native image
 nix build .#checks.x86_64-linux.modes                     # both modes, natively and in Node.js
+nix build .#checks.x86_64-linux.features                  # snapshots, deterministic runs, clusters, the display, libraries
 nix build .#checks.x86_64-linux.programs                  # programs with address spaces of their own, sockets, containers
+nix build .#checks.x86_64-linux.servers                   # PostgreSQL, Redis, git and make
 nix build .#checks.x86_64-linux.selfhost                  # selfHostImage builds a CMake project on 16 jobs
 python3 scripts/fuzz-toolchain.py --phase wasm-exec       # direct full-Wasm64 -> seal (O0/O3/LTO/PGO) -> execute
 python3 scripts/fuzz-toolchain.py --phase all --kit "$KIT" # full E2E including C synthesis & Linux 7.4 adversarial harness
@@ -504,8 +493,7 @@ python3 scripts/fuzz-toolchain.py --phase all --kit "$KIT" # full E2E including 
 ## Security Model
 
 See [SECURITY.md](SECURITY.md): **Wasm64 AOT SFI (`wasm2c`) + Typed CFI + Zero
-JIT + Process-Split SMP COW `fork()` + Host OS Sandbox (macOS Seatbelt / Linux
-`seccomp-bpf`)**.
+JIT + Host OS Sandbox (macOS Seatbelt / Linux `seccomp-bpf`)**.
 
 ## License
 

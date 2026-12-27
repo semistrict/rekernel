@@ -2,9 +2,7 @@
 // Copyright (C) 2026 rekernel contributors
 //
 // Regression tests for fork() and execve() with a copy of the memory, under
-// load, in a native image. Its processes are either host processes with a CPU
-// of their own, which come and go with them, or, with -DOWN_ADDRESSES, those
-// of a program that is linked for an address space of its own.
+// load, in a native image.
 //
 //   churn     workers fork children that answer over pipes, all at once: a
 //             child that starts on its parent's kernel stack corrupts it
@@ -18,8 +16,8 @@
 //   state     what of a process's descriptors, signals and streams stays over execve()
 //   spawn     children of posix_spawn(), vfork_call() and clone() get what of their
 //             parent's they should, and leave the rest alone
-//   twice     a signal handler and the function of a clone() return in two processes
-//             (a handler cannot in a program with an address space of its own)
+//   twice     the function of a clone() returns in two processes; a signal handler
+//             cannot, and fork() fails in it
 //   toobig    execve() refuses more arguments than fit, and returns
 //   orphan    a process outlives its parent
 //   rescue    a thread of the kernel that helped on a process's CPU outlives it
@@ -38,12 +36,6 @@
 //
 // checks that the first program gets all of its arguments from the host.
 //
-//        cow-fork-stress refused MAX
-//
-// forks until the host makes no more processes, which has to be before there
-// are MAX (run it under `ulimit -u`), and checks that nothing is lost by that,
-// and that the host keeps none of a process that has ended.
-//
 //        cow-fork-stress calls DISK
 //
 // lets a CPU wait for the answers of others that compute, while more go down.
@@ -53,12 +45,6 @@
 //
 // removes files of an XFS just before their process ends: the kernel gives
 // their space back later, on the CPU that goes down then.
-//
-//        cow-fork-stress trap [PORT]
-//
-// traps in a process that the first one did not fork itself, while that waits
-// for a process or, with PORT, for a connection from the host. The image has
-// to end by that, with status 254: a CPU went away with all that it held.
 
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -93,12 +79,6 @@
 			_exit(1); \
 		} \
 	} while (0)
-
-#ifdef OWN_ADDRESSES
-enum { own_addresses = 1 };
-#else
-enum { own_addresses = 0 };
-#endif
 
 static const char *self;
 static int cpus;
@@ -635,9 +615,9 @@ static int sharing_child(void *argv)
 	CHECK(read(go_on[0], &c, 1) == 1);
 	data_word = 98;
 	CHECK(close(9) == 0);
-	/* Only a program with addresses of its own can leave them to the parent. */
-	CHECK(execv(self, argv) == -1 && errno == ENOSYS && !own_addresses);
-	return 42;
+	/* It leaves both to the parent. */
+	execv(self, argv);
+	return 1;
 }
 
 static void test_spawn(void)
@@ -651,8 +631,6 @@ static void test_spawn(void)
 	posix_spawn_file_actions_t actions, bad;
 	posix_spawnattr_t attr;
 	sigset_t set;
-	/* Host processes have copies of the memory, even for vfork_call(). */
-	const int after_vfork = own_addresses ? 99 : 5;
 	pid_t pid;
 
 	CHECK(signal(SIGUSR2, SIG_IGN) != SIG_ERR);
@@ -689,13 +667,11 @@ static void test_spawn(void)
 		CHECK((pid = vfork_call(vfork_child, NULL)) > 0);
 		CHECK(unlink("/vforked") == 0);
 		CHECK(reap(pid) == 7);
-		CHECK(data_word == after_vfork);
+		CHECK(data_word == 99);
 
 		CHECK(dup2(1, 9) == 9);
 		CHECK((pid = clone(sharing_child, stack + sizeof(stack),
 				   CLONE_VM | CLONE_FILES | SIGCHLD, plain)) > 0);
-		if (!own_addresses)
-			CHECK(execv(self, plain) == -1 && errno == ENOSYS);
 		CHECK(write(go_on[1], "", 1) == 1);
 		CHECK(reap(pid) == 42);
 		CHECK(data_word == 98);
@@ -862,92 +838,17 @@ static int first_args(int count, char **args)
 	return 0;
 }
 
-/* ---- refused */
-
-/* Forks children that wait to be killed until fork() fails; the number of them. */
-static int fork_all(pid_t *pids, int max)
-{
-	int count = 0;
-
-	while (count < max) {
-		pid_t pid = fork();
-
-		if (pid == 0)
-			for (;;)
-				pause();
-		if (pid < 0)
-			break;
-		pids[count++] = pid;
-	}
-	return count;
-}
-
-static int refused(int max)
-{
-	pid_t *pids = calloc(max, sizeof(*pids));
-	int first = 0;
-	pid_t pid;
-
-	CHECK(max > 0 && max < cpus);
-	/* One after the other, all of a process that is not the first. */
-	pid = xfork();
-	if (pid == 0) {
-		for (int i = 0; i < 2 * max; i++) {
-			pid = xfork();
-			if (pid == 0)
-				_exit(7);
-			CHECK(reap(pid) == 7);
-		}
-		_exit(0);
-	}
-	CHECK(reap(pid) == 0);
-	for (int round = 0; round < 5; round++) {
-		int count = fork_all(pids, max);
-
-		CHECK(errno == EAGAIN || errno == ENOMEM);
-		CHECK(count > 0 && count < max);
-		if (round == 0)
-			first = count;
-		/* Each of these takes a CPU of the guest before the host is asked. */
-		for (int i = 0; i < 2 * cpus; i++)
-			CHECK(fork_all(pids + count, 1) == 0);
-		for (int i = 0; i < count; i++) {
-			CHECK(kill(pids[i], SIGKILL) == 0);
-			CHECK(reap(pids[i]) == 128 + SIGKILL);
-		}
-		/* No child that never ran is left to wait for. */
-		CHECK(waitpid(-1, NULL, __WALL) == -1 && errno == ECHILD);
-	}
-	printf("refused after %d processes\n", first);
-	puts("PASS");
-	return 0;
-}
-
 /* ---- twice */
 
-/*
- * What the kernel calls may fork(), and so returns to it in a child too, which
- * goes on there on a stack of its own while its parent waits on the other one.
- */
-static volatile pid_t twice_pid;
-static volatile sig_atomic_t twice_next;
+/* What a signal handler interrupted is below the kernel, and cannot be copied. */
+static volatile pid_t forked_in_handler;
 
-static void next_handler(int sig)
-{
-	(void)sig;
-	twice_next++;
-}
-
-/* The child gets another signal, which waits until this returns, when its parent waits already. */
 static void forking_handler(int sig)
 {
 	(void)sig;
-	/* What it interrupted is below the kernel, and cannot be copied. */
-	twice_pid = own_addresses ? fork() : xfork();
-	if (twice_pid == 0) {
-		usleep(1000);
-		raise(SIGUSR2);
-	}
+	forked_in_handler = fork();
+	if (forked_in_handler == 0)
+		_exit(1);
 }
 
 static int forking_child(void *arg)
@@ -966,25 +867,16 @@ static void test_twice(void)
 {
 	enum { STACK = 256 * 1024 };
 	char *stack = mmap(NULL, STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-	struct sigaction action = { .sa_handler = forking_handler }, old[2];
+	struct sigaction action = { .sa_handler = forking_handler }, old;
 
 	CHECK(stack != MAP_FAILED);
-	sigaddset(&action.sa_mask, SIGUSR2);
-	CHECK(sigaction(SIGUSR1, &action, &old[0]) == 0);
-	action.sa_handler = next_handler;
-	CHECK(sigaction(SIGUSR2, &action, &old[1]) == 0);
+	CHECK(sigaction(SIGUSR1, &action, &old) == 0);
 	for (int i = 0; i < 50; i++) {
+		forked_in_handler = 0;
 		CHECK(raise(SIGUSR1) == 0);
-		if (own_addresses) {
-			CHECK(twice_pid == -1);
-			continue;
-		}
-		if (twice_pid == 0)
-			_exit(twice_next == 1 ? 7 : 1);
-		CHECK(reap(twice_pid) == 7);
+		CHECK(forked_in_handler == -1);
 	}
-	CHECK(sigaction(SIGUSR1, &old[0], NULL) == 0);
-	CHECK(sigaction(SIGUSR2, &old[1], NULL) == 0);
+	CHECK(sigaction(SIGUSR1, &old, NULL) == 0);
 	for (int i = 0; i < 50; i++) {
 		pid_t pid = clone(forking_child, stack + STACK, CLONE_VM | SIGCHLD, NULL);
 
@@ -1244,32 +1136,6 @@ static int files(const char *disk)
 	return 0;
 }
 
-/* ---- trap */
-
-static int trap(int port)
-{
-	struct epoll_event event = { .events = EPOLLIN };
-	int epoll = epoll_create1(EPOLL_CLOEXEC);
-	pid_t pid;
-
-	if (port)
-		CHECK(epoll_ctl(epoll, EPOLL_CTL_ADD, listen_on(port), &event) == 0);
-	pid = xfork();
-	if (pid == 0) {
-		pid = xfork();
-		if (pid == 0) {
-			if (port)
-				usleep(200000); /* The first process waits by then. */
-			__builtin_trap();
-		}
-		_exit(reap(pid));
-	}
-	if (port)
-		epoll_wait(epoll, &event, 1, -1);
-	printf("FAIL the image goes on: %d\n", reap(pid));
-	return 1;
-}
-
 static const struct {
 	const char *name;
 	void (*run)(void);
@@ -1305,14 +1171,10 @@ int main(int argc, char **argv)
 	if (argc > 2 && strcmp(argv[1], "args") == 0)
 		return first_args(atoi(argv[2]), argv + 3);
 	cpus = possible_cpus();
-	if (argc == 3 && strcmp(argv[1], "refused") == 0)
-		return refused(atoi(argv[2]));
 	if (argc == 3 && strcmp(argv[1], "calls") == 0)
 		return calls(argv[2]);
 	if (argc == 3 && strcmp(argv[1], "files") == 0)
 		return files(argv[2]);
-	if ((argc == 2 || argc == 3) && strcmp(argv[1], "trap") == 0)
-		return trap(argc == 3 ? atoi(argv[2]) : 0);
 	for (int k = 1; k < argc; k++) {
 		if (!is_test(argv[k])) {
 			fprintf(stderr, "no test %s\n", argv[k]);

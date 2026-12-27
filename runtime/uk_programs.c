@@ -1,21 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
 //
-// What program_host.zig needs C for: the kernel that wasm2c translated, wasm2c's runtime, and what a
-// signal says about the thread that it stopped.
+// What program_host.zig needs C for: the kernel that wasm2c translated, and wasm2c's runtime.
 
-#ifndef _GNU_SOURCE
-#define _GNU_SOURCE
-#endif
 #include <errno.h>
-#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
-#ifdef __APPLE__
-#include <sys/ucontext.h> /* <ucontext.h> is for the deprecated functions only */
-#else
-#include <ucontext.h>
-#endif
 #include "uk_programs.h"
 #include "wasm-rt-exceptions.h"
 #include "wasm-rt-impl.h"
@@ -61,8 +51,12 @@ uint32_t uk_program_add_entries(w2c_uk *kernel, const wasm_rt_function_ptr_t fun
 
 /* ---- The kernel in the middle of a program ---- */
 
-/* An exception on its way from the kernel does not pass uk_leave_kernel(). */
-void uk_program_catches(struct w2c_kernel *k) { uk_set_segment((uintptr_t)k->memory->data); }
+/* For uk_catch.h: an exception came to where the program catches it. Did it pass the kernel, then that does not return to the program. */
+void uk_program_caught(struct w2c_kernel *k) {
+  if (!atomic_load_explicit(&k->in_kernel, memory_order_relaxed)) return;
+  uk_program_passed_kernel(k);
+  uk_set_segment((uintptr_t)k->memory->data);
+}
 
 /* What the thread has of the program that a signal stopped, while the kernel runs: that may run other
  * programs in the meantime, and go on with this one in another thread. So these two are never part of
@@ -128,98 +122,3 @@ int uk_program_try(void (*function)(void *), void *arg) {
 
 /* The program did what ends it, with a signal of the guest. Returns if the kernel did it. */
 void uk_program_trap(w2c_uk *kernel, uint32_t signal) { w2c_uk_kw_uk_trap(kernel, signal); }
-
-/* ---- What a signal stopped ---- */
-
-struct uk_signal { /* `Signal` in program_host.zig */
-  uintptr_t address; /* that the thread touched */
-  uintptr_t pc, sp;
-  uint32_t write; /* to `address` */
-};
-
-#if defined(__linux__) && defined(__x86_64__)
-#define UK_PC(uc) (uc)->uc_mcontext.gregs[REG_RIP]
-#define UK_SP(uc) (uc)->uc_mcontext.gregs[REG_RSP]
-static uint32_t uk_wrote(const ucontext_t *uc) { return (uint32_t)uc->uc_mcontext.gregs[REG_ERR] >> 1 & 1; }
-#elif defined(__linux__) && defined(__aarch64__)
-#include <asm/sigcontext.h>
-#define UK_PC(uc) (uc)->uc_mcontext.pc
-#define UK_SP(uc) (uc)->uc_mcontext.sp
-static uint32_t uk_wrote(const ucontext_t *uc) {
-  const char *at = (const char *)uc->uc_mcontext.__reserved, *end = at + sizeof(uc->uc_mcontext.__reserved);
-  while ((size_t)(end - at) >= sizeof(struct _aarch64_ctx)) {
-    const struct _aarch64_ctx *record = (const void *)at;
-    if (record->magic == ESR_MAGIC) return ((const struct esr_context *)record)->esr >> 6 & 1;
-    if (record->magic == 0 || record->size == 0) break;
-    at += record->size;
-  }
-  return 0;
-}
-#elif defined(__APPLE__) && defined(__aarch64__)
-#define UK_PC(uc) (uc)->uc_mcontext->__ss.__pc
-#define UK_SP(uc) (uc)->uc_mcontext->__ss.__sp
-static uint32_t uk_wrote(const ucontext_t *uc) { return (uint32_t)uc->uc_mcontext->__es.__esr >> 6 & 1; }
-#else
-#error "no signal context for this host"
-#endif
-
-void uk_signal_read(const siginfo_t *info, const void *context, struct uk_signal *signal) {
-  const ucontext_t *uc = context;
-  *signal = (struct uk_signal){
-    .address = (uintptr_t)info->si_addr,
-    .pc = (uintptr_t)UK_PC(uc),
-    .sp = (uintptr_t)UK_SP(uc),
-    .write = uk_wrote(uc),
-  };
-}
-/* The thread goes on with @function, which does not return, below @sp. */
-void uk_signal_continue(void *context, void (*function)(void), uintptr_t sp) {
-  ucontext_t *uc = context;
-  sp &= ~(uintptr_t)15;
-#if defined(__x86_64__)
-  sp -= 8; /* as after a call */
-#endif
-  UK_PC(uc) = (__typeof__(UK_PC(uc)))(uintptr_t)function;
-  UK_SP(uc) = (__typeof__(UK_SP(uc)))sp;
-}
-
-#if defined(__APPLE__)
-/* The thread is on the signal's stack, but has to call @function on its own, and then go on where it was. What it has
- * in its registers waits there. Only the return from a signal gives them all back, so there is another one. */
-struct uk_call {
-  struct __darwin_mcontext64 registers;
-  void (*function)(uint64_t address, uint32_t write);
-  uint64_t address;
-  uint32_t write;
-};
-_Noreturn void uk_call_ended(struct uk_call *call);
-__asm__(".text\n.p2align 2\n.globl _uk_call_ended\n_uk_call_ended:\n  brk #0x524b\n");
-
-_Noreturn static void uk_call(struct uk_call *call) {
-  call->function(call->address, call->write);
-  uk_call_ended(call);
-}
-/* @signal waits until uk_signal_called(). */
-void uk_signal_call(void *context, void (*function)(uint64_t address, uint32_t write), uint64_t address, uint32_t write,
-                    int signal) {
-  ucontext_t *uc = context;
-  const uintptr_t red_zone = 128;
-  struct uk_call *call = (void *)((UK_SP(uc) - red_zone - sizeof(*call)) & ~(uintptr_t)15);
-  *call = (struct uk_call){ .registers = *uc->uc_mcontext, .function = function, .address = address, .write = write };
-  uc->uc_mcontext->__ss.__x[0] = (uintptr_t)call;
-  UK_PC(uc) = (uintptr_t)uk_call;
-  UK_SP(uc) = (uintptr_t)call;
-  sigaddset(&uc->uc_sigmask, signal);
-}
-/* Whether the signal is that of uk_call_ended(). The thread goes on with what uk_signal_call() had stopped. */
-int uk_signal_called(void *context, int signal) {
-  ucontext_t *uc = context;
-  if (UK_PC(uc) != (uintptr_t)uk_call_ended) return 0;
-  *uc->uc_mcontext = ((const struct uk_call *)uc->uc_mcontext->__ss.__x[0])->registers;
-  sigdelset(&uc->uc_sigmask, signal);
-  return 1;
-}
-#else
-/* The handler returns in another thread than it started in, which keeps its own stack for signals. */
-void uk_signal_moved(void *context) { (void)sigaltstack(NULL, &((ucontext_t *)context)->uc_stack); }
-#endif

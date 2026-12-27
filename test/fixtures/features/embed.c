@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
 //
-// A program with an image as a library in it (`emitLib`): boots it twice in one process, each time
+// A program with an image as a library in it (`rekernel seal --lib`): boots it twice in one process, each time
 // with the arguments that it was given, and prints PASS if both ended well. While there is a VM
 // there can be no other, and to ask for one does nothing to the first.
 
@@ -32,6 +32,7 @@ int main(int argc, char **argv)
 			fprintf(stderr, "boot %d: two VMs\n", boot);
 			return 1;
 		}
+		kw_w2c_set_cpus(vm, 2 * boot);
 		status = kw_w2c_run(vm);
 		if (status != 0) {
 			fprintf(stderr, "boot %d ended with %d, trap %d\n", boot, status,

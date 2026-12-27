@@ -1,8 +1,12 @@
 # rekernel Benchmarks
 
 Structured benchmark results for `rekernel` **unkernel unikernels** (pure-Wasm64
-Linux 7.3 + userspace AOT-compiled via `wasm2c`, process-split COW `fork()` SMP,
-zero JIT, unconditional macOS Seatbelt / Linux `seccomp-bpf` sandbox).
+Linux + userspace AOT-compiled via `wasm2c`, zero JIT, unconditional macOS
+Seatbelt / Linux `seccomp-bpf` sandbox).
+
+These were measured with Linux 7.3 and with images whose CPUs, and each program
+after `fork()`, were processes of the host. They are its threads now, so the
+numbers say how it was before, until they are measured again.
 
 ## Suites
 

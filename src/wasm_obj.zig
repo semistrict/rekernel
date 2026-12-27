@@ -3,14 +3,10 @@
 // Pure-Zig relocatable WebAssembly (.o) object localizer & analyzer for
 // CONFIG_KW_UNIKERNEL native wasm64 userspace linking:
 //   - Localizes all defined symbols except an explicit keep/rename set so
-//     multiple user apps + musl link into one Linux 7.3 vmlinux.o with zero
-//     symbol collisions.
+//     a program + musl link into one Linux vmlinux.o with zero symbol collisions.
 //   - Detects `main` parameter arity (0, 2, or 3) from Wasm Type + Function sections.
 //   - Defers LINKING_INIT_FUNCS (__attribute__((constructor))) to named symbols
 //     invoked after Linux boots.
-//   - Tags userland mutable data segments (.data*/.bss*/.tdata*/.tbss*/custom)
-//     into `.uk.user.data` / `.uk.user.bss` so they land in a contiguous
-//     page-aligned region before `_end` (ready for MAP_PRIVATE COW fork()).
 
 const std = @import("std");
 
@@ -52,7 +48,6 @@ pub const LocalizeOptions = struct {
     keep: []const []const u8 = &.{"kw_unikernel_entry"},
     renames: []const RenamePair = &.{},
     ctor_prefix: []const u8 = "__uk_ctor_",
-    tag_user_cow_segments: bool = false,
 };
 
 pub const LocalizeResult = struct {
@@ -342,18 +337,10 @@ fn isKept(keep: []const []const u8, name: []const u8) bool {
     return false;
 }
 
-fn isReadonlySegment(name: []const u8) bool {
-    return std.mem.eql(u8, name, ".rodata") or std.mem.startsWith(u8, name, ".rodata.");
-}
-
 fn isTlsSegment(name: []const u8, flags: u64) bool {
     return (flags & WASM_SEG_FLAG_TLS) != 0 or
         std.mem.eql(u8, name, ".tdata") or std.mem.startsWith(u8, name, ".tdata.") or
         std.mem.eql(u8, name, ".tbss") or std.mem.startsWith(u8, name, ".tbss.");
-}
-
-fn isBssSegment(name: []const u8) bool {
-    return std.mem.eql(u8, name, ".bss") or std.mem.startsWith(u8, name, ".bss.");
 }
 
 fn sanitizeIdent(gpa: std.mem.Allocator, s: []const u8) ![]u8 {
@@ -489,11 +476,6 @@ pub fn localizeWasmObject(arena: std.mem.Allocator, input: []const u8, opts: Loc
                                 // WASM_SEG_FLAG_TLS so final `wasm-ld --no-merge-data-segments`
                                 // places them in the single TLS OutputSegment (".tdata").
                                 if (is_tls) break :blk ".tdata";
-                                if (opts.tag_user_cow_segments) {
-                                    if (isReadonlySegment(seg_name)) break :blk seg_name;
-                                    if (isBssSegment(seg_name)) break :blk ".uk.user.bss";
-                                    break :blk ".uk.user.data";
-                                }
                                 const is_std = std.mem.eql(u8, seg_name, ".data") or std.mem.startsWith(u8, seg_name, ".data.") or
                                     std.mem.eql(u8, seg_name, ".rodata") or std.mem.startsWith(u8, seg_name, ".rodata.") or
                                     std.mem.eql(u8, seg_name, ".bss") or std.mem.startsWith(u8, seg_name, ".bss.");
@@ -778,7 +760,7 @@ test "what a function called main takes, unless its object has a better name for
     }
 }
 
-test "localizeWasmObject preserves TLS segments when tagging COW segments" {
+test "localizeWasmObject puts all TLS segments in one, and custom ones with the data" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -788,8 +770,8 @@ test "localizeWasmObject preserves TLS segments when tagging COW segments" {
 
     var seg_info: std.ArrayList(u8) = .empty;
     try appendUleb(a, &seg_info, 3);
-    // 0: .data -> .uk.user.data
-    try appendStr(a, &seg_info, ".data.foo");
+    // 0: a section of the program's own -> .data.uk_*
+    try appendStr(a, &seg_info, "my.section");
     try appendUleb(a, &seg_info, 3);
     try appendUleb(a, &seg_info, 0);
     // 1: .tdata (TLS flag set) -> normalized to .tdata with WASM_SEG_FLAG_TLS
@@ -812,10 +794,8 @@ test "localizeWasmObject preserves TLS segments when tagging COW segments" {
     try appendUleb(a, &obj, link_body.items.len);
     try obj.appendSlice(a, link_body.items);
 
-    const res = try localizeWasmObject(a, obj.items, .{
-        .tag_user_cow_segments = true,
-    });
-    try std.testing.expect(std.mem.indexOf(u8, res.bytes, ".uk.user.data") != null);
+    const res = try localizeWasmObject(a, obj.items, .{});
+    try std.testing.expect(std.mem.indexOf(u8, res.bytes, ".data.uk_my_section") != null);
     try std.testing.expect(std.mem.indexOf(u8, res.bytes, ".tdata") != null);
     try std.testing.expect(std.mem.indexOf(u8, res.bytes, ".tdata.my_tls") == null);
     try std.testing.expect(std.mem.indexOf(u8, res.bytes, ".tbss.my_tbss") == null);

@@ -155,7 +155,6 @@ pub fn inspectWasm(buf: []const u8) !WasmStats {
 
 fn isKeptSnapshotExport(name: []const u8) bool {
     return std.mem.eql(u8, name, "kw_resume") or
-        std.mem.eql(u8, name, "kw_secondary_resume") or
         std.mem.eql(u8, name, "kw_secondary_entry") or
         std.mem.eql(u8, name, "ret_from_fork") or
         std.mem.eql(u8, name, "wasm_host_irqs") or
@@ -578,7 +577,7 @@ test "LZ4 round-trip and RKSNAP01 snapshot blob encoding" {
 
 test "rewriteWasmForSnapshotOpts preserves SMP resume roots and strips start/data" {
     const gpa = std.testing.allocator;
-    // Minimal synthetic Wasm module: header + export section (kw_resume, _start, kw_secondary_resume) + start section (8) + data section (11)
+    // Minimal synthetic Wasm module: header + export section (kw_resume, _start, kw_secondary_entry) + start section (8) + data section (11)
     var mod: std.ArrayList(u8) = .empty;
     defer mod.deinit(gpa);
     try mod.appendSlice(gpa, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
@@ -586,7 +585,7 @@ test "rewriteWasmForSnapshotOpts preserves SMP resume roots and strips start/dat
     var exp: std.ArrayList(u8) = .empty;
     defer exp.deinit(gpa);
     try exp.append(gpa, 3);
-    for ([_][]const u8{ "kw_resume", "_start", "kw_secondary_resume" }) |nm| {
+    for ([_][]const u8{ "kw_resume", "_start", "kw_secondary_entry" }) |nm| {
         try exp.append(gpa, @intCast(nm.len));
         try exp.appendSlice(gpa, nm);
         try exp.appendSlice(gpa, &.{ 0x00, 0x00 });
@@ -602,7 +601,7 @@ test "rewriteWasmForSnapshotOpts preserves SMP resume roots and strips start/dat
     const keep_data = try rewriteWasmForSnapshotOpts(gpa, mod.items, false);
     defer gpa.free(keep_data);
     try std.testing.expect(std.mem.indexOf(u8, keep_data, "kw_resume") != null);
-    try std.testing.expect(std.mem.indexOf(u8, keep_data, "kw_secondary_resume") != null);
+    try std.testing.expect(std.mem.indexOf(u8, keep_data, "kw_secondary_entry") != null);
     try std.testing.expect(std.mem.indexOf(u8, keep_data, "_start") == null);
     // Data section preserved when strip_data=false, stripped by stripDataSections
     try std.testing.expect(keep_data.len > 8);

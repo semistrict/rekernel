@@ -31,14 +31,12 @@ pub const NativeBuildOptions = struct {
     page_size: u32 = 4096,
     output_path: []const u8,
     repo_root: []const u8,
-    host_src: []const u8,
     initrd_bytes: ?[]const u8 = null,
     cmdline: []const u8 = "console=hvc0 quiet",
     ports: []const u8 = "",
     memory_mib: u32 = 128,
     /// When set, embeds RKSNAP01 post-boot snapshot instead of initrd/cmdline.
     snapshot_blob: ?[]const u8 = null,
-    binary_name: []const u8 = "rekernel-box",
     opt: []const u8 = "O3",
     shards: ?u32 = null,
     lto: bool = false,
@@ -267,7 +265,8 @@ pub fn runChecked(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
     return runCheckedInDir(gpa, io, argv, null);
 }
 
-fn cEscapeString(gpa: std.mem.Allocator, s: []const u8) ![]u8 {
+/// `s` as a string literal of C.
+pub fn cString(gpa: std.mem.Allocator, s: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     try out.append(gpa, '"');
@@ -303,7 +302,7 @@ fn makeTempDir(gpa: std.mem.Allocator, io: std.Io, prefix: []const u8) ![]u8 {
 }
 
 fn buildIncbinAsm(gpa: std.mem.Allocator, sym: []const u8, bin_path: []const u8) ![]u8 {
-    const escaped = try cEscapeString(gpa, bin_path);
+    const escaped = try cString(gpa, bin_path);
     defer gpa.free(escaped);
     if (builtin.os.tag == .macos) {
         return std.fmt.allocPrint(gpa,
@@ -604,6 +603,47 @@ fn programGlue(a: std.mem.Allocator, io: std.Io, dir: []const u8, kernel_header:
     };
 }
 
+/// What to call the wasm2c_uk_instantiate() of a kernel with (runtime/uk_bridge.c), by the header that wasm2c wrote.
+/// An error if the kernel does not have all that the host needs.
+fn instanceArguments(a: std.mem.Allocator, header: []const u8, is_snapshot: bool) ![]const u8 {
+    const has = struct {
+        fn has(text: []const u8, part: []const u8) bool {
+            return std.mem.indexOf(u8, text, part) != null;
+        }
+    }.has;
+    for ([_][]const u8{
+        "wasm_rt_shared_memory_t",
+        if (is_snapshot) "void w2c_uk_kw_resume(w2c_uk*);" else "void w2c_uk_0x5Fstart(w2c_uk*);",
+        "void w2c_uk_kw_secondary_entry(w2c_uk*, u64);",
+        "void w2c_uk_ret_from_fork(w2c_uk*, u64, u64);",
+        "w2c_uk_0x5F_wasm_init_memory_flag(w2c_uk* instance);",
+        "w2c_uk_wasm_host_irqs(w2c_uk* instance);",
+        "wasm2c_uk_min_env_memory",
+    }) |name| if (!has(header, name)) {
+        std.debug.print("rekernel: this is no kernel for a native image: it has no {s}\n", .{name});
+        return error.NotAKernel;
+    };
+
+    const function = "void wasm2c_uk_instantiate(";
+    const start = (std.mem.indexOf(u8, header, function) orelse return error.InvalidWasm2cHeader) + function.len;
+    const end = std.mem.indexOfScalarPos(u8, header, start, ')') orelse return error.InvalidWasm2cHeader;
+    var arguments: std.ArrayList(u8) = .empty;
+    try arguments.appendSlice(a, "(w2c_uk *)inst");
+    var parameters = std.mem.splitScalar(u8, header[start..end], ',');
+    _ = parameters.next();
+    // One for each module that it imports from: all are the same thing of the host's.
+    while (parameters.next()) |parameter| {
+        const module = for ([_][]const u8{ "w2c_env", "w2c_unkernel", "w2c_wasi__snapshot__preview1" }) |module| {
+            if (has(parameter, module)) break module;
+        } else {
+            std.debug.print("rekernel: the kernel wants something that no host has:{s}\n", .{parameter});
+            return error.NotAKernel;
+        };
+        try arguments.print(a, ", (struct {s} *)imports", .{module});
+    }
+    return arguments.items;
+}
+
 pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions) !NativeBuildResult {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -656,66 +696,33 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
         module.* = try programModule(a, p.name, program_modules[0..i]);
         const wasm_path = try std.fmt.allocPrint(a, "{s}/{s}.wasm", .{ tmp, module.* });
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = wasm_path, .data = p.wasm });
-        try translations.append(a, .{ .argv = try a.dupe([]const u8, &.{
-            wasm2c_bin,
-            wasm_path,
-            "--enable-threads",
-            // What `wasm_fork.zig` says of branches and functions that are rarely taken and called.
-            "--enable-code-metadata",
-            "--no-debug-names",
-            try std.fmt.allocPrint(a, "--module-name={s}", .{module.*}),
-            try std.fmt.allocPrint(a, "--num-outputs={d}", .{defaultShards(p.wasm.len)}),
-            "-o",
-            try std.fmt.allocPrint(a, "{s}/{s}.c", .{ tmp, module.* }),
-        }) });
+        try translations.append(a, .{
+            .argv = try a.dupe([]const u8, &.{
+                wasm2c_bin,
+                wasm_path,
+                "--enable-threads",
+                // What `wasm_fork.zig` says of branches and functions that are rarely taken and called.
+                "--enable-code-metadata",
+                "--no-debug-names",
+                try std.fmt.allocPrint(a, "--module-name={s}", .{module.*}),
+                try std.fmt.allocPrint(a, "--num-outputs={d}", .{defaultShards(p.wasm.len)}),
+                "-o",
+                try std.fmt.allocPrint(a, "{s}/{s}.c", .{ tmp, module.* }),
+            }),
+        });
     }
     _ = try runJobs(gpa, a, io, translations.items, max_jobs, null, tmp);
     timer.lap(a, "wasm2c");
     const uk_h_bytes = try std.Io.Dir.cwd().readFileAlloc(io, uk_h, a, .unlimited);
-    const is_smp = std.mem.indexOf(u8, uk_h_bytes, "wasm_rt_shared_memory_t") != null;
     const has_programs = opts.programs.len > 0;
-    if (has_programs and !is_smp) return error.ProgramsNeedSmpKernel;
-
-    const has_start = std.mem.indexOf(u8, uk_h_bytes, "void w2c_uk_0x5Fstart(w2c_uk*);") != null;
-    const has_resume = std.mem.indexOf(u8, uk_h_bytes, "void w2c_uk_kw_resume(w2c_uk*);") != null;
-    const has_sec_entry = std.mem.indexOf(u8, uk_h_bytes, "void w2c_uk_kw_secondary_entry(w2c_uk*, u64);") != null;
-    const has_sec_resume = std.mem.indexOf(u8, uk_h_bytes, "void w2c_uk_kw_secondary_resume(w2c_uk*, u64);") != null;
-    const has_init_flag = std.mem.indexOf(u8, uk_h_bytes, "w2c_uk_0x5F_wasm_init_memory_flag(w2c_uk* instance);") != null;
-    const has_ret_from_fork = std.mem.indexOf(u8, uk_h_bytes, "void w2c_uk_ret_from_fork(w2c_uk*, u64, u64);") != null;
-    const has_host_irqs = std.mem.indexOf(u8, uk_h_bytes, "w2c_uk_wasm_host_irqs(w2c_uk* instance);") != null;
-    const has_env_mem = std.mem.indexOf(u8, uk_h_bytes, "wasm2c_uk_min_env_memory") != null;
-
-    // Parse exact wasm2c_uk_instantiate(...) import parameter list from uk.h so
-    // any valid Wasm64 module (importing any subset of env / unkernel / wasi_snapshot_preview1)
-    // compiles cleanly, while unknown import modules fail fast with a clean error.
-    var inst_args: std.ArrayList(u8) = .empty;
-    try inst_args.appendSlice(a, "(w2c_uk *)inst");
-    if (std.mem.indexOf(u8, uk_h_bytes, "void wasm2c_uk_instantiate(")) |sig_pos| {
-        const rest = uk_h_bytes[sig_pos + "void wasm2c_uk_instantiate(".len ..];
-        const close_paren = std.mem.indexOfScalar(u8, rest, ')') orelse return error.InvalidWasm2cHeader;
-        var pit = std.mem.splitScalar(u8, rest[0..close_paren], ',');
-        var p_idx: usize = 0;
-        while (pit.next()) |raw_param| : (p_idx += 1) {
-            if (p_idx == 0) continue; // w2c_uk*
-            const p = std.mem.trim(u8, raw_param, " \t\r\n");
-            if (p.len == 0) continue;
-            if (std.mem.indexOf(u8, p, "w2c_env") != null) {
-                try inst_args.appendSlice(a, ", (struct w2c_env *)imports");
-            } else if (std.mem.indexOf(u8, p, "w2c_unkernel") != null) {
-                try inst_args.appendSlice(a, ", (struct w2c_unkernel *)imports");
-            } else if (std.mem.indexOf(u8, p, "w2c_wasi__snapshot__preview1") != null) {
-                try inst_args.appendSlice(a, ", (struct w2c_wasi__snapshot__preview1 *)imports");
-            } else {
-                return error.UnsupportedWasmImportModule;
-            }
-        }
-    }
-    const inst_call_args = try inst_args.toOwnedSlice(a);
+    const is_snapshot = opts.snapshot_blob != null;
+    const instance_arguments = try instanceArguments(a, uk_h_bytes, is_snapshot);
 
     // 2. Generate embedded asset C + assembly (.incbin).
     var extra_sources: std.ArrayList([]const u8) = .empty;
     const meta_c = try std.fmt.allocPrint(a, "{s}/embedded_meta.c", .{tmp});
     try extra_sources.append(a, meta_c);
+    try extra_sources.append(a, try std.fmt.allocPrint(a, "{s}/runtime/uk_signals.c", .{opts.repo_root}));
 
     if (has_programs) {
         const glue_c = try std.fmt.allocPrint(a, "{s}/program_glue.c", .{tmp});
@@ -724,106 +731,38 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
         try extra_sources.append(a, try std.fmt.allocPrint(a, "{s}/runtime/uk_programs.c", .{opts.repo_root}));
     }
 
-    if (opts.snapshot_blob) |snap_blob| {
-        const snap_bin = try std.fmt.allocPrint(a, "{s}/snapshot.bin", .{tmp});
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = snap_bin, .data = snap_blob });
-        const snap_asm = try std.fmt.allocPrint(a, "{s}/uk_embedded_snapshot.S", .{tmp});
-        try std.Io.Dir.cwd().writeFile(io, .{
-            .sub_path = snap_asm,
-            .data = try buildIncbinAsm(a, "uk_embedded_snapshot", snap_bin),
-        });
-        try extra_sources.append(a, snap_asm);
-
-        const esc_cmd = try cEscapeString(a, opts.cmdline);
-        const esc_ports = try cEscapeString(a, opts.ports);
-        const esc_bin = try cEscapeString(a, opts.binary_name);
-        const meta_src = try std.fmt.allocPrint(a,
-            \\#if defined(__linux__) && !defined(_GNU_SOURCE)
-            \\#define _GNU_SOURCE
-            \\#endif
-            \\#include <stddef.h>
-            \\const unsigned char uk_embedded_initrd[1] = {{0}};
-            \\const size_t uk_embedded_initrd_len = 0ULL;
-            \\const char uk_embedded_cmdline[] = {s};
-            \\const char uk_embedded_ports[] = {s};
-            \\const size_t uk_embedded_snapshot_len = {d}ULL;
-            \\const size_t uk_embedded_mem_mib = {d}ULL;
-            \\const char uk_embedded_binary_name[] = {s};
-            \\
-        , .{ esc_cmd, esc_ports, snap_blob.len, opts.memory_mib, esc_bin });
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = meta_c, .data = meta_src });
-    } else if (opts.initrd_bytes) |initrd| {
-        if (initrd.len > 0) {
-            const initrd_bin = try std.fmt.allocPrint(a, "{s}/initrd.bin", .{tmp});
-            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = initrd_bin, .data = initrd });
-            const initrd_asm = try std.fmt.allocPrint(a, "{s}/uk_embedded_initrd.S", .{tmp});
-            try std.Io.Dir.cwd().writeFile(io, .{
-                .sub_path = initrd_asm,
-                .data = try buildIncbinAsm(a, "uk_embedded_initrd", initrd_bin),
-            });
-            try extra_sources.append(a, initrd_asm);
-
-            const esc_cmd = try cEscapeString(a, opts.cmdline);
-            const esc_ports = try cEscapeString(a, opts.ports);
-            const meta_src = try std.fmt.allocPrint(a,
-                \\#if defined(__linux__) && !defined(_GNU_SOURCE)
-                \\#define _GNU_SOURCE
-                \\#endif
-                \\#include <stddef.h>
-                \\const size_t uk_embedded_initrd_len = {d}ULL;
-                \\const unsigned char uk_embedded_snapshot[1] = {{0}};
-                \\const size_t uk_embedded_snapshot_len = 0ULL;
-                \\const char uk_embedded_cmdline[] = {s};
-                \\const char uk_embedded_ports[] = {s};
-                \\const size_t uk_embedded_mem_mib = {d}ULL;
-                \\
-            , .{ initrd.len, esc_cmd, esc_ports, opts.memory_mib });
-            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = meta_c, .data = meta_src });
-        } else {
-            const esc_cmd = try cEscapeString(a, opts.cmdline);
-            const esc_ports = try cEscapeString(a, opts.ports);
-            const meta_src = try std.fmt.allocPrint(a,
-                \\#if defined(__linux__) && !defined(_GNU_SOURCE)
-                \\#define _GNU_SOURCE
-                \\#endif
-                \\#include <stddef.h>
-                \\const unsigned char uk_embedded_initrd[1] = {{0}};
-                \\const size_t uk_embedded_initrd_len = 0ULL;
-                \\const unsigned char uk_embedded_snapshot[1] = {{0}};
-                \\const size_t uk_embedded_snapshot_len = 0ULL;
-                \\const char uk_embedded_cmdline[] = {s};
-                \\const char uk_embedded_ports[] = {s};
-                \\const size_t uk_embedded_mem_mib = {d}ULL;
-                \\
-            , .{ esc_cmd, esc_ports, opts.memory_mib });
-            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = meta_c, .data = meta_src });
-        }
-    } else {
-        const esc_cmd = try cEscapeString(a, opts.cmdline);
-        const esc_ports = try cEscapeString(a, opts.ports);
-        const meta_src = try std.fmt.allocPrint(a,
-            \\#if defined(__linux__) && !defined(_GNU_SOURCE)
-            \\#define _GNU_SOURCE
-            \\#endif
-            \\#include <stddef.h>
-            \\const unsigned char uk_embedded_initrd[1] = {{0}};
-            \\const size_t uk_embedded_initrd_len = 0ULL;
-            \\const unsigned char uk_embedded_snapshot[1] = {{0}};
-            \\const size_t uk_embedded_snapshot_len = 0ULL;
-            \\const char uk_embedded_cmdline[] = {s};
-            \\const char uk_embedded_ports[] = {s};
-            \\const size_t uk_embedded_mem_mib = {d}ULL;
-            \\
-        , .{ esc_cmd, esc_ports, opts.memory_mib });
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = meta_c, .data = meta_src });
+    const initrd = opts.initrd_bytes orelse "";
+    const snapshot = opts.snapshot_blob orelse "";
+    for ([_][]const u8{ "uk_embedded_initrd", "uk_embedded_snapshot" }, [_][]const u8{ initrd, snapshot }) |symbol, bytes| {
+        const file = try std.fmt.allocPrint(a, "{s}/{s}.bin", .{ tmp, symbol });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = bytes });
+        const source = try std.fmt.allocPrint(a, "{s}/{s}.S", .{ tmp, symbol });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = source, .data = try buildIncbinAsm(a, symbol, file) });
+        try extra_sources.append(a, source);
     }
-
-    const is_zig_host = std.mem.endsWith(u8, opts.host_src, ".zig");
-    if (is_zig_host) {
-        const existing = try std.Io.Dir.cwd().readFileAlloc(io, meta_c, a, .unlimited);
-        const combined = try std.fmt.allocPrint(a, "{s}\n#define REKERNEL_INST_ARGS {s}\n#include \"uk_bridge.c\"\n", .{ existing, inst_call_args });
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = meta_c, .data = combined });
-    }
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = meta_c, .data = try std.fmt.allocPrint(a,
+        \\#if defined(__linux__) && !defined(_GNU_SOURCE)
+        \\#define _GNU_SOURCE
+        \\#endif
+        \\#include <stddef.h>
+        \\const size_t uk_embedded_initrd_len = {d};
+        \\const size_t uk_embedded_snapshot_len = {d};
+        \\const char uk_embedded_cmdline[] = {s};
+        \\const char uk_embedded_ports[] = {s};
+        \\const size_t uk_embedded_mem_mib = {d};
+        \\#define REKERNEL_INST_ARGS {s}
+        \\#define REKERNEL_IS_SNAPSHOT {d}
+        \\#include "uk_bridge.c"
+        \\
+    , .{
+        initrd.len,
+        snapshot.len,
+        try cString(a, opts.cmdline),
+        try cString(a, opts.ports),
+        opts.memory_mib,
+        instance_arguments,
+        @intFromBool(is_snapshot),
+    }) });
 
     // 3. Collect all shard .c files generated by wasm2c.
     var shard_files: std.ArrayList([]const u8) = .empty;
@@ -843,40 +782,24 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
     var host_harden_flags: std.ArrayList([]const u8) = .empty;
     try host_harden_flags.append(a, "-fstack-protector-strong");
     try host_harden_flags.append(a, "-ftrivial-auto-var-init=zero");
-    if (is_zig_host) {
-        try base_flags.append(a, if (has_programs) "-DWASM_RT_TRAP_HANDLER=rekernel_program_trap" else "-DWASM_RT_TRAP_HANDLER=uk_meta_trap_handler");
-    }
-    if (has_start) try base_flags.append(a, "-DREKERNEL_HAS_START=1");
-    if (has_resume) try base_flags.append(a, "-DREKERNEL_HAS_RESUME=1");
-    if (has_sec_entry) try base_flags.append(a, "-DREKERNEL_HAS_SEC_ENTRY=1");
-    if (has_sec_resume) try base_flags.append(a, "-DREKERNEL_HAS_SEC_RESUME=1");
-    if (has_init_flag) try base_flags.append(a, "-DREKERNEL_HAS_INIT_FLAG=1");
-    if (has_ret_from_fork) try base_flags.append(a, "-DREKERNEL_HAS_RET_FROM_FORK=1");
-    if (has_host_irqs) try base_flags.append(a, "-DREKERNEL_HAS_HOST_IRQS=1");
-    if (has_env_mem) try base_flags.append(a, "-DREKERNEL_HAS_ENV_MEM=1");
-    if (opts.lib) try base_flags.append(a, "-DKW_W2C_LIB=1");
-    if (opts.lib or has_programs) {
-        // The host has handlers of its own, or the program that it is part of.
-        try base_flags.append(a, "-DWASM_RT_SKIP_SIGNAL_RECOVERY=1");
+    try base_flags.appendSlice(a, &.{
+        "-DWASM_RT_TRAP_HANDLER=rekernel_trap",
+        // The host has handlers of its own (runtime/signals.zig), and shares them with the program that a library is in.
+        "-DWASM_RT_SKIP_SIGNAL_RECOVERY=1",
         // wasm2c would count the depth of calls instead, for each host thread, which runs many
         // of the guest's tasks. The page below each task's stack ends one that overflows.
-        try base_flags.append(a, "-DWASM_RT_NONCONFORMING_UNCHECKED_STACK_EXHAUSTION=1");
-    }
-    if (has_programs) try base_flags.append(a, std.fmt.comptimePrint("-DWASM_RT_STACK_ALIGN_LOG2={d}", .{stack_align_log2}));
-    if (is_smp) {
-        try base_flags.append(a, "-DWASM_SMP=1");
-        try base_flags.append(a, "-DWASM_RT_FAST_SHARED_MEM=1");
-        try base_flags.append(a, "-DWASM_RT_MEM64_GUARD_PAGES=1");
-        try base_flags.append(a, "-DWASM_RT_MEM64_VIRTUAL_GUARD=1");
-        try only_memory_flags.append(a, "-DWASM_RT_SINGLE_GLOBAL_MEM_BASE=1");
-        // Otherwise the CPUs are threads of one process.
-        if (!has_programs) try base_flags.append(a, "-DWASM_RT_SINGLE_THREAD_UNWIND=1");
-        try base_flags.append(a, "-DWASM_RT_FIXED_MEMORY_SIZE=1");
-        if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
-            try segment_flags.append(a, "-DWASM_RT_ALLOW_SEGUE=1");
-            try segment_flags.append(a, "-DWASM_RT_SEGUE_FREE_SEGMENT=1");
-            try base_flags.append(a, "-mfsgsbase");
-        }
+        "-DWASM_RT_NONCONFORMING_UNCHECKED_STACK_EXHAUSTION=1",
+        std.fmt.comptimePrint("-DWASM_RT_STACK_ALIGN_LOG2={d}", .{stack_align_log2}),
+        "-DWASM_RT_FAST_SHARED_MEM=1",
+        "-DWASM_RT_MEM64_GUARD_PAGES=1",
+        "-DWASM_RT_MEM64_VIRTUAL_GUARD=1",
+        "-DWASM_RT_FIXED_MEMORY_SIZE=1",
+    });
+    try only_memory_flags.append(a, "-DWASM_RT_SINGLE_GLOBAL_MEM_BASE=1");
+    if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
+        try segment_flags.append(a, "-DWASM_RT_ALLOW_SEGUE=1");
+        try segment_flags.append(a, "-DWASM_RT_SEGUE_FREE_SEGMENT=1");
+        try base_flags.append(a, "-mfsgsbase");
     }
     try base_flags.append(a, try std.fmt.allocPrint(a, "-I{s}", .{runtime_dir}));
     try base_flags.append(a, try std.fmt.allocPrint(a, "-I{s}", .{include_dir}));
@@ -887,8 +810,9 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
     }
 
     // A frame could be larger than what guards the end of a task's stack.
-    if (has_programs and builtin.os.tag == .linux) try base_flags.append(a, "-fstack-clash-protection");
-    const program_flags = try std.mem.concat(a, []const u8, &.{ base_flags.items, segment_flags.items });
+    if (builtin.os.tag == .linux) try base_flags.append(a, "-fstack-clash-protection");
+    const catch_h = try std.fmt.allocPrint(a, "{s}/runtime/uk_catch.h", .{opts.repo_root});
+    const program_flags = try std.mem.concat(a, []const u8, &.{ base_flags.items, segment_flags.items, &.{ "-include", catch_h } });
     const runtime_flags = try std.mem.concat(a, []const u8, &.{ only_memory_flags.items, base_flags.items, segment_flags.items });
     // Writing that register takes as long as much of a short system call. Programs with memories of their own have it to
     // themselves, and the kernel finds its memory without.
@@ -985,48 +909,55 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
         try extra.appendSlice(a, darwin_warn);
         try addJob(a, &jobs, &objs, cc, runtime_flags, extra.items, null, src, try std.fmt.allocPrint(a, "{s}/rt_{d}.o", .{ tmp, i }), true);
     }
-    if (is_zig_host) {
-        const zig_bin = try findZig(a, io);
+    {
         const uk_cfg_path = try std.fmt.allocPrint(a, "{s}/uk_cfg.zig", .{tmp});
-        const cfg_src = try std.fmt.allocPrint(a,
-            \\pub const is_smp: bool = {};
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = uk_cfg_path, .data = try std.fmt.allocPrint(a,
             \\pub const is_lib: bool = {};
             \\pub const is_snapshot: bool = {};
             \\pub const has_programs: bool = {};
+            \\/// The code counts what it does (`wasm2c --deterministic-fuel`).
+            \\pub const has_fuel: bool = {};
             \\pub const page_size: usize = {d};
             \\pub const stack_align_log2 = {d};
             \\
-        , .{ is_smp, opts.lib, opts.snapshot_blob != null, has_programs, opts.page_size, stack_align_log2 });
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = uk_cfg_path, .data = cfg_src });
+        , .{ opts.lib, is_snapshot, has_programs, opts.deterministic_fuel, opts.page_size, stack_align_log2 }) });
         const host_obj = try std.fmt.allocPrint(a, "{s}/host.o", .{tmp});
-        const mroot = try std.fmt.allocPrint(a, "-Mroot={s}", .{opts.host_src});
-        const mcfg = try std.fmt.allocPrint(a, "-Muk_cfg={s}", .{uk_cfg_path});
-        const femit = try std.fmt.allocPrint(a, "-femit-bin={s}", .{host_obj});
         const zopt: []const u8 = if (std.mem.eql(u8, opts.opt, "O0")) "-ODebug" else "-OReleaseFast";
-        var zargv: std.ArrayList([]const u8) = .empty;
         // Note: in Zig 0.17.1, `-O*` applies per-module to the *following* `-M...` flag!
-        try zargv.appendSlice(a, &.{ zig_bin, "build-obj", "-fllvm", "-fno-stack-check", "-fstack-protector" });
-        try zargv.append(a, cpu_flags.zig);
-        try zargv.appendSlice(a, &.{ zopt, "--dep", "uk_cfg", mroot, zopt, mcfg, "-lc", femit });
-        try jobs.append(a, .{ .argv = try zargv.toOwnedSlice(a) });
+        try jobs.append(a, .{ .argv = try a.dupe([]const u8, &.{
+            try findZig(a, io),
+            "build-obj",
+            "-fllvm",
+            "-fno-stack-check",
+            "-fstack-protector",
+            cpu_flags.zig,
+            zopt,
+            "--dep",
+            "uk_cfg",
+            try std.fmt.allocPrint(a, "-Mroot={s}/runtime/rekernel_host.zig", .{opts.repo_root}),
+            zopt,
+            try std.fmt.allocPrint(a, "-Muk_cfg={s}", .{uk_cfg_path}),
+            "-lc",
+            try std.fmt.allocPrint(a, "-femit-bin={s}", .{host_obj}),
+        }) });
         try objs.append(a, host_obj);
-        if (builtin.os.tag == .macos and !opts.lib) {
-            const disp_m = try std.fmt.allocPrint(a, "{s}/runtime/rekernel_display_macos.m", .{opts.repo_root});
-            if (fileExists(io, disp_m)) {
-                const disp_o = try std.fmt.allocPrint(a, "{s}/display_macos.o", .{tmp});
-                const rt_inc = try std.fmt.allocPrint(a, "-I{s}/runtime", .{opts.repo_root});
-                try jobs.append(a, .{ .argv = try a.dupe([]const u8, &.{
-                    cc, "-O2", "-fobjc-arc", "-fstack-protector-strong", "-Wno-deprecated-declarations", rt_inc, "-c", disp_m, "-o", disp_o,
-                }) });
-                try objs.append(a, disp_o);
-            }
-        }
-    } else {
-        var extra: std.ArrayList([]const u8) = .empty;
-        try extra.appendSlice(a, c_only_flags.items);
-        try extra.appendSlice(a, host_harden_flags.items);
-        try extra.appendSlice(a, darwin_warn);
-        try addJob(a, &jobs, &objs, cc, runtime_flags, extra.items, null, opts.host_src, try std.fmt.allocPrint(a, "{s}/host.o", .{tmp}), false);
+    }
+    // Not of libraries: whoever has one of those shows what it wants itself.
+    const has_windows = builtin.os.tag == .macos and !opts.lib;
+    if (has_windows) {
+        const object = try std.fmt.allocPrint(a, "{s}/display_macos.o", .{tmp});
+        try jobs.append(a, .{ .argv = try a.dupe([]const u8, &.{
+            cc,
+            "-O2",
+            "-fobjc-arc",
+            "-fstack-protector-strong",
+            "-Wno-deprecated-declarations",
+            "-c",
+            try std.fmt.allocPrint(a, "{s}/runtime/rekernel_display_macos.m", .{opts.repo_root}),
+            "-o",
+            object,
+        }) });
+        try objs.append(a, object);
     }
     for (extra_sources.items, 0..) |src, i| {
         var extra: std.ArrayList([]const u8) = .empty;
@@ -1119,11 +1050,8 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
         try link_argv.append(a, try std.fmt.allocPrint(a, "-{s}", .{opts.opt}));
         try link_argv.appendSlice(a, link_flags.items);
         try link_argv.appendSlice(a, objs.items);
-        if (builtin.os.tag == .macos and is_zig_host) {
-            const disp_m = try std.fmt.allocPrint(a, "{s}/runtime/rekernel_display_macos.m", .{opts.repo_root});
-            if (fileExists(io, disp_m)) {
-                try link_argv.appendSlice(a, &.{ "-framework", "Cocoa", "-framework", "CoreGraphics", "-framework", "QuartzCore" });
-            }
+        if (has_windows) {
+            try link_argv.appendSlice(a, &.{ "-framework", "Cocoa", "-framework", "CoreGraphics", "-framework", "QuartzCore" });
         }
         if (builtin.os.tag == .linux) {
             try link_argv.append(a, "-ldl");

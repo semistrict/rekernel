@@ -7,7 +7,7 @@
 
 const std = @import("std");
 const cpio = @import("cpio.zig");
-const host_wire = @import("host_wire");
+const host_wire = @import("host").host_wire;
 const native = @import("native.zig");
 const program = @import("program.zig");
 const TargetKind = @import("wasm_opt.zig").TargetKind;
