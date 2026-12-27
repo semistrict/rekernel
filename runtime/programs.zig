@@ -331,8 +331,9 @@ pub const OnCpu = struct {
         ended: *const fn (kernel: *anyopaque, code: u64) noreturn,
         /// The kernel starts a program in the task, for good: nothing comes back to what the task did before.
         start: *const fn () void,
-        /// Call `function`. False if it left with an exception, which is on its way until `throw`.
-        call: *const fn (function: *const fn (*anyopaque) callconv(.c) void, arg: *anyopaque) bool,
+        /// Call `function`, which is the program of `imports` from its `toProgram` on, and then the kernel's again
+        /// (`toKernel`). False if it left with an exception, which is on its way until `throw`.
+        call: *const fn (imports: *Imports, function: *const fn (*anyopaque) callconv(.c) void, arg: *anyopaque) bool,
         throw: *const fn () callconv(.c) noreturn,
     };
 
@@ -466,7 +467,6 @@ fn callAndReturn(to: *OnCpu.Entry, args: anytype, comptime run: fn (*const Progr
             const self: *@This() = @ptrCast(@alignCast(context));
             self.instance.imports.toProgram();
             run(self.instance.program, self.instance.wasm(), self.args);
-            self.instance.imports.toKernel();
         }
     };
     const hooks = &to.cpu.hooks;
@@ -476,8 +476,8 @@ fn callAndReturn(to: *OnCpu.Entry, args: anytype, comptime run: fn (*const Progr
     var it: Call = .{ .instance = undefined, .args = args };
     it.instance = to.cpu.instance(to.handle) catch |err| hooks.fail(err);
     task.kernel_waits += 1;
-    const returned = hooks.call(&Call.do, &it);
-    if (!returned) it.instance.imports.toKernel();
+    const returned = hooks.call(&it.instance.imports, &Call.do, &it);
+    std.debug.assert(it.instance.imports.in_kernel.raw != 0);
     task.kernel_waits -= 1;
     if (before) |instance| task.goOnIn(instance);
     if (!returned) hooks.throw();
@@ -616,12 +616,13 @@ const TestMachine = struct {
     fn started() void {}
     /// What the kernel does during the next call of a program.
     var meanwhile: ?*const fn () void = null;
-    fn call(function: *const fn (*anyopaque) callconv(.c) void, arg: *anyopaque) bool {
+    fn call(imports: *Imports, function: *const fn (*anyopaque) callconv(.c) void, arg: *anyopaque) bool {
         if (meanwhile) |what| {
             meanwhile = null;
             what();
         }
         function(arg);
+        imports.toKernel();
         return true;
     }
 

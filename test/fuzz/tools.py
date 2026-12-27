@@ -2,6 +2,8 @@
 # Copyright (C) 2026 rekernel contributors
 """What all of the fuzzers need: the programs that they test, running those, and what no guest may reach."""
 
+import contextlib
+import itertools
 import os
 import random
 import re
@@ -91,7 +93,11 @@ class Run(NamedTuple):
             else None
         )
         if problem:
-            raise AssertionError(f"{name}: {problem}\n--- its output:\n{ends(self.out, 1000)}\n--- its errors:\n{ends(self.err, 4000)}")
+            said = "\n".join(READABLE.findall(self.out + self.err))
+            raise AssertionError(
+                f"{name}: {problem}\n--- what can be read of its output:\n{ends(said, 4000)}\n"
+                f"--- its output:\n{ends(self.out, 1000)!r}\n--- its errors:\n{ends(self.err, 1000)!r}"
+            )
         return self
 
 
@@ -102,6 +108,8 @@ def ends(text: str, size: int) -> str:
 
 # Of Zig, of a sanitizer, and of the host about itself (runtime/signals.zig).
 PANIC = re.compile(r"panic: |Sanitizer|rekernel-host: signal")
+# What somebody has to say, among all that a hostile guest writes, which is random.
+READABLE = re.compile(r"[\x20-\x7e]{16,}")
 
 
 def run(
@@ -173,7 +181,23 @@ class Listener:
                     pass
 
     def close(self) -> None:
+        # On Linux, the thread waits in accept() until the socket is shut down, and macOS has nothing to shut down.
+        with contextlib.suppress(OSError):
+            self.socket.shutdown(socket.SHUT_RDWR)
         self.socket.close()
+
+
+# Not of those that the OS gives to whoever asks for any, as others do at the same time.
+PORTS = itertools.cycle(range(20_000, 30_000))
+
+
+def unused_port() -> int:
+    """For a machine to publish one of its own at."""
+    while True:
+        port = next(PORTS)
+        with contextlib.suppress(OSError):
+            socket.create_server(("127.0.0.1", port)).close()
+            return port
 
 
 class Secrets:

@@ -55,7 +55,7 @@ extern "c" fn uk_program_add_entries(
 extern "c" fn uk_program_fault(program: *Imports, address: u64, write: c_int) void;
 extern "c" fn uk_program_preempt(program: *Imports) void;
 extern "c" fn uk_program_trap(kernel: *anyopaque, signal: u32) void;
-extern "c" fn uk_program_try(function: *const fn (*anyopaque) callconv(.c) void, arg: *anyopaque) c_int;
+extern "c" fn uk_program_try(program: *Imports, function: *const fn (*anyopaque) callconv(.c) void, arg: *anyopaque) c_int;
 extern "c" fn uk_kernel_yield(kernel: *anyopaque, movable: c_int) void;
 extern "c" fn uk_kernel_program_ended(kernel: *anyopaque, code: u64) void;
 extern "c" fn uk_kernel_stack_pointer(kernel: *anyopaque) *u64;
@@ -212,14 +212,14 @@ fn ended(kernel: *anyopaque, code: u64) noreturn {
 /// The kernel has the task call `function`, and waits: a signal handler of the program, which can be stopped as any code
 /// of it, though a signal may have stopped the program already for this. The program may leave `function` for one of its
 /// own that it was in before, or a compromised kernel make it: there is no way back then to where it was.
-fn callFromKernel(function: *const fn (*anyopaque) callconv(.c) void, arg: *anyopaque) bool {
-    const program = currentCpu().tasks.takeProgram();
+fn callFromKernel(program: *Imports, function: *const fn (*anyopaque) callconv(.c) void, arg: *anyopaque) bool {
+    const waiting = currentCpu().tasks.takeProgram();
     const stopped = currentCpu().programs.task.stopped;
     if (stopped) setStopped(false);
-    const returned = uk_program_try(function, arg) != 0;
+    const returned = uk_program_try(program, function, arg) != 0;
     if (!returned) return false;
     if (stopped) setStopped(true);
-    currentCpu().tasks.giveProgram(program);
+    currentCpu().tasks.giveProgram(waiting);
     return true;
 }
 

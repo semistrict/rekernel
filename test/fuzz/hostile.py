@@ -11,12 +11,11 @@ import contextlib
 import os
 import random
 import re
-import socket
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import host_calls
-from tools import HERE, REPO_ROOT, Listener, Secrets, Tools, run
+from tools import HERE, REPO_ROOT, Listener, Secrets, Tools, run, unused_port
 from vsock import Blaster
 
 KERNEL = HERE / "hostile_kernel.c"
@@ -93,9 +92,7 @@ class Storm:
         if self.rng.randrange(3) == 0:
             self.options += ["--no-net"]
             return
-        with socket.create_server(("127.0.0.1", 0)) as unused:
-            published = unused.getsockname()[1]
-        self.options += ["--allow-host", f"10.0.2.2:{server.port}", "-p", f"{published}:80"]
+        self.options += ["--allow-host", f"10.0.2.2:{server.port}", "-p", f"{unused_port()}:80"]
         self.words.append(f"port={server.port}")
 
     def run(self, secrets: Secrets) -> int:

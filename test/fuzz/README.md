@@ -66,6 +66,12 @@ By `hostile`, all in the host of native images:
 - An exception of a program that another CPU went on with was thrown to where the first CPU had left the stack.
 - An exception that nobody caught was a null pointer in the host. It ended the machine, not the program: any program
   that jumps to a function that has returned could do it.
+- A signal can interrupt a program that is on its way to where it catches an exception, and the signal handler that the
+  kernel calls then may leave with another exception, to the same place. The host took that place for used up, and
+  called `abort`: any program with such a handler could end the machine.
+- In the few instructions after the host had caught an exception of a signal handler, another one went past the host. It
+  counted that handler for ever, and so the program stayed on one CPU. Storms met this and the last once in some hundreds
+  of times, on a busy machine. Now some of the programs' threads do little else than throw.
 - The handler of traps called `getenv` while the program could still be interrupted, whose lock was then taken twice.
 
 By the others, before:

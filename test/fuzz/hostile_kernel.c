@@ -436,16 +436,22 @@ static void one_call(struct cpu *me);
 #define UNIT 4u
 
 struct program {
-  /* The tasks that run it. */
-  u32 users, is_ready;
+  /* The tasks that run it, or CHANGING. */
+  u32 users;
   u32 handle, window;
   /* What the host lets the kernel call: struct wasm_program_exports. */
   u64 functions[5];
   /* The functions that hostile_program.c says it has: a signal handler, one with more arguments, and a thread's. */
   u64 told[3];
 };
-#define ENDING (1u << 31)
+/* A CPU starts or ends the program, and nobody else has anything to do with it. */
+#define CHANGING (1u << 31)
 static struct program programs[16];
+
+static int is_running(const struct program *program) {
+  const u32 users = __atomic_load_n(&program->users, __ATOMIC_ACQUIRE);
+  return users != 0 && users != CHANGING;
+}
 
 /* Which program it is. */
 static const char program_file[] = "\0asm\1\0\0\0" "\0\51\20" "rekernel.program" "/usr/bin/hostile_program";
@@ -496,12 +502,16 @@ static void run_program(struct cpu *me) {
   struct program *program = any_program(me);
   if ((task->program || task->is_first) && !oddly(me)) return;
   u32 users = __atomic_load_n(&program->users, __ATOMIC_ACQUIRE);
-  if (users >= ENDING || (users != 0 && !program->is_ready)) return;
-  if (!__atomic_compare_exchange_n(&program->users, &users, users + 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
-  if (users == 0 && !set_up_program(me, program)) return __atomic_store_n(&program->users, 0, __ATOMIC_RELEASE);
+  if (users == CHANGING) return;
+  const u32 now = users == 0 ? CHANGING : users + 1;
+  if (!__atomic_compare_exchange_n(&program->users, &users, now, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+  if (users == 0) {
+    const int can_start = set_up_program(me, program);
+    __atomic_store_n(&program->users, (u32)can_start, __ATOMIC_RELEASE);
+    if (!can_start) return;
+  }
   task->program = program;
   task->waits = 0;
-  program->is_ready = 1;
   set_user_stack(((u64)OWN_PAGES << PAGE_LOG2) - below(me, 4) * (64 << 10) - 256);
   if (users == 0) (void)((u64 (*)(u64))program->functions[0])(get_user_stack());
   else (void)((u32 (*)(u64, u64))program->functions[2])(program->told[2], next(me));
@@ -514,12 +524,11 @@ static void leave_program(struct cpu *me) {
   task->program = 0;
   task->is_in_program = 0;
   if (!program) return;
-  u32 users = 1;
-  if (__atomic_compare_exchange_n(&program->users, &users, ENDING, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-    program->is_ready = 0;
-    close_program(program);
-    __atomic_store_n(&program->users, 0, __ATOMIC_RELEASE);
-  } else (void)__atomic_fetch_sub(&program->users, 1, __ATOMIC_ACQ_REL);
+  u32 users = __atomic_load_n(&program->users, __ATOMIC_RELAXED);
+  while (!__atomic_compare_exchange_n(&program->users, &users, users == 1 ? CHANGING : users - 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
+  if (users != 1) return;
+  close_program(program);
+  __atomic_store_n(&program->users, 0, __ATOMIC_RELEASE);
 }
 
 /* The task starts over. */
@@ -550,7 +559,7 @@ static void go_on_with_program(struct cpu *me) {
 /* As for a signal, while the program waits for the kernel. The function may leave with an exception. */
 static void call_program(struct cpu *me) {
   const struct program *program = oddly(me) ? any_program(me) : me->running->program;
-  if (!program || !program->is_ready) return;
+  if (!program || !is_running(program)) return;
   const u64 user_stack = get_user_stack();
   me->running->waits++;
   set_user_stack((user_stack - 256) & ~15ul);
@@ -610,7 +619,7 @@ static void work_for_program(struct cpu *me) {
 
 static void change_a_window(struct cpu *me) {
   const struct program *program = any_program(me);
-  if (!program->is_ready) return;
+  if (!is_running(program)) return;
   const u32 page = one_in(me, 2) ? (u32)below(me, OWN_PAGES / UNIT) : (u32)below(me, DAX_FRAMES / UNIT - 64);
   const u32 count = one_in(me, 16) ? 0 : 1 + (u32)below(me, 64);
   host_wasm_mmu_clear_range(program->window, page * UNIT, count * UNIT, (u32)below(me, 2));
@@ -658,7 +667,8 @@ EXPORT(kw_uk_yield) void let_others_run(u64 any_cpu) {
   struct task *task = me->running;
   const enum guarded what = any_cpu ? LEAVE : SWITCH;
   if (wild == 0 && !any_cpu != !!task->waits) {
-    say("the host is wrong about whether another CPU may go on with the program\n");
+    say(any_cpu ? "the host lets another CPU go on with a program that the kernel waits for\n"
+                : "the host lets no other CPU go on with a program that the kernel does not wait for\n");
     host_proc_exit(3);
   }
   if (step == THROW_TO_PROGRAM && any_cpu) {

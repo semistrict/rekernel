@@ -12,6 +12,12 @@
 /* Of any of the threads, so mostly not of the one that goes there. */
 static jmp_buf place;
 
+struct thread {
+	uint64_t random;
+	/* It does not do much else than to leave functions by exceptions: a signal is to find it in the middle of that. */
+	int leaves;
+};
+
 static uint64_t next(uint64_t *random)
 {
 	*random ^= *random << 13;
@@ -47,14 +53,16 @@ __asm__(
 	"global.set __stack_pointer\n"
 	"i64.const 0\n"
 	"end_function\n");
-uint64_t caught(uint64_t *random);
+uint64_t caught(struct thread *me);
 
-__attribute__((used)) uint64_t do_something(uint64_t *random)
+__attribute__((used)) uint64_t do_something(struct thread *me)
 {
+	uint64_t *const random = &me->random;
 	const uint64_t what = next(random);
 	/* 4 GiB, and rarely what is behind that. */
 	volatile uint64_t *at = (volatile uint64_t *)(uintptr_t)(what >> (what % 512 == 0 ? 29 : 32) & ~7ul);
 
+	if (me->leaves && what % 32 != 0) longjmp(place, 1);
 	switch (next(random) % 12) {
 	case 0: *at = what; return 0;
 	case 1: return (uint64_t)sched_yield();
@@ -75,27 +83,29 @@ __attribute__((used)) uint64_t do_something(uint64_t *random)
 
 static int run(void *seed)
 {
-	uint64_t random = ((uint64_t)getpid() ^ (uint64_t)(uintptr_t)seed) | 1, sum = 0;
+	struct thread me = {.random = ((uint64_t)getpid() ^ (uint64_t)(uintptr_t)seed) | 1};
+	uint64_t sum = 0;
 
+	me.leaves = next(&me.random) % 4 == 0;
 	(void)setjmp(place);
-	while (next(&random) % 8192 != 0) sum += random % 2 == 0 ? caught(&random) : do_something(&random);
+	while (next(&me.random) % 8192 != 0) sum += me.leaves || me.random % 2 == 0 ? caught(&me) : do_something(&me);
 	return (int)sum;
 }
 
 /* What the kernel calls while the program waits for it. */
 static void on_signal(int signal)
 {
-	uint64_t random = (uint64_t)getpid() | 1;
+	struct thread me = {.random = (uint64_t)getpid() | 1};
 
-	for (int i = 0; i < signal; i++) (void)do_something(&random);
+	for (int i = 0; i < signal; i++) (void)do_something(&me);
 	if (signal % 4 == 0) longjmp(place, 1);
 }
 static void on_detailed_signal(int signal, void *info, void *context)
 {
-	uint64_t random = ((uint64_t)(uintptr_t)info ^ (uint64_t)(uintptr_t)context) | 1;
+	struct thread me = {.random = ((uint64_t)(uintptr_t)info ^ (uint64_t)(uintptr_t)context) | 1};
 
 	if (signal % 4 == 0) longjmp(place, 1);
-	(void)do_something(&random);
+	(void)do_something(&me);
 }
 
 int main(void)

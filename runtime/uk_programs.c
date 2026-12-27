@@ -107,8 +107,10 @@ void uk_kernel_program_ended(w2c_uk *kernel, u64 code) { (void)w2c_uk_kw_uk_prog
 u64 *uk_kernel_stack_pointer(w2c_uk *kernel) { return w2c_uk_kw_uk_usp(kernel); }
 u64 *uk_kernel_thread_pointer(w2c_uk *kernel) { return w2c_uk_kw_uk_tls(kernel); }
 
-/* Call @function, and return 1, or 0 if it left with an exception. That is on its way still, for wasm_rt_throw(). */
-int uk_program_try(void (*function)(void *), void *arg) {
+/* Call @function, which runs the program of @k, and return 1, or 0 if it left with an exception. That is on its way
+ * still, for wasm_rt_throw(). Either way the program does not run any more, before an exception can go to anywhere else
+ * than here: the kernel may have one of its own, whenever the program can be stopped. */
+int uk_program_try(struct w2c_kernel *k, void (*function)(void *), void *arg) {
   WASM_RT_UNWIND_TARGET *const outer = wasm_rt_get_unwind_target();
   WASM_RT_UNWIND_TARGET here;
   const int threw = wasm_rt_try(here);
@@ -116,6 +118,7 @@ int uk_program_try(void (*function)(void *), void *arg) {
     wasm_rt_set_unwind_target(&here);
     function(arg);
   }
+  uk_to_kernel(k);
   wasm_rt_set_unwind_target(outer);
   return !threw;
 }
