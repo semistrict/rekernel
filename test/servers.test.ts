@@ -3,7 +3,7 @@
 // Automated 4-CPU SMP integration tests for unmodified multi-process
 // servers (PostgreSQL 17, Redis 8) and fork-avoidance cleanup (git, GNU make).
 //
-// Build artifacts first with scripts/build-server-test.sh, then run:
+// nix build .#checks.<system>.browser runs it (nix/checks.nix). With a kernel and a disk of your own:
 //   REKERNEL_SERVER_TEST_KERNEL=build/server-test.wasm \
 //   REKERNEL_SERVER_TEST_DISK=build/server-test-tools.img \
 //   node --test test/servers.test.ts

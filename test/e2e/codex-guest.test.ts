@@ -5,7 +5,7 @@
 // and T3 Code server provider probing against a deterministic local
 // fake OpenAI Responses API server (`test/e2e/fake-responses-server.py`).
 //
-// Run:
+// nix build .#checks.<system>.browser runs it (nix/checks.nix). With a kernel and disks of your own:
 //   REKERNEL_E2E_KERNEL=path/to/rekernel-browser-wasm64.wasm \
 //   REKERNEL_E2E_TOOLS_DISK=path/to/tools-wasm64.img \
 //   [REKERNEL_E2E_T3_DISK=path/to/t3-server.img] \
@@ -23,7 +23,7 @@ import {
 	serveJsPrograms,
 	serveWasiPrograms,
 	type KernelHandle,
-} from "../../unkernel/dist/node.mjs";
+} from "../../unkernel/js/node.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const kernelPath = process.env.REKERNEL_E2E_KERNEL ? path.resolve(process.env.REKERNEL_E2E_KERNEL) : "";

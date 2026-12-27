@@ -491,6 +491,7 @@ nix build .#checks.x86_64-linux.features                  # snapshots, determini
 nix build .#checks.x86_64-linux.programs                  # programs with address spaces of their own, sockets, containers
 nix build .#checks.x86_64-linux.servers                   # PostgreSQL, Redis, git and make
 nix build .#checks.x86_64-linux.selfhost                  # selfHostImage builds a CMake project on 16 jobs
+nix build .#checks.x86_64-linux.browser                   # servers, a toolchain and codex in guests of a browser, in Node.js
 nix build .#checks.x86_64-linux.hostile                   # the host against a hostile kernel
 python3 test/fuzz --phase all --kit "$KIT"                # that, and all the other fuzzers of images
 ```

@@ -113,7 +113,8 @@ in
   customPrograms ? { },
   # Additional paths inside the ext4 image to stamp as setuid-root (uid 0, gid 0, mode 04755).
   setuidPaths ? [ ],
-  sizeMiB ? 896,
+  # Of which the image holds only what is used.
+  sizeMiB ? 1280,
   label ? "rktools",
   mountPoint ? "/opt/w64",
   wasiPrograms ? { },

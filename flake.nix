@@ -232,7 +232,7 @@
 
           distroDisk = self.lib.${system}.mkBrowserToolsDisk {
             name = "rekernel-wasm64-distro";
-            sizeMiB = 896;
+            sizeMiB = 1280; # of which it holds only what is used
             wasm64Packages = gnuUserlandPackages ++ [
               codex
               guestTools
@@ -322,8 +322,8 @@
 
       checks = forAllSystems (system: import ./nix/checks.nix {
         pkgs = import nixpkgs { inherit system; };
-        inherit (self.lib.${system}) mkUnikernel mkKernelKit;
-        inherit (self.packages.${system}) rekernel wasm2c kernelKit selfHostImage;
+        inherit (self.lib.${system}) mkUnikernel mkKernelKit mkBrowserGuest;
+        inherit (self.packages.${system}) rekernel wasm2c kernelKit selfHostImage selfHostDisk;
         guestPkgs = self.lib.${system}.mkUnikernelPkgs { };
         testPrograms = unkernelDir "test/programs";
         browserHost = unkernelDir "js";

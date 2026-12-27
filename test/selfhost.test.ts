@@ -4,7 +4,7 @@
 // (C + CoW fork, C++17 native Wasm EH + fork/exec, CMake + Ninja -j4, Perl/Bison/Flex/M4/Make,
 // e2fsprogs mke2fs, and self-hosted Zig 0.17.1 compiling a wasm64-linux-musl program).
 //
-// Build artifacts first with scripts/build-selfhost-test.sh, then run:
+// nix build .#checks.<system>.browser runs it (nix/checks.nix). With a kernel and a disk of your own:
 //   REKERNEL_SELFHOST_TEST_KERNEL=build/selfhost-test.wasm \
 //   REKERNEL_SELFHOST_TEST_DISK=build/selfhost-test-tools.img \
 //   node --test test/selfhost.test.ts

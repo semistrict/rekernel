@@ -61,7 +61,7 @@ emulation, and zero Node.js dependency.
 - `nix/mkUnikernel.nix` — declarative Nix unikernel builder invoking `rekernel seal --spec`
 - `nix/programFiles.nix` — programs of a guest package set in an image, with the links and data of their packages
 - `nix/mkSelfHostImage.nix` — native image of LLVM 22, CMake, Ninja and GNU userland that builds wasm64 programs
-- `nix/checks.nix` — tests of native images (`nix build .#checks.<system>.{modes,features,programs,servers,selfhost,hostile}`)
+- `nix/checks.nix` — tests of images (`nix build .#checks.<system>.{modes,features,programs,servers,selfhost,browser,hostile}`)
 - `nix/mkKernelKit.nix` — declarative Nix guest kernel builder with `extraPatches` / `extraConfig` / `extraConfigFragments`
 - `nix/mkBrowserToolsDisk.nix` — declarative Nix builder for sparse ext4/`.kwsparse.gz` browser tools disks (thin `wasm64` OS core + `kwwasi` `wasm32-wasip1` tools + `kwjs` JS tools)
 - `nix/mkWasiGoPackage.nix` — zero-patch `GOOS=wasip1 GOARCH=wasm` Go WASI CLI builder (e.g. `tsgo`)
@@ -111,6 +111,7 @@ emulation, and zero Node.js dependency.
 - `scripts/apply-kernel-patches.py` — applies guest kernel patches from `unkernel/kernel/patches/linux/` + downstream `--extra-patch` / `--extra-config`
 - `scripts/bench-selfhost.sh` — times a CMake + Ninja build in self-hosting images against each other and native toolchains
 - `test/modes.sh` — tests both modes, natively and in Node.js (`test/browser-boot.mjs`)
+- `test/verify-programs.mjs` — whether a browser lets programs run: unkernel's verifier on each
 - `test/features.sh` & `test/fixtures/features/` — tests snapshots, deterministic runs, clusters, the display and libraries
 - `test/sockets.sh` — tests connections between programs of a native image and the host
 - `test/containers.sh` — tests the life of containers

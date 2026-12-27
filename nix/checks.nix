@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 rekernel contributors
 #
-# `nix build .#checks.<system>.<name>`: tests of native images, which run in the build sandbox.
+# `nix build .#checks.<system>.<name>`: tests of images, which run in the build sandbox. They are native ones, but for
+# `browser`, and some of `modes`.
 #
 #   modes      programs that are a part of the kernel, and those that have address spaces of their own, in native
 #              images and in those for a browser (test/modes.sh)
@@ -12,6 +13,9 @@
 #              of containers that have them (test/containers.sh)
 #   servers    PostgreSQL, Redis, git and make, with the scripts of test/servers.test.ts
 #   selfhost   `selfHostImage` builds a CMake project of C++ programs on 16 jobs, again and again
+#   browser    guests of a browser, in Node.js: those servers, a toolchain that builds C, C++ and Zig (the scripts of
+#              test/selfhost.test.ts), and codex (test/e2e/codex-guest.test.ts); and whether the browser lets every
+#              program of their disks run (test/verify-programs.mjs)
 #   hostile    the host against a kernel that somebody else took over (test/fuzz, --phase hostile)
 #
 # There are none for Macs without Apple silicon, where programs cannot have address spaces of their own.
@@ -19,10 +23,12 @@
   pkgs,
   mkUnikernel,
   mkKernelKit,
+  mkBrowserGuest,
   rekernel,
   wasm2c,
   kernelKit,
   selfHostImage,
+  selfHostDisk,
   # Nixpkgs for the guest.
   guestPkgs,
   # unkernel's `test/programs` and `js`.
@@ -189,6 +195,25 @@ let
     entrypoint = [ "/usr/bin/bash" ];
   };
 
+  # A kernel for the tests whose scripts run in the guest, and a disk with the programs of test/servers.
+  scriptedGuest = mkBrowserGuest {
+    name = "rekernel-scripted-guest";
+    init = "${../test/servers/init.c}";
+    initAssets."/test-selfhost.sh" = "${../test/selfhost/test-selfhost.sh}";
+    programs = p: [ p.gnuBash p.coreutils p.gnugrep p.gnused p.procps p.git p.gnumake p.postgresql_17 p.redis ];
+    sizeMiB = 384;
+    extraFiles = lib.listToAttrs (map (name:
+      lib.nameValuePair "/share/server-tests/${name}" "${../test/servers}/${name}"
+    ) [ "test-postgres.sh" "test-redis.sh" "test-git-make.sh" ]);
+  };
+  # One as it is if nobody says otherwise.
+  codexGuest = mkBrowserGuest { name = "rekernel-codex-guest"; };
+  browserTests = pkgs.runCommand "rekernel-browser-tests" { } ''
+    mkdir -p "$out/unkernel"
+    cp -r ${../test} "$out/test"
+    ln -s ${browserHost} "$out/unkernel/js"
+  '';
+
   # The other end of the image's connections.
   sockets = pkgs.runCommandCC "rekernel-sockets" { } ''
     $CC -Wall -O2 ${testPrograms}/sockets.c -lpthread -o "$out"
@@ -325,6 +350,26 @@ lib.optionalAttrs (isLinux || pkgs.stdenv.hostPlatform.isAarch64) {
         suite "$name-$cpus" "$count" ${serversImage}/bin/rekernel-servers --cpus "$cpus" -- "/tests/test-$name.sh"
       done
     done
+  '';
+
+  browser = mkCheckWith [ pkgs.nodejs_24 pkgs.e2fsprogs ] "browser" ''
+    # Every program that is on the disks, once
+    for disk in ${scriptedGuest} ${selfHostDisk} ${codexGuest}; do
+      mkdir -p "disks/$(basename "$disk")"
+      debugfs -R "rdump / disks/$(basename "$disk")" "$disk/tools.img" 2>/dev/null
+    done
+    find disks -type f -size +4k -print0 | xargs -0 sha256sum | sort | awk '!seen[$1]++ { print substr($0, 67) }' |
+      tr '\n' '\0' | xargs -0 -P "$NIX_BUILD_CORES" -n 16 node ${browserTests}/test/verify-programs.mjs > programs.log || {
+        cat programs.log
+        exit 1
+      }
+    [ "$(grep -c '^ok verify' programs.log)" -gt 100 ]
+    tee -a "$out" < programs.log
+
+    export REKERNEL_SERVER_TEST_KERNEL=${scriptedGuest}/kernel.wasm REKERNEL_SERVER_TEST_DISK=${scriptedGuest}/tools.img
+    export REKERNEL_SELFHOST_TEST_KERNEL=${scriptedGuest}/kernel.wasm REKERNEL_SELFHOST_TEST_DISK=${selfHostDisk}/tools.img
+    export REKERNEL_E2E_KERNEL=${codexGuest}/kernel.wasm REKERNEL_E2E_TOOLS_DISK=${codexGuest}/tools.img
+    node --test --test-reporter=spec ${browserTests}/test/{servers,selfhost,e2e/codex-guest}.test.ts | tee -a "$out"
   '';
 
   hostile = mkCheckWith [ pkgs.python3 pkgs.zig llvmPkgs.clang wasm2c ] "hostile" ''
