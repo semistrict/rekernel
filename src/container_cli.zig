@@ -32,7 +32,6 @@ pub const run_usage =
     \\  --disk PATH[:ro]        Another disk, as /dev/wda and so on (repeatable)
     \\  --no-net                No network
     \\  --allow-host H[:PORT]   Nothing on the network but this (repeatable)
-    \\  --enable-wasm-exec, --enable-arm64-exec, --wasm-exec-cache DIR, --wasm-exec-builder PATH
     \\                          Let the guest have programs compiled that it has made itself
     \\
 ;
@@ -102,11 +101,7 @@ const Cli = struct {
                 try options.appendSlice(arena, &.{ option, text });
             } else if (is(option, "--allow-host", null)) {
                 try options.appendSlice(arena, &.{ option, try self.value(option) });
-            } else if (is(option, "--wasm-exec-cache", null) or is(option, "--wasm-exec-builder", null)) {
-                try options.appendSlice(arena, &.{ option, try container.absolutePath(&self.host, try self.value(option)) });
-            } else if (is(option, "--no-net", null) or is(option, "--enable-wasm-exec", null) or
-                is(option, "--enable-arm64-exec", null))
-            {
+            } else if (is(option, "--no-net", null)) {
                 try options.append(arena, option);
             } else return self.unknown(option);
         }

@@ -37,14 +37,12 @@ pub const image_apps = @import("image_apps.zig");
 pub const image_programs = @import("image_programs.zig");
 pub const guest_compiler = @import("guest_compiler.zig");
 pub const kit = @import("kit.zig");
-pub const wasm_builder = @import("wasm_builder.zig");
 pub const cluster = @import("cluster.zig");
 
 const USAGE =
     \\Usage:
     \\  rekernel build [flake-ref] [nix-build-args...]
     \\  rekernel seal -o <out> [--spec manifest.json] [--kit DIR] [--app NAME=PATH]... [options]
-    \\  rekernel build-builder --kit DIR [-o DIR] [--opt O2] [--snapshot] [tool-options]
     \\  rekernel patch-kernel <linux-src> [--extra-patch PATH]... [--extra-config K=V|FILE]...
     \\
 ++ container_cli.usage ++
@@ -326,93 +324,6 @@ pub fn main(init: std.process.Init) !void {
     // Their threads may still be busy, and end with the process.
     if (std.mem.eql(u8, sub, "_supervise")) c._exit(try container.superviseMain(arena, io, rest));
     if (try container_cli.main(arena, io, env_map, sub, rest)) |code| c._exit(code);
-
-    if (std.mem.eql(u8, sub, "build-builder")) {
-        var kit_dir: ?[]const u8 = env_map.get("REKERNEL_KIT");
-        var kernel_wasm: ?[]const u8 = null;
-        var emit_wasm: ?[]const u8 = null;
-        var out_dir: ?[]const u8 = null;
-        var opt: []const u8 = "O2";
-        var snapshot = false;
-        var wasm2c_path: ?[]const u8 = env_map.get("REKERNEL_WASM2C");
-        var wasm_ld: ?[]const u8 = env_map.get("REKERNEL_WASM_LD");
-        var wasm_clang: ?[]const u8 = env_map.get("REKERNEL_WASM_CLANG");
-        var cc_path: ?[]const u8 = env_map.get("REKERNEL_CC");
-
-        var i: usize = 0;
-        while (i < rest.len) : (i += 1) {
-            const a = rest[i];
-            if (std.mem.eql(u8, a, "--kit") and i + 1 < rest.len) {
-                i += 1;
-                kit_dir = rest[i];
-            } else if (std.mem.eql(u8, a, "--kernel") and i + 1 < rest.len) {
-                i += 1;
-                kernel_wasm = rest[i];
-            } else if (std.mem.eql(u8, a, "--emit-wasm") and i + 1 < rest.len) {
-                i += 1;
-                emit_wasm = rest[i];
-            } else if ((std.mem.eql(u8, a, "-o") or std.mem.eql(u8, a, "--out-dir")) and i + 1 < rest.len) {
-                i += 1;
-                out_dir = rest[i];
-            } else if (std.mem.eql(u8, a, "--opt") and i + 1 < rest.len) {
-                i += 1;
-                opt = spec_mod.normalizeOptLevel(rest[i]) orelse {
-                    const msg = try std.fmt.allocPrint(arena, "rekernel build-builder: invalid --opt level '{s}'\n", .{rest[i]});
-                    try std.Io.File.stderr().writeStreamingAll(io, msg);
-                    c._exit(1);
-                };
-            } else if (spec_mod.parseDashOFlag(a)) |dash_o| {
-                opt = dash_o;
-            } else if (std.mem.eql(u8, a, "--snapshot")) {
-                snapshot = true;
-            } else if (std.mem.eql(u8, a, "--wasm2c") and i + 1 < rest.len) {
-                i += 1;
-                wasm2c_path = rest[i];
-            } else if (std.mem.eql(u8, a, "--wasm-ld") and i + 1 < rest.len) {
-                i += 1;
-                wasm_ld = rest[i];
-            } else if (std.mem.eql(u8, a, "--wasm-clang") and i + 1 < rest.len) {
-                i += 1;
-                wasm_clang = rest[i];
-            } else if (std.mem.eql(u8, a, "--cc") and i + 1 < rest.len) {
-                i += 1;
-                cc_path = rest[i];
-            } else {
-                const msg = try std.fmt.allocPrint(arena, "rekernel build-builder: unknown option {s}\n", .{a});
-                try std.Io.File.stderr().writeStreamingAll(io, msg);
-                c._exit(1);
-            }
-        }
-        if (kit_dir == null and kernel_wasm == null) {
-            try std.Io.File.stderr().writeStreamingAll(io, "usage: rekernel build-builder --kit DIR|--kernel WASM [-o DIR] [--emit-wasm PATH] [--opt O2] [--snapshot]\n");
-            c._exit(1);
-        }
-        const home = env_map.get("HOME") orelse "/tmp";
-        const resolved_out = out_dir orelse try std.fmt.allocPrint(arena, "{s}/.rekernel/wasm-exec-builder", .{home});
-        const repo_root = try findRepoRoot(arena, io, env_map, self_exe);
-        const res = try wasm_builder.buildWasmBuilder(gpa, io, .{
-            .kit_dir = kit_dir,
-            .kernel_wasm = kernel_wasm,
-            .emit_wasm = emit_wasm,
-            .repo_root = repo_root,
-            .out_dir = resolved_out,
-            .opt = opt,
-            .snapshot = snapshot,
-            .wasm2c = wasm2c_path,
-            .wasm_ld = wasm_ld,
-            .wasm_clang = wasm_clang,
-            .cc = cc_path,
-        });
-        defer gpa.free(res.builder_path);
-        defer gpa.free(res.dynhost_lib_path);
-        const summary = try std.fmt.allocPrint(
-            arena,
-            "rekernel: built sandboxed wasm-exec builder:\n  builder: {s} ({d} KiB)\n  runtime: {s} ({d} KiB)\n",
-            .{ res.builder_path, res.builder_bytes / 1024, res.dynhost_lib_path, res.dynhost_bytes / 1024 },
-        );
-        try std.Io.File.stdout().writeStreamingAll(io, summary);
-        return;
-    }
 
     if (std.mem.eql(u8, sub, "patch-kernel")) {
         if (rest.len == 0) {

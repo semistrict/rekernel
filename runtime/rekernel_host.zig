@@ -20,7 +20,6 @@ const c = std.c;
 const cfg = @import("uk_cfg");
 const wire = @import("host_wire.zig");
 const Cmdline = @import("cmdline.zig").Cmdline;
-const exec_broker = @import("exec_broker.zig");
 const fd_passing = @import("fd_passing.zig");
 const disp = @import("display_wire.zig");
 const descriptors = @import("descriptors.zig");
@@ -448,7 +447,6 @@ const SmpCtrl = extern struct {
     trap_code: i32 = 0,
     vsock_tx_lock: i32 = 0,
     egress_lock: i32 = 0,
-    exec_lock: i32 = 0,
     jit_lock: i32 = 0,
     jit_hits: u64 = 0,
     jit_misses: u64 = 0,
@@ -3892,7 +3890,7 @@ fn createVm(config: *const KwW2cConfig) error{Failed}!*KwW2cVm {
 fn allocateMemory(vm: *KwW2cVm) error{Failed}!void {
     const pages = @max(@as(u64, vm.mem_mib) * 16, uk_meta_min_mem_pages());
     const max_pages = if (cfg.is_smp) @max(uk_meta_max_mem_pages(), pages) else pages;
-    if (g_want_shared_mem_fd) {
+    if (cfg.has_programs) {
         const fd = uk_meta_create_shared_mem_fd(pages * 65536);
         if (fd < 0) return error.Failed;
         vm.mem = uk_meta_alloc_mem_fd(pages, max_pages, fd) orelse {
@@ -5426,162 +5424,8 @@ fn stopEgressBroker() void {
     }
 }
 
-// ---- Opt-in Pre-sandbox Dynamic Wasm Compilation & Execution Broker (--enable-wasm-exec) ----
-// Strictly disabled by default; never enabled during --snapshot-out.
-
-var g_want_shared_mem_fd: bool = cfg.has_programs;
-/// The guest's RAM, if it is in a file: for the broker, or for windows (program_host.zig).
+/// The guest's RAM, if it is in a file, for windows (program_host.zig).
 var g_ram_fd: c_int = -1;
-var g_exec_fd: c_int = -1;
-var g_exec_caps: u32 = 0;
-var g_exec_broker_pid: c.pid_t = 0;
-
-fn spawnExecBroker(
-    mem_fd: c_int,
-    ram_bytes: u64,
-    page_size: u64,
-    cache_override: ?[]const u8,
-    builder_override: ?[]const u8,
-    allow_wasm: bool,
-    allow_arm64: bool,
-) bool {
-    if (mem_fd < 0 or (!allow_wasm and !allow_arm64)) return false;
-    var pair: [2]c_int = .{ -1, -1 };
-    if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair) != 0) return false;
-    _ = c.fcntl(pair[0], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
-    _ = c.fcntl(pair[1], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
-
-    const bcfg = exec_broker.initDefaultConfig(mem_fd, ram_bytes, page_size, cache_override, builder_override, allow_wasm, allow_arm64);
-
-    const pid = c.fork();
-    if (pid < 0) {
-        _ = c.close(pair[0]);
-        _ = c.close(pair[1]);
-        return false;
-    }
-    if (pid == 0) {
-        if (is_linux) {
-            const PR_SET_PDEATHSIG: c_int = 1;
-            _ = prctl(PR_SET_PDEATHSIG, @as(c_long, @intFromEnum(c.SIG.KILL)), @as(c_long, 0), @as(c_long, 0), @as(c_long, 0));
-        }
-        _ = c.close(pair[1]);
-        if (g_egress_fd >= 0) _ = c.close(g_egress_fd);
-        if (g_display_shm) |shm| {
-            _ = c.munmap(@ptrCast(@alignCast(shm)), disp.DISPLAY_SHM_TOTAL_BYTES);
-            g_display_shm = null;
-        }
-        closeHostOnlyFdsInChild();
-        exec_broker.brokerLoop(pair[0], bcfg);
-    }
-    _ = c.close(pair[0]);
-    g_exec_fd = pair[1];
-    g_exec_caps = (if (allow_wasm) wire.EXEC_CAP_WASM else 0) | (if (allow_arm64) wire.EXEC_CAP_ARM64 else 0);
-    g_exec_broker_pid = pid;
-    // On Linux and macOS UP, the container process no longer needs mem_fd after mmap.
-    // On macOS SMP, uk_meta_configure_cow() closes uk_meta_shared_mem_fd during early boot.
-    if (!(is_macos and cfg.is_smp)) {
-        _ = c.close(g_ram_fd);
-        g_ram_fd = -1;
-    }
-    return true;
-}
-
-fn stopExecBroker() void {
-    g_exec_caps = 0;
-    if (g_exec_fd >= 0) {
-        _ = c.close(g_exec_fd);
-        g_exec_fd = -1;
-    }
-    if (g_exec_broker_pid > 0) {
-        _ = waitpid(g_exec_broker_pid, null, 0);
-        g_exec_broker_pid = 0;
-    }
-}
-
-export fn w2c_unkernel_wasm_exec_caps(_: *Cpu) callconv(.c) u32 {
-    return if (g_exec_fd >= 0) g_exec_caps else 0;
-}
-
-export fn w2c_unkernel_wasm_exec_spawn(
-    cpu: *Cpu,
-    wasm_ptr: u64,
-    wasm_len: u32,
-    shm_ptr: u64,
-    shm_len: u32,
-    flags: u32,
-) callconv(.c) i32 {
-    const vm = cpu.vm;
-    if (vm.snapshot_out_fd >= 0 or g_exec_fd < 0) return -KW_EACCES;
-    if (wasm_len < 8 or wasm_len > wire.MAX_WASM_EXEC_BYTES) return -KW_EINVAL;
-    if (shm_len < wire.DYN_SHM_MIN_LEN or shm_len > wire.DYN_SHM_MAX_LEN) return -KW_EINVAL;
-    const ram_bytes = vm.ram_bytes;
-    const ps: u64 = @intCast(vm.page_size);
-    if (ps == 0 or (shm_ptr % ps) != 0 or (shm_len % ps) != 0) return -KW_EINVAL;
-    if (shm_ptr > ram_bytes or shm_len > ram_bytes - shm_ptr) return -KW_EINVAL;
-    if (wasm_ptr > ram_bytes or wasm_len > ram_bytes - wasm_ptr) return -KW_EINVAL;
-
-    const base = vm.mem_data orelse return -KW_EIO;
-    const wasm_slice = base[wasm_ptr .. wasm_ptr + wasm_len];
-
-    var req: wire.ExecBrokerReqHdr = .{
-        .wasm_len = wasm_len,
-        .shm_off = shm_ptr,
-        .shm_len = shm_len,
-        .flags = flags,
-    };
-
-    if (cfg.is_smp) {
-        if (vm.smp_ctrl) |sc| {
-            while (@cmpxchgWeak(i32, &sc.exec_lock, 0, 1, .acquire, .monotonic) != null) {
-                std.atomic.spinLoopHint();
-            }
-        }
-    }
-    defer if (cfg.is_smp) {
-        if (vm.smp_ctrl) |sc| {
-            @atomicStore(i32, &sc.exec_lock, 0, .release);
-        }
-    };
-
-    if (!writeAllFd(g_exec_fd, @ptrCast(&req), @sizeOf(wire.ExecBrokerReqHdr))) return -KW_EIO;
-    if (!writeAllFd(g_exec_fd, wasm_slice.ptr, wasm_slice.len)) return -KW_EIO;
-
-    var resp: wire.ExecBrokerResp = .{ .status = -KW_EIO };
-    if (!readAllFd(g_exec_fd, @ptrCast(&resp), @sizeOf(wire.ExecBrokerResp))) return -KW_EIO;
-    if (resp.status != 0) return resp.status;
-
-    if (resp.cache_hit != 0) {
-        const hdr: *wire.RkDynShmHdr = @ptrCast(@alignCast(base + shm_ptr));
-        hdr.flags |= wire.DYN_FLAG_CACHE_HIT;
-    }
-    return @intCast(resp.child_handle);
-}
-
-export fn w2c_unkernel_wasm_exec_wait_state(
-    cpu: *Cpu,
-    shm_ptr: u64,
-    expected: u32,
-    timeout_ns: i64,
-) callconv(.c) u32 {
-    const vm = cpu.vm;
-    const base = vm.mem_data orelse return 2;
-    const state_off: u64 = @offsetOf(wire.RkDynShmHdr, "state");
-    if ((shm_ptr & 3) != 0 or shm_ptr > vm.ram_bytes or @sizeOf(wire.RkDynShmHdr) > vm.ram_bytes - shm_ptr) return 1;
-    const state: *const u32 = @ptrCast(@alignCast(base + shm_ptr + state_off));
-    return @backingInt(futex.wait(state, expected, std.math.cast(u64, timeout_ns), .shared));
-}
-
-export fn w2c_unkernel_wasm_exec_wake_state(
-    cpu: *Cpu,
-    shm_ptr: u64,
-) callconv(.c) u32 {
-    const vm = cpu.vm;
-    const base = vm.mem_data orelse return 0;
-    const state_off: u64 = @offsetOf(wire.RkDynShmHdr, "state");
-    if ((shm_ptr & 3) != 0 or shm_ptr > vm.ram_bytes or @sizeOf(wire.RkDynShmHdr) > vm.ram_bytes - shm_ptr) return 0;
-    const state: *const u32 = @ptrCast(@alignCast(base + shm_ptr + state_off));
-    return futex.wake(state, 1, .shared);
-}
 
 export fn w2c_unkernel_wasm_hnet_connect(
     cpu: *Cpu,
@@ -6213,7 +6057,6 @@ fn stopHelpers() void {
     stopDisplay();
     stopKwnetBroker();
     stopJitRecorder();
-    stopExecBroker();
     stopEgressBroker();
 }
 
@@ -6256,10 +6099,6 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     var display_mode: enum { none, gui, headless } = .none;
     var display_req: disp.DisplayModeReq = .{};
     var screenshot_path: ?[*:0]const u8 = null;
-    var enable_wasm_exec = false;
-    var enable_arm64_exec = false;
-    var wasm_exec_cache: ?[]const u8 = null;
-    var wasm_exec_builder: ?[]const u8 = null;
     var allow_hosts: [MAX_EGRESS_ALLOW_SPECS][*:0]const u8 = undefined;
     var num_allow_hosts: usize = 0;
     var ports_overridden = false;
@@ -6526,24 +6365,6 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
             if (display_mode == .none) display_mode = .headless;
             continue;
         }
-        if (!passthrough and std.mem.eql(u8, arg, "--enable-wasm-exec")) {
-            enable_wasm_exec = true;
-            continue;
-        }
-        if (!passthrough and std.mem.eql(u8, arg, "--enable-arm64-exec")) {
-            enable_arm64_exec = true;
-            continue;
-        }
-        if (!passthrough and std.mem.eql(u8, arg, "--wasm-exec-cache") and i + 1 < uargc) {
-            i += 1;
-            wasm_exec_cache = cSpan(argv[i].?);
-            continue;
-        }
-        if (!passthrough and std.mem.eql(u8, arg, "--wasm-exec-builder") and i + 1 < uargc) {
-            i += 1;
-            wasm_exec_builder = cSpan(argv[i].?);
-            continue;
-        }
         if (!passthrough and (std.mem.eql(u8, arg, "--jit-record") or std.mem.eql(u8, arg, "--jit-cache")) and i + 1 < uargc) {
             i += 1;
             jit_record_dir = cSpan(argv[i].?);
@@ -6629,8 +6450,8 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         if (cenv.len > 0) cmdline.append(cenv) catch return cmdlineTooLong();
     }
 
-    if (cfg.has_programs and (det_enabled or snapshot_out_fd >= 0 or enable_wasm_exec or enable_arm64_exec)) {
-        writeStderr("rekernel-host: this image cannot run with --deterministic, --cluster-*, --snapshot-out or --enable-*-exec: its programs have address spaces of their own\n");
+    if (cfg.has_programs and (det_enabled or snapshot_out_fd >= 0)) {
+        writeStderr("rekernel-host: this image cannot run with --deterministic, --cluster-* or --snapshot-out: its programs have address spaces of their own\n");
         return 1;
     }
     if (det_enabled) {
@@ -6639,8 +6460,6 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         no_ports = true;
         num_ports = 0;
         display_mode = .none;
-        enable_wasm_exec = false;
-        enable_arm64_exec = false;
         if (req_cpus == 0) req_cpus = if (cfg.is_smp) 4 else 1;
     }
 
@@ -6802,12 +6621,6 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         vm_cfg.vsock = &vsock_ops;
     }
 
-    if (snapshot_out_fd >= 0) {
-        enable_wasm_exec = false;
-        enable_arm64_exec = false;
-    }
-    if (enable_wasm_exec or enable_arm64_exec) g_want_shared_mem_fd = true;
-
     const vm = kw_w2c_create(&vm_cfg) orelse {
         stopDisplay();
         writeStderr("rekernel-host: failed to create VM\n");
@@ -6919,14 +6732,6 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
             perror("rekernel-host: no room for the guest's connections");
             return 255;
         };
-    }
-
-    // Opt-in pre-sandbox dynamic exec broker (strictly disabled by default; requires --enable-wasm-exec or --enable-arm64-exec).
-    if ((enable_wasm_exec or enable_arm64_exec) and snapshot_out_fd < 0 and g_ram_fd >= 0) {
-        if (!spawnExecBroker(g_ram_fd, vm.ram_bytes, @intCast(vm.page_size), wasm_exec_cache, wasm_exec_builder, enable_wasm_exec, enable_arm64_exec)) {
-            perror("rekernel-host: spawn dynamic exec broker");
-            return 255;
-        }
     }
 
     // Opt-in pre-sandbox JIT cache recorder (must fork before spawning pthreads
