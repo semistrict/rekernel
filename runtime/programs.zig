@@ -202,12 +202,16 @@ pub const Programs = struct {
         return self.add(.{ .file = file });
     }
 
+    /// `bytes` are in the guest's memory. Reading that can end the CPU, which may not have the lock then.
     pub fn write(self: *Programs, id: u32, offset: u64, bytes: []const u8) Error!void {
+        var copy: [max_file]u8 = undefined;
+        if (bytes.len > copy.len) return error.BadFile;
+        @memcpy(copy[0..bytes.len], bytes);
         self.acquire();
         defer self.release();
         const file = (try self.get(id)).file orelse return error.BadHandle;
         if (offset > file.len or bytes.len > file.len - offset) return error.BadFile;
-        @memcpy(file[@intCast(offset)..][0..bytes.len], bytes);
+        @memcpy(file[@intCast(offset)..][0..bytes.len], copy[0..bytes.len]);
     }
 
     /// The program that the file names.
