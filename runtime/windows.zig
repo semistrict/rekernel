@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const large_pages = @import("large_pages.zig");
 const c = std.c;
 
 /// The kernel counts in these, whatever its pages and the host's are.
@@ -32,6 +33,8 @@ pub const Region = struct {
     start: u64,
     len: u64,
     writable: bool = true,
+    /// Those that programs can have there.
+    large: ?large_pages.LargePages = null,
 };
 
 pub const Window = struct {
@@ -85,7 +88,7 @@ pub const Windows = struct {
         } else return error.OutOfMemory;
         const window = &self.list[id];
         if (window.base.load(.monotonic) == 0) {
-            const base = self.empty.map(null, reach) orelse return error.OutOfMemory;
+            const base = self.empty.reserve() orelse return error.OutOfMemory;
             window.memory = self.describe(base) orelse {
                 _ = c.munmap(@ptrFromInt(base), reach);
                 return error.OutOfMemory;
@@ -123,6 +126,8 @@ pub const Windows = struct {
         const offset = address - region.start;
         if (range.len > region.len - offset or (write and !region.writable)) return error.BadRange;
         if (offset % std.heap.pageSize() != 0) return error.BadRange;
+        // Where the window can have them too.
+        if (region.large) |large| if ((range.start ^ offset) % large_pages.size == 0) large.use(offset, range.len);
         defer _ = window.changes.fetchAdd(1, .release);
         if (mapFile(window, range, region.fd, offset, write)) return;
         // The host lets a process have only so many mappings. Those of this window can go.
@@ -176,6 +181,15 @@ const Empty = struct {
     }
     fn deinit(self: Empty) void {
         if (is_file) _ = c.close(self.fd);
+    }
+
+    /// The addresses of a window, where large pages fit.
+    fn reserve(self: Empty) ?usize {
+        const got = self.map(null, reach + large_pages.size) orelse return null;
+        const base = std.mem.alignForward(usize, got, large_pages.size);
+        if (base != got) _ = c.munmap(@ptrFromInt(got), base - got);
+        _ = c.munmap(@ptrFromInt(base + reach), got + large_pages.size - base);
+        return base;
     }
 
     /// Where they are: at `address`, instead of what is there, if that is not null.

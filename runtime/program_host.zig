@@ -86,7 +86,8 @@ pub const ProgramHost = struct {
     pub fn create(vm: *KwW2cVm, ram: c.fd_t) error{OutOfMemory}!*ProgramHost {
         const self = try std.heap.c_allocator.create(ProgramHost);
         errdefer std.heap.c_allocator.destroy(self);
-        self.regions[0] = .{ .fd = ram, .start = 0, .len = vm.ram_bytes };
+        const memory: []align(std.heap.page_size_min) u8 = @alignCast(vm.mem_data.?[0..vm.ram_bytes]);
+        self.regions[0] = .{ .fd = ram, .start = 0, .len = vm.ram_bytes, .large = try .init(std.heap.c_allocator, memory) };
         for (vm.dax_devs[0..vm.num_dax], self.regions[1..][0..vm.num_dax]) |dev, *region| region.* = .{
             .fd = dev.fd,
             .start = dev.phys_base,
