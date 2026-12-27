@@ -101,10 +101,6 @@ pub const Reader = struct {
         const offset = try r.uleb(u64);
         return .{ .align_log2 = raw_align & 0x3f, .mem_idx = mem_idx, .offset = offset };
     }
-
-    pub fn skipMemarg(r: *Reader) !void {
-        _ = try r.memarg();
-    }
 };
 
 pub const Writer = struct {
