@@ -294,7 +294,6 @@ uint32_t uk_meta_atomic_notify(void *mem, uint64_t addr, uint32_t count) {
 void uk_meta_set_fuel(int64_t fuel) { wasm_rt_set_fuel(fuel); }
 int64_t uk_meta_get_fuel(void) { return wasm_rt_get_fuel(); }
 void uk_meta_set_fuel_handler(void (*handler)(void)) { wasm_rt_set_fuel_exhausted_handler(handler); }
-void uk_meta_set_icount_handlers(void (*on_enter)(uint64_t), void (*on_exit)(uint64_t)) { wasm_rt_set_icount_handlers(on_enter, on_exit); }
 void uk_meta_set_det_atomic_hooks(
     uint32_t (*w32)(void *, uint64_t, uint32_t, int64_t),
     uint32_t (*w64)(void *, uint64_t, uint64_t, int64_t),

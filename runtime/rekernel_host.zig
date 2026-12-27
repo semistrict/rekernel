@@ -24,7 +24,6 @@ const fd_passing = @import("fd_passing.zig");
 const disp = @import("display_wire.zig");
 const descriptors = @import("descriptors.zig");
 const kwnet = @import("kwnet_broker.zig");
-const jit_canon = @import("jit_canon.zig");
 const fibers = @import("fibers.zig");
 const futex = @import("futex.zig");
 const cpu_threads = @import("cpu_threads.zig");
@@ -37,7 +36,6 @@ const sandbox = @import("sandbox.zig");
 
 const is_macos = builtin.os.tag == .macos;
 const is_linux = builtin.os.tag == .linux;
-const is_arm64 = builtin.cpu.arch == .aarch64;
 const is_x64 = builtin.cpu.arch == .x86_64;
 
 // ---- WASI preview1 & Linux ABI constants ----
@@ -162,9 +160,6 @@ extern "c" fn fsync(fd: c_int) c_int;
 extern "c" fn fdatasync(fd: c_int) c_int;
 extern "c" fn msync(addr: *anyopaque, len: usize, flags: c_int) c_int;
 extern "c" fn fallocate(fd: c_int, mode: c_int, offset: i64, len: i64) c_int;
-extern "c" fn mkdir(path: [*:0]const u8, mode: c.mode_t) c_int;
-extern "c" fn faccessat(dirfd: c_int, pathname: [*:0]const u8, mode: c_int, flags: c_int) c_int;
-extern "c" fn renameat(olddirfd: c_int, oldpath: [*:0]const u8, newdirfd: c_int, newpath: [*:0]const u8) c_int;
 
 // Platform-specific externs
 extern "c" fn arc4random_buf(buf: *anyopaque, nbytes: usize) void;
@@ -193,10 +188,6 @@ extern "c" fn uk_meta_atomic_notify(mem: *anyopaque, addr: u64, count: u32) u32;
 extern "c" fn uk_meta_set_fuel(fuel: i64) void;
 extern "c" fn uk_meta_get_fuel() i64;
 extern "c" fn uk_meta_set_fuel_handler(handler: ?*const fn () callconv(.c) void) void;
-extern "c" fn uk_meta_set_icount_handlers(
-    on_enter: ?*const fn (u64) callconv(.c) void,
-    on_exit: ?*const fn (u64) callconv(.c) void,
-) void;
 extern "c" fn uk_meta_set_det_atomic_hooks(
     w32: ?*const fn (?*anyopaque, u64, u32, i64) callconv(.c) u32,
     w64: ?*const fn (?*anyopaque, u64, u64, i64) callconv(.c) u32,
@@ -237,35 +228,11 @@ extern "c" fn uk_meta_embedded_ports() [*:0]const u8;
 extern "c" fn uk_meta_embedded_mem_mib() usize;
 extern "c" fn uk_meta_pgo_init() void;
 extern "c" fn uk_meta_pgo_flush() void;
-extern "c" fn uk_meta_mem_is64() u8;
-extern "c" fn uk_meta_has_jit_table() u8;
-extern "c" fn uk_meta_jit_table_ptr(inst: *anyopaque) ?*anyopaque;
-extern "c" fn uk_meta_jit_baked_count() u32;
-extern "c" fn uk_meta_jit_install(
-    inst: *anyopaque,
-    env: *anyopaque,
-    slot: u32,
-    sha256: *const [32]u8,
-    flags: u32,
-    num_params: u32,
-    ats: [*]const u64,
-    ops: [*]const u32,
-) c_int;
-extern "c" fn uk_meta_jit_free(inst: *anyopaque, slot: u32) c_int;
-extern "c" fn uk_meta_jit_cleanup() void;
 extern "c" fn uk_meta_send_fd(sock: c_int, buf: *const anyopaque, len: usize, fd: c_int) c_int;
 extern "c" fn uk_meta_recv_fd(sock: c_int, buf: *anyopaque, len: usize, fd_out: *c_int) c_int;
 extern "c" fn uk_meta_get_so_error(fd: c_int) c_int;
 extern "c" fn uk_meta_broker_connect(linux_af: c_int, sock_type: c_int, addr16: [*]const u8, port_be: u16, nonblock: c_int, out_fd: *c_int) c_int;
 extern "c" fn uk_meta_resolve_host(host: [*:0]const u8, out_af: [*]u8, out_addrs16: [*]u8, max_addrs: c_int) c_int;
-extern "c" fn uk_meta_has_a64_app() u8;
-extern "c" fn uk_meta_a64_arena_base() u64;
-extern "c" fn uk_meta_a64_arena_size() u64;
-extern "c" fn uk_meta_a64_configure_cow(mem: *anyopaque) c_int;
-extern "c" fn uk_meta_uk_syscall(uk_inst: *anyopaque, nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) u64;
-extern "c" fn uk_meta_a64_install_sig_trampoline(uk_inst: *anyopaque, fn_ptr: *const fn (?*anyopaque, u32) callconv(.c) void) u32;
-extern "c" fn uk_meta_a64_enter(env: *anyopaque, argc: u32, argv: u64, envp: u64) u32;
-extern "c" fn uk_meta_a64_signal_call(handler_pc: u64, sig: u32) void;
 
 // ---- Public unkernel_w2c.h ABI structs ----
 
@@ -361,9 +328,6 @@ const DetState = extern struct {
     cpu_wait_result: [KW_MAX_CPUS]u32 = @splat(0),
     cpu_last_quantum: [KW_MAX_CPUS]u64 = @splat(100_000),
     cpu_armed_fuel: [KW_MAX_CPUS]u64 = @splat(100_000),
-    cpu_icount_depth: [KW_MAX_CPUS]u32 = @splat(0),
-    cpu_icount_saved_fuel: [KW_MAX_CPUS]u64 = @splat(0),
-    cpu_icount_start: [KW_MAX_CPUS]u64 = @splat(0),
     cpu_wait_hfd: [KW_MAX_CPUS]i32 = @splat(-1),
     cpu_wait_hev: [KW_MAX_CPUS]u32 = @splat(0),
 };
@@ -447,12 +411,6 @@ const SmpCtrl = extern struct {
     trap_code: i32 = 0,
     vsock_tx_lock: i32 = 0,
     egress_lock: i32 = 0,
-    jit_lock: i32 = 0,
-    jit_hits: u64 = 0,
-    jit_misses: u64 = 0,
-    jit_recorded: u64 = 0,
-    jit_freed: u64 = 0,
-    jit_bytes: u64 = 0,
     det: DetState = .{},
 };
 
@@ -543,11 +501,6 @@ pub const KwW2cVm = struct {
     det: ?*DetState = null,
     det_local: DetState = .{},
     cluster: ?*ClusterNetState = null,
-    jit_hits: u64 = 0,
-    jit_misses: u64 = 0,
-    jit_recorded: u64 = 0,
-    jit_freed: u64 = 0,
-    jit_bytes: u64 = 0,
 
     mem_mib: usize = 128,
     mem_data: ?[*]u8 = null,
@@ -690,203 +643,6 @@ inline fn memReadU64(vm: *KwW2cVm, addr: u64) u64 {
 
 export fn w2c_env_memory(cpu: *Cpu) callconv(.c) ?*anyopaque {
     return cpu.vm.mem;
-}
-
-export fn w2c_env_table(cpu: *Cpu) callconv(.c) ?*anyopaque {
-    return uk_meta_jit_table_ptr(cpu.inst.?);
-}
-
-// ---- Whole-function static ARM64 -> Wasm64 AOT app bridge (--arm64-app) ----
-
-var g_a64_arena_mapped: bool = false;
-var g_a64_sig_handlers: [65]u64 = @splat(0);
-var g_a64_sig_trampoline_idx: u32 = 0;
-
-fn a64SignalTrampoline(_: ?*anyopaque, sig: u32) callconv(.c) void {
-    if (sig >= 1 and sig <= 64) {
-        const pc = g_a64_sig_handlers[sig];
-        if (pc > 1) {
-            uk_meta_a64_signal_call(pc, sig);
-        }
-    }
-}
-
-export fn w2c_env_kw_uk_syscall(
-    cpu: *Cpu,
-    nr: u64,
-    a0: u64,
-    a1: u64,
-    a2: u64,
-    a3: u64,
-    a4: u64,
-    a5: u64,
-) callconv(.c) u64 {
-    const vm = cpu.vm;
-    const uk_inst = cpu.inst orelse return @bitCast(@as(i64, -38));
-
-    // Translate ARM64 signal handler PC <-> Wasm table 0 trampoline slot on rt_sigaction (134).
-    if (nr == 134) {
-        const sig = a0;
-        const act_ptr = a1;
-        const oact_ptr = a2;
-        if (sig >= 1 and sig <= 64) {
-            const sidx: usize = @intCast(sig);
-            const prev_pc = g_a64_sig_handlers[sidx];
-            if (act_ptr != 0) {
-                const orig_handler = memReadU64(vm, act_ptr);
-                const scratch_act = uk_meta_a64_arena_base() + 0x1800;
-                const src = memPtr(vm, act_ptr, 32);
-                const dst = memPtr(vm, scratch_act, 32);
-                @memcpy(dst[0..32], src[0..32]);
-                if (orig_handler > 1 and g_a64_sig_trampoline_idx != 0) {
-                    memWriteU64(vm, scratch_act, @as(u64, g_a64_sig_trampoline_idx));
-                }
-                const rc = uk_meta_uk_syscall(uk_inst, nr, sig, scratch_act, oact_ptr, a3, a4, a5);
-                if (rc == 0) {
-                    g_a64_sig_handlers[sidx] = orig_handler;
-                    if (oact_ptr != 0) {
-                        memWriteU64(vm, oact_ptr, prev_pc);
-                    }
-                }
-                return rc;
-            } else if (oact_ptr != 0) {
-                const rc = uk_meta_uk_syscall(uk_inst, nr, sig, 0, oact_ptr, a3, a4, a5);
-                if (rc == 0) {
-                    memWriteU64(vm, oact_ptr, prev_pc);
-                }
-                return rc;
-            }
-        }
-    }
-
-    return uk_meta_uk_syscall(uk_inst, nr, a0, a1, a2, a3, a4, a5);
-}
-
-export fn rekernel_a64_enter_main(uk_inst: ?*anyopaque, orig_argc: u32, orig_argv: u64) callconv(.c) u32 {
-    const vm = (tls_cpu orelse return 1).vm;
-    const inst = uk_inst orelse vm.cpu.inst orelse return 1;
-    const mem = vm.mem orelse return 1;
-
-    if (!g_a64_arena_mapped) {
-        if (uk_meta_a64_configure_cow(mem) != 0) {
-            writeStderr("rekernel-host: failed to map a64app COW arena\n");
-            return 1;
-        }
-        vm.mem_data = uk_meta_mem_data(mem);
-        vm.mem_size = uk_meta_mem_size(mem);
-        g_a64_arena_mapped = true;
-    }
-
-    g_a64_sig_trampoline_idx = uk_meta_a64_install_sig_trampoline(inst, &a64SignalTrampoline);
-
-    // Build argv and envp cleanly in COW scratch [a64_base + 0x2000 .. a64_base + 0x8000).
-    const base = uk_meta_a64_arena_base();
-    const scratch_start: u64 = base + 0x2000;
-    const scratch_end: u64 = base + 0x8000;
-    const argv_table: u64 = scratch_start; // up to 128 ptrs = 1024 bytes
-    const envp_table: u64 = scratch_start + 0x400; // up to 128 ptrs = 1024 bytes
-    var str_cursor: u64 = scratch_start + 0x800;
-
-    const writeStr = struct {
-        fn w(v: *KwW2cVm, cursor: *u64, limit: u64, bytes: []const u8) u64 {
-            const need: u64 = @intCast(bytes.len + 1);
-            if (cursor.* + need > limit) return 0;
-            const addr = cursor.*;
-            const dst = memPtr(v, addr, bytes.len + 1);
-            @memcpy(dst[0..bytes.len], bytes);
-            dst[bytes.len] = 0;
-            cursor.* += need;
-            return addr;
-        }
-    }.w;
-
-    var argv_ptrs: [127]u64 = @splat(0);
-    var envp_ptrs: [127]u64 = @splat(0);
-    var argc: u32 = 0;
-    var envc: u32 = 0;
-
-    // Default environment
-    const def_envs = [_][]const u8{
-        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-        "HOME=/root",
-        "TERM=xterm-256color",
-    };
-    for (def_envs) |ev| {
-        const p = writeStr(vm, &str_cursor, scratch_end, ev);
-        if (p != 0 and envc < envp_ptrs.len) {
-            envp_ptrs[envc] = p;
-            envc += 1;
-        }
-    }
-
-    var argv0_override: [256]u8 = undefined;
-    var argv0_len: usize = 0;
-    var saw_sep = false;
-    var words = vm.cmdline.words();
-    var tok_buf: [2048]u8 = undefined;
-    while (words.next(&tok_buf)) |tok| {
-        if (std.mem.startsWith(u8, tok, "kw.env.")) {
-            const kv = tok["kw.env.".len..];
-            const p = writeStr(vm, &str_cursor, scratch_end, kv);
-            if (p != 0 and envc < envp_ptrs.len) {
-                envp_ptrs[envc] = p;
-                envc += 1;
-            }
-            continue;
-        }
-        if (std.mem.startsWith(u8, tok, "kw.dns=") or std.mem.startsWith(u8, tok, "kw.net=")) {
-            continue;
-        }
-        if (!saw_sep) {
-            if (std.mem.eql(u8, tok, "--")) {
-                saw_sep = true;
-                // Reserve argv[0] slot once we see `--`
-                const a0_slice: []const u8 = if (argv0_len > 0) argv0_override[0..argv0_len] else "/usr/bin/app";
-                const a0_ptr = writeStr(vm, &str_cursor, scratch_end, a0_slice);
-                if (a0_ptr != 0) {
-                    argv_ptrs[0] = a0_ptr;
-                    argc = 1;
-                }
-            } else if (std.mem.startsWith(u8, tok, "kw.argv0=")) {
-                const v = tok["kw.argv0=".len..];
-                const cn = @min(v.len, argv0_override.len);
-                @memcpy(argv0_override[0..cn], v[0..cn]);
-                argv0_len = cn;
-            }
-        } else {
-            if (argc < argv_ptrs.len) {
-                const p = writeStr(vm, &str_cursor, scratch_end, tok);
-                if (p != 0) {
-                    argv_ptrs[argc] = p;
-                    argc += 1;
-                }
-            }
-        }
-    }
-
-    for (0..envc) |ei| {
-        memWriteU64(vm, envp_table + @as(u64, @intCast(ei)) * 8, envp_ptrs[ei]);
-    }
-    memWriteU64(vm, envp_table + @as(u64, envc) * 8, 0);
-
-    var final_argc = orig_argc;
-    var final_argv = orig_argv;
-    if (saw_sep and argc > 0) {
-        for (0..argc) |ai| {
-            memWriteU64(vm, argv_table + @as(u64, @intCast(ai)) * 8, argv_ptrs[ai]);
-        }
-        memWriteU64(vm, argv_table + @as(u64, argc) * 8, 0);
-        final_argc = argc;
-        final_argv = argv_table;
-    } else if (argv0_len > 0) {
-        const a0_ptr = writeStr(vm, &str_cursor, scratch_end, argv0_override[0..argv0_len]);
-        memWriteU64(vm, argv_table, a0_ptr);
-        memWriteU64(vm, argv_table + 8, 0);
-        final_argc = 1;
-        final_argv = argv_table;
-    }
-
-    return uk_meta_a64_enter(&vm.cpu, final_argc, final_argv, envp_table);
 }
 
 // ---- Tasks ----
@@ -1308,7 +1064,6 @@ fn detArmFuel(vm: *const KwW2cVm, det: *DetState, cpu_id: u32) void {
 
 fn detChargePartialFuel(cpu_id: u32, det: *DetState) u64 {
     if (cpu_id >= KW_MAX_CPUS) return 0;
-    if (det.cpu_icount_depth[cpu_id] > 0) return 0;
     const rem_raw = uk_meta_get_fuel();
     const armed = det.cpu_armed_fuel[cpu_id];
     if (rem_raw >= 0) {
@@ -1322,64 +1077,6 @@ fn detChargePartialFuel(cpu_id: u32, det: *DetState) u64 {
         }
     }
     return 0;
-}
-
-/// Safe read of `struct kw_cpu::icount` (offset 32 on both wasm32 and wasm64).
-fn detReadKwCpuIcount(vm: *KwW2cVm, cpu_addr: u64) u64 {
-    const mem = vm.mem orelse return 0;
-    const msz = uk_meta_mem_size(mem);
-    if (cpu_addr > msz or msz - cpu_addr < 40) return 0;
-    return memReadU64(vm, cpu_addr + 32);
-}
-
-fn detIcountEnter(cpu_addr: u64) callconv(.c) void {
-    const vm = (tls_cpu orelse return).vm;
-    const det = detEnabled(vm) orelse return;
-    const cpu = vm.cpu.id;
-    if (cpu >= KW_MAX_CPUS) return;
-    const depth = det.cpu_icount_depth[cpu];
-    if (depth == 0) {
-        _ = detChargePartialFuel(cpu, det);
-        det.cpu_icount_saved_fuel[cpu] = det.cpu_armed_fuel[cpu];
-        det.cpu_armed_fuel[cpu] = 0;
-        uk_meta_set_fuel(std.math.maxInt(i64));
-        det.cpu_icount_start[cpu] = if (cpu_addr != 0) detReadKwCpuIcount(vm, cpu_addr) else 0;
-    }
-    det.cpu_icount_depth[cpu] = depth + 1;
-}
-
-fn detIcountExit(cpu_addr: u64) callconv(.c) void {
-    const vm = (tls_cpu orelse return).vm;
-    const det = detEnabled(vm) orelse return;
-    const cpu = vm.cpu.id;
-    if (cpu >= KW_MAX_CPUS) return;
-    if (det.cpu_icount_depth[cpu] == 0) return;
-    det.cpu_icount_depth[cpu] -= 1;
-    if (det.cpu_icount_depth[cpu] > 0) return;
-
-    const saved = det.cpu_icount_saved_fuel[cpu];
-    var retired: u64 = 0;
-    if (cpu_addr != 0) {
-        const ic1 = detReadKwCpuIcount(vm, cpu_addr);
-        retired = ic1 -% det.cpu_icount_start[cpu];
-    }
-
-    if (retired == 0) {
-        det.cpu_armed_fuel[cpu] = saved;
-        uk_meta_set_fuel(@intCast(saved));
-        return;
-    }
-
-    det.vtime_ns +|= retired *| det.fuel_ns_per_unit;
-    det.cpu_last_quantum[cpu] -|= retired;
-    if (retired < saved) {
-        const left = saved - retired;
-        det.cpu_armed_fuel[cpu] = left;
-        uk_meta_set_fuel(@intCast(left));
-    } else {
-        det.cpu_armed_fuel[cpu] = 0;
-        detFuelExhausted();
-    }
 }
 
 fn detWakeCpu0IfIrqPending(vm: *const KwW2cVm, det: *DetState) void {
@@ -1410,7 +1107,6 @@ fn detRemoveCpu(det: *DetState, id: u32) void {
 /// Have the translated code of this process tell what it does.
 fn detInstallHooks() void {
     uk_meta_set_fuel_handler(&detFuelExhausted);
-    uk_meta_set_icount_handlers(&detIcountEnter, &detIcountExit);
     uk_meta_set_det_atomic_hooks(&detAtomicWait32, &detAtomicWait64, &detAtomicNotify);
 }
 
@@ -1615,26 +1311,6 @@ fn detComputeStateHash(vm: *const KwW2cVm, det: *const DetState, exit_code: c_in
                 std.mem.writeInt(u64, &off_le, @intCast(off), .little);
                 hasher.update(&off_le);
                 hasher.update(page);
-            }
-        }
-        if (g_a64_arena_mapped and uk_meta_has_a64_app() != 0) {
-            const a_base = uk_meta_a64_arena_base();
-            const a_size = uk_meta_a64_arena_size();
-            if (a_base + a_size <= vm.mem_size) {
-                var aoff: usize = @intCast(a_base);
-                const aend: usize = @intCast(a_base + a_size);
-                while (aoff + 4096 <= aend) : (aoff += 4096) {
-                    const page = base[aoff .. aoff + 4096];
-                    const words: [*]const u64 = @ptrCast(@alignCast(page.ptr));
-                    var acc: u64 = 0;
-                    for (0..512) |wi| acc |= words[wi];
-                    if (acc != 0) {
-                        var off_le: [8]u8 = undefined;
-                        std.mem.writeInt(u64, &off_le, @intCast(aoff), .little);
-                        hasher.update(&off_le);
-                        hasher.update(page);
-                    }
-                }
             }
         }
     }
@@ -2937,238 +2613,6 @@ export fn w2c_unkernel_wasm_sync_begin(_: *Cpu) callconv(.c) void {}
 
 export fn w2c_unkernel_wasm_sync_end(_: *Cpu) callconv(.c) void {}
 
-// ---- kw_host_jit AOT cache & pre-sandbox recorder ----
-
-const KW_JIT_CAP_AVAILABLE: u32 = 1 << 0;
-const KW_JIT_CAP_MEM32: u32 = 1 << 1;
-const KW_JIT_CAP_SHARED: u32 = 1 << 3;
-const KW_JIT_CAP_TABLE: u32 = 1 << 4;
-const KW_JIT_CAP_SIMD: u32 = 1 << 5;
-const KW_JIT_CAP_NO_GROW: u32 = 1 << 11;
-const KW_JIT_MAX_MODULE_BYTES: usize = 80 * 1024;
-const KW_JIT_WASM_MAGIC = [_]u8{ 0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00 };
-
-var g_jit_rec_fd: c_int = -1;
-var g_jit_rec_pid: c.pid_t = 0;
-var g_jit_disabled: bool = false;
-var g_jit_canon_buf: [160 * 1024]u8 = undefined;
-
-fn mkdirRecursiveZ(path: []const u8) bool {
-    if (path.len == 0 or path.len >= 4000) return false;
-    var buf: [4096]u8 = @splat(0);
-    @memcpy(buf[0..path.len], path);
-    var pos: usize = 1;
-    while (pos <= path.len) : (pos += 1) {
-        if (pos == path.len or buf[pos] == '/') {
-            const saved = buf[pos];
-            buf[pos] = 0;
-            const rc = mkdir(@ptrCast(&buf), 0o755);
-            if (rc != 0) {
-                const e = c._errno().*;
-                if (e != @intFromEnum(c.E.EXIST)) return false;
-            }
-            buf[pos] = saved;
-        }
-    }
-    return true;
-}
-
-fn jitRecorderLoop(sock_fd: c_int, dir_fd: c_int) noreturn {
-    var hdr: [36]u8 = undefined;
-    var mod_buf: [KW_JIT_MAX_MODULE_BYTES]u8 = undefined;
-    var name_buf: [80]u8 = @splat(0);
-    var tmp_buf: [96]u8 = @splat(0);
-    const pid = c.getpid();
-
-    while (true) {
-        if (!readAllFd(sock_fd, &hdr, hdr.len)) break;
-        const expected_sha = hdr[0..32];
-        const mod_len = std.mem.readInt(u32, hdr[32..36], .little);
-        if (mod_len < KW_JIT_WASM_MAGIC.len or mod_len > KW_JIT_MAX_MODULE_BYTES) {
-            const rej: [1]u8 = .{255};
-            _ = writeAllFd(sock_fd, &rej, 1);
-            break;
-        }
-        if (!readAllFd(sock_fd, &mod_buf, mod_len)) break;
-        const payload = mod_buf[0..mod_len];
-        var actual_sha: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(payload, &actual_sha, .{});
-        if (!std.mem.eql(u8, payload[0..KW_JIT_WASM_MAGIC.len], &KW_JIT_WASM_MAGIC) or
-            !std.mem.eql(u8, &actual_sha, expected_sha))
-        {
-            const rej: [1]u8 = .{255};
-            _ = writeAllFd(sock_fd, &rej, 1);
-            continue;
-        }
-
-        const hex = std.fmt.bytesToHex(actual_sha, .lower);
-        const name_slice = std.fmt.bufPrint(&name_buf, "{s}.wasm\x00", .{hex}) catch {
-            const rej: [1]u8 = .{255};
-            _ = writeAllFd(sock_fd, &rej, 1);
-            continue;
-        };
-        const name_z: [*:0]const u8 = @ptrCast(name_slice.ptr);
-        if (faccessat(dir_fd, name_z, 0, 0) == 0) {
-            const dup_ack: [1]u8 = .{0};
-            if (!writeAllFd(sock_fd, &dup_ack, 1)) break;
-            continue;
-        }
-
-        const tmp_slice = std.fmt.bufPrint(&tmp_buf, "{s}.wasm.tmp.{d}\x00", .{ hex, pid }) catch {
-            const rej: [1]u8 = .{255};
-            _ = writeAllFd(sock_fd, &rej, 1);
-            continue;
-        };
-        const tmp_z: [*:0]const u8 = @ptrCast(tmp_slice.ptr);
-        const fd = c.openat(dir_fd, tmp_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(c.mode_t, 0o644));
-        if (fd < 0) {
-            const rej: [1]u8 = .{255};
-            if (!writeAllFd(sock_fd, &rej, 1)) break;
-            continue;
-        }
-        const wrote_ok = writeAllFd(fd, payload.ptr, payload.len);
-        _ = c.close(fd);
-        var ack: [1]u8 = .{255};
-        if (wrote_ok and renameat(dir_fd, tmp_z, dir_fd, name_z) == 0) {
-            ack[0] = 1;
-        }
-        if (!writeAllFd(sock_fd, &ack, 1)) break;
-    }
-    _ = c.close(dir_fd);
-    _ = c.close(sock_fd);
-    c._exit(0);
-}
-
-fn spawnJitRecorder(cache_dir: []const u8) bool {
-    var mod_dir_buf: [4096]u8 = @splat(0);
-    const mod_dir = std.fmt.bufPrint(&mod_dir_buf, "{s}/modules", .{cache_dir}) catch return false;
-    if (!mkdirRecursiveZ(mod_dir)) return false;
-    mod_dir_buf[mod_dir.len] = 0;
-    const dir_fd = c.open(@ptrCast(&mod_dir_buf), .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true });
-    if (dir_fd < 0) return false;
-
-    var pair: [2]c_int = .{ -1, -1 };
-    if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair) != 0) {
-        _ = c.close(dir_fd);
-        return false;
-    }
-    _ = c.fcntl(pair[0], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
-    _ = c.fcntl(pair[1], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
-
-    const pid = c.fork();
-    if (pid < 0) {
-        _ = c.close(pair[0]);
-        _ = c.close(pair[1]);
-        _ = c.close(dir_fd);
-        return false;
-    }
-    if (pid == 0) {
-        _ = c.close(pair[0]);
-        jitRecorderLoop(pair[1], dir_fd);
-    }
-    _ = c.close(pair[1]);
-    _ = c.close(dir_fd);
-    g_jit_rec_fd = pair[0];
-    g_jit_rec_pid = pid;
-    return true;
-}
-
-fn stopJitRecorder() void {
-    if (g_jit_rec_fd >= 0) {
-        _ = c.close(g_jit_rec_fd);
-        g_jit_rec_fd = -1;
-    }
-    if (g_jit_rec_pid > 0) {
-        _ = waitpid(g_jit_rec_pid, null, 0);
-        g_jit_rec_pid = 0;
-    }
-}
-
-fn jitCountAdd(vm: *KwW2cVm, comptime field: []const u8, delta: u64) void {
-    if (cfg.is_smp) {
-        if (vm.smp_ctrl) |sc| {
-            _ = @atomicRmw(u64, &@field(sc, field), .Add, delta, .monotonic);
-            return;
-        }
-    }
-    @field(vm, field) += delta;
-}
-
-export fn w2c_unkernel_kw_host_jit_caps(_: *Cpu) callconv(.c) u32 {
-    if (g_jit_disabled or uk_meta_has_jit_table() == 0) return 0;
-    if (uk_meta_jit_baked_count() == 0 and g_jit_rec_fd < 0) return 0;
-    var caps: u32 = KW_JIT_CAP_AVAILABLE | KW_JIT_CAP_TABLE | KW_JIT_CAP_SIMD | KW_JIT_CAP_NO_GROW;
-    if (uk_meta_mem_is64() == 0) caps |= KW_JIT_CAP_MEM32;
-    if (cfg.is_smp) caps |= KW_JIT_CAP_SHARED;
-    return caps;
-}
-
-export fn w2c_unkernel_kw_host_jit_compile(cpu: *Cpu, ptr: u64, len: u64, slot: u32, flags: u32) callconv(.c) u32 {
-    const vm = cpu.vm;
-    if (g_jit_disabled or uk_meta_has_jit_table() == 0) return @bitCast(@as(i32, -1));
-    if (len < KW_JIT_WASM_MAGIC.len or len > KW_JIT_MAX_MODULE_BYTES) {
-        jitCountAdd(vm, "jit_misses", 1);
-        return @bitCast(@as(i32, -1));
-    }
-    const end_ov = @addWithOverflow(ptr, len);
-    if (end_ov[1] != 0 or end_ov[0] > vm.mem_size) {
-        jitCountAdd(vm, "jit_misses", 1);
-        return @bitCast(@as(i32, -1));
-    }
-    const base = vm.mem_data orelse return @bitCast(@as(i32, -1));
-    const mod_bytes = base[@intCast(ptr)..][0..@intCast(len)];
-
-    const canon = jit_canon.canonicalize(mod_bytes, &g_jit_canon_buf);
-
-    const rc = uk_meta_jit_install(
-        cpu.inst.?,
-        cpu,
-        slot,
-        &canon.sha256,
-        flags,
-        canon.num_params,
-        &canon.at_vals,
-        &canon.op_vals,
-    );
-    if (rc == 0) {
-        jitCountAdd(vm, "jit_hits", 1);
-        jitCountAdd(vm, "jit_bytes", canon.wasm.len);
-        return 0;
-    }
-
-    jitCountAdd(vm, "jit_misses", 1);
-    if (rc == -2 and g_jit_rec_fd >= 0 and canon.wasm.len <= KW_JIT_MAX_MODULE_BYTES) {
-        var hdr: [36]u8 = undefined;
-        @memcpy(hdr[0..32], &canon.sha256);
-        std.mem.writeInt(u32, hdr[32..36], @intCast(canon.wasm.len), .little);
-        if (cfg.is_smp) {
-            if (vm.smp_ctrl) |sc| {
-                while (@cmpxchgWeak(i32, &sc.jit_lock, 0, 1, .acquire, .monotonic) != null) {
-                    std.atomic.spinLoopHint();
-                }
-            }
-        }
-        defer if (cfg.is_smp) {
-            if (vm.smp_ctrl) |sc| @atomicStore(i32, &sc.jit_lock, 0, .release);
-        };
-        if (writeAllFd(g_jit_rec_fd, &hdr, hdr.len) and writeAllFd(g_jit_rec_fd, canon.wasm.ptr, canon.wasm.len)) {
-            var ack: [1]u8 = .{255};
-            if (readAllFd(g_jit_rec_fd, &ack, 1) and ack[0] == 1) {
-                jitCountAdd(vm, "jit_recorded", 1);
-            }
-        }
-    }
-    return @bitCast(@as(i32, -1));
-}
-
-export fn w2c_unkernel_kw_host_jit_free(cpu: *Cpu, slot: u32) callconv(.c) void {
-    const vm = cpu.vm;
-    if (g_jit_disabled) return;
-    if (uk_meta_jit_free(cpu.inst.?, slot) == 0) {
-        jitCountAdd(vm, "jit_freed", 1);
-    }
-}
-
 // ---- Optional host device stubs (disabled in pure AOT builds) ----
 
 export fn w2c_unkernel_wasm_driver_wasm_init(_: *Cpu) callconv(.c) u32 { return @bitCast(-KW_ENODEV); }
@@ -3857,14 +3301,6 @@ fn createVm(config: *const KwW2cConfig) error{Failed}!*KwW2cVm {
     try allocateMemory(vm);
     vm.ram_bytes = vm.mem_size;
     if (config.dax_devs) |specs| try mapDax(vm, specs[0..@min(config.num_dax, KW_W2C_MAX_DAX)]);
-    if (uk_meta_has_a64_app() != 0) {
-        if (uk_meta_a64_configure_cow(vm.mem.?) != 0) {
-            writeStderr("rekernel-host: failed to map a64app COW arena before boot\n");
-            return error.Failed;
-        }
-        g_a64_arena_mapped = true;
-        memoryGrew(vm);
-    }
     if (cfg.is_snapshot and !restoreRksnap01(vm, snapshot)) {
         writeStderr("rekernel-host: failed to restore RKSNAP01 snapshot\n");
         return error.Failed;
@@ -4048,14 +3484,12 @@ export fn kw_w2c_run(vm_opt: ?*KwW2cVm) callconv(.c) c_int {
             }
         }
         uk_meta_set_fuel_handler(null);
-        uk_meta_set_icount_handlers(null, null);
         uk_meta_set_det_atomic_hooks(null, null, null);
         uk_meta_set_fuel(std.math.maxInt(i64));
     }
 
     reapSmpChildren(vm);
     vm.cpu.tasks.deinit();
-    uk_meta_jit_cleanup();
     return ret;
 }
 
@@ -4066,7 +3500,6 @@ export fn kw_w2c_destroy(vm_opt: ?*KwW2cVm) callconv(.c) void {
 
 fn destroyVm(vm: *KwW2cVm) void {
     reapSmpChildren(vm);
-    uk_meta_jit_cleanup();
     vm.cpu.deinit();
     if (vm.mem) |mem| {
         uk_meta_free_mem(mem);
@@ -6056,7 +5489,6 @@ fn addFdDisk(
 fn stopHelpers() void {
     stopDisplay();
     stopKwnetBroker();
-    stopJitRecorder();
     stopEgressBroker();
 }
 
@@ -6113,9 +5545,6 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
     var det_verify_hash = false;
     var cluster_fd: c_int = -1;
     var cluster_sock_path: ?[]const u8 = null;
-    var jit_record_dir: ?[]const u8 = null;
-    var jit_stats = false;
-    var no_jit = false;
     var passthrough = false;
     var have_app_args = false;
 
@@ -6363,19 +5792,6 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
             i += 1;
             screenshot_path = argv[i].?;
             if (display_mode == .none) display_mode = .headless;
-            continue;
-        }
-        if (!passthrough and (std.mem.eql(u8, arg, "--jit-record") or std.mem.eql(u8, arg, "--jit-cache")) and i + 1 < uargc) {
-            i += 1;
-            jit_record_dir = cSpan(argv[i].?);
-            continue;
-        }
-        if (!passthrough and std.mem.eql(u8, arg, "--jit-stats")) {
-            jit_stats = true;
-            continue;
-        }
-        if (!passthrough and std.mem.eql(u8, arg, "--no-jit")) {
-            no_jit = true;
             continue;
         }
         if (!passthrough and std.mem.eql(u8, arg, "--allow-host") and i + 1 < uargc) {
@@ -6734,19 +6150,6 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         };
     }
 
-    // Opt-in pre-sandbox JIT cache recorder (must fork before spawning pthreads
-    // so the helper inherits a clean single-threaded state outside Seatbelt/seccomp).
-    // Its functions would be only on the CPU that installed them.
-    g_jit_disabled = no_jit or cfg.has_programs;
-    if (!no_jit and snapshot_out_fd < 0) {
-        if (jit_record_dir) |jdir| {
-            if (!spawnJitRecorder(jdir)) {
-                perror("rekernel-host: spawn jit recorder");
-                return 255;
-            }
-        }
-    }
-
     var button: power_button.PowerButton = .{ .context = vm, .ask = askToEnd, .end = endNow };
     if (cfg.has_programs) button.start() catch {
         perror("rekernel-host: thread for signals");
@@ -6801,22 +6204,6 @@ fn hostMain(argc: c_int, argv: [*]?[*:0]u8) callconv(.c) c_int {
         exit_code = 255;
     } else {
         exit_code = rc;
-    }
-
-    if (jit_stats) {
-        const baked = uk_meta_jit_baked_count();
-        const hits = if (cfg.is_smp and vm.smp_ctrl != null) @atomicLoad(u64, &vm.smp_ctrl.?.jit_hits, .monotonic) else vm.jit_hits;
-        const misses = if (cfg.is_smp and vm.smp_ctrl != null) @atomicLoad(u64, &vm.smp_ctrl.?.jit_misses, .monotonic) else vm.jit_misses;
-        const rec = if (cfg.is_smp and vm.smp_ctrl != null) @atomicLoad(u64, &vm.smp_ctrl.?.jit_recorded, .monotonic) else vm.jit_recorded;
-        const freed = if (cfg.is_smp and vm.smp_ctrl != null) @atomicLoad(u64, &vm.smp_ctrl.?.jit_freed, .monotonic) else vm.jit_freed;
-        const bytes = if (cfg.is_smp and vm.smp_ctrl != null) @atomicLoad(u64, &vm.smp_ctrl.?.jit_bytes, .monotonic) else vm.jit_bytes;
-        var jbuf: [256]u8 = undefined;
-        const jmsg = std.fmt.bufPrint(
-            &jbuf,
-            "REKERNEL_JIT_STATS baked={d} hits={d} misses={d} recorded={d} freed={d} bytes={d}\n",
-            .{ baked, hits, misses, rec, freed, bytes },
-        ) catch "";
-        if (jmsg.len > 0) writeStderr(jmsg);
     }
 
     if (det_enabled and det_verify_hash) {

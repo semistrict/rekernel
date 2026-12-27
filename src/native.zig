@@ -7,8 +7,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const c = std.c;
-const a64_aot = @import("a64_aot");
-const jit_cache = @import("jit_cache.zig");
 const obj_cache = @import("obj_cache.zig");
 const program = @import("program.zig");
 const program_glue = @import("program_glue.zig");
@@ -40,9 +38,6 @@ pub const NativeBuildOptions = struct {
     memory_mib: u32 = 128,
     /// When set, embeds RKSNAP01 post-boot snapshot instead of initrd/cmdline.
     snapshot_blob: ?[]const u8 = null,
-    /// When set, statically lifts a static ARM64 ELF binary to Wasm64 via `a64_aot`
-    /// and fuses it directly with Linux 7.3's `kw_uk_syscall` (zero `kwemu`).
-    arm64_app_path: ?[]const u8 = null,
     binary_name: []const u8 = "rekernel-box",
     opt: []const u8 = "O3",
     shards: ?u32 = null,
@@ -52,7 +47,6 @@ pub const NativeBuildOptions = struct {
     pgo_generate: ?[]const u8 = null,
     pgo_use: ?[]const u8 = null,
     deterministic_fuel: bool = false,
-    jit_cache: ?[]const u8 = null,
     wasm2c_override: ?[]const u8 = null,
     cc_override: ?[]const u8 = null,
     /// Print a per-phase wall-clock breakdown to stderr.
@@ -67,9 +61,6 @@ pub const NativeBuildResult = struct {
     header_path: ?[]u8 = null,
     binary_bytes: u64,
     shards: u32,
-    jit_baked: usize = 0,
-    jit_obj_hits: usize = 0,
-    jit_obj_compiled: usize = 0,
 };
 
 pub fn fileExists(io: std.Io, p: []const u8) bool {
@@ -623,7 +614,6 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
     var opts = given;
     opts.repo_root = try absolutePath(a, io, given.repo_root);
     if (given.pgo_use) |profile| opts.pgo_use = try absolutePath(a, io, profile);
-    if (given.jit_cache) |dir| opts.jit_cache = try absolutePath(a, io, dir);
     var timer = PhaseTimer.init(io, opts.timings);
 
     const cc = try absolutePath(a, io, try findCompiler(a, io, opts.cc_override));
@@ -658,9 +648,6 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
     if (opts.deterministic_fuel) {
         try wasm2c_argv.append(a, "--deterministic-fuel");
     }
-    if (opts.arm64_app_path != null) {
-        try wasm2c_argv.append(a, "--a64-host-entry");
-    }
     try wasm2c_argv.appendSlice(a, &.{ "-o", uk_c });
     var translations: std.ArrayList(CompileJob) = .empty;
     try translations.append(a, .{ .argv = wasm2c_argv.items });
@@ -689,45 +676,6 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
     const has_programs = opts.programs.len > 0;
     if (has_programs and !is_smp) return error.ProgramsNeedSmpKernel;
 
-    // 1b. Optional whole-function static ARM64 -> Wasm64 AOT app lifting.
-    // Place the 64 MiB MAP_PRIVATE COW arena at 14 GiB (>= 4 GiB, inside the 16 GiB
-    // memory64 guard reservation) so Linux's `kw_uk_ptr_ok` accepts all pointers in
-    // [4 GiB, wasm_linear_end) with zero kernel patches while leaving [4 GiB, 14 GiB)
-    // completely free for `--dax` disks and keeping Linux RAM untouched in [0, ram_bytes).
-    const a64_arena_base: u64 = 0x3_8000_0000;
-    const a64_arena_size: u64 = 64 * 1024 * 1024;
-    var has_a64_app = false;
-    if (opts.arm64_app_path) |elf_path| {
-        const elf_bytes = try std.Io.Dir.cwd().readFileAlloc(io, elf_path, a, .unlimited);
-        const a64_wasm_bytes = try a64_aot.liftElfToWasm64WithOpts(a, elf_bytes, .{
-            .base_va = a64_arena_base,
-            .arena_size = a64_arena_size,
-            .shared_memory = is_smp,
-            .max_region_insns = 4096,
-            .max_pages = 262144,
-        });
-        const a64_wasm_path = try std.fmt.allocPrint(a, "{s}/a64app.wasm", .{tmp});
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = a64_wasm_path, .data = a64_wasm_bytes });
-        const a64_c = try std.fmt.allocPrint(a, "{s}/a64app.c", .{tmp});
-        const a64_shards: u32 = if (a64_wasm_bytes.len >= 8 * 1024 * 1024) 32 else 16;
-        const a64_num_out = try std.fmt.allocPrint(a, "--num-outputs={d}", .{a64_shards});
-        var a64_w2c: std.ArrayList([]const u8) = .empty;
-        try a64_w2c.appendSlice(a, &.{
-            wasm2c_bin,
-            a64_wasm_path,
-            "--enable-threads",
-            "--no-debug-names",
-            "--module-name=a64app",
-            a64_num_out,
-        });
-        if (opts.deterministic_fuel) {
-            try a64_w2c.append(a, "--deterministic-fuel");
-        }
-        try a64_w2c.appendSlice(a, &.{ "-o", a64_c });
-        try runChecked(a, io, a64_w2c.items);
-        has_a64_app = true;
-        timer.lap(a, "a64-lift");
-    }
     const has_start = std.mem.indexOf(u8, uk_h_bytes, "void w2c_uk_0x5Fstart(w2c_uk*);") != null;
     const has_resume = std.mem.indexOf(u8, uk_h_bytes, "void w2c_uk_kw_resume(w2c_uk*);") != null;
     const has_sec_entry = std.mem.indexOf(u8, uk_h_bytes, "void w2c_uk_kw_secondary_entry(w2c_uk*, u64);") != null;
@@ -736,7 +684,6 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
     const has_ret_from_fork = std.mem.indexOf(u8, uk_h_bytes, "void w2c_uk_ret_from_fork(w2c_uk*, u64, u64);") != null;
     const has_host_irqs = std.mem.indexOf(u8, uk_h_bytes, "w2c_uk_wasm_host_irqs(w2c_uk* instance);") != null;
     const has_env_mem = std.mem.indexOf(u8, uk_h_bytes, "wasm2c_uk_min_env_memory") != null;
-    const has_jit_table = std.mem.indexOf(u8, uk_h_bytes, "w2c_uk_0x5F_indirect_function_table(w2c_uk* instance);") != null;
 
     // Parse exact wasm2c_uk_instantiate(...) import parameter list from uk.h so
     // any valid Wasm64 module (importing any subset of env / unkernel / wasi_snapshot_preview1)
@@ -872,114 +819,15 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
     }
 
     const is_zig_host = std.mem.endsWith(u8, opts.host_src, ".zig");
-    var jit_prep: jit_cache.PrepareResult = .{
-        .modules = &.{},
-        .work_dir = "",
-        .cache_hits = 0,
-        .compiled_new = 0,
-        .skipped_invalid = 0,
-    };
-    const jit_use_obj_cache = (opts.pgo_generate == null and opts.pgo_use == null);
-    if (is_zig_host and has_jit_table) {
-        if (opts.jit_cache) |jc_dir| {
-            jit_prep = try jit_cache.prepareCache(
-                a,
-                io,
-                jc_dir,
-                tmp,
-                wasm2c_bin,
-                opts.opt,
-                is_smp,
-                opts.deterministic_fuel,
-                opts.lto,
-                jit_use_obj_cache,
-            );
-            timer.lap(a, "jit-prep");
-            timer.note(a, "(jit {d} hits/{d} new)", .{ jit_prep.cache_hits, jit_prep.compiled_new });
-        }
-    }
     if (is_zig_host) {
         const existing = try std.Io.Dir.cwd().readFileAlloc(io, meta_c, a, .unlimited);
-        const jit_glue = try jit_cache.generateMetaGlue(a, jit_prep.modules);
-        const a64_glue = if (has_a64_app) try std.fmt.allocPrint(a,
-            \\#include "a64app.h"
-            \\extern u64 w2c_uk_kw_uk_syscall_host(void *inst, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6);
-            \\extern u32 w2c_uk_install_sig_trampoline(void *raw_inst, void (*fn)(void *, u32));
-            \\static void *g_a64_mem = NULL;
-            \\static w2c_a64app g_a64_inst;
-            \\static int g_a64_inst_inited = 0;
-            \\uint8_t *dyn_glue_mem_data(void) {{ return g_a64_mem ? uk_meta_mem_data(g_a64_mem) : NULL; }}
-            \\uint64_t dyn_glue_mem_size(void) {{ return g_a64_mem ? uk_meta_mem_size(g_a64_mem) : 0ULL; }}
-            \\uint8_t uk_meta_has_a64_app(void) {{ return 1; }}
-            \\uint64_t uk_meta_a64_arena_base(void) {{ return 0x{x}ULL; }}
-            \\uint64_t uk_meta_a64_arena_size(void) {{ return 0x{x}ULL; }}
-            \\int uk_meta_a64_configure_cow(void *mem) {{
-            \\  if (!mem) return -1;
-            \\  g_a64_mem = mem;
-            \\#ifdef WASM_SMP
-            \\  wasm_rt_shared_memory_t *m = (wasm_rt_shared_memory_t *)mem;
-            \\#else
-            \\  wasm_rt_memory_t *m = (wasm_rt_memory_t *)mem;
-            \\#endif
-            \\  if (!m->data) return -1;
-            \\  uint64_t base = uk_meta_a64_arena_base();
-            \\  uint64_t size = uk_meta_a64_arena_size();
-            \\  uint64_t end = base + size;
-            \\  void *target = (uint8_t *)m->data + base;
-            \\  void *mapped = mmap(target, (size_t)size, PROT_READ | PROT_WRITE,
-            \\                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-            \\  if (mapped != target) return -1;
-            \\  if (end > m->size) {{
-            \\    m->size = end;
-            \\    m->pages = end / m->page_size;
-            \\  }}
-            \\  return 0;
-            \\}}
-            \\uint64_t uk_meta_uk_syscall(void *uk_inst, uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {{
-            \\  return w2c_uk_kw_uk_syscall_host(uk_inst, nr, a0, a1, a2, a3, a4, a5);
-            \\}}
-            \\uint32_t uk_meta_a64_install_sig_trampoline(void *uk_inst, void (*fn)(void *, uint32_t)) {{
-            \\  return w2c_uk_install_sig_trampoline(uk_inst, fn);
-            \\}}
-            \\uint32_t uk_meta_a64_enter(void *env, uint32_t argc, uint64_t argv, uint64_t envp) {{
-            \\  if (!g_a64_inst_inited) {{
-            \\    wasm2c_a64app_instantiate(&g_a64_inst, (struct w2c_env *)env);
-            \\    g_a64_inst_inited = 1;
-            \\  }}
-            \\  return w2c_a64app_kw_unikernel_entry(&g_a64_inst, argc, argv, envp);
-            \\}}
-            \\void uk_meta_a64_signal_call(uint64_t handler_pc, uint32_t sig) {{
-            \\  if (!g_a64_inst_inited) return;
-            \\  w2c_a64app_kw_a64_signal_call(&g_a64_inst, handler_pc, sig);
-            \\}}
-            \\
-        , .{ a64_arena_base, a64_arena_size }) else
-            \\uint8_t uk_meta_has_a64_app(void) { return 0; }
-            \\uint64_t uk_meta_a64_arena_base(void) { return 0; }
-            \\uint64_t uk_meta_a64_arena_size(void) { return 0; }
-            \\int uk_meta_a64_configure_cow(void *mem) { (void)mem; return -1; }
-            \\uint64_t uk_meta_uk_syscall(void *uk_inst, uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
-            \\  (void)uk_inst; (void)nr; (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return (uint64_t)-38LL;
-            \\}
-            \\uint32_t uk_meta_a64_install_sig_trampoline(void *uk_inst, void (*fn)(void *, uint32_t)) {
-            \\  (void)uk_inst; (void)fn; return 0;
-            \\}
-            \\uint32_t uk_meta_a64_enter(void *env, uint32_t argc, uint64_t argv, uint64_t envp) {
-            \\  (void)env; (void)argc; (void)argv; (void)envp; return 1;
-            \\}
-            \\void uk_meta_a64_signal_call(uint64_t handler_pc, uint32_t sig) {
-            \\  (void)handler_pc; (void)sig;
-            \\}
-            \\
-        ;
-        const combined = try std.fmt.allocPrint(a, "{s}\n#define REKERNEL_INST_ARGS {s}\n#include \"uk_bridge.c\"\n{s}\n{s}", .{ existing, inst_call_args, jit_glue, a64_glue });
+        const combined = try std.fmt.allocPrint(a, "{s}\n#define REKERNEL_INST_ARGS {s}\n#include \"uk_bridge.c\"\n", .{ existing, inst_call_args });
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = meta_c, .data = combined });
     }
 
     // 3. Collect all shard .c files generated by wasm2c.
     var shard_files: std.ArrayList([]const u8) = .empty;
     try appendShards(a, io, tmp, &.{"uk"}, &shard_files);
-    if (has_a64_app) try appendShards(a, io, tmp, &.{"a64app"}, &shard_files);
     var program_shards: std.ArrayList([]const u8) = .empty;
     try appendShards(a, io, tmp, program_modules, &program_shards);
 
@@ -1006,7 +854,6 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
     if (has_ret_from_fork) try base_flags.append(a, "-DREKERNEL_HAS_RET_FROM_FORK=1");
     if (has_host_irqs) try base_flags.append(a, "-DREKERNEL_HAS_HOST_IRQS=1");
     if (has_env_mem) try base_flags.append(a, "-DREKERNEL_HAS_ENV_MEM=1");
-    if (has_jit_table) try base_flags.append(a, "-DREKERNEL_HAS_JIT_TABLE=1");
     if (opts.lib) try base_flags.append(a, "-DKW_W2C_LIB=1");
     if (opts.lib or has_programs) {
         // The host has handlers of its own, or the program that it is part of.
@@ -1163,18 +1010,6 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
         try zargv.appendSlice(a, &.{ zopt, "--dep", "uk_cfg", mroot, zopt, mcfg, "-lc", femit });
         try jobs.append(a, .{ .argv = try zargv.toOwnedSlice(a) });
         try objs.append(a, host_obj);
-        if (has_a64_app) {
-            const step_src = try std.fmt.allocPrint(a, "{s}/runtime/a64_step.zig", .{opts.repo_root});
-            const step_obj = try std.fmt.allocPrint(a, "{s}/a64_step.o", .{tmp});
-            const step_mroot = try std.fmt.allocPrint(a, "-Mroot={s}", .{step_src});
-            const step_femit = try std.fmt.allocPrint(a, "-femit-bin={s}", .{step_obj});
-            var sargv: std.ArrayList([]const u8) = .empty;
-            try sargv.appendSlice(a, &.{ zig_bin, "build-obj", "-fllvm", "-fno-stack-check", "-fstack-protector" });
-            try sargv.append(a, cpu_flags.zig);
-            try sargv.appendSlice(a, &.{ zopt, step_mroot, "-lc", step_femit });
-            try jobs.append(a, .{ .argv = try sargv.toOwnedSlice(a) });
-            try objs.append(a, step_obj);
-        }
         if (builtin.os.tag == .macos and !opts.lib) {
             const disp_m = try std.fmt.allocPrint(a, "{s}/runtime/rekernel_display_macos.m", .{opts.repo_root});
             if (fileExists(io, disp_m)) {
@@ -1220,40 +1055,6 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
         try addJob(a, &jobs, &objs, cc, program_flags, shard_flags.items, tmp, src, try std.fmt.allocPrint(a, "{s}.o", .{src}), true);
     }
 
-    // Schedule compilation of any uncached kw_host_jit AOT modules into the
-    // persistent object cache (or temp PGO objects when PGO is active so baked
-    // JIT blocks are also profile-guided without polluting the clean cache).
-    if (jit_prep.modules.len > 0) {
-        const jit_inc_flag = try std.fmt.allocPrint(a, "-I{s}", .{jit_prep.work_dir});
-        for (jit_prep.modules) |mod| {
-            if (mod.c_path) |c_src| {
-                const tmp_obj = mod.tmp_obj_path.?;
-                var argv: std.ArrayList([]const u8) = .empty;
-                try argv.append(a, cc);
-                try argv.appendSlice(a, runtime_flags);
-                if (!jit_use_obj_cache) {
-                    try argv.appendSlice(a, c_only_flags.items);
-                } else if (opts.lto) {
-                    try argv.append(a, "-flto=thin");
-                }
-                if (!std.mem.eql(u8, opts.opt, "O0")) {
-                    try argv.append(a, "-fomit-frame-pointer");
-                    try argv.append(a, "-fno-math-errno");
-                }
-                try argv.append(a, "-w");
-                try argv.append(a, jit_inc_flag);
-                // Compile from cwd=jit_work with relative basename so Clang IR PGO
-                // keys match deterministically across temp directories.
-                const rel_c = std.fs.path.basename(c_src);
-                try argv.appendSlice(a, &.{ "-c", rel_c, "-o", tmp_obj });
-                // PGO builds keep JIT objects out of the per-ABI JIT object cache
-                // (they depend on the profile), so let the general object cache
-                // serve them instead: its key includes the profile's content.
-                try jobs.append(a, .{ .argv = try argv.toOwnedSlice(a), .cwd = jit_prep.work_dir, .cacheable = !jit_use_obj_cache });
-            }
-        }
-    }
-
     // 5. Compile all C/S files in parallel across CPU cores.
     timer.lap(a, "prep");
     var cache_state: ?obj_cache.ObjCache = null;
@@ -1291,29 +1092,6 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
         cs.prune(a, io, obj_cache.default_max_bytes) catch {};
     }
 
-    if (jit_prep.modules.len > 0) {
-        try jit_cache.commitCompiledObjects(io, jit_prep.modules);
-        if (!opts.lib) {
-            // Bundle cached JIT objects into a static archive in bounded batches so
-            // linking scales to thousands of blocks without hitting ARG_MAX.
-            const jit_archive = try std.fmt.allocPrint(a, "{s}/libuk_jit_cache.a", .{tmp});
-            std.Io.Dir.cwd().deleteFile(io, jit_archive) catch {};
-            var idx: usize = 0;
-            const batch_size: usize = 256;
-            while (idx < jit_prep.modules.len) : (idx += batch_size) {
-                const end = @min(idx + batch_size, jit_prep.modules.len);
-                var ar_argv: std.ArrayList([]const u8) = .empty;
-                try ar_argv.appendSlice(a, &.{ "ar", "rcs", jit_archive });
-                for (jit_prep.modules[idx..end]) |mod| {
-                    try ar_argv.append(a, mod.obj_path);
-                }
-                try runChecked(a, io, ar_argv.items);
-            }
-            try objs.append(a, jit_archive);
-        }
-        timer.lap(a, "jit-archive");
-    }
-
     // 6. Link executable or archive static library (.a + unkernel_w2c.h).
     if (std.fs.path.dirname(opts.output_path)) |parent| {
         if (parent.len > 0) std.Io.Dir.cwd().createDirPath(io, parent) catch {};
@@ -1325,19 +1103,6 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
         try ar_argv.appendSlice(a, &.{ "ar", "rcs", opts.output_path });
         try ar_argv.appendSlice(a, objs.items);
         try runChecked(a, io, ar_argv.items);
-        if (jit_prep.modules.len > 0) {
-            var idx: usize = 0;
-            const batch_size: usize = 256;
-            while (idx < jit_prep.modules.len) : (idx += batch_size) {
-                const end = @min(idx + batch_size, jit_prep.modules.len);
-                var jar_argv: std.ArrayList([]const u8) = .empty;
-                try jar_argv.appendSlice(a, &.{ "ar", "rcs", opts.output_path });
-                for (jit_prep.modules[idx..end]) |mod| {
-                    try jar_argv.append(a, mod.obj_path);
-                }
-                try runChecked(a, io, jar_argv.items);
-            }
-        }
 
         const pub_hdr = try std.fmt.allocPrint(a, "{s}/unkernel_w2c.h", .{include_dir});
         const out_dir = std.fs.path.dirname(opts.output_path) orelse ".";
@@ -1385,9 +1150,6 @@ pub fn buildNative(gpa: std.mem.Allocator, io: std.Io, given: NativeBuildOptions
         .header_path = header_out,
         .binary_bytes = out_stat.size,
         .shards = shards,
-        .jit_baked = jit_prep.modules.len,
-        .jit_obj_hits = jit_prep.cache_hits,
-        .jit_obj_compiled = jit_prep.compiled_new,
     };
 }
 

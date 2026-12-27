@@ -1245,18 +1245,12 @@ u32 w2c_unkernel_wasm_driver_vsock_recv(struct w2c_unkernel *uk, u64 buf_ptr, u3
 	return n;
 }
 
-/* ---- Optional SMP, JIT, and other host device stubs ---- */
+/* ---- Optional SMP and other host device stubs ---- */
 
 u64 w2c_unkernel_wasm_init_flag(struct w2c_unkernel *uk) { (void)uk; return 0; }
 u32 w2c_unkernel_wasm_cpu_count(struct w2c_unkernel *uk) { (void)uk; return 1; }
 u32 w2c_unkernel_wasm_cpu_start(struct w2c_unkernel *uk, u32 cpu, u64 idle) { (void)uk; (void)cpu; (void)idle; return (u32)-KW_ENODEV; }
 void w2c_unkernel_wasm_stack_drop(struct w2c_unkernel *uk, u64 task) { (void)uk; (void)task; }
-
-u32 w2c_unkernel_kw_host_jit_caps(struct w2c_unkernel *uk) { (void)uk; return 0; }
-u32 w2c_unkernel_kw_host_jit_compile(struct w2c_unkernel *uk, u64 ptr, u64 len, u32 slot, u32 flags) {
-	(void)uk; (void)ptr; (void)len; (void)slot; (void)flags; return 0;
-}
-void w2c_unkernel_kw_host_jit_free(struct w2c_unkernel *uk, u32 slot) { (void)uk; (void)slot; }
 
 u64 w2c_unkernel_wasm_driver_net_init(struct w2c_unkernel *uk, u64 a) { (void)uk; (void)a; return (u64)-KW_ENODEV; }
 u64 w2c_unkernel_wasm_driver_net_send(struct w2c_unkernel *uk, u64 a, u64 b) { (void)uk; (void)a; (void)b; return 0; }

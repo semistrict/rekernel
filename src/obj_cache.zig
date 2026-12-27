@@ -2,7 +2,7 @@
 // Copyright (C) 2026 rekernel contributors
 // Content-addressed native object cache for `buildNative` C compile jobs
 // (wasm2c kernel shards + wasm2c runtime). Re-sealing an unchanged kernel with
-// a different JIT cache, initrd, or cmdline then skips the multi-second shard
+// a different initrd or cmdline then skips the multi-second shard
 // compiles entirely.
 //
 // Key = BLAKE3(context, normalized argv, cwd, source bytes, local headers).
