@@ -757,7 +757,8 @@ const Resume = struct {
             op.br_table => {
                 try e.w.byte(op.br_table);
                 try e.w.uleb(item.labels.len - 1);
-                for (item.labels) |l| try e.w.uleb(try r.label(l));
+                var labels = item.labels.iterate();
+                while (labels.next()) |l| try e.w.uleb(try r.label(l));
             },
             else => try e.w.bytes(r.f.source.code[item.start..item.end]),
         }
@@ -770,10 +771,9 @@ const Resume = struct {
             try e.w.byte(op.try_table);
             try wasm_ops.writeBlockType(&e.w, item.bt);
             try e.w.uleb(item.catches.len);
-            for (item.catches) |clause| {
-                try e.w.byte(clause.kind);
-                if (clause.kind < 2) try e.w.uleb(clause.tag);
-                try e.w.uleb(try r.label(clause.label));
+            var clauses = item.catches.iterate();
+            while (clauses.next()) |clause| {
+                try (wasm_ops.CatchClause{ .kind = clause.kind, .tag = clause.tag, .label = try r.label(clause.label) }).write(&e.w);
             }
             r.depth += 1;
         } else try r.enter(item.opcode, item.bt);

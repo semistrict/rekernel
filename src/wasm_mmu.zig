@@ -31,6 +31,7 @@
 
 const std = @import("std");
 const wasm_codec = @import("wasm_codec.zig");
+const wasm_ops = @import("wasm_ops.zig");
 const wasm_static = @import("wasm_static.zig");
 const ExternalKind = wasm_codec.ExternalKind;
 const Reader = wasm_codec.Reader;
@@ -122,114 +123,8 @@ const BranchHintEntry = struct {
     offsets: []const u32, // low 31 bits = byte offset in body; bit 31 = likely (1) vs unlikely (0)
 };
 
-const ParsedOp = struct {
-    start: usize,
-    end: usize,
-    opcode: u8,
-    subop: u32 = 0,
-    imm_u64: u64 = 0,
-    imm_u32: u32 = 0,
-    imm_s64: i64 = 0,
-    mem: Reader.MemArg = .{ .align_log2 = 0, .mem_idx = 0, .offset = 0 },
-    lane: u8 = 0,
-};
-
-fn parseOps(arena: std.mem.Allocator, code: []const u8) ![]ParsedOp {
-    var list: std.ArrayList(ParsedOp) = .empty;
-    var r: Reader = .{ .buf = code };
-    while (!r.atEnd()) {
-        const start = r.pos;
-        const c = try r.byte();
-        var item: ParsedOp = .{ .start = start, .end = 0, .opcode = c };
-        switch (c) {
-            0x02, 0x03, 0x04, 0x06 => item.imm_s64 = try r.sleb64(),
-            0x07, 0x08, 0x09, 0x0c, 0x0d, 0x18, 0x10, 0x12, 0xd2, 0x20...0x26, 0x3f, 0x40 => {
-                item.imm_u32 = try r.uleb(u32);
-            },
-            0x00, 0x01, 0x05, 0x0a, 0x0b, 0x0f, 0x19, 0x1a, 0x1b, 0xd1 => {},
-            0x0e => {
-                const n = try r.uleb(usize);
-                for (0..n + 1) |_| try r.skipLeb();
-            },
-            0x11, 0x13 => {
-                item.imm_u32 = try r.uleb(u32);
-                try r.skipLeb();
-            },
-            0x1c => {
-                const n = try r.uleb(usize);
-                for (0..n) |_| try r.skipLeb();
-            },
-            0x1f => {
-                try r.skipLeb();
-                const n = try r.uleb(usize);
-                for (0..n) |_| {
-                    const kind = try r.byte();
-                    if (kind > 3) return error.UnknownWasmInstruction;
-                    if (kind < 2) try r.skipLeb();
-                    try r.skipLeb();
-                }
-            },
-            0x28...0x3e => item.mem = try r.memarg(),
-            0x41 => item.imm_s64 = try r.sleb64(),
-            0x42 => item.imm_s64 = try r.sleb64(),
-            0xd0 => try r.skipLeb(),
-            0x43 => _ = try r.take(4),
-            0x44 => _ = try r.take(8),
-            0x45...0xc4 => {},
-            0xfc => {
-                const k = try r.uleb(u32);
-                item.subop = k;
-                switch (k) {
-                    0...7 => {},
-                    8 => { // memory.init seg_idx mem_idx
-                        item.imm_u32 = try r.uleb(u32);
-                        item.imm_u64 = try r.uleb(u32);
-                    },
-                    10 => { // memory.copy dst_mem src_mem
-                        item.imm_u32 = try r.uleb(u32);
-                        item.imm_u64 = try r.uleb(u32);
-                    },
-                    11 => { // memory.fill mem_idx
-                        item.imm_u32 = try r.uleb(u32);
-                    },
-                    9, 13, 15, 16, 17 => try r.skipLeb(),
-                    12, 14 => {
-                        try r.skipLeb();
-                        try r.skipLeb();
-                    },
-                    else => return error.UnknownWasmInstruction,
-                }
-            },
-            0xfd => {
-                const k = try r.uleb(u32);
-                item.subop = k;
-                switch (k) {
-                    0...11, 92, 93 => item.mem = try r.memarg(),
-                    12, 13 => _ = try r.take(16),
-                    21...34 => item.lane = try r.byte(),
-                    84...91 => {
-                        item.mem = try r.memarg();
-                        item.lane = try r.byte();
-                    },
-                    else => {},
-                }
-            },
-            0xfe => {
-                const k = try r.uleb(u32);
-                item.subop = k;
-                switch (k) {
-                    0x03 => _ = try r.byte(),
-                    0x00...0x02, 0x10...0x4e => item.mem = try r.memarg(),
-                    else => return error.UnknownWasmInstruction,
-                }
-            },
-            else => return error.UnknownWasmInstruction,
-        }
-        item.end = r.pos;
-        try list.append(arena, item);
-    }
-    return list.toOwnedSlice(arena);
-}
+const ParsedOp = wasm_ops.ParsedOp;
+const parseOps = wasm_ops.parseOps;
 
 fn scalarAccessSize(opcode: u8) u32 {
     return switch (opcode) {
@@ -1303,7 +1198,7 @@ fn planFunction(
                     try vstk.append(arena, null);
                 }
             },
-            0x42 => try vstk.append(arena, .{ .local = const_sentinel, .offset = item.imm_s64 }), // i64.const
+            0x42 => try vstk.append(arena, .{ .local = const_sentinel, .offset = item.value }), // i64.const
             0x7c, 0x7d => { // i64.add / i64.sub
                 if (vstk.items.len >= 2) {
                     const b_expr = vstk.pop().?;
@@ -3484,6 +3379,12 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8, import_module
             } else if (c == 0xfe) { // atomics
                 stats.atomic_ops += 1;
                 try emitAtomicOp(&fcode, &fhints, decls_len, &h, item, loc_a, loc_p, loc_i32a, loc_i32b, loc_i64a, loc_i64b, live_here);
+            } else if (c == op.memory_size or c == op.memory_grow) {
+                // Not those of the memory that it has, which is the machine's: as in a window (wasm_window.zig), it has
+                // its whole address space from the beginning.
+                if (c == op.memory_grow) try fcode.byte(op.drop);
+                try fcode.byte(op.i64_const);
+                try fcode.sleb(if (c == op.memory_grow) -1 else (4 << 30) / 65536);
             } else {
                 try fcode.bytes(orig_code[item.start..item.end]);
                 if ((c == 0x07 or c == 0x19 or c == 0x0b or c == 0x18) and live_here.len > 0) {
@@ -4098,6 +3999,16 @@ test "instrumentProgram hoists invariant loops across kw_uk_preempt" {
     defer gpa.free(res.bytes);
 
     try testing.expectEqual(@as(usize, 1), res.stats.hoisted_groups);
+}
+
+test "a program neither sees nor changes the size of the machine's memory" {
+    const gpa = testing.allocator;
+    const mod = try testProgram(gpa, &.{ op.local_get, 0, op.memory_grow, 0, op.memory_size, 0, op.i64_ne, op.end });
+    defer gpa.free(mod);
+    const res = try instrumentProgram(gpa, mod, browser_module);
+    defer gpa.free(res.bytes);
+    const want = [_]u8{ op.local_get, 0, op.drop, op.i64_const, 0x7f, op.i64_const, 0x80, 0x80, 4, op.i64_ne, op.end };
+    try testing.expect(std.mem.indexOf(u8, res.bytes, &want) != null);
 }
 
 test "instrumentProgram checks less where it knows the address" {

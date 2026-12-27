@@ -29,12 +29,13 @@
 
 const std = @import("std");
 const wasm_codec = @import("wasm_codec.zig");
+const wasm_ops = @import("wasm_ops.zig");
 const ExternalKind = wasm_codec.ExternalKind;
 const Reader = wasm_codec.Reader;
 const Section = wasm_codec.Section;
 const Writer = wasm_codec.Writer;
 const op = wasm_codec.op;
-const skipImmediates = wasm_codec.skipImmediates;
+const BlockType = wasm_ops.BlockType;
 
 pub const preempt_import = "kw_uk_preempt";
 pub const thread_pointer_import = "kw_uk_tls";
@@ -82,20 +83,9 @@ pub const Polls = enum {
 pub const Options = struct {
     polls: Polls = .counted,
     /// A load whose value is dropped still has to fault. `wasm2c` leaves it to the C compiler, which removes a
-    /// plain load, but not an atomic one.
+    /// plain load, but not an atomic one. That is of the first byte only: of a load that is not aligned, across the end
+    /// of a page, it does not show whether the next page is there.
     keep_dropped_loads: bool = false,
-};
-
-const BlockType = union(enum) {
-    single: u8,
-    type_idx: u32,
-
-    fn write(bt: BlockType, w: *Writer) !void {
-        switch (bt) {
-            .single => |b| try w.bytes(&.{b}),
-            .type_idx => |idx| try w.sleb(@as(i64, idx)),
-        }
-    }
 };
 
 /// What the pass needs to know of a module, gathered from the sections before the code.
@@ -175,9 +165,9 @@ const Module = struct {
 
             // catch $tag wrapper block type: () -> (<tag_params...>)
             if (n == 0) {
-                try m.catch_bt.append(gpa, .{ .single = op.void_block });
+                try m.catch_bt.append(gpa, .{ .kind = .void_bt });
             } else if (n == 1 and pbytes.len == 1) {
-                try m.catch_bt.append(gpa, .{ .single = pbytes[0] });
+                try m.catch_bt.append(gpa, .{ .kind = .val_bt, .val = pbytes[0] });
             } else {
                 const new_idx: u32 = @intCast(m.type_params.items.len + m.extra_types.items.len);
                 var tw: Writer = .{ .gpa = gpa };
@@ -185,12 +175,12 @@ const Module = struct {
                 try tw.uleb(n);
                 try tw.bytes(pbytes);
                 try m.extra_types.append(gpa, tw.out.items);
-                try m.catch_bt.append(gpa, .{ .type_idx = new_idx });
+                try m.catch_bt.append(gpa, .{ .kind = .type_bt, .type_idx = new_idx });
             }
 
             // catch_ref $tag wrapper block type: () -> (<tag_params...>, exnref)
             if (n == 0) {
-                try m.catch_ref_bt.append(gpa, .{ .single = op.exnref });
+                try m.catch_ref_bt.append(gpa, .{ .kind = .val_bt, .val = op.exnref });
             } else {
                 const new_idx: u32 = @intCast(m.type_params.items.len + m.extra_types.items.len);
                 var tw: Writer = .{ .gpa = gpa };
@@ -199,7 +189,7 @@ const Module = struct {
                 try tw.bytes(pbytes);
                 try tw.bytes(&.{op.exnref});
                 try m.extra_types.append(gpa, tw.out.items);
-                try m.catch_ref_bt.append(gpa, .{ .type_idx = new_idx });
+                try m.catch_ref_bt.append(gpa, .{ .kind = .type_bt, .type_idx = new_idx });
             }
         }
     }
@@ -240,16 +230,13 @@ const Module = struct {
         for (0..try r.uleb(usize)) |_| {
             try r.skipLeb();
             _ = try r.byte();
-            const first = try r.byte();
-            var value: ?i64 = null;
-            if (first == op.i32_const or first == op.i64_const) {
-                value = try r.sleb64();
-                if (try r.byte() != op.end) return error.UnsupportedWasmGlobal;
-            } else {
-                var opcode = first;
-                while (opcode != op.end) : (opcode = try r.byte()) try skipImmediates(r, opcode);
-            }
-            try m.global_values.append(gpa, value);
+            const first = try wasm_ops.readOp(r);
+            const is_number = first.opcode == op.i32_const or first.opcode == op.i64_const;
+            var last = first;
+            while (last.opcode != op.end) last = try wasm_ops.readOp(r);
+            // Of an extended constant expression, the first number is not the value.
+            if (is_number and last.start != first.end) return error.UnsupportedWasmGlobal;
+            try m.global_values.append(gpa, if (is_number) first.value else null);
         }
     }
 
@@ -333,12 +320,8 @@ fn unwinds(m: *const Module, code: []const u8) !bool {
     if (m.unwind_funcs.items.len == 0) return false;
     var r: Reader = .{ .buf = code };
     while (!r.atEnd()) {
-        const opcode = try r.byte();
-        const immediates = r;
-        try skipImmediates(&r, opcode);
-        if (opcode != op.call) continue;
-        var callee = immediates;
-        if (std.mem.indexOfScalar(u32, m.unwind_funcs.items, try callee.uleb(u32)) != null) return true;
+        const item = try wasm_ops.readOp(&r);
+        if (item.opcode == op.call and std.mem.indexOfScalar(u32, m.unwind_funcs.items, item.imm_u32) != null) return true;
     }
     return false;
 }
@@ -352,23 +335,12 @@ fn scanCatchAll(code: []const u8) !CatchAllScan {
     var res: CatchAllScan = .{};
     var r: Reader = .{ .buf = code };
     while (!r.atEnd()) {
-        const opcode = try r.byte();
-        if (opcode == op.try_table) {
-            try r.skipLeb();
-            for (0..try r.uleb(usize)) |_| {
-                const kind = try r.byte();
-                if (kind > 3) return error.UnknownWasmInstruction;
-                if (kind < 2) try r.skipLeb();
-                try r.skipLeb();
-                if (kind == 2) res.has_catch_all = true;
-                if (kind == 3) {
-                    res.has_catch_all = true;
-                    res.has_catch_all_ref = true;
-                }
-            }
-            continue;
+        const item = try wasm_ops.readOp(&r);
+        var clauses = item.catches.iterate();
+        while (clauses.next()) |clause| {
+            if (!clause.kind.hasTag()) res.has_catch_all = true;
+            if (clause.kind == .all_ref) res.has_catch_all_ref = true;
         }
-        try skipImmediates(&r, opcode);
     }
     return res;
 }
@@ -402,6 +374,28 @@ fn remapDepth(frames: []const ControlFrame, rel_depth: u32) u32 {
     return rel_depth + extra;
 }
 
+/// The catch clauses of a try_table, in their order, whose labels are outside of `extra_depth` more blocks. A clause for
+/// all exceptions becomes one for each of `tags`, to the next of the handlers.
+fn writeClauses(code: *Writer, item: wasm_ops.ParsedOp, frames: []const ControlFrame, extra_depth: u32, tags: []const u32) !void {
+    var count: usize = 0;
+    var clauses = item.catches.iterate();
+    while (clauses.next()) |clause| count += if (clause.kind.hasTag()) 1 else tags.len;
+    try code.uleb(count);
+
+    var handler: u32 = 0;
+    clauses = item.catches.iterate();
+    while (clauses.next()) |clause| {
+        if (clause.kind.hasTag()) {
+            const label = remapDepth(frames, clause.label) + extra_depth;
+            try (wasm_ops.CatchClause{ .kind = clause.kind, .tag = clause.tag, .label = label }).write(code);
+        } else for (0..tags.len) |tag| {
+            const kind: wasm_ops.CatchClause.Kind = if (clause.kind == .all_ref) .one_ref else .one;
+            try (wasm_ops.CatchClause{ .kind = kind, .tag = @intCast(tag), .label = handler }).write(code);
+            handler += 1;
+        }
+    }
+}
+
 fn rewriteBody(gpa: std.mem.Allocator, m: *const Module, params: u32, body: []const u8, out: *Writer, stats: *Stats) !void {
     var r: Reader = .{ .buf = body };
     const groups = try r.uleb(u32);
@@ -433,40 +427,25 @@ fn rewriteBody(gpa: std.mem.Allocator, m: *const Module, params: u32, body: []co
     var has_loop = false;
     var has_call = false;
     while (!r.atEnd()) {
-        const start = r.pos;
-        const opcode = try r.byte();
-        if (opcode == op.global_get or opcode == op.global_set) {
-            const index = try r.uleb(u32);
-            if (m.tls_base != null and index == m.tls_base.?) {
-                if (opcode == op.global_set) {
-                    try code.bytes(&.{op.drop});
-                    continue;
-                }
-                stats.tls_reads += 1;
-                try code.bytes(&.{op.global_get});
-                try code.uleb(m.thread_pointer orelse return error.MissingThreadPointerImport);
-                try code.bytes(&.{op.i64_const});
-                try code.sleb(try m.tlsOffset());
-                try code.bytes(&.{op.i64_add});
+        const item = try wasm_ops.readOp(&r);
+        const opcode = item.opcode;
+        if ((opcode == op.global_get or opcode == op.global_set) and item.imm_u32 == m.tls_base) {
+            if (opcode == op.global_set) {
+                try code.bytes(&.{op.drop});
                 continue;
             }
-            try code.bytes(body[start..r.pos]);
+            stats.tls_reads += 1;
+            try code.bytes(&.{op.global_get});
+            try code.uleb(m.thread_pointer orelse return error.MissingThreadPointerImport);
+            try code.bytes(&.{op.i64_const});
+            try code.sleb(try m.tlsOffset());
+            try code.bytes(&.{op.i64_add});
             continue;
         }
 
         if (ca_scan.has_catch_all) {
             switch (opcode) {
-                op.block, op.loop, op.@"if", op.@"try" => {
-                    try r.skipLeb();
-                    try frames.append(frame_arena, .{});
-                    try code.bytes(body[start..r.pos]);
-                    if (opcode == op.loop and polls) {
-                        has_loop = true;
-                        stats.polled_loops += 1;
-                        try writePoll(m, &code, counter);
-                    }
-                    continue;
-                },
+                op.block, op.loop, op.@"if", op.@"try" => try frames.append(frame_arena, .{}),
                 op.end => {
                     if (frames.items.len > 0) {
                         const fr = frames.pop().?;
@@ -499,95 +478,49 @@ fn rewriteBody(gpa: std.mem.Allocator, m: *const Module, params: u32, body: []co
                     }
                     continue;
                 },
-                op.br, op.br_if, 0x09, 0x18 => { // br, br_if, rethrow, delegate
-                    const d = try r.uleb(u32);
+                op.br, op.br_if, op.rethrow, op.delegate => {
                     try code.bytes(&.{opcode});
-                    try code.uleb(remapDepth(frames.items, d));
+                    try code.uleb(remapDepth(frames.items, item.imm_u32));
                     continue;
                 },
                 op.br_table => {
-                    const count = try r.uleb(usize);
                     try code.bytes(&.{op.br_table});
-                    try code.uleb(count);
-                    for (0..count + 1) |_| {
-                        const d = try r.uleb(u32);
-                        try code.uleb(remapDepth(frames.items, d));
-                    }
+                    try code.uleb(item.labels.len - 1);
+                    var labels = item.labels.iterate();
+                    while (labels.next()) |label| try code.uleb(remapDepth(frames.items, label));
                     continue;
                 },
                 op.try_table => {
-                    const bt_start = r.pos;
-                    const bt_val = try r.sleb64();
-                    const bt_raw = body[bt_start..r.pos];
-                    const n_clauses = try r.uleb(usize);
-                    const RawClause = struct { kind: u8, tag: u32, label: u32 };
-                    var raw_clauses = try frame_arena.alloc(RawClause, n_clauses);
-                    var any_ca = false;
-                    for (0..n_clauses) |ci| {
-                        const kind = try r.byte();
-                        if (kind > 3) return error.UnknownWasmInstruction;
-                        const tag: u32 = if (kind < 2) try r.uleb(u32) else 0;
-                        const label = try r.uleb(u32);
-                        raw_clauses[ci] = .{ .kind = kind, .tag = tag, .label = label };
-                        if (kind >= 2) any_ca = true;
-                    }
-
-                    if (!any_ca) {
-                        // Remap safe catch labels across any outer rewritten try_tables.
-                        try code.bytes(&.{op.try_table});
-                        try code.bytes(bt_raw);
-                        try code.uleb(n_clauses);
-                        for (raw_clauses) |c| {
-                            try code.bytes(&.{c.kind});
-                            if (c.kind < 2) try code.uleb(c.tag);
-                            try code.uleb(remapDepth(frames.items, c.label));
-                        }
-                        try frames.append(frame_arena, .{});
-                        continue;
-                    }
-
-                    // Expand catch_all / catch_all_ref across all module-local Wasm tags.
+                    // Its catch_all and catch_all_ref become a clause for each tag of the module, with a handler
+                    // that drops what the tag's exceptions have. No others can be for the program.
                     var handlers: std.ArrayList(TryHandler) = .empty;
-                    for (raw_clauses) |c| {
-                        if (c.kind < 2) continue;
+                    var clauses = item.catches.iterate();
+                    while (clauses.next()) |clause| {
+                        if (clause.kind.hasTag()) continue;
                         stats.rewritten_catch_all += 1;
-                        const outer_target = remapDepth(frames.items, c.label);
-                        const is_ref = (c.kind == 3);
+                        const is_ref = clause.kind == .all_ref;
                         for (m.tag_types.items, 0..) |tidx, ti| {
                             try handlers.append(frame_arena, .{
                                 .tag = @intCast(ti),
                                 .n_params = m.type_params.items[tidx],
                                 .is_ref = is_ref,
                                 .bt = if (is_ref) m.catch_ref_bt.items[ti] else m.catch_bt.items[ti],
-                                .outer_target = outer_target,
+                                .outer_target = remapDepth(frames.items, clause.label),
                             });
                         }
                     }
 
                     if (handlers.items.len == 0) {
-                        // 0-tag module: drop catch_all/catch_all_ref clauses cleanly (no wrappers).
-                        var safe_count: usize = 0;
-                        for (raw_clauses) |c| {
-                            if (c.kind < 2) safe_count += 1;
-                        }
                         try code.bytes(&.{op.try_table});
-                        try code.bytes(bt_raw);
-                        try code.uleb(safe_count);
-                        for (raw_clauses) |c| {
-                            if (c.kind >= 2) continue;
-                            try code.bytes(&.{c.kind});
-                            try code.uleb(c.tag);
-                            try code.uleb(remapDepth(frames.items, c.label));
-                        }
+                        try wasm_ops.writeBlockType(&code, item.bt);
+                        try writeClauses(&code, item, frames.items, 0, &.{});
                         try frames.append(frame_arena, .{});
                         continue;
                     }
 
-                    if (bt_val >= 0) {
-                        const bt_idx: usize = @intCast(bt_val);
-                        if (bt_idx < m.type_params.items.len and m.type_params.items[bt_idx] != 0) {
-                            return error.UnsupportedTryTableParams;
-                        }
+                    if (item.bt.kind == .type_bt) {
+                        if (item.bt.type_idx >= m.type_params.items.len) return error.MalformedWasmIndex;
+                        if (m.type_params.items[item.bt.type_idx] != 0) return error.UnsupportedTryTableParams;
                     }
 
                     const k: u32 = @intCast(handlers.items.len);
@@ -595,38 +528,17 @@ fn rewriteBody(gpa: std.mem.Allocator, m: *const Module, params: u32, body: []co
 
                     // Outer $done block (matches try_table result type), then $h_{K-1} .. $h_0.
                     try code.bytes(&.{op.block});
-                    try code.bytes(bt_raw);
+                    try wasm_ops.writeBlockType(&code, item.bt);
                     var j: usize = handlers.items.len;
                     while (j > 0) {
                         j -= 1;
                         try code.bytes(&.{op.block});
-                        try handlers.items[j].bt.write(&code);
+                        try wasm_ops.writeBlockType(&code, handlers.items[j].bt);
                     }
 
-                    // Count total rewritten catch clauses (preserving exact order).
-                    var new_clause_count: usize = 0;
-                    for (raw_clauses) |c| {
-                        new_clause_count += if (c.kind < 2) 1 else m.tag_types.items.len;
-                    }
                     try code.bytes(&.{op.try_table});
-                    try code.bytes(bt_raw);
-                    try code.uleb(new_clause_count);
-                    var h_idx: u32 = 0;
-                    for (raw_clauses) |c| {
-                        if (c.kind < 2) {
-                            try code.bytes(&.{c.kind});
-                            try code.uleb(c.tag);
-                            try code.uleb(remapDepth(frames.items, c.label) + extra_depth);
-                        } else {
-                            const new_kind: u8 = if (c.kind == 3) 1 else 0;
-                            for (0..m.tag_types.items.len) |ti| {
-                                try code.bytes(&.{new_kind});
-                                try code.uleb(ti);
-                                try code.uleb(h_idx);
-                                h_idx += 1;
-                            }
-                        }
-                    }
+                    try wasm_ops.writeBlockType(&code, item.bt);
+                    try writeClauses(&code, item, frames.items, extra_depth, m.tag_types.items);
 
                     try frames.append(frame_arena, .{
                         .extra_depth = extra_depth,
@@ -638,18 +550,15 @@ fn rewriteBody(gpa: std.mem.Allocator, m: *const Module, params: u32, body: []co
             }
         }
 
-        try skipImmediates(&r, opcode);
         if (m.options.keep_dropped_loads and isLoad(opcode) and r.pos < body.len and body[r.pos] == op.drop) {
-            var memarg: Reader = .{ .buf = body[start + 1 .. r.pos] };
-            try memarg.skipLeb();
             // i32.atomic.load8_u, as a byte is always aligned
-            try code.bytes(&.{ 0xfe, 0x12, 0 });
-            try code.bytes(memarg.buf[memarg.pos..]);
+            try code.bytes(&.{ 0xfe, 0x12 });
+            try code.memarg(0, item.mem.mem_idx, item.mem.offset);
             stats.kept_loads += 1;
             continue;
         }
         if (isCall(opcode)) has_call = true;
-        try code.bytes(body[start..r.pos]);
+        try code.bytes(body[item.start..item.end]);
         if (opcode != op.loop or !polls) continue;
 
         has_loop = true;

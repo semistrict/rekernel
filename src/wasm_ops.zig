@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
-//! The instructions of a function, parsed, and what each does to the operand stack: for the passes that must know
-//! more of a function than where its instructions are (`wasm_fork_function.zig`, `wasm_liveness.zig`).
+//! The instructions of a function as the passes over programs read them, and what each does to the operand stack.
 
 const std = @import("std");
 const wasm_codec = @import("wasm_codec.zig");
@@ -73,149 +72,176 @@ pub fn writeZero(w: *Writer, vt: u8) !void {
     }
 }
 
+/// What an instruction has several of. They are checked when it is read.
+pub fn List(comptime Item: type, comptime readItem: fn (r: *Reader) anyerror!Item) type {
+    return struct {
+        len: usize = 0,
+        bytes: []const u8 = &.{},
+
+        fn read(r: *Reader, len: usize) !@This() {
+            const start = r.pos;
+            for (0..len) |_| _ = try readItem(r);
+            return .{ .len = len, .bytes = r.buf[start..r.pos] };
+        }
+
+        pub fn iterate(self: @This()) Iterator {
+            return .{ .rest = .{ .buf = self.bytes } };
+        }
+
+        pub const Iterator = struct {
+            rest: Reader,
+
+            pub fn next(self: *Iterator) ?Item {
+                return if (self.rest.atEnd()) null else readItem(&self.rest) catch unreachable;
+            }
+        };
+    };
+}
+
 pub const CatchClause = struct {
-    kind: u8, // 0=catch, 1=catch_ref, 2=catch_all, 3=catch_all_ref
+    kind: Kind,
     tag: u32 = 0,
-    label: u32 = 0,
+    label: u32,
+
+    pub const Kind = enum(u8) {
+        one = 0,
+        one_ref = 1,
+        all = 2,
+        all_ref = 3,
+
+        pub fn hasTag(kind: Kind) bool {
+            return kind == .one or kind == .one_ref;
+        }
+    };
+
+    fn read(r: *Reader) !CatchClause {
+        const kind = std.enums.fromInt(Kind, try r.byte()) orelse return error.UnknownWasmInstruction;
+        const tag = if (kind.hasTag()) try r.uleb(u32) else 0;
+        return .{ .kind = kind, .tag = tag, .label = try r.uleb(u32) };
+    }
+
+    pub fn write(clause: CatchClause, w: *Writer) !void {
+        try w.byte(@backingInt(clause.kind));
+        if (clause.kind.hasTag()) try w.uleb(clause.tag);
+        try w.uleb(clause.label);
+    }
 };
 
+fn readIndex(r: *Reader) !u32 {
+    return r.uleb(u32);
+}
+
+/// An instruction, and those of its immediates that a pass has use for.
 pub const ParsedOp = struct {
     opcode: u8,
+    /// After one of the prefixes: 0xfc, 0xfd, 0xfe.
     subop: u32 = 0,
     start: usize,
     end: usize,
     bt: BlockType = .{ .kind = .void_bt },
+    /// Of a local, a global, a function, a type, a label, a tag, a table, a segment, or the memory. Some have two.
     imm_u32: u32 = 0,
     imm_u32_2: u32 = 0,
-    labels: []const u32 = &.{},
-    catches: []const CatchClause = &.{},
-    select_types: []const u8 = &.{},
-    ref_ht: u8 = 0,
+    /// i32.const, i64.const
+    value: i64 = 0,
+    mem: Reader.MemArg = .{ .align_log2 = 0, .mem_idx = 0, .offset = 0 },
+    lane: u8 = 0,
+    /// br_table: the last is for all other numbers.
+    labels: List(u32, readIndex) = .{},
+    catches: List(CatchClause, CatchClause.read) = .{},
+    ref_type: u8 = 0,
 };
 
 pub fn parseOps(arena: std.mem.Allocator, code: []const u8) ![]ParsedOp {
     var ops: std.ArrayList(ParsedOp) = .empty;
     var r: Reader = .{ .buf = code };
-    while (!r.atEnd()) {
-        const start = r.pos;
-        const c = try r.byte();
-        var item: ParsedOp = .{ .opcode = c, .start = start, .end = 0 };
-        switch (c) {
-            op.block, op.loop, op.@"if", op.@"try" => {
-                item.bt = try readBlockType(&r);
-            },
-            op.try_table => {
-                item.bt = try readBlockType(&r);
-                const nc = try r.uleb(usize);
-                const cs = try arena.alloc(CatchClause, nc);
-                for (cs) |*cc| {
-                    const kind = try r.byte();
-                    cc.* = .{ .kind = kind };
-                    if (kind == 0 or kind == 1) cc.tag = try r.uleb(u32);
-                    cc.label = try r.uleb(u32);
-                }
-                item.catches = cs;
-            },
-            op.br,
-            op.br_if,
-            op.@"catch",
-            op.throw,
-            op.rethrow,
-            op.delegate,
-            op.call,
-            op.return_call,
-            op.local_get,
-            op.local_set,
-            op.local_tee,
-            op.global_get,
-            op.global_set,
-            op.table_get,
-            op.table_set,
-            op.ref_func,
-            => {
-                item.imm_u32 = try r.uleb(u32);
-            },
-            op.br_table => {
-                const cnt = try r.uleb(usize);
-                const ls = try arena.alloc(u32, cnt + 1);
-                for (ls) |*l| l.* = try r.uleb(u32);
-                item.labels = ls;
-            },
-            op.call_indirect, op.return_call_indirect => {
-                item.imm_u32 = try r.uleb(u32); // type idx
-                item.imm_u32_2 = try r.uleb(u32); // table idx
-            },
-            op.select_t => {
-                const cnt = try r.uleb(usize);
-                item.select_types = try r.take(cnt);
-            },
-            0x28...0x3e => {
-                try r.skipMemarg();
-            },
-            op.memory_size, op.memory_grow => {
-                item.imm_u32 = try r.uleb(u32);
-            },
-            op.i32_const => {
-                _ = try r.sleb64();
-            },
-            op.i64_const => {
-                _ = try r.sleb64();
-            },
-            op.f32_const => {
-                _ = try r.take(4);
-            },
-            op.f64_const => {
-                _ = try r.take(8);
-            },
-            op.ref_null => {
-                item.ref_ht = try r.byte();
-            },
-            0xfc => {
-                const sub = try r.uleb(u32);
-                item.subop = sub;
-                switch (sub) {
-                    0...7 => {},
-                    8 => {
-                        _ = try r.uleb(u32);
-                        _ = try r.uleb(u32);
-                    },
-                    9, 11, 13, 15, 16, 17 => {
-                        _ = try r.uleb(u32);
-                    },
-                    10, 12, 14 => {
-                        _ = try r.uleb(u32);
-                        _ = try r.uleb(u32);
-                    },
-                    else => return error.UnsupportedMiscOp,
-                }
-            },
-            0xfd => {
-                const sub = try r.uleb(u32);
-                item.subop = sub;
-                if (sub <= 11 or (sub >= 84 and sub <= 93)) {
-                    try r.skipMemarg();
-                    if (sub >= 84 and sub <= 91) _ = try r.byte();
-                } else if (sub == 12 or sub == 13) {
-                    _ = try r.take(16);
-                } else if (sub >= 21 and sub <= 34) {
-                    _ = try r.byte();
-                }
-            },
-            0xfe => {
-                const sub = try r.uleb(u32);
-                item.subop = sub;
-                if (sub == 3) {
-                    _ = try r.byte();
-                } else {
-                    try r.skipMemarg();
-                }
-            },
-            else => {},
-        }
-        item.end = r.pos;
-        try ops.append(arena, item);
-    }
+    while (!r.atEnd()) try ops.append(arena, try readOp(&r));
     return ops.items;
+}
+
+/// The next instruction. One that is not known is an error: where the next one begins is not known then either.
+pub fn readOp(r: *Reader) !ParsedOp {
+    const start = r.pos;
+    var item: ParsedOp = .{ .opcode = try r.byte(), .start = start, .end = 0 };
+    switch (item.opcode) {
+        op.block, op.loop, op.@"if", op.@"try" => item.bt = try readBlockType(r),
+        op.try_table => {
+            item.bt = try readBlockType(r);
+            item.catches = try .read(r, try r.uleb(usize));
+        },
+        op.br, op.br_if, op.delegate, op.rethrow => item.imm_u32 = try r.uleb(u32),
+        op.br_table => item.labels = try .read(r, try std.math.add(usize, try r.uleb(usize), 1)),
+        op.@"catch", op.throw => item.imm_u32 = try r.uleb(u32),
+        op.call, op.return_call, op.ref_func => item.imm_u32 = try r.uleb(u32),
+        // a type, and a table
+        op.call_indirect, op.return_call_indirect => {
+            item.imm_u32 = try r.uleb(u32);
+            item.imm_u32_2 = try r.uleb(u32);
+        },
+        op.local_get, op.local_set, op.local_tee, op.global_get, op.global_set => item.imm_u32 = try r.uleb(u32),
+        op.table_get, op.table_set => item.imm_u32 = try r.uleb(u32),
+        op.memory_size, op.memory_grow => item.imm_u32 = try r.uleb(u32),
+        // its types
+        op.select_t => _ = try r.take(try r.uleb(usize)),
+        op.i32_load...op.memory_size - 1 => item.mem = try r.memarg(),
+        op.i32_const, op.i64_const => item.value = try r.sleb64(),
+        op.f32_const => _ = try r.take(4),
+        op.f64_const => _ = try r.take(8),
+        op.ref_null => {
+            item.ref_type = try r.byte();
+            switch (item.ref_type) {
+                op.funcref, op.externref, op.exnref => {},
+                else => return error.UnknownWasmInstruction,
+            }
+        },
+        op.@"unreachable", op.nop, op.@"else", op.throw_ref, op.end, op.@"return", op.catch_all => {},
+        op.drop, op.select, op.ref_is_null => {},
+        // comparisons, arithmetic, conversions, sign extension
+        op.i32_eqz...op.i64_extend32_s => {},
+        0xfc => {
+            item.subop = try r.uleb(u32);
+            switch (item.subop) {
+                // saturating truncation
+                0...7 => {},
+                // data.drop, memory.fill, elem.drop, table.grow, table.size, table.fill
+                9, 11, 13, 15, 16, 17 => item.imm_u32 = try r.uleb(u32),
+                // memory.init, memory.copy, table.init, table.copy
+                8, 10, 12, 14 => {
+                    item.imm_u32 = try r.uleb(u32);
+                    item.imm_u32_2 = try r.uleb(u32);
+                },
+                else => return error.UnknownWasmInstruction,
+            }
+        },
+        // SIMD, the relaxed kind too
+        0xfd => {
+            item.subop = try r.uleb(u32);
+            switch (item.subop) {
+                0...11, 92, 93 => item.mem = try r.memarg(),
+                // v128.const, i8x16.shuffle
+                12, 13 => _ = try r.take(16),
+                21...34 => item.lane = try r.byte(),
+                84...91 => {
+                    item.mem = try r.memarg();
+                    item.lane = try r.byte();
+                },
+                14...20, 35...83, 94...0x113 => {},
+                else => return error.UnknownWasmInstruction,
+            }
+        },
+        // atomics
+        0xfe => {
+            item.subop = try r.uleb(u32);
+            switch (item.subop) {
+                0x03 => _ = try r.byte(),
+                0x00...0x02, 0x10...0x4e => item.mem = try r.memarg(),
+                else => return error.UnknownWasmInstruction,
+            }
+        },
+        else => return error.UnknownWasmInstruction,
+    }
+    item.end = r.pos;
+    return item;
 }
 
 /// What an instruction does to the operand stack.
@@ -333,7 +359,7 @@ pub fn scalarOpEffect(
         0xac...0xb1, 0xbd, 0xc2...0xc4 => .{ .pops = 1, .push = op.val_i64 },
         0xb2...0xb6, 0xbe => .{ .pops = 1, .push = op.val_f32 },
         0xb7...0xbb, 0xbf => .{ .pops = 1, .push = op.val_f64 },
-        op.ref_null => .{ .push = item.ref_ht },
+        op.ref_null => .{ .push = item.ref_type },
         op.ref_is_null => .{ .pops = 1, .push = op.val_i32 },
         op.ref_func => .{ .push = op.funcref },
         0xfc => switch (item.subop) {
@@ -349,4 +375,79 @@ pub fn scalarOpEffect(
         0xfe => try atomicEffect(item.subop),
         else => return error.UnsupportedOpcode,
     };
+}
+
+// ---- Tests ----
+
+const testing = std.testing;
+
+test "each instruction ends where the next one begins" {
+    const all = [_][]const u8{
+        &.{ op.block, op.void_block },
+        &.{ op.loop, op.val_i64 },
+        &.{ op.@"if", 0x80, 0x01 },
+        &.{ op.try_table, op.void_block, 4, 0, 5, 1, 1, 6, 2, 2, 0, 3, 0x83, 0x01 },
+        &.{ op.br_table, 2, 0, 0x81, 0x01, 7 },
+        &.{ op.call_indirect, 0x82, 0x01, 1 },
+        &.{ op.select_t, 1, op.val_i32 },
+        &.{ op.i64_load, 3, 0x80, 0x80, 0x80, 0x80, 0x10 },
+        &.{ op.i32_store, 0x42, 1, 8 },
+        &.{ op.i64_const, 0x7f },
+        &.{ op.f64_const, op.end, op.end, op.end, op.end, op.end, op.end, op.end, op.end },
+        &.{ op.ref_null, op.exnref },
+        &.{ 0xfc, 0 },
+        &.{ 0xfc, 10, 0, 1 },
+        &.{ 0xfc, 11, 0 },
+        &([_]u8{ 0xfd, 12 } ++ @as([16]u8, @splat(op.end))),
+        &.{ 0xfd, 86, 2, 4, 3 },
+        &.{ 0xfd, 0x93, 0x02 },
+        &.{ 0xfe, 0x03, 0 },
+        &.{ 0xfe, 0x48, 2, 16 },
+        &.{op.end},
+    };
+    var code: std.ArrayList(u8) = .empty;
+    defer code.deinit(testing.allocator);
+    for (all) |one| try code.appendSlice(testing.allocator, one);
+    var r: Reader = .{ .buf = code.items };
+    for (all) |one| {
+        const item = try readOp(&r);
+        try testing.expectEqualSlices(u8, one, code.items[item.start..item.end]);
+    }
+    try testing.expect(r.atEnd());
+}
+
+test "what an instruction has several of" {
+    var r: Reader = .{ .buf = &.{ op.br_table, 1, 0x81, 0x01, 7, op.try_table, op.void_block, 2, 1, 5, 6, 2, 3 } };
+    const labels = (try readOp(&r)).labels;
+    try testing.expectEqual(2, labels.len);
+    var label = labels.iterate();
+    try testing.expectEqual(129, label.next());
+    try testing.expectEqual(7, label.next());
+    try testing.expectEqual(null, label.next());
+
+    const catches = (try readOp(&r)).catches;
+    try testing.expectEqual(2, catches.len);
+    var clause = catches.iterate();
+    try testing.expectEqual(CatchClause{ .kind = .one_ref, .tag = 5, .label = 6 }, clause.next());
+    try testing.expectEqual(CatchClause{ .kind = .all, .label = 3 }, clause.next());
+    try testing.expectEqual(null, clause.next());
+}
+
+test "an instruction that is not known is an error" {
+    for ([_][]const u8{
+        &.{0x16},
+        &.{0x27},
+        &.{0xc5},
+        &.{0xff},
+        &.{ op.try_table, op.void_block, 1, 4, 0 },
+        &.{ op.ref_null, 5 },
+        &.{ 0xfc, 18 },
+        &.{ 0xfd, 0x94, 0x02 },
+        &.{ 0xfe, 0x4f, 0, 0 },
+    }) |code| {
+        var r: Reader = .{ .buf = code };
+        try testing.expectError(error.UnknownWasmInstruction, readOp(&r));
+    }
+    var short: Reader = .{ .buf = &.{ op.i64_load, 3 } };
+    try testing.expectError(error.TruncatedWasm, readOp(&short));
 }

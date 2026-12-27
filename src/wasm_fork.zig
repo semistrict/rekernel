@@ -128,20 +128,15 @@ fn skipLimits(r: *Reader) !bool {
     return flags & 0x04 != 0;
 }
 
-/// Skip a constant expression, or write it to `w` with the functions' new indices.
-fn constExpr(r: *Reader, w: ?*Writer, index: []const u32) !void {
+/// Write a constant expression with the functions' new indices.
+fn copyConstant(r: *Reader, w: *Writer, index: []const u32) !void {
     while (true) {
-        const start = r.pos;
-        const opcode = try r.byte();
-        if (opcode == op.ref_func and w != null) {
-            const function = try r.uleb(u32);
-            try w.?.byte(op.ref_func);
-            try w.?.uleb(index[function]);
-            continue;
-        }
-        try wasm_codec.skipImmediates(r, opcode);
-        if (w) |to| try to.bytes(r.buf[start..r.pos]);
-        if (opcode == op.end) return;
+        const item = try wasm_ops.readOp(r);
+        if (item.opcode == op.ref_func) {
+            try w.byte(op.ref_func);
+            try w.uleb(index[item.imm_u32]);
+        } else try w.bytes(r.buf[item.start..item.end]);
+        if (item.opcode == op.end) return;
     }
 }
 
@@ -158,7 +153,8 @@ const Module = struct {
     global_types: std.ArrayList(u8) = .empty,
     mem64: bool = true,
     table64: bool = true,
-    /// Functions in the table; and those that something else than a function of the program may call.
+    /// Functions that a call through the table may be of: those that are in it, or get there by a reference. And those
+    /// that something else than a function of the program may call.
     in_table: std.DynamicBitSetUnmanaged = .{},
     is_entry: std.DynamicBitSetUnmanaged = .{},
     /// The functions of the program, from the first that is not imported.
@@ -205,7 +201,7 @@ const Module = struct {
                 .global => for (0..try r.uleb(usize)) |_| {
                     try m.global_types.append(arena, try r.byte());
                     _ = try r.byte();
-                    try constExpr(&r, null, &.{});
+                    try m.readConstant(&r);
                 },
                 .@"export" => for (0..try r.uleb(usize)) |_| {
                     _ = try r.name();
@@ -216,7 +212,7 @@ const Module = struct {
                 .start => try setChecked(&m.is_entry, try r.uleb(u32)),
                 .element => for (0..try r.uleb(usize)) |_| {
                     if (try r.uleb(u32) != 0) return error.UnsupportedElementFlags;
-                    try constExpr(&r, null, &.{});
+                    try m.readConstant(&r);
                     for (0..try r.uleb(usize)) |_| try setChecked(&m.in_table, try r.uleb(u32));
                 },
                 .code => try m.readBodies(&r),
@@ -225,6 +221,14 @@ const Module = struct {
         }
         if (m.bodies.len != m.func_types.items.len - m.imported()) return error.MalformedWasmCode;
         return m;
+    }
+
+    fn readConstant(m: *Module, r: *Reader) !void {
+        while (true) {
+            const item = try wasm_ops.readOp(r);
+            if (item.opcode == op.ref_func) try setChecked(&m.in_table, item.imm_u32);
+            if (item.opcode == op.end) return;
+        }
     }
 
     fn setChecked(set: *std.DynamicBitSetUnmanaged, index: u32) !void {
@@ -321,8 +325,7 @@ const Forking = struct {
                 op.call_indirect, op.return_call_indirect => {
                     try callers_of_type[same_type[item.imm_u32]].append(arena, function);
                 },
-                // Whoever gets the reference may call it.
-                op.ref_func => m.is_entry.set(item.imm_u32),
+                op.ref_func => try Module.setChecked(&m.in_table, item.imm_u32),
                 else => {},
             };
         }
@@ -633,7 +636,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
                 try w.uleb(count + Added.global_count);
                 for (0..count) |_| {
                     try w.bytes(try r.take(2));
-                    try constExpr(&r, &w, index);
+                    try copyConstant(&r, &w, index);
                 }
                 try w.bytes(&Added.globals);
             },
@@ -654,7 +657,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8) !Result {
                 try w.uleb(count);
                 for (0..count) |_| {
                     try w.uleb(try r.uleb(u32));
-                    try constExpr(&r, &w, index);
+                    try copyConstant(&r, &w, index);
                     const functions = try r.uleb(usize);
                     try w.uleb(functions);
                     for (0..functions) |_| try w.uleb(index[try r.uleb(u32)]);
@@ -926,6 +929,17 @@ test "a call through the table may fork if a function of its type may" {
         [_]u8{ op.global_get, 0, op.@"if", op.void_block, op.i64_const, 8, op.call, Bodies.skip } ++
         [_]u8{ op.local_get, 1, op.call, Bodies.push_i32, op.i64_const, 8, op.call, Bodies.skip } ++
         [_]u8{ op.i32_const, 1, op.call, Bodies.push_i32, op.i64_const, 0, op.@"return", op.end, op.end })));
+}
+
+test "a call through the table may fork if a reference to such a function was made" {
+    const code = [_]u8{ op.call, 4, op.i32_const, 0, op.call_indirect, 3, 0, op.end };
+    const without: Bodies = try .of(&code);
+    defer without.deinit();
+    try testing.expect(std.mem.endsWith(u8, without.all[Bodies.caller], code[2..]));
+
+    const with: Bodies = try .of(&([_]u8{ op.ref_func, 5, op.drop } ++ code));
+    defer with.deinit();
+    try testing.expect(std.mem.indexOf(u8, with.all[Bodies.caller], &.{ op.call_indirect, 3, 0, op.global_get, 0, op.@"if" }) != null);
 }
 
 test "functions that cannot get to fork() have one version" {

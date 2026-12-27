@@ -142,7 +142,8 @@ pub fn afterCalls(arena: std.mem.Allocator, ops: []const ParsedOp, locals: usize
                     };
                     if (ops[start].opcode == op.loop) block.label.copy(loops.get(start).?) else block.label.copy(live);
                     // The labels of the catch clauses are those outside of the try_table.
-                    for (ops[start].catches) |clause| _ = block.caught.unite(try w.label(outside, clause.label));
+                    var clauses = ops[start].catches.iterate();
+                    while (clauses.next()) |clause| _ = block.caught.unite(try w.label(outside, clause.label));
                 },
                 op.@"else" => {
                     const block = w.top();
@@ -164,7 +165,8 @@ pub fn afterCalls(arena: std.mem.Allocator, ops: []const ParsedOp, locals: usize
                 op.br_if => _ = live.unite(try w.label(w.depth, item.imm_u32)),
                 op.br_table => {
                     live.clear();
-                    for (item.labels) |l| _ = live.unite(try w.label(w.depth, l));
+                    var labels = item.labels.iterate();
+                    while (labels.next()) |l| _ = live.unite(try w.label(w.depth, l));
                 },
                 op.@"return", op.@"unreachable" => live.clear(),
                 op.throw, op.throw_ref => live.copy(w.top().caught),
