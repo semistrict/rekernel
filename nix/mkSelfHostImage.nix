@@ -27,7 +27,7 @@ in
   # Files and directories to add, as in `mkUnikernel`: { "/src/wabt" = ...; }
   assets ? { },
   memoryMiB ? 4096,
-  # The rest goes to `mkUnikernel` (`fuse`, `lto`, `pgoWorkload`, `opt`, ...).
+  # The rest goes to `mkUnikernel` (`mode`, `lto`, `pgoWorkload`, `opt`, ...).
   ...
 }@args:
 let

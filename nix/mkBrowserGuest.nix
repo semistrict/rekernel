@@ -4,7 +4,7 @@
 # Declarative Nix builder for a browser-hosted pure-Wasm64 Linux 7.4 guest.
 #
 # Produces a combined output directory with:
-#   - `$out/kernel.wasm`       — `--target web` Linux 7.4 SMP browser kernel with `init` fused in
+#   - `$out/kernel.wasm`       — `--target web` Linux 7.4 SMP browser kernel with `init` linked in
 #                                (uses rekernel's standard Linux 7.4 kernelKit by default when
 #                                neither `kitDir` nor `linuxSrc` is given; omit with `buildKernel = false`)
 #   - `$out/tools.kwsparse.gz` — gzipped KWSPARS1 sparse ext4 tools disk for OPFS caching
@@ -95,8 +95,6 @@ in
   # PID 1 init source (`.c`, `.zig`, `.o`, or derivation) linked into the `--target web` kernel.
   # Defaults to unkernel's `guest/src/rk_browser_init.c`.
   init ? "${guestSrc}/rk_browser_init.c",
-  # Optional additional fused apps linked into the kernel alongside `init`.
-  initApps ? [ ],
   # Optional files embedded into the kernel's CPIO initramfs.
   initAssets ? { },
   cmdline ? "console=hvc0 quiet",
@@ -181,13 +179,11 @@ let
       mkUnikernel {
         name = "${name}-kernel";
         target = "web";
-        # The init is PID 1.
-        fuse = "always";
+        # The init is PID 1, and the programs are on the tools disk.
+        mode = "separate";
         kitDir = effectiveKitDir;
-        apps = [ { name = "init"; path = init; } ] ++ initApps;
         assets = initAssets;
-        cmd = [ "init" ];
-        inherit cmdline memoryMiB opt extraSealFlags;
+        inherit init cmdline memoryMiB opt extraSealFlags;
       }
     else
       null;

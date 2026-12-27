@@ -25,6 +25,7 @@
           default = rekernel.lib.${system}.mkUnikernel {
             name = "hello-unikernel";
             inherit kitDir;
+            mode = "fused";
             apps = [
               { name = "hello"; path = ./hello.c; }
             ];

@@ -37,7 +37,7 @@ for program in mmu interrupts; do
 done
 # The same tests of fork(), where a process has an address space.
 program_cc pic-fork-mmu -DOWN_ADDRESSES "$repo/unkernel/test/programs/forks.c" -o "$tmp/mmu-forks"
-"$rekernel" seal --target web --fuse always --kit "$kit" \
-	--app "init=$repo/unkernel/test/programs/init.c" --cmd init \
+"$rekernel" seal --target web --mode separate --kit "$kit" \
+	--init "$repo/unkernel/test/programs/init.c" \
 	--asset "$tmp/prog:/bin/prog" --asset "$tmp/forks:/bin/forks" --asset "$tmp/mmu:/bin/mmu" \
 	--asset "$tmp/mmu-forks:/bin/mmu-forks" --asset "$tmp/interrupts:/bin/interrupts" --mem 256 "$@" -o "$out"

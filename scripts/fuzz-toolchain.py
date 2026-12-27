@@ -349,22 +349,22 @@ def phase_seal_cli(rng: random.Random, rekernel_bin: str, iters: int, tmpdir: Pa
             # Mutated --spec JSON
             spec_file = tmpdir / f"spec_{i}.json"
             spec_file.write_bytes(mutate_bytes(rng, rng.choice(base_specs), max_ops=6))
-            argv = [rekernel_bin, "seal", "--spec", str(spec_file), "-o", str(out_bin)]
+            argv = [rekernel_bin, "seal", "--mode", "fused", "--spec", str(spec_file), "-o", str(out_bin)]
         elif case == 1:
             # Mutated .o passed as --app
             obj_file = tmpdir / f"bad_{i}.o"
             obj_file.write_bytes(mutate_bytes(rng, b"\x00asm\x01\x00\x00\x00\x00\x0a\x07linking\x02\x08\x01\x00", max_ops=8))
-            argv = [rekernel_bin, "seal", "--app", str(obj_file), "-o", str(out_bin)]
+            argv = [rekernel_bin, "seal", "--mode", "fused", "--app", str(obj_file), "-o", str(out_bin)]
         elif case == 2:
             # Mutated base initrd passed as --base-initrd
             cpio_file = tmpdir / f"bad_{i}.cpio"
             cpio_file.write_bytes(mutate_bytes(rng, b"070701" + b"0" * 104 + b"TRAILER!!!\x00", max_ops=8))
-            argv = [rekernel_bin, "seal", "--base-initrd", str(cpio_file), "-o", str(out_bin)]
+            argv = [rekernel_bin, "seal", "--mode", "fused", "--base-initrd", str(cpio_file), "-o", str(out_bin)]
         else:
             # Mutated CLI flags (-p, --env, --asset, --memory)
             bad_port = "".join(rng.choices("0123456789:/tcpudp:-!", k=rng.randint(1, 16)))
             bad_env = "".join(rng.choices("ABC=123\t ", k=rng.randint(1, 16)))
-            argv = [rekernel_bin, "seal", "-p", bad_port, "--env", bad_env, "-o", str(out_bin)]
+            argv = [rekernel_bin, "seal", "--mode", "fused", "-p", bad_port, "--env", bad_env, "-o", str(out_bin)]
 
         rc, _, err, leaked = run_checked(argv, timeout=15.0)
         assert leaked == 0, f"rekernel seal leaked child process on iter {i}"
@@ -499,7 +499,7 @@ def phase_synth(rng: random.Random, rekernel_bin: str, kit_dir: str, iters: int,
         spec_path.write_text(json.dumps(manifest))
 
         rc, out, err, leaked = run_checked(
-            [rekernel_bin, "seal", "--spec", str(spec_path), "--opt", "O0", "-o", str(bin_path)],
+            [rekernel_bin, "seal", "--mode", "fused", "--spec", str(spec_path), "--opt", "O0", "-o", str(bin_path)],
             timeout=180.0,
             env=tc_env,
         )
@@ -609,7 +609,7 @@ def phase_exec(
                 "snapshot": snap,
             }))
             rc, _, err, leaked = run_checked(
-                [rekernel_bin, "seal", "--spec", str(spec_p), "--opt", "O0", "-o", str(out_bin)],
+                [rekernel_bin, "seal", "--mode", "fused", "--spec", str(spec_p), "--opt", "O0", "-o", str(out_bin)],
                 timeout=180.0,
                 env=tc_env,
             )
@@ -641,7 +641,7 @@ def phase_exec(
             }))
             extra_flags = ["--emit-wasm", save_wasm_out] if (save_wasm_out and not snap) else []
             rc, _, err, leaked = run_checked(
-                [rekernel_bin, "seal", "--spec", str(spec_p), "--opt", "O0", *extra_flags, "-o", str(out_bin)],
+                [rekernel_bin, "seal", "--mode", "fused", "--spec", str(spec_p), "--opt", "O0", *extra_flags, "-o", str(out_bin)],
                 timeout=180.0,
                 env=tc_env,
             )
@@ -1344,7 +1344,7 @@ def phase_wasm_exec(rng: random.Random, rekernel_bin: str, iters: int, tmpdir: P
             bp = tmpdir / f"atk_{name}.bin"
             wp.write_bytes(wasm_bytes)
             rc, out, err, leaked = run_checked(
-                [rekernel_bin, "seal", "--kernel", str(wp), "--opt", "O0", "--shards", "1", "-o", str(bp)],
+                [rekernel_bin, "seal", "--mode", "fused", "--kernel", str(wp), "--opt", "O0", "--shards", "1", "-o", str(bp)],
                 timeout=60.0,
             )
             assert leaked == 0, f"seal {name} leaked child process!"
@@ -1394,7 +1394,7 @@ def phase_wasm_exec(rng: random.Random, rekernel_bin: str, iters: int, tmpdir: P
             # 1) Unoptimized reference (-O0, full Zig safety checks)
             b_o0 = tmpdir / f"diff_{dp}_O0"
             rc, _, err, leaked = run_checked(
-                [rekernel_bin, "seal", "--kernel", str(wp), "--opt", "O0", "--shards", "1", "-o", str(b_o0)],
+                [rekernel_bin, "seal", "--mode", "fused", "--kernel", str(wp), "--opt", "O0", "--shards", "1", "-o", str(b_o0)],
                 timeout=60.0,
             )
             assert rc == 0 and leaked == 0, f"diff_{dp} O0 seal failed: {err.decode('utf-8', 'replace')}"
@@ -1407,7 +1407,7 @@ def phase_wasm_exec(rng: random.Random, rekernel_bin: str, iters: int, tmpdir: P
             # 2) Aggressive C compiler + ThinLTO (-O3 --lto)
             b_o3 = tmpdir / f"diff_{dp}_O3_lto"
             rc, _, err, leaked = run_checked(
-                [rekernel_bin, "seal", "--kernel", str(wp), "--opt", "O3", "--lto", "--shards", "2", "-o", str(b_o3)],
+                [rekernel_bin, "seal", "--mode", "fused", "--kernel", str(wp), "--opt", "O3", "--lto", "--shards", "2", "-o", str(b_o3)],
                 timeout=90.0,
             )
             assert rc == 0 and leaked == 0, f"diff_{dp} O3+LTO seal failed: {err.decode('utf-8', 'replace')}"
@@ -1426,7 +1426,7 @@ def phase_wasm_exec(rng: random.Random, rekernel_bin: str, iters: int, tmpdir: P
                 assert rc == 0 and leaked == 0, f"wasm-opt failed on diff_{dp}: {err.decode('utf-8', 'replace')}"
                 b_wopt = tmpdir / f"diff_{dp}_wopt"
                 rc, _, err, leaked = run_checked(
-                    [rekernel_bin, "seal", "--kernel", str(wp_opt), "--opt", "O3", "--shards", "1", "-o", str(b_wopt)],
+                    [rekernel_bin, "seal", "--mode", "fused", "--kernel", str(wp_opt), "--opt", "O3", "--shards", "1", "-o", str(b_wopt)],
                     timeout=60.0,
                 )
                 assert rc == 0 and leaked == 0, f"diff_{dp} wasm-opt seal failed: {err.decode('utf-8', 'replace')}"
@@ -1442,7 +1442,7 @@ def phase_wasm_exec(rng: random.Random, rekernel_bin: str, iters: int, tmpdir: P
                 pgo_dir.mkdir(exist_ok=True)
                 b_pgo_gen = tmpdir / f"diff_{dp}_pgo_gen"
                 rc, _, err, leaked = run_checked(
-                    [rekernel_bin, "seal", "--kernel", str(wp), "--opt", "O3", "--shards", "1", "--pgo-gen", str(pgo_dir), "-o", str(b_pgo_gen)],
+                    [rekernel_bin, "seal", "--mode", "fused", "--kernel", str(wp), "--opt", "O3", "--shards", "1", "--pgo-gen", str(pgo_dir), "-o", str(b_pgo_gen)],
                     timeout=90.0,
                 )
                 assert rc == 0 and leaked == 0, f"PGO gen seal failed: {err.decode('utf-8', 'replace')}"
@@ -1464,7 +1464,7 @@ def phase_wasm_exec(rng: random.Random, rekernel_bin: str, iters: int, tmpdir: P
                 assert rc == 0 and leaked == 0, f"llvm-profdata merge failed: {err.decode('utf-8', 'replace')}"
                 b_pgo_use = tmpdir / f"diff_{dp}_pgo_use"
                 rc, _, err, leaked = run_checked(
-                    [rekernel_bin, "seal", "--kernel", str(wp), "--opt", "O3", "--shards", "1", "--pgo-use", str(profdata), "-o", str(b_pgo_use)],
+                    [rekernel_bin, "seal", "--mode", "fused", "--kernel", str(wp), "--opt", "O3", "--shards", "1", "--pgo-use", str(profdata), "-o", str(b_pgo_use)],
                     timeout=90.0,
                 )
                 assert rc == 0 and leaked == 0, f"PGO use seal failed: {err.decode('utf-8', 'replace')}"
@@ -1496,7 +1496,7 @@ def phase_wasm_exec(rng: random.Random, rekernel_bin: str, iters: int, tmpdir: P
             wp.write_bytes(mutated)
 
             rc, _, err, leaked = run_checked(
-                [rekernel_bin, "seal", "--kernel", str(wp), "--opt", opt_flag, "--shards", "1", "-o", str(bp)],
+                [rekernel_bin, "seal", "--mode", "fused", "--kernel", str(wp), "--opt", opt_flag, "--shards", "1", "-o", str(bp)],
                 timeout=45.0,
             )
             err_s = err.decode("utf-8", "replace")

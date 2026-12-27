@@ -297,10 +297,10 @@
 
           # The same tools, but in a native image with its kernel, which builds what goes into the
           # next one: LLVM runs at native speed, on as many CPUs as there are.
-          selfHostImage = mkSelfHost "always";
+          selfHostImage = mkSelfHost "fused";
           # The same of programs that each have an address space of their own.
-          selfHostProgramsImage = mkSelfHost "never";
-          mkSelfHost = fuse:
+          selfHostProgramsImage = mkSelfHost "separate";
+          mkSelfHost = mode:
             let
               packageSet = self.lib.${system}.mkUnikernelPkgs { cxxSysroot = libcxx; };
               linkMode = "relocatable";
@@ -308,7 +308,7 @@
             pkgs.lib.makeOverridable self.lib.${system}.mkSelfHostImage {
               name = "rekernel-selfhost";
               kitDir = kernelKit;
-              inherit sysroot libcxx fuse;
+              inherit sysroot libcxx mode;
               llvm = self.lib.${system}.mkLlvmWasm64 {
                 inherit sysroot libcxx linkMode;
                 buildDevLibs = false;

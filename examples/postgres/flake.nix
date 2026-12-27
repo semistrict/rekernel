@@ -31,6 +31,7 @@
           default = rekernel.lib.${system}.mkUnikernel {
             name = "postgres-unikernel";
             inherit kitDir;
+            mode = "separate";
             apps = [
               { name = "postgres"; pkg = pg; bin = "postgres"; }
               { name = "initdb";   pkg = pg; bin = "initdb"; }

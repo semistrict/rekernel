@@ -9,8 +9,8 @@
 #
 # and where programs can have address spaces of their own (Linux, and Macs with Apple silicon):
 #
-#   fuse               which programs `rekernel seal` makes a part of the kernel, and which not, in native
-#                      images and in those for a browser (test/fuse.sh)
+#   modes              programs that are a part of the kernel, and those that have address spaces of their own,
+#                      in native images and in those for a browser (test/modes.sh)
 #   programs           memory, files, fork(), signals, interrupts and CPUs of such programs, by the tests of
 #                      those that a browser's guest runs (unkernel/test/programs) and of `cow-fork`,
 #                      their connections with this machine (test/sockets.sh), and the life of
@@ -43,7 +43,7 @@ let
     opt = "O2";
     memoryMiB = 2048;
     inherit cmdline;
-    fuse = "always";
+    mode = "fused";
     apps = [ { name = "cow-fork-stress"; path = "${../test/fixtures/cow-fork-stress.c}"; } ];
     entrypoint = [ "/usr/bin/cow-fork-stress" ];
   };
@@ -75,6 +75,7 @@ let
     opt = "O2";
     memoryMiB = 2048;
     inherit cmdline;
+    mode = "separate";
     # Some are given as any other files.
     apps = map (name: { inherit name; path = "${linkedPrograms}/bin/${name}"; })
       (lib.subtractLists programFiles (lib.attrNames programs));
@@ -91,30 +92,29 @@ let
     kitDir = kernelKit;
     opt = "O2";
     inherit cmdline;
-    fuse = "always";
+    mode = "fused";
     apps = [ { name = "contained"; path = containedSource; } ];
     entrypoint = [ "/usr/bin/contained" ];
   };
 
-  # For test/fuse.sh, which has the names say what `seal` makes of the programs.
-  fuseImages = pkgs.linkFarm "rekernel-fuse-images" (lib.concatLists (lib.mapAttrsToList (name: { apps, fuse ? "auto" }:
+  # For test/modes.sh, which knows the mode by the name.
+  modeImages = pkgs.linkFarm "rekernel-mode-images" (lib.concatLists (lib.mapAttrsToList (name: { mode, apps }:
     map (target:
       let
         file = "${name}${lib.optionalString (target == "web") ".wasm"}";
         image = mkUnikernel {
-          inherit name fuse target cmdline;
+          inherit name mode target cmdline;
           kitDir = kernelKit;
           opt = "O1";
-          apps = map (app: { name = app; path = "${../test/fixtures/fuse}/${app}.c"; }) apps;
+          apps = map (app: { name = app; path = "${../test/fixtures/modes}/${app}.c"; }) apps;
         };
       in
       { name = file; path = "${image}/bin/${file}"; }) [ "native" "web" ]) {
-    alone-fused.apps = [ "alone" ];
-    forks-separate.apps = [ "forks" ];
-    spawns-separate.apps = [ "spawns" ];
-    both-separate.apps = [ "alone" "forks" ];
-    asked-separate = { apps = [ "alone" ]; fuse = "never"; };
-    asked-fused = { apps = [ "alone" "forks" ]; fuse = "always"; };
+    alone-fused = { mode = "fused"; apps = [ "alone" ]; };
+    alone-separate = { mode = "separate"; apps = [ "alone" ]; };
+    forks-separate = { mode = "separate"; apps = [ "forks" ]; };
+    spawns-separate = { mode = "separate"; apps = [ "spawns" ]; };
+    both-separate = { mode = "separate"; apps = [ "alone" "forks" ]; };
   }));
 
   serversFiles = import ./programFiles.nix { inherit pkgs; } {
@@ -146,6 +146,7 @@ let
     opt = "O2";
     memoryMiB = 2048;
     inherit cmdline;
+    mode = "separate";
     inherit (serversFiles) apps;
     assets = lib.genAttrs [ "/bin" "/etc" "/tmp" "/usr" ] (directory: "${serversFiles.rootfs}${directory}") // {
       "/tests" = "${../test/servers}";
@@ -279,9 +280,9 @@ in
   selfhost = mkCheck "selfhost" (buildAgain selfHostImage);
 }
 // lib.optionalAttrs (isLinux || pkgs.stdenv.hostPlatform.isAarch64) {
-  fuse = mkCheck "fuse" ''
+  modes = mkCheck "modes" ''
     PATH="$PATH:${lib.makeBinPath [ pkgs.nodejs_24 ]}" LOGS="$PWD/logs" \
-      bash ${../test}/fuse.sh ${fuseImages} ${browserHost} | tee -a "$out"
+      bash ${../test}/modes.sh ${modeImages} ${browserHost} | tee -a "$out"
   '';
 
   programs = mkCheck "programs" ''

@@ -2,12 +2,12 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 rekernel contributors
 #
-# fuse.sh IMAGES [UNKERNEL_JS]: whether `rekernel seal` made each program a part of the kernel or gave it an address
-# space of its own, and whether it works as that. IMAGES has images of test/fixtures/fuse, called NAME-fused or
-# NAME-separate for what they have to be, and NAME-fused.wasm or NAME-separate.wasm for a browser, which Node.js boots
-# by UNKERNEL_JS (unkernel/js). $LOGS has the output of each afterwards.
+# modes.sh IMAGES [UNKERNEL_JS]: whether programs work as a part of the kernel and in address spaces of their own.
+# IMAGES has images of test/fixtures/modes, called NAME-fused or NAME-separate for their mode, and NAME-fused.wasm or
+# NAME-separate.wasm for a browser, which Node.js boots by UNKERNEL_JS (unkernel/js). $LOGS has the output of each
+# afterwards.
 #
-# With one CPU a browser's kernel is another. A native fused program can only fork() with a CPU for each process.
+# With one CPU a browser's kernel is another.
 set -uo pipefail
 images="$1" js="${2:-}" here="$(cd "$(dirname "$0")" && pwd)"
 logs="${LOGS:-$(mktemp -d)}"

@@ -59,8 +59,10 @@ const USAGE =
     \\  --kit PATH              Wasm64 SMP unikernel link kit (kernel/ + sysroot/) [REKERNEL_KIT]
     \\  --kernel PATH           Pre-linked wasm64 unikernel .wasm module [REKERNEL_KERNEL]
     \\  --app NAME=PATH         Wasm64 app (.o/.a/Nix bin/.c/.zig) of the image (repeatable)
-    \\  --fuse HOW              Whether apps are a part of the kernel: always, never (each has an address space of
-    \\                          its own) or auto, which does with one that starts no others (default: auto)
+    \\  --mode MODE             How the image has its programs. There is no default:
+    \\                            fused     as a part of the kernel
+    \\                            separate  each with an address space of its own, in which it can fork()
+    \\  --init PATH             With --mode separate: PID 1 (.c/.zig/.o) instead of rekernel's own
     \\  --asset HOST:GUEST      Copy host file or directory into guest initrd (repeatable)
     \\  --initrd PATH           Optional base CPIO initrd archive
     \\  -e, --env K=V           Default environment variable inside guest (repeatable)
@@ -457,7 +459,8 @@ pub fn main(init: std.process.Init) !void {
 
     var emit_wasm: ?[]const u8 = null;
     var seal_target: seal.TargetKind = .native;
-    var fuse: ?spec_mod.Fuse = null;
+    var mode: ?spec_mod.Mode = null;
+    var init_override: ?[]const u8 = null;
     var wasm_ld: ?[]const u8 = env_map.get("REKERNEL_WASM_LD");
     var wasm_clang: ?[]const u8 = env_map.get("REKERNEL_WASM_CLANG");
     var wasm_opt_bin: ?[]const u8 = env_map.get("REKERNEL_WASM_OPT");
@@ -532,13 +535,16 @@ pub fn main(init: std.process.Init) !void {
                     .path = s,
                 });
             }
-        } else if (std.mem.eql(u8, a, "--fuse") and i + 1 < rest.len) {
+        } else if (std.mem.eql(u8, a, "--mode") and i + 1 < rest.len) {
             i += 1;
-            fuse = std.meta.stringToEnum(spec_mod.Fuse, rest[i]) orelse {
-                const msg = try std.fmt.allocPrint(arena, "rekernel seal: invalid --fuse '{s}' (expected auto, always or never)\n", .{rest[i]});
+            mode = std.meta.stringToEnum(spec_mod.Mode, rest[i]) orelse {
+                const msg = try std.fmt.allocPrint(arena, "rekernel seal: invalid --mode '{s}' (expected fused or separate)\n", .{rest[i]});
                 try std.Io.File.stderr().writeStreamingAll(io, msg);
                 c._exit(1);
             };
+        } else if (std.mem.eql(u8, a, "--init") and i + 1 < rest.len) {
+            i += 1;
+            init_override = rest[i];
         } else if (std.mem.eql(u8, a, "--asset") and i + 1 < rest.len) {
             i += 1;
             try cli_assets.append(arena, try spec_mod.parseAssetArg(rest[i]));
@@ -668,7 +674,8 @@ pub fn main(init: std.process.Init) !void {
     if (initrd_override) |bi| spec.base_initrd = bi;
     if (mem_override) |m| spec.memory_mib = m;
     if (cmdline_override) |cl| spec.cmdline = cl;
-    if (fuse) |f| spec.fuse = f;
+    if (mode) |m| spec.mode = m;
+    if (init_override) |path| spec.init = path;
 
     for (cli_apps.items) |app| try spec.apps.append(arena, app);
     for (cli_assets.items) |asset| try spec.assets.append(arena, asset);

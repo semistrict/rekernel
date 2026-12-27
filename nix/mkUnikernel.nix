@@ -7,6 +7,7 @@
 #   rekernel.lib.${system}.mkUnikernel {
 #     name = "my-postgres";
 #     kitDir = /path/to/unikernel-smp;
+#     mode = "separate";
 #     apps = [
 #       { name = "postgres"; pkg = pkgsWasm64.postgresql_17; bin = "postgres"; }
 #       { name = "initdb";   pkg = pkgsWasm64.postgresql_17; bin = "initdb"; }
@@ -84,9 +85,11 @@ in
   pgoProfile ? null,
   pgoWorkload ? null,
   pgoNativeBuildInputs ? [ ],
-  # Whether the programs are fused into the kernel: "always", "never" (each has an address space of its
-  # own), or "auto", which does if there is one, that starts no others.
-  fuse ? "auto",
+  # How the image has its programs: "fused" (as a part of the kernel) or "separate" (each with an address
+  # space of its own, in which it can `fork()`).
+  mode,
+  # For "separate": the source or object of PID 1, in place of guest/init.c.
+  init ? null,
   # Output target: "native" (wasm2c AOT executable/lib) or "web" (browser .wasm bundle, omits __uk_cow_start for browser SMP).
   target ? "native",
   emitWasmOnly ? false,
@@ -114,12 +117,13 @@ let
 
   specData =
     {
-      inherit name memoryMiB entrypoint cmd cmdline snapshot snapshotDaxMiB fuse;
+      inherit name memoryMiB entrypoint cmd cmdline snapshot snapshotDaxMiB mode;
       apps = normalizedApps;
       assets = assetList;
       env = envList;
       ports = map toString ports;
     }
+    // lib.optionalAttrs (init != null) { init = "${init}"; }
     // lib.optionalAttrs (kitDirStr != null) { kitDir = kitDirStr; }
     // lib.optionalAttrs (kernelWasmStr != null) { kernelWasm = kernelWasmStr; }
     // lib.optionalAttrs (baseInitrdStr != null) { baseInitrd = baseInitrdStr; };

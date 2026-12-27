@@ -24,6 +24,7 @@
 #   myApp = rekernel.lib.${system}.mkUnikernel {
 #     name = "my-app";
 #     kitDir = customKit;
+#     mode = "fused";
 #     apps = [ ... ];
 #   };
 {

@@ -20,8 +20,8 @@ rekernel="$repo/zig-out/bin/rekernel"
 mkdir -p "$out_dir"
 
 # 1. Seal the --target web kernel with test/servers/init.c as PID 1.
-"$rekernel" seal --target web --fuse always --kit "$kit" \
-	--app "init=$repo/test/servers/init.c" --cmd init \
+"$rekernel" seal --target web --mode separate --kit "$kit" \
+	--init "$repo/test/servers/init.c" \
 	--mem 512 -o "$out_dir/server-test.wasm"
 
 # 2. Build a minimal ext4 tools disk containing pic-mmu PostgreSQL 17, Redis 8,

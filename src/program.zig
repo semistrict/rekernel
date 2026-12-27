@@ -52,36 +52,6 @@ pub fn inspect(file: []const u8) !?Info {
     return info;
 }
 
-/// Whether a program that the linker made can start other processes, or copies of its own. The linker has left out what
-/// it cannot get to.
-pub fn startsProcesses(linked: []const u8) !bool {
-    if (try wasm_fork.importsStartUnwind(linked)) return true;
-    // All else in the C library that does, such as `system()`, uses one of these.
-    return definesAny(linked, &.{ "posix_spawn", "vfork_call" });
-}
-
-/// Whether the names that the linker gave the functions of a module have one of `names`.
-fn definesAny(module: []const u8, names: []const []const u8) !bool {
-    const function_names = 1;
-    var sections: Reader = .{ .buf = module, .pos = wasm_codec.header.len };
-    while (!sections.atEnd()) {
-        const id: wasm_codec.Section = @fromBackingInt(@intCast(try sections.byte()));
-        var section: Reader = .{ .buf = try sections.take(try sections.uleb(usize)) };
-        if (id != .custom or !std.mem.eql(u8, try section.name(), "name")) continue;
-        while (!section.atEnd()) {
-            const kind = try section.byte();
-            var functions: Reader = .{ .buf = try section.take(try section.uleb(usize)) };
-            if (kind != function_names) continue;
-            for (0..try functions.uleb(usize)) |_| {
-                try functions.skipLeb();
-                const name = try functions.name();
-                for (names) |wanted| if (std.mem.eql(u8, name, wanted)) return true;
-            }
-        }
-    }
-    return false;
-}
-
 /// Finish a program that the linker made. Takes `linked`, and returns the program, both of `gpa`. It frees what it
 /// is done with as early as it can: programs are large, and a guest that links them small.
 pub fn finish(gpa: std.mem.Allocator, linked: []u8, memory: Memory) ![]u8 {
@@ -130,16 +100,4 @@ test "a program is told from other files" {
     // A relocatable object
     try testing.expectEqual(null, try inspect("\x00asm\x01\x00\x00\x00" ++ "\x01\x04\x01\x60\x00\x00"));
     try testing.expectError(error.TruncatedWasm, inspect(file[0..20]));
-}
-
-test "a program that starts processes is told from others" {
-    const testing = std.testing;
-    const header = "\x00asm\x01\x00\x00\x00";
-    // Names of the module and of its functions 3 and 4.
-    const names = header ++ "\x00\x1f\x04name" ++ "\x00\x02\x01m" ++ "\x01\x14\x02" ++ "\x03\x04main" ++ "\x04\x0bposix_spawn";
-    try testing.expect(try startsProcesses(names));
-    try testing.expect(!try startsProcesses(header ++ "\x00\x0f\x04name" ++ "\x01\x08\x01" ++ "\x03\x05spawn"));
-    try testing.expect(!try startsProcesses(header));
-    // It imports asyncify.start_unwind: crt0_fork.o has it for fork().
-    try testing.expect(try startsProcesses(header ++ "\x02\x19\x01" ++ "\x08asyncify" ++ "\x0cstart_unwind" ++ "\x00\x00"));
 }

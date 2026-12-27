@@ -43,7 +43,7 @@ multi-process SMP, sandboxed native binary (an **unkernel unikernel**) — using
   at build time (`apps = [ ... ]` in Nix or `--app` in `rekernel seal`), or run
   scripts through an included interpreter (`lua`, `python3`, SQL, etc.).
 - **Unikernel-level isolation boundary:** Programs that are
-  [fused into the kernel](#fused-programs-and-programs-with-address-spaces-of-their-own)
+  [fused into the kernel](#the-two-modes-fused-and-separate)
   share its Wasm64 linear memory (with COW userland globals per forked process),
   and others are kept apart by the checks of compiled code; the
   hard isolation boundary is around the unikernel itself (Wasm64 SFI + CFI +
@@ -75,6 +75,7 @@ multi-process SMP, sandboxed native binary (an **unkernel unikernel**) — using
       packages.${system}.default = rekernel.lib.${system}.mkUnikernel {
         name = "postgres-unikernel";
         inherit kitDir;
+        mode = "separate"; # PostgreSQL starts processes: see "The Two Modes"
         apps = [
           { name = "postgres"; pkg = pg; bin = "postgres"; }
           { name = "initdb";   pkg = pg; bin = "initdb"; }
@@ -108,6 +109,7 @@ zig build test
 
 ./zig-out/bin/rekernel seal \
   --kit /path/to/unikernel-smp \
+  --mode fused \
   --app hello=examples/hello/hello.c \
   -e GREET_WHO=wasm64 \
   --entrypoint /usr/bin/hello \
@@ -144,40 +146,38 @@ is available for plain NOMMU position-independent programs. In the flake:
 
 `unkernel/guest/src/rk_browser_init.c` is an init for such a guest.
 
-## Fused Programs, and Programs with Address Spaces of Their Own
+## The Two Modes: Fused and Separate
 
-An image has its programs in one of two ways. `rekernel seal` makes both of the same objects and the same command, for a
-native image and for one in a browser (`--target web`):
+An image has its programs in one of two ways, and you say which: `rekernel seal --mode fused` or `--mode separate`, or
+`mode` in `mkUnikernel` and in a spec. There is no default. Both are for native images and for those in a browser
+(`--target web`), and take the same objects:
 
-| | Fused | Own address spaces |
+| | `fused` | `separate` |
 | --- | --- | --- |
 | The program | is a part of the kernel, and the compiler optimises both as one | is a module of its own, started from its file |
 | A system call | is a function call | is a function call |
 | Its memory | is a part of the kernel's | is an address space from the host's MMU, or from software in a browser |
 | `fork()` | in native images only, with a host process and a CPU for each process | everywhere, with as many processes as there is memory for |
 
-By default a program is fused if it is the only one and starts no others. `seal` finds that out from what the linker
-keeps of it: a program that can get to `fork()`, `posix_spawn()`, `system()` or the like has an address space of its own, as
-all have as soon as there is a second one. Options of `seal` that only a fused program can have, such as `--lib`,
-`--snapshot` and `--deterministic-fuel`, decide too. `--fuse always` or `--fuse never` (`mkUnikernel`'s `fuse`) is for who
-knows better:
+Choose `fused` for one program that starts no others, and `separate` for everything else: whatever gets to `fork()`,
+`posix_spawn()`, `system()` or the like, and all that is made of several programs.
 
 ```sh
-rekernel seal --kit "$KIT" --app hello=hello.c -o hello.image               # fused
-rekernel seal --kit "$KIT" --app server=server.o --app tool=tool.o -o server.image    # each on its own
-rekernel seal --kit "$KIT" --app server=server.o --fuse always -o server.image
+rekernel seal --kit "$KIT" --mode fused --app hello=hello.c -o hello.image
+rekernel seal --kit "$KIT" --mode separate --app server=server.o --app tool=tool.o -o server.image
 ```
 
-Among the files of the image (`--asset`, `mkUnikernel`'s `assets`), those that can be executed and are what
-`mkUnikernelPkgs` or `rekernel _toolchain cc` makes of a program are programs too. An image that has some is one whose
-programs have address spaces of their own.
+`--lib`, `--snapshot` and `--deterministic-fuel` are for `fused`. In a `separate` image, files
+(`--asset`, `mkUnikernel`'s `assets`) that can be executed and are what `mkUnikernelPkgs` or `rekernel _toolchain cc` makes
+of a program are programs too. What the image starts with is an init of rekernel's own (`guest/init.c`), or yours:
+`--init init.c` (`mkUnikernel`'s `init`) is PID 1 then, and gets the command as its arguments.
 
-Native images can have such programs on Linux and on Macs with Apple silicon. The guest's pages are as large as those of
+Native `separate` images are for Linux and for Macs with Apple silicon. The guest's pages are as large as those of
 the machine that seals the image: 4 KiB, or 16 KiB on a Mac. The kit has a kernel for each
 (`mkKernelKit { pageSizes = [ 4 16 ]; }`, the default where hosts can have either).
 
-All of the guest's CPUs are threads of one host process then, and what the image starts with is an init of its own
-(`guest/init.c`). In comparison with fused programs that `fork()`, where each process is a host process:
+All of the guest's CPUs are threads of one host process then. In comparison with fused programs that `fork()`, where each
+process is a host process:
 
 - there can be more processes than CPUs, and `fork()` and `execve()` take a fraction of the time;
 - a trap ends the process by a signal, as an access outside of its memory does, and not the image;
@@ -236,7 +236,7 @@ what is not text). With `-d` nobody types. All that there is of a container is i
 `$REKERNEL_HOME/containers/NAME`), among it `console.log`, which has the output of one in the background.
 
 `rekernel exec` needs an image whose
-[programs have address spaces of their own](#fused-programs-and-programs-with-address-spaces-of-their-own).
+[programs have address spaces of their own](#the-two-modes-fused-and-separate).
 There are only pipes for its programs, no terminal. Without `-i` they get no input.
 
 ### Disks
@@ -312,7 +312,7 @@ images:
 
 ```sh
 # CLI: bake a post-boot SMP snapshot (with optional pre-warmed 512 MiB DAX slot)
-rekernel seal --kit "$KIT" --app myapp=myapp.o --snapshot --snapshot-dax-mib 512 -o build/myapp
+rekernel seal --kit "$KIT" --mode fused --app myapp=myapp.o --snapshot --snapshot-dax-mib 512 -o build/myapp
 
 # Nix: enable declaratively in mkUnikernel
 rekernel.lib.${system}.mkUnikernel {
@@ -335,7 +335,7 @@ sleep fast-forwarding, and a single-CPU execution baton:
 
 ```sh
 # Seal with exact wasm2c fuel instrumentation
-rekernel seal --kit "$KIT" --app myapp=myapp.o --deterministic-fuel -o build/myapp
+rekernel seal --kit "$KIT" --mode fused --app myapp=myapp.o --deterministic-fuel -o build/myapp
 
 # Bit-exact replay with whole-machine SHA-256 verification (128 MiB guest RAM + clock + PRNG + exit)
 ./build/myapp --deterministic --seed 42 --epoch 1704067200 --verify-hash
@@ -391,6 +391,7 @@ customKit = rekernel.lib.${system}.mkKernelKit {
 packages.${system}.default = rekernel.lib.${system}.mkUnikernel {
   name = "my-app";
   kitDir = customKit;
+  mode = "fused";
   apps = [ ... ];
 };
 ```
@@ -419,6 +420,7 @@ representative training workload automatically during `nix build`:
 packages.${system}.default = rekernel.lib.${system}.mkUnikernel {
   name = "postgres-unikernel";
   inherit kitDir;
+  mode = "separate";
   apps = [ { name = "postgres"; pkg = pg; bin = "postgres"; } ];
   ports = [ "15432:5432" ];
   lto = true;
@@ -445,7 +447,7 @@ Or pass a pre-merged profile offline with `pgoProfile = ./my-app.profdata;`.
 ### 1-Step PGO via CLI (`rekernel seal --pgo-cmd`)
 
 ```sh
-rekernel seal --kit "$KIT" --app postgres=postgres_smp.o --lto --opt O3 \
+rekernel seal --kit "$KIT" --mode separate --app postgres=postgres_smp.o --lto --opt O3 \
   --pgo-cmd './scripts/train-pg.sh' \
   -o build/app
 ```
@@ -460,7 +462,7 @@ hot/cold block splitting on Linux `x86_64`).
 
 ```sh
 # 1. Seal an instrumented training binary
-rekernel seal --kit "$KIT" --app postgres=postgres_smp.o --lto --opt O3 \
+rekernel seal --kit "$KIT" --mode separate --app postgres=postgres_smp.o --lto --opt O3 \
   --pgo-gen /tmp/pgo-raw -o build/app-pgo-gen
 
 # 2. Run your representative workload (REKERNEL_PGO_DIR pre-opens rk.profraw
@@ -471,7 +473,7 @@ REKERNEL_PGO_DIR=/tmp/pgo-raw ./build/app-pgo-gen --cpus 8 -- ...
 llvm-profdata merge -o /tmp/app.profdata /tmp/pgo-raw/*.profraw
 
 # 4. Seal the final PGO-optimized binary
-rekernel seal --kit "$KIT" --app postgres=postgres_smp.o --lto --opt O3 \
+rekernel seal --kit "$KIT" --mode separate --app postgres=postgres_smp.o --lto --opt O3 \
   --pgo-use /tmp/app.profdata -o build/app
 ```
 
@@ -492,7 +494,7 @@ See [test/FUZZING.md](test/FUZZING.md):
 zig build test                                            # unit tests + fuzz corpus replay
 zig build fuzz --fuzz=50K                                 # coverage-guided Zig parser/codec/wire fuzzers
 nix build .#checks.x86_64-linux.cow-fork                  # fork, exec, threads, signals, sockets of a native image
-nix build .#checks.x86_64-linux.fuse                      # which programs are fused into the kernel, natively and in Node.js
+nix build .#checks.x86_64-linux.modes                     # both modes, natively and in Node.js
 nix build .#checks.x86_64-linux.programs                  # programs with address spaces of their own, sockets, containers
 nix build .#checks.x86_64-linux.selfhost                  # selfHostImage builds a CMake project on 16 jobs
 python3 scripts/fuzz-toolchain.py --phase wasm-exec       # direct full-Wasm64 -> seal (O0/O3/LTO/PGO) -> execute

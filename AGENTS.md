@@ -58,7 +58,7 @@ emulation, and zero Node.js dependency.
 - `nix/mkUnikernel.nix` — declarative Nix unikernel builder invoking `rekernel seal --spec`
 - `nix/programFiles.nix` — programs of a guest package set in an image, with the links and data of their packages
 - `nix/mkSelfHostImage.nix` — native image of fused LLVM 22, CMake, Ninja and GNU userland that builds wasm64 programs
-- `nix/checks.nix` — tests of native images (`nix build .#checks.<system>.{cow-fork,fuse,selfhost,programs,servers,selfhost-programs}`)
+- `nix/checks.nix` — tests of native images (`nix build .#checks.<system>.{cow-fork,modes,selfhost,programs,servers,selfhost-programs}`)
 - `nix/mkKernelKit.nix` — declarative Nix guest kernel builder with `extraPatches` / `extraConfig` / `extraConfigFragments`
 - `nix/mkBrowserToolsDisk.nix` — declarative Nix builder for sparse ext4/`.kwsparse.gz` browser tools disks (thin `wasm64` OS core + `kwwasi` `wasm32-wasip1` tools + `kwjs` JS tools)
 - `nix/mkWasiGoPackage.nix` — zero-patch `GOOS=wasip1 GOARCH=wasm` Go WASI CLI builder (e.g. `tsgo`)
@@ -83,7 +83,7 @@ emulation, and zero Node.js dependency.
 - `src/program_link.zig` — links such programs, for the toolchain and for `rekernel seal`
 - `src/wasm_static.zig` — programs linked for the one address that they have in an address space of their own
 - `src/wasm_window.zig` — pass over programs of native images, whose address spaces are the host MMU's
-- `src/image_apps.zig` — which programs of an image are fused into its kernel, and which have address spaces of their own
+- `src/image_apps.zig` — makes an image's programs a part of its kernel, or files of its own, as its mode says (`fused`, `separate`)
 - `src/image_programs.zig` — finishes the latter; the guest's file for one only names it
 - `src/program_glue.zig` — C code between the compiled programs and the compiled kernel
 - `guest/init.c` — PID 1 of an image whose command is a program from a file; `rekernel exec` runs programs by its exec server
@@ -102,7 +102,7 @@ emulation, and zero Node.js dependency.
 - `src/seal.zig` — orchestrates asset packing, pure-Wasm64 unikernel linking, and `wasm2c` AOT sealing
 - `scripts/apply-kernel-patches.py` — applies guest kernel patches from `unkernel/kernel/patches/linux/` + downstream `--extra-patch` / `--extra-config`
 - `scripts/bench-selfhost.sh` — times a CMake + Ninja build in self-hosting images against each other and native toolchains
-- `test/fuse.sh` — tests which programs are fused, natively and in Node.js (`test/browser-boot.mjs`)
+- `test/modes.sh` — tests both modes, natively and in Node.js (`test/browser-boot.mjs`)
 - `test/sockets.sh` — tests connections between programs of a native image and the host
 - `test/containers.sh` — tests the life of containers
 - `test/servers/` — tests of PostgreSQL, Redis, git and make, for native images (`nix/checks.nix`) and Node.js (`test/servers.test.ts`)

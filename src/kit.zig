@@ -75,9 +75,4 @@ pub const Kit = struct {
     pub fn library(kit: Kit, a: std.mem.Allocator, name: []const u8) ![]const u8 {
         return std.fmt.allocPrint(a, "{s}/lib/{s}", .{ kit.sysroot, name });
     }
-
-    /// Whether programs with address spaces of their own can be linked with it. Older ones have no start for them.
-    pub fn linksPrograms(kit: Kit, a: std.mem.Allocator, io: std.Io) !bool {
-        return kit.is_smp and native.fileExists(io, try kit.library(a, "crt0_program.o"));
-    }
 };

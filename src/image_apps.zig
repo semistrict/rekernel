@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
-//! Which programs of an image are part of its kernel, and which have address spaces of their own.
-//!
-//! One program that starts no other needs no address space besides the kernel's: fused into it, its system calls are
-//! calls, and the compiler optimises both as one. As soon as there can be two processes, each has an address space.
-//! Both are made of the same objects, so what a program does decides, unless the user has. An object among the image's
-//! files that can be executed is a program too, which something else starts.
+//! The programs of an image that `rekernel seal` is given as objects: made for its kernel, of which they become a part,
+//! or linked as files of the image, for address spaces of their own (`spec.Mode`). Both are made of the same objects.
+//! An object among the image's files that can be executed is a program too, which something else starts.
 
 const std = @import("std");
 const cpio = @import("cpio.zig");
@@ -20,28 +17,29 @@ pub const Options = struct {
     /// Null if the image has a kernel that is linked already, which only runs programs.
     kit: ?Kit,
     compiler: ?GuestCompiler,
-    fuse: spec.Fuse,
-    /// Something else that is asked of the image rules out programs with address spaces of their own.
-    only_fused: bool,
+    mode: spec.Mode,
+    /// Source or object of a PID 1 for `Mode.separate`.
+    init: ?[]const u8,
     /// For objects, which have to stay there until the kernel is linked.
     directory: []const u8,
 };
 
-/// The apps to fuse into the kernel, whose paths are those of relocatable objects then. The others become files of
-/// `rootfs`, and with its own programs are as the linker left them, for `image_programs.zig` to finish. `a` is an arena.
+/// What becomes a part of the kernel of `apps` and `Options.init`, with the paths of relocatable objects. Others become
+/// files of `rootfs`, and with its own programs are as the linker left them, for `image_programs.zig` to finish. `a` is
+/// an arena.
 pub fn place(a: std.mem.Allocator, io: std.Io, apps: []const spec.AppSpec, rootfs: *cpio.RootfsOverlay, options: Options) ![]const spec.AppSpec {
     var jobs: std.ArrayList(Job) = .empty;
+    if (options.mode == .fused) if (try programFile(a, rootfs, apps)) |path| return refuse(path);
+    if (options.init) |path| try jobs.append(a, .{ .source = .{ .init = path }, .index = 0 });
     for (apps) |app| {
         const file = try readIfWasm(a, io, app.path);
         if (file != null and try program.inspect(file.?) != null) {
             // Its package linked it as one already.
+            if (options.mode == .fused) return refuse(app.path);
             try rootfs.addFile(app.guest_path, file.?, 0o755);
         } else try jobs.append(a, .{ .source = .{ .app = app }, .index = jobs.items.len });
     }
-    const apps_len = jobs.items.len;
-
-    const can_be_programs = !options.only_fused and options.kit != null and try options.kit.?.linksPrograms(a, io);
-    if (can_be_programs and options.fuse != .always) {
+    if (options.mode == .separate and options.kit != null) {
         for (try executables(a, rootfs, apps)) |file| try jobs.append(a, .{ .source = .{ .file = file }, .index = jobs.items.len });
     }
     if (jobs.items.len == 0) return &.{};
@@ -51,40 +49,41 @@ pub fn place(a: std.mem.Allocator, io: std.Io, apps: []const spec.AppSpec, rootf
         .compiler = options.compiler orelse return error.MissingUnikernelKit,
         .sysroot = options.kit.?.sysroot,
         .directory = options.directory,
-        .link = switch (options.fuse) {
-            .always => .no,
-            .never => .yes,
-            .auto => if (!can_be_programs)
-                .no
-            else if (jobs.items.len > 1 or apps_len == 0 or try hasProgram(a, rootfs))
-                .yes
-            else
-                .to_see,
-        },
+        .mode = options.mode,
     };
     try build.all(a, jobs.items);
-    const separate = switch (build.link) {
-        .no => false,
-        .yes => true,
-        .to_see => try program.startsProcesses(jobs.items[0].linked.?),
-    };
-    if (!separate) {
-        const fused = try a.alloc(spec.AppSpec, apps_len);
-        for (jobs.items[0..apps_len], fused) |job, *app| {
-            app.* = job.source.app;
-            app.path = job.object;
-        }
-        return fused;
-    }
-    if (build.link == .to_see) jobs.items[0].linked = try build.linkProgram(a, &jobs.items[0], false);
+
+    var of_kernel: std.ArrayList(spec.AppSpec) = .empty;
     for (jobs.items) |job| switch (job.source) {
-        .app => |app| try rootfs.addFile(app.guest_path, job.linked.?, 0o755),
+        .init => try of_kernel.append(a, .{ .name = "init", .guest_path = "/init", .path = job.object }),
+        .app => |app| if (job.linked) |linked| {
+            try rootfs.addFile(app.guest_path, linked, 0o755);
+        } else {
+            var object = app;
+            object.path = job.object;
+            try of_kernel.append(a, object);
+        },
         // With the owner and the mode that they have.
         .file => |file| for (file.paths) |path| {
             rootfs.map.getPtr(path).?.data = job.linked.?;
         },
     };
-    return &.{};
+    return of_kernel.items;
+}
+
+/// A file of `rootfs`, not in the place of one of `apps`, that is a program, linked or not.
+fn programFile(a: std.mem.Allocator, rootfs: *const cpio.RootfsOverlay, apps: []const spec.AppSpec) !?[]const u8 {
+    for (try executables(a, rootfs, apps)) |file| return file.paths[0];
+    for (try rootfs.regularFiles(a)) |path| {
+        if (try program.inspect(rootfs.map.get(path).?.data) != null) return path;
+    }
+    return null;
+}
+
+/// A fused image runs what is in its kernel, and nothing else.
+fn refuse(path: []const u8) error{ProgramInFusedImage} {
+    std.debug.print("rekernel seal: {s} is a program from a file, which an image cannot run with --mode fused, but with --mode separate\n", .{path});
+    return error.ProgramInFusedImage;
 }
 
 /// A file of the image that is what the toolchain makes of a program, an object without its C library.
@@ -117,25 +116,19 @@ fn executables(a: std.mem.Allocator, rootfs: *const cpio.RootfsOverlay, apps: []
     return found;
 }
 
-/// Whether `rootfs` has a program that is linked already.
-fn hasProgram(a: std.mem.Allocator, rootfs: *const cpio.RootfsOverlay) !bool {
-    for (try rootfs.regularFiles(a)) |path| if (try program.inspect(rootfs.map.get(path).?.data) != null) return true;
-    return false;
-}
-
 /// A program that is not linked yet.
 const Job = struct {
-    source: union(enum) { app: spec.AppSpec, file: Executable },
+    source: union(enum) { init: []const u8, app: spec.AppSpec, file: Executable },
     /// For the names of its files.
     index: usize,
     object: []const u8 = "",
-    /// For a program: the object, and what else it starts with.
-    linker_args: []const []const u8 = &.{},
+    /// Unless it is for the kernel.
     linked: ?[]const u8 = null,
     failed: ?anyerror = null,
 
     fn name(job: *const Job) []const u8 {
         return switch (job.source) {
+            .init => |path| path,
             .app => |app| app.path,
             .file => |file| file.paths[0],
         };
@@ -147,13 +140,7 @@ const Build = struct {
     compiler: GuestCompiler,
     sysroot: []const u8,
     directory: []const u8,
-    link: enum {
-        no,
-        yes,
-        /// Only for `startsProcesses`. What a program lacks may be functions of the kernel, which it can only be
-        /// fused with, and is not said here.
-        to_see,
-    },
+    mode: spec.Mode,
 
     /// `a` is an arena, which threads may share.
     fn all(build: *const Build, a: std.mem.Allocator, jobs: []Job) !void {
@@ -175,12 +162,17 @@ const Build = struct {
     fn run(build: *const Build, a: std.mem.Allocator, job: *Job) !void {
         job.object = try std.fmt.allocPrint(a, "{s}/app_{d}.o", .{ build.directory, job.index });
         switch (job.source) {
+            .init => |path| return build.compiler.compileApp(a, build.io, path, job.object),
             .app => |app| try build.compiler.compileApp(a, build.io, app.path, job.object),
             .file => |file| try std.Io.Dir.cwd().writeFile(build.io, .{ .sub_path = job.object, .data = file.object }),
         }
-        if (build.link == .no) return;
-        job.linker_args = if (try build.nameMain(a, job)) |named| try a.dupe([]const u8, &.{ job.object, named }) else try a.dupe([]const u8, &.{job.object});
-        job.linked = try build.linkProgram(a, job, build.link == .to_see);
+        if (build.mode == .fused) return;
+        const named = try build.nameMain(a, job);
+        const linker: program_link.Linker = .{ .wasm_ld = build.compiler.wasm_ld, .sysroot = build.sysroot };
+        job.linked = try linker.link(a, a, build.io, .{
+            .args = if (named) |object| &.{ job.object, object } else &.{job.object},
+            .path = try std.fmt.allocPrint(a, "{s}/app_{d}.wasm", .{ build.directory, job.index }),
+        });
     }
 
     /// A program starts by the name that clang gives `main` for what it takes (musl's crt: main_void.c, main_envp.c).
@@ -199,15 +191,6 @@ const Build = struct {
         try std.Io.Dir.cwd().writeFile(build.io, .{ .sub_path = source_path, .data = source });
         try build.compiler.assemble(a, build.io, source_path, path);
         return path;
-    }
-
-    fn linkProgram(build: *const Build, a: std.mem.Allocator, job: *const Job, allow_undefined: bool) ![]u8 {
-        const linker: program_link.Linker = .{ .wasm_ld = build.compiler.wasm_ld, .sysroot = build.sysroot };
-        return linker.link(a, a, build.io, .{
-            .args = job.linker_args,
-            .allow_undefined = allow_undefined,
-            .path = try std.fmt.allocPrint(a, "{s}/app_{d}.wasm", .{ build.directory, job.index }),
-        });
     }
 };
 
@@ -256,4 +239,18 @@ test "executable objects with a main are programs" {
     try std.testing.expectEqualDeep(&[_][]const u8{"bin/other"}, found[0].paths);
     try std.testing.expectEqualStrings(tool, found[1].object);
     try std.testing.expectEqualDeep(&[_][]const u8{ "bin/tool", "usr/bin/tool" }, found[1].paths);
+}
+
+test "a program among the files" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const object = try wasm_obj.testObject(a, &.{.{ "main", .two }});
+    const app: spec.AppSpec = .{ .name = "app", .guest_path = "/bin/app", .path = "app.o" };
+
+    var rootfs = cpio.RootfsOverlay.init(a);
+    try rootfs.addFile("/bin/app", object, 0o755);
+    try rootfs.addFile("/bin/script", "#!/bin/sh\n", 0o755);
+    try std.testing.expectEqual(null, try programFile(a, &rootfs, &.{app}));
+    try std.testing.expectEqualStrings("bin/app", (try programFile(a, &rootfs, &.{})).?);
 }
