@@ -573,6 +573,15 @@ test "kwnet_broker checksum and DNS QNAME parser handle valid and malformed inpu
     try std.testing.expectEqual([4]u8{ 127, 0, 0, 1 }, named.destination(.{ 10, 0, 2, 2 }, 5432));
     try std.testing.expectEqual(null, named.destination(.{ 10, 0, 2, 2 }, 5433));
     try std.testing.expectEqual(null, named.destination(.{ 10, 0, 2, 3 }, 5432));
+    // Not for a name whose address it is, as whoever answers for the name says that, nor for all ports at once
+    pol.recordDns(.{ 10, 0, 2, 2 }, "example.com");
+    try std.testing.expectEqual(null, pol.destination(.{ 10, 0, 2, 2 }, 443));
+    try std.testing.expect(!kwnet_broker.PolicyCtx.isRule("10.0.2.2"));
+    try std.testing.expect(!kwnet_broker.PolicyCtx.isRule("10.0.2.2/32"));
+    const whole = kwnet_broker.PolicyCtx.initWithResolve(&.{"10.0.2.2"}, false);
+    try std.testing.expectEqual(null, whole.destination(.{ 10, 0, 2, 2 }, 5432));
+    for ([_][]const u8{ "10.0.2.2:1", "10.0.0.0/8", "example.com", "1.1.1.1", "[bad" }) |text| try std.testing.expect(kwnet_broker.PolicyCtx.isRule(text));
+    for ([_][]const u8{ "", ":bad", "example.com:x", "10.0.0.0/x" }) |text| try std.testing.expect(!kwnet_broker.PolicyCtx.isRule(text));
 
     // Invalid --allow-host spec must fail closed
     const specs_bad = [_][*:0]const u8{":bad"};

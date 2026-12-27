@@ -169,6 +169,9 @@ pub const PolicyCtx = struct {
     has_allowlist: bool = false,
     rules: [256]wire.EgressRule = @splat(.{}),
     num_rules: usize = 0,
+    /// The ports of the host's loopback interface, the guest's gateway, that the user named. No answer of a name
+    /// server adds to them.
+    host_ports: std.StaticBitSet(1 << 16) = .empty,
     allow_domains: [32][256]u8 = @splat(@splat(0)),
     allow_domain_lens: [32]u16 = @splat(0),
     allow_domain_ports_be: [32]u16 = @splat(0),
@@ -209,6 +212,16 @@ pub const PolicyCtx = struct {
         return .{ .host = s, .prefix = prefix, .port = port };
     }
 
+    /// Whether `spec` allows anything. Of the gateway, which is the host itself, only one port at a time.
+    pub fn isRule(spec: []const u8) bool {
+        const parsed = parseSpec(spec) orelse return false;
+        return parsed.port != null or !isGateway(wire.parseIpv4Bytes(parsed.host) orelse return true, parsed.prefix);
+    }
+
+    fn isGateway(ip: [4]u8, prefix: ?u8) bool {
+        return std.mem.eql(u8, &ip, &GW_IP) and (prefix orelse 32) == 32;
+    }
+
     pub fn initWithResolve(allow_specs: []const [*:0]const u8, resolve_dns: bool) PolicyCtx {
         var self: PolicyCtx = .{};
         if (allow_specs.len == 0) return self;
@@ -218,6 +231,10 @@ pub const PolicyCtx = struct {
             const parsed = parseSpec(sp) orelse continue;
             const port_be: u16 = if (parsed.port) |p| std.mem.nativeToBig(u16, p) else 0;
             if (wire.parseIpv4Bytes(parsed.host)) |ip4| {
+                if (isGateway(ip4, parsed.prefix)) {
+                    if (parsed.port) |port| self.host_ports.set(port);
+                    continue;
+                }
                 var addr: [16]u8 = @splat(0);
                 @memcpy(addr[0..4], &ip4);
                 self.addRule(.{ .af = 2, .prefix_len = @min(parsed.prefix orelse 32, 32), .port_be = port_be, .addr = addr });
@@ -292,25 +309,18 @@ pub const PolicyCtx = struct {
     /// What the guest calls `ip` is this for the host, if the guest may use `port` there. The gateway is the host
     /// itself, its loopback interface, and only for who names it: `--allow-host 10.0.2.2:PORT`.
     pub fn destination(self: *const PolicyCtx, ip: [4]u8, port: u16) ?[4]u8 {
-        if (std.mem.eql(u8, &ip, &GW_IP)) return if (self.names(ip, port)) .{ 127, 0, 0, 1 } else null;
+        if (isGateway(ip, null)) return if (self.host_ports.isSet(port)) .{ 127, 0, 0, 1 } else null;
         // The rest of the virtual network, and what is the host's own by another name.
         if (ip[0] == 10 and ip[1] == 0 and ip[2] == 2) return null;
         if (ip[0] == 127 or ip[0] == 0) return null;
-        const wanted = request(ip, port);
+        const wanted: wire.EgressReq = .{
+            .af = 2,
+            .sock_type = 1,
+            .nonblock = 1,
+            .port_be = std.mem.nativeToBig(u16, port),
+            .addr = ip ++ @as([12]u8, @splat(0)),
+        };
         return if (wire.egressAllowed(self.has_allowlist, self.rules[0..self.num_rules], &wanted)) ip else null;
-    }
-
-    /// Whether a rule is for this address alone.
-    fn names(self: *const PolicyCtx, ip: [4]u8, port: u16) bool {
-        const wanted = request(ip, port);
-        for (self.rules[0..self.num_rules]) |*rule| {
-            if (rule.prefix_len == 32 and wire.egressAllowed(true, rule[0..1], &wanted)) return true;
-        }
-        return false;
-    }
-
-    fn request(ip: [4]u8, port: u16) wire.EgressReq {
-        return .{ .af = 2, .sock_type = 1, .nonblock = 1, .port_be = std.mem.nativeToBig(u16, port), .addr = ip ++ @as([12]u8, @splat(0)) };
     }
 };
 

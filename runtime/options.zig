@@ -7,6 +7,7 @@
 const std = @import("std");
 const Cmdline = @import("cmdline.zig").Cmdline;
 const display = @import("display_wire.zig");
+const PolicyCtx = @import("kwnet_broker.zig").PolicyCtx;
 const report = @import("report.zig");
 const schedule = @import("schedule.zig");
 const wire = @import("host_wire.zig");
@@ -168,7 +169,11 @@ pub const Options = struct {
             },
             .@"no-ports" => self.port_count = 0,
             .@"no-net" => self.has_network = false,
-            .@"allow-host" => try add([*:0]const u8, &self.allowed_hosts, try rest.value(argument)),
+            .@"allow-host" => {
+                const text = try rest.value(argument);
+                if (!PolicyCtx.isRule(text)) return invalid("--allow-host {s} allows nothing: HOST[:PORT], ADDRESS[/BITS][:PORT], or 10.0.2.2:PORT for a port of this host", .{text});
+                try add([*:0]const u8, &self.allowed_hosts, text);
+            },
             .env => {
                 var word: [Cmdline.SIZE]u8 = undefined;
                 const text = std.fmt.bufPrint(&word, "kw.env.{s}", .{try rest.value(argument)}) catch return tooLong();
