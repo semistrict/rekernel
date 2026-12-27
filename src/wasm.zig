@@ -279,7 +279,7 @@ pub fn parseRawSnapshot(gpa: std.mem.Allocator, raw: []const u8) !RawSnapshot {
     };
 }
 
-// ---- LZ4 raw block codec (wire-compatible with rekernel-snapshot-host.c) ----
+// ---- LZ4 raw block codec ----
 
 pub fn lz4CompressBlock(gpa: std.mem.Allocator, src: []const u8) !?[]u8 {
     const len = src.len;

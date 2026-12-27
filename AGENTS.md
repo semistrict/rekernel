@@ -108,7 +108,7 @@ emulation, and zero Node.js dependency.
 - `test/servers/` — tests of PostgreSQL, Redis, git and make, for native images (`nix/checks.nix`) and Node.js (`test/servers.test.ts`)
 - `scripts/build-program-test.sh` — builds the kernel of `unkernel/test/programs.test.ts` (programs run from files)
 - `SECURITY.md` — Wasm SFI + process-split SMP COW + Seatbelt/seccomp security model
-- `runtime/` — host runtimes (`rekernel_host.zig`, `rekernel-snapshot-host.c`)
+- `runtime/rekernel_host.zig` — the host runtime of native images
 - `runtime/sandbox.zig` — the host's sandbox (Seatbelt, seccomp-bpf)
 - `runtime/fibers.zig` — a native stack for each of the guest's tasks
 - `runtime/power_button.zig` — SIGTERM and SIGINT, by which the image's command ends in good order
