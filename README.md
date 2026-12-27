@@ -157,6 +157,10 @@ An image has its programs in one of two ways, and you say which: `rekernel seal 
 Choose `fused` for one program that starts no others, and `separate` for everything else: whatever gets to `fork()`,
 `posix_spawn()`, `system()` or the like, and all that is made of several programs.
 
+The kernel stops a program of a `separate` image when another thread is to have the CPU. A thread of a `fused` one keeps
+it until it calls the kernel for more than its ID or the time: one that only computes for long calls `sched_yield()` now
+and then.
+
 ```sh
 rekernel seal --kit "$KIT" --mode fused --app hello=hello.c -o hello.image
 rekernel seal --kit "$KIT" --mode separate --app server=server.o --app tool=tool.o -o server.image

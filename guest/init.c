@@ -23,6 +23,7 @@
 
 #include "../unkernel/guest/src/kw_exec_server.h"
 #include "image.h"
+#include "kw_unikernel.h"
 
 /* In no header of a C library. */
 #define IOCTL_VM_SOCKETS_GET_LOCAL_CID _IO(7, 0xb9)
@@ -33,8 +34,8 @@
 /* The kernel sets no memory aside for a program that is linked to it (setup_arch()). */
 const char kw_uk_only_init[1] = { 1 };
 
-/* The process of the command, once there is one. */
-static volatile pid_t command_pid;
+/* The process of the command. */
+static pid_t command_pid;
 
 /* What the kernel does not have, or what is mounted already, stays as it is. */
 static void mount_all(void)
@@ -136,30 +137,16 @@ static void pass_on(int sig)
 	errno = error;
 }
 
-/* The command runs with the signals that PID 1 started with. */
 static int start_command(char **argv)
 {
-	const struct sigaction act = { .sa_handler = pass_on };
-	sigset_t term, before;
-	posix_spawnattr_t attr;
-	pid_t pid;
-	int error;
+	int error = posix_spawnp(&command_pid, argv[0], NULL, NULL, argv, environ);
 
-	/* What comes before there is a command is for it all the same. */
-	sigemptyset(&term);
-	sigaddset(&term, SIGTERM);
-	(void)sigprocmask(SIG_BLOCK, &term, &before);
-	(void)sigaction(SIGTERM, &act, NULL);
-
-	posix_spawnattr_init(&attr);
-	posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
-	posix_spawnattr_setsigmask(&attr, &before);
-	error = posix_spawnp(&pid, argv[0], NULL, &attr, argv, environ);
-	posix_spawnattr_destroy(&attr);
-	if (!error)
-		command_pid = pid;
-	(void)sigprocmask(SIG_SETMASK, &before, NULL);
-	return error;
+	if (error)
+		return error;
+	/* What the host asked for before there was a command is for it all the same. */
+	(void)signal(SIGTERM, pass_on);
+	kw_uk_power_ready();
+	return 0;
 }
 
 /* The status of the command. Orphans come here too, but not what the exec server's threads have started. */

@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include "image.h"
+#include "kw_unikernel.h"
 
 extern char **environ;
 
@@ -33,5 +34,6 @@ int rk_run(char **argv)
 		argc++;
 	/* How the host asks it to end. As PID 1, it would not notice unless it has a handler. */
 	(void)signal(SIGTERM, end);
+	kw_uk_power_ready();
 	return rk_program.main(argc, argv, environ);
 }
