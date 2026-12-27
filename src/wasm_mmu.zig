@@ -70,7 +70,7 @@ const noinline_pad_nops: usize = 520;
 const known_sentinel: u32 = std.math.maxInt(u32) - 1;
 /// A constant on the stack, which may become an address.
 const const_sentinel: u32 = std.math.maxInt(u32);
-/// Known addresses from here on are treated as others are. (mmu-verify.ts has the same limit.) What a program has at
+/// Known addresses from here on are treated as others are: that far below 4 GiB, nothing wraps. What a program has at
 /// known addresses is its data, which is far below it.
 const max_static_fast_offset: u64 = 0xE000_0000;
 

@@ -71,14 +71,11 @@ pub const Imports = extern struct {
     }
 };
 
-/// The kernel's UK_MMU_DATA_BASE, for which src/wasm_window.zig makes the programs.
-pub const memory_base = 0x100000;
-
 /// `struct uk_program` in uk_programs.h.
 pub const Program = extern struct {
     name: [*:0]const u8,
     instance_size: usize,
-    /// Of its data, from `memory_base` on.
+    /// Of its data, which begins at the kernel's UK_MMU_DATA_BASE (src/wasm_static.zig).
     mem_size: u64,
     instantiate: *const fn (*anyopaque, *Imports) callconv(.c) void,
     deinit: *const fn (*anyopaque) callconv(.c) void,
@@ -421,7 +418,7 @@ pub const OnCpu = struct {
     }
 };
 
-/// What the kernel's function table has for each handle, in the order of `struct wasm_mmu_exports` in the
+/// What the kernel's function table has for each handle, in the order of `struct wasm_program_exports` in the
 /// kernel's asm/wasm.h.
 pub const Functions = extern struct {
     entry: *const fn (*OnCpu.Entry, u64) callconv(.c) u64 = &entry,

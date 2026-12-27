@@ -439,7 +439,7 @@ struct program {
   /* The tasks that run it. */
   u32 users, is_ready;
   u32 handle, window;
-  /* What the host lets the kernel call: struct wasm_mmu_exports. */
+  /* What the host lets the kernel call: struct wasm_program_exports. */
   u64 functions[5];
   /* The functions that hostile_program.c says it has: a signal handler, one with more arguments, and a thread's. */
   u64 told[3];
@@ -482,7 +482,7 @@ static int set_up_program(struct cpu *me, struct program *program) {
   program->handle = open_program(me);
   if ((int)program->handle <= 0) return 0;
   program->window = host_wasm_mmu_create();
-  if (host_wasm_program_start_mmu(program->handle, program->window, 1ul << 20, (u64)program->functions) != 0) {
+  if (host_wasm_program_start(program->handle, program->window, (u64)program->functions) != 0) {
     close_program(program);
     return 0;
   }

@@ -372,8 +372,7 @@ fn programStackEnded() callconv(.c) noreturn {
 
 // ---- Host functions of the kernel (asm/wasm.h) ----
 
-const flag_mmu = 1 << 0;
-const flag_window = 1 << 1;
+const flag_window = 1 << 0;
 
 fn errno(err: Error) i32 {
     return switch (err) {
@@ -401,14 +400,9 @@ export fn w2c_unkernel_wasm_program_compile(cpu: *Cpu, handle_id: u32, info: u64
     if (!cfg.has_programs) return -abi.errno.NOSYS;
     const program = cpu.programs.programs.identify(handle_id) catch |err| return errno(err);
     cpu.machine.write(u64, info, program.mem_size);
-    cpu.machine.write(u64, info + 8, 1);
-    cpu.machine.write(u32, info + 16, 1); // no more to load
-    cpu.machine.write(u32, info + 20, flag_mmu | flag_window);
+    cpu.machine.write(u32, info + 8, 1); // no more to load
+    cpu.machine.write(u32, info + 12, flag_window);
     return 0;
-}
-/// Of a program in the kernel's own memory.
-export fn w2c_unkernel_wasm_program_start(_: *Cpu, _: u32, _: u64) callconv(.c) i64 {
-    return if (cfg.has_programs) -abi.errno.NOEXEC else -abi.errno.NOSYS;
 }
 export fn w2c_unkernel_wasm_program_close(cpu: *Cpu, handle_id: u32) callconv(.c) void {
     if (cfg.has_programs) cpu.programs.programs.close(handle_id) catch {};
@@ -428,9 +422,8 @@ export fn w2c_unkernel_wasm_program_import(cpu: *Cpu, number: u64) callconv(.c) 
 export fn w2c_unkernel_wasm_program_unpublish(cpu: *Cpu, number: u64) callconv(.c) void {
     if (cfg.has_programs) cpu.programs.programs.unpublish(number);
 }
-export fn w2c_unkernel_wasm_program_start_mmu(cpu: *Cpu, handle_id: u32, window: u32, memory_base: u64, exports: u64) callconv(.c) i32 {
+export fn w2c_unkernel_wasm_program_start(cpu: *Cpu, handle_id: u32, window: u32, exports: u64) callconv(.c) i32 {
     if (!cfg.has_programs) return -abi.errno.NOSYS;
-    if (memory_base != programs_zig.memory_base) return -abi.errno.INVAL;
     cpu.programs.programs.attach(handle_id, window) catch |err| return errno(err);
     const first: u64 = cpu.programs.first_entry + handle_id * programs_zig.Functions.count;
     for (0..programs_zig.Functions.count) |i| cpu.machine.write(u64, exports + i * 8, first + i);
