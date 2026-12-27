@@ -61,9 +61,14 @@ test "the first signal asks, and the second ends" {
         }
     };
     var before: c.sigset_t = undefined;
-    const set = both();
+    var set = both();
     _ = c.pthread_sigmask(c.SIG.BLOCK, &set, &before);
-    defer _ = c.pthread_sigmask(c.SIG.SETMASK, &before, @constCast(&set));
+    defer _ = c.pthread_sigmask(c.SIG.SETMASK, &before, &set);
+    // A shell has what it starts in the background ignore SIGINT, and nobody can wait for a signal then.
+    const usual: c.Sigaction = .{ .handler = .{ .handler = c.SIG.DFL }, .mask = set, .flags = 0 };
+    var inherited: c.Sigaction = undefined;
+    _ = c.sigaction(.INT, &usual, &inherited);
+    defer _ = c.sigaction(.INT, &inherited, null);
 
     var machine: Machine = .{};
     var button: PowerButton = .{ .context = &machine, .ask = Machine.ask, .end = Machine.end };
