@@ -15,7 +15,7 @@ const fds = @import("fds.zig");
 
 pub const root_disk = "root.img";
 pub const console_log = "console.log";
-const state_file = "state.json";
+pub const state_file = "state.json";
 const lock_file = "lock";
 const control_socket = "control.sock";
 

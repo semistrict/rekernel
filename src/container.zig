@@ -71,25 +71,26 @@ pub fn run(host: *Host, new: NewContainer) !u8 {
     try container.create(host.io);
     const lock = try container.lock(host.io);
     var held_lock: ?c.fd_t = lock;
-    // Delete the directory only while holding the lock we acquired on it, then release the lock.
+    var owns_dir = false;
+    // Delete the directory only after verifying it has no existing state or disk,
+    // while still holding the lock, then release the lock.
     errdefer if (held_lock) |fd| {
-        container.delete(host.io) catch {};
+        if (owns_dir) container.delete(host.io) catch {};
         _ = c.close(fd);
     };
-    // If a concurrent rm + recreation replaced the directory before lock() succeeded,
-    // leave the replacement container untouched.
-    if (container.load(host.arena, host.io)) |_| {
-        held_lock = null;
-        _ = c.close(lock);
-        return error.NameTaken;
-    } else |err| switch (err) {
-        error.NoState => {},
-        else => {
-            held_lock = null;
-            _ = c.close(lock);
-            return err;
-        },
+    {
+        const directory = try container.open(host.io);
+        defer directory.close(host.io);
+        for ([_][]const u8{ container_state.state_file, container_state.root_disk }) |file| {
+            if (directory.statFile(host.io, file, .{})) |_| {
+                return error.NameTaken;
+            } else |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            }
+        }
     }
+    owns_dir = true;
     const disk = try std.fmt.allocPrint(host.arena, "{s}/{s}", .{ container.path, container_state.root_disk });
     try disk_image.create(host.arena, host.io, disk, new.root_size_mib, "rekernel", switch (new.root) {
         .dax => .xfs,
