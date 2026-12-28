@@ -26,9 +26,10 @@ pkgsWasm64.stdenv.mkDerivation {
     for tool in kwjs kwwasi kwexecd; do
       $CC -O2 -Wall -Werror "$tool.c" -o "$tool"
     done
-    # kwbox 9p NAME MOUNTPOINT [ro]: mounts a directory of the host.
+    # kwbox 9p NAME MOUNTPOINT [ro] + kwbox cmd sync NAME... (and host command symlinks).
     $CC -O2 -Wall -Werror -D_GNU_SOURCE -Dmain=kw9p_main -c kw9p.c -o kw9p.o
-    $CC -O2 -Wall -Werror "${./kwbox.c}" kw9p.o -o kwbox
+    $CC -O2 -Wall -Werror -Dmain=kwcmd_main -c kwcmd.c -o kwcmd.o
+    $CC -O2 -Wall -Werror "${./kwbox.c}" kw9p.o kwcmd.o -o kwbox
     runHook postBuild
   '';
 

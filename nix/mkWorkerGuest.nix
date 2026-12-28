@@ -1,0 +1,320 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 rekernel contributors
+#
+# Declarative Nix builder for a slim Cloudflare Worker SQLite Durable Object
+# pure-Wasm64 Linux 7.4 guest (`--mode separate`, full `fork()`, real `bash`, `git`, `coreutils`).
+#
+# Cloudflare Workers forbids runtime `WebAssembly.compile()` and enforces a 64 MiB uncompressed
+# Worker upload cap. This builder therefore outputs:
+#   - `$out/kernel.wasm`       — `--target web --mode separate` Linux 7.4 kernel with worker_init.c
+#   - `$out/progs/<name>.wasm` — deduplicated static `.wasm` modules for every executable on the disk
+#   - `$out/manifest.ts`       — static ES module imports + `STATIC_PROGRAMS` registry (trusted memSize)
+#   - `$out/tools.img`         — tiny ext4 disk containing ~45-byte `rekernel.program` stub files
+#   - `$out/tools.kwsparse.gz` — gzipped KWSPARS1 sparse form of `tools.img`
+#   - `$out/sizes.json`        — uncompressed & gzipped byte budget breakdown
+{
+  pkgs,
+  distroPackages,
+  defaultKernelKit,
+  mkUnikernel,
+}:
+let
+  lib = pkgs.lib;
+in
+{
+  name ? "rekernel-worker-guest",
+  kitDir ? defaultKernelKit,
+  init ? ../guest/worker_init.c,
+  cmdline ? "console=hvc0 quiet",
+  memoryMiB ? 48,
+  opt ? "O3",
+  # Slim default toolset chosen to stay comfortably under Cloudflare's 64 MiB uncompressed bundle cap.
+  programs ? (p: [
+    p.gnuBash
+    p.coreutils
+    p.curl
+    p.gnugrep
+    p.gnused
+    p.diffutils
+    p.gnupatch
+    p.jq
+    p.guestTools
+  ]),
+  # Filter out optional binaries from packages (e.g. skip kwjs/kwwasi when running wasm-only).
+  excludeBins ? [ "kwjs" "node" "kwwasi" ],
+  sizeMiB ? 16,
+  mountPoint ? "/opt/w64",
+  extraFiles ? {
+    "/etc/ssl/certs/ca-certificates.crt" = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+  },
+}:
+let
+  resolvedPrograms =
+    if builtins.isFunction programs then programs distroPackages else programs;
+
+  kernel = mkUnikernel {
+    name = "${name}-kernel";
+    target = "web";
+    mode = "separate";
+    inherit kitDir init cmdline memoryMiB opt;
+  };
+in
+pkgs.runCommand name
+  {
+    nativeBuildInputs = [
+      pkgs.e2fsprogs
+      pkgs.python3
+      pkgs.gzip
+    ];
+    passthru = {
+      inherit kernel;
+    };
+  }
+  ''
+    mkdir -p "$out/progs" "$TMPDIR/stage/bin" "$TMPDIR/stage/etc/ssl/certs" "$TMPDIR/stage/share"
+
+    cp "${kernel}/bin/${name}-kernel.wasm" "$out/kernel.wasm"
+
+    python3 - \
+      "$out" \
+      "$TMPDIR/stage" \
+      "${mountPoint}" \
+      ${lib.escapeShellArg (builtins.toJSON excludeBins)} \
+      ${lib.escapeShellArg (builtins.toJSON (map (p: "${p}") resolvedPrograms))} \
+      <<'PYEOF'
+import gzip, hashlib, json, os, re, shutil, stat, struct, sys
+
+out_dir, stage_dir, mount_point, exclude_json, pkgs_json = sys.argv[1:6]
+exclude = set(json.loads(exclude_json))
+pkg_dirs = json.loads(pkgs_json)
+
+WASM_MAGIC = b"\x00asm\x01\x00\x00\x00"
+
+def read_uleb(buf, pos):
+    val = 0
+    shift = 0
+    while True:
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7f) << shift
+        if (b & 0x80) == 0:
+            return val, pos
+        shift += 7
+
+def write_uleb(v):
+    out = bytearray()
+    while True:
+        b = v & 0x7f
+        v >>= 7
+        if v:
+            b |= 0x80
+        out.append(b)
+        if not v:
+            return bytes(out)
+
+def parse_dylink_mem_size(data):
+    if not data.startswith(WASM_MAGIC):
+        return None
+    pos = 8
+    while pos < len(data):
+        sec_id = data[pos]
+        pos += 1
+        sec_len, pos = read_uleb(data, pos)
+        sec_end = pos + sec_len
+        if sec_id == 0:
+            name_len, p = read_uleb(data, pos)
+            sec_name = data[p:p + name_len].decode("utf-8", errors="replace")
+            p += name_len
+            if sec_name == "dylink.0" and p < sec_end and data[p] == 1:
+                p += 1
+                _info_len, p = read_uleb(data, p)
+                mem_size, _ = read_uleb(data, p)
+                return mem_size
+        pos = sec_end
+    return None
+
+def write_program_stub(name, mem_size):
+    info = write_uleb(mem_size) + b"\x00\x00\x00"
+    dylink = b"\x08dylink.0\x01" + write_uleb(len(info)) + info
+    prog_sec_name = b"rekernel.program"
+    prog = write_uleb(len(prog_sec_name)) + prog_sec_name + name.encode("utf-8")
+    return (
+        WASM_MAGIC
+        + b"\x00" + write_uleb(len(dylink)) + dylink
+        + b"\x00" + write_uleb(len(prog)) + prog
+    )
+
+# Collect real binaries and symlinks, deduplicating identical wasm binaries by sha256.
+progs_by_sha = {}   # sha256 -> { safe, stub_name, mem_size, raw_bytes, gz_bytes }
+real_to_bin = {}    # realpath -> staged bin name
+staged_bins = {}    # bin name -> ("stub", stub_bytes) | ("symlink", target) | ("file", bytes)
+
+for pkg in pkg_dirs:
+    bin_dir = os.path.join(pkg, "bin")
+    if not os.path.isdir(bin_dir):
+        continue
+    entries = sorted(os.listdir(bin_dir))
+    # Process regular files first so multicall symlinks resolve to canonical names
+    regulars = [e for e in entries if not os.path.islink(os.path.join(bin_dir, e))]
+    symlinks = [e for e in entries if os.path.islink(os.path.join(bin_dir, e))]
+
+    for name in regulars:
+        if name in exclude:
+            continue
+        src = os.path.join(bin_dir, name)
+        if not os.path.isfile(src):
+            continue
+        real = os.path.realpath(src)
+        if real in real_to_bin:
+            staged_bins[name] = ("symlink", real_to_bin[real])
+            continue
+        data = open(src, "rb").read()
+        mem_size = parse_dylink_mem_size(data)
+        if mem_size is not None:
+            sha = hashlib.sha256(data).hexdigest()
+            if sha not in progs_by_sha:
+                safe = re.sub(r"[^A-Za-z0-9_]", "_", name)
+                if safe[0].isdigit():
+                    safe = f"p_{safe}"
+                stub_name = f"{mount_point}/bin/{name}"
+                out_wasm = os.path.join(out_dir, "progs", f"{safe}.wasm")
+                with open(out_wasm, "wb") as f:
+                    f.write(data)
+                progs_by_sha[sha] = {
+                    "name": name,
+                    "safe": safe,
+                    "stub_name": stub_name,
+                    "mem_size": mem_size,
+                    "raw_bytes": len(data),
+                    "gz_bytes": len(gzip.compress(data, compresslevel=6)),
+                }
+            meta = progs_by_sha[sha]
+            staged_bins[name] = ("stub", write_program_stub(meta["stub_name"], meta["mem_size"]))
+            real_to_bin[real] = name
+        else:
+            staged_bins[name] = ("file", data)
+            real_to_bin[real] = name
+
+    for name in symlinks:
+        if name in exclude or name in staged_bins:
+            continue
+        src = os.path.join(bin_dir, name)
+        real = os.path.realpath(src)
+        if real in real_to_bin:
+            staged_bins[name] = ("symlink", real_to_bin[real])
+        elif os.path.isfile(real):
+            # Target wasn't in regulars list (e.g. lives in libexec)
+            target_base = os.path.basename(real)
+            if target_base in exclude:
+                continue
+            data = open(real, "rb").read()
+            mem_size = parse_dylink_mem_size(data)
+            if mem_size is not None:
+                sha = hashlib.sha256(data).hexdigest()
+                if sha not in progs_by_sha:
+                    safe = re.sub(r"[^A-Za-z0-9_]", "_", name)
+                    stub_name = f"{mount_point}/bin/{name}"
+                    out_wasm = os.path.join(out_dir, "progs", f"{safe}.wasm")
+                    with open(out_wasm, "wb") as f:
+                        f.write(data)
+                    progs_by_sha[sha] = {
+                        "name": name,
+                        "safe": safe,
+                        "stub_name": stub_name,
+                        "mem_size": mem_size,
+                        "raw_bytes": len(data),
+                        "gz_bytes": len(gzip.compress(data, compresslevel=6)),
+                    }
+                meta = progs_by_sha[sha]
+                staged_bins[name] = ("stub", write_program_stub(meta["stub_name"], meta["mem_size"]))
+                real_to_bin[real] = name
+
+# Materialize staged bin/
+for name, (kind, payload) in sorted(staged_bins.items()):
+    dst = os.path.join(stage_dir, "bin", name)
+    if kind == "symlink":
+        os.symlink(payload, dst)
+    else:
+        with open(dst, "wb") as f:
+            f.write(payload)
+        os.chmod(dst, 0o755)
+
+# Generate static ES module manifest.ts
+kernel_bytes = open(os.path.join(out_dir, "kernel.wasm"), "rb").read()
+kernel_gz = len(gzip.compress(kernel_bytes, compresslevel=6))
+
+progs = sorted(progs_by_sha.values(), key=lambda x: x["name"])
+lines = [
+    "// Auto-generated by rekernel mkWorkerGuest — static Wasm64 imports for Cloudflare Workers.",
+    'import kernelMod from "./kernel.wasm";',
+]
+for p in progs:
+    lines.append(f'import prog_{p["safe"]} from "./progs/{p["safe"]}.wasm";')
+lines.append("")
+lines.append("export const KERNEL_MODULE: WebAssembly.Module = kernelMod;")
+lines.append("export const STATIC_PROGRAMS: Record<string, { readonly module: WebAssembly.Module; readonly memSize: number }> = {")
+for p in progs:
+    lines.append(f'  {json.dumps(p["stub_name"])}: {{ module: prog_{p["safe"]}, memSize: {p["mem_size"]} }},')
+lines.append("};")
+with open(os.path.join(out_dir, "manifest.ts"), "w") as f:
+    f.write("\n".join(lines) + "\n")
+
+total_raw = len(kernel_bytes) + sum(p["raw_bytes"] for p in progs)
+total_gz = kernel_gz + sum(p["gz_bytes"] for p in progs)
+summary = {
+    "kernel": {"raw_bytes": len(kernel_bytes), "gz_bytes": kernel_gz},
+    "programs": progs,
+    "total_raw_bytes": total_raw,
+    "total_raw_mib": round(total_raw / (1024 * 1024), 2),
+    "total_gz_bytes": total_gz,
+    "total_gz_mib": round(total_gz / (1024 * 1024), 2),
+}
+with open(os.path.join(out_dir, "sizes.json"), "w") as f:
+    json.dump(summary, f, indent=2)
+print(f"[mkWorkerGuest] {len(progs)} static wasm64 programs + kernel: {summary['total_raw_mib']} MiB raw, {summary['total_gz_mib']} MiB gz")
+PYEOF
+
+    ${lib.concatStringsSep "\n" (lib.mapAttrsToList (guestPath: hostPath: ''
+      rel="${lib.removePrefix "/" guestPath}"
+      mkdir -p "$TMPDIR/stage/$(dirname "$rel")"
+      cp -L "${hostPath}" "$TMPDIR/stage/$rel"
+    '') extraFiles)}
+
+    IMG="$out/tools.img"
+    truncate -s ${toString sizeMiB}M "$IMG"
+    mke2fs -q -F -t ext4 -b 4096 -m 0 -L rkworktools \
+      -O '^has_journal,^metadata_csum,^orphan_file' \
+      -E root_owner=0:0 \
+      -d "$TMPDIR/stage" \
+      "$IMG"
+
+    python3 - "$IMG" "$out/tools.kwsparse" <<'PYEOF'
+import struct, sys
+img_path, out_path = sys.argv[1], sys.argv[2]
+BLK = 4096
+ZERO = b"\x00" * BLK
+indices = []
+blocks = []
+with open(img_path, "rb") as f:
+    idx = 0
+    while True:
+        chunk = f.read(BLK)
+        if not chunk:
+            break
+        if len(chunk) < BLK:
+            chunk = chunk.ljust(BLK, b"\x00")
+        if chunk != ZERO:
+            indices.append(idx)
+            blocks.append(chunk)
+        idx += 1
+    total_size = idx * BLK
+with open(out_path, "wb") as out:
+    out.write(b"KWSPARS1")
+    out.write(struct.pack("<QII", total_size, BLK, len(indices)))
+    for i in indices:
+        out.write(struct.pack("<Q", i))
+    for b in blocks:
+        out.write(b)
+PYEOF
+    gzip -n -9 "$out/tools.kwsparse"
+  ''

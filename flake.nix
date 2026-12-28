@@ -314,9 +314,10 @@
                 "$REKERNEL_PGO_BIN" --cpus 32 -- -c "$(cat ${./test/fixtures/selfhost-build.sh})" < /dev/null
               '';
             };
+          workerGuest = self.lib.${system}.mkWorkerGuest { };
         in
         {
-          inherit rekernel toolchain compilerDriver wasm2c kernelLld kernelKit sysroot libcxx llvmWasm64 guestToolchain zigWasm64 python gnuUserland codex guestTools postgresql_17 redis distroDisk selfHostDisk selfHostImage;
+          inherit rekernel toolchain compilerDriver wasm2c kernelLld kernelKit sysroot libcxx llvmWasm64 guestToolchain zigWasm64 python gnuUserland codex guestTools postgresql_17 redis distroDisk selfHostDisk selfHostImage workerGuest;
           default = rekernel;
         });
 
@@ -450,6 +451,13 @@
             mkUnikernel = self.lib.${system}.mkUnikernel;
             mkBrowserToolsDisk = self.lib.${system}.mkBrowserToolsDisk;
             guestSrc = unkernelDir "guest/src";
+          };
+
+          mkWorkerGuest = import ./nix/mkWorkerGuest.nix {
+            inherit pkgs;
+            distroPackages = self.legacyPackages.${system};
+            defaultKernelKit = pkgSet.kernelKit;
+            mkUnikernel = self.lib.${system}.mkUnikernel;
           };
 
           mkWasiGoPackage = import ./nix/mkWasiGoPackage.nix {
