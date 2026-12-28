@@ -146,8 +146,39 @@ def write_program_stub(name, mem_size):
 
 # Collect real binaries and symlinks, deduplicating identical wasm binaries by sha256.
 progs_by_sha = {}   # sha256 -> { safe, stub_name, mem_size, raw_bytes, gz_bytes }
+used_safe_names = set()
 real_to_bin = {}    # realpath -> staged bin name
 staged_bins = {}    # bin name -> ("stub", stub_bytes) | ("symlink", target) | ("file", bytes)
+
+def make_safe_name(name):
+    base = re.sub(r"[^A-Za-z0-9_]", "_", name)
+    if not base or base[0].isdigit():
+        base = f"p_{base}"
+    candidate = base
+    suffix = 2
+    while candidate in used_safe_names:
+        candidate = f"{base}_{suffix}"
+        suffix += 1
+    used_safe_names.add(candidate)
+    return candidate
+
+def register_wasm_program(name, data, mem_size):
+    sha = hashlib.sha256(data).hexdigest()
+    if sha not in progs_by_sha:
+        safe = make_safe_name(name)
+        stub_name = f"{mount_point}/bin/{name}"
+        out_wasm = os.path.join(out_dir, "progs", f"{safe}.wasm")
+        with open(out_wasm, "wb") as f:
+            f.write(data)
+        progs_by_sha[sha] = {
+            "name": name,
+            "safe": safe,
+            "stub_name": stub_name,
+            "mem_size": mem_size,
+            "raw_bytes": len(data),
+            "gz_bytes": len(gzip.compress(data, compresslevel=6)),
+        }
+    return progs_by_sha[sha]
 
 for pkg in pkg_dirs:
     bin_dir = os.path.join(pkg, "bin")
@@ -171,24 +202,7 @@ for pkg in pkg_dirs:
         data = open(src, "rb").read()
         mem_size = parse_dylink_mem_size(data)
         if mem_size is not None:
-            sha = hashlib.sha256(data).hexdigest()
-            if sha not in progs_by_sha:
-                safe = re.sub(r"[^A-Za-z0-9_]", "_", name)
-                if safe[0].isdigit():
-                    safe = f"p_{safe}"
-                stub_name = f"{mount_point}/bin/{name}"
-                out_wasm = os.path.join(out_dir, "progs", f"{safe}.wasm")
-                with open(out_wasm, "wb") as f:
-                    f.write(data)
-                progs_by_sha[sha] = {
-                    "name": name,
-                    "safe": safe,
-                    "stub_name": stub_name,
-                    "mem_size": mem_size,
-                    "raw_bytes": len(data),
-                    "gz_bytes": len(gzip.compress(data, compresslevel=6)),
-                }
-            meta = progs_by_sha[sha]
+            meta = register_wasm_program(name, data, mem_size)
             staged_bins[name] = ("stub", write_program_stub(meta["stub_name"], meta["mem_size"]))
             real_to_bin[real] = name
         else:
@@ -210,23 +224,11 @@ for pkg in pkg_dirs:
             data = open(real, "rb").read()
             mem_size = parse_dylink_mem_size(data)
             if mem_size is not None:
-                sha = hashlib.sha256(data).hexdigest()
-                if sha not in progs_by_sha:
-                    safe = re.sub(r"[^A-Za-z0-9_]", "_", name)
-                    stub_name = f"{mount_point}/bin/{name}"
-                    out_wasm = os.path.join(out_dir, "progs", f"{safe}.wasm")
-                    with open(out_wasm, "wb") as f:
-                        f.write(data)
-                    progs_by_sha[sha] = {
-                        "name": name,
-                        "safe": safe,
-                        "stub_name": stub_name,
-                        "mem_size": mem_size,
-                        "raw_bytes": len(data),
-                        "gz_bytes": len(gzip.compress(data, compresslevel=6)),
-                    }
-                meta = progs_by_sha[sha]
+                meta = register_wasm_program(name, data, mem_size)
                 staged_bins[name] = ("stub", write_program_stub(meta["stub_name"], meta["mem_size"]))
+                real_to_bin[real] = name
+            else:
+                staged_bins[name] = ("file", data)
                 real_to_bin[real] = name
 
 # Materialize staged bin/

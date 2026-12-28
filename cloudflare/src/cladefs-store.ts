@@ -6,7 +6,6 @@
 // with native `cladefsd` and `cladefs-gc`), using a statically bundled `cladefs_wasm` module
 // (zero runtime `WebAssembly.compile()`).
 
-import { isZeroBlock } from "../../unkernel/js/core/kwsparse.ts";
 import { CHUNK_SIZE, type BackingChunkStore, type SqlStorageLike } from "./block-device.ts";
 
 /** Minimal Cloudflare `R2Bucket` surface required by `createCladefsR2Bridge`. */
@@ -519,6 +518,7 @@ function ensureCladefsWasmInit(wasm: CladefsWasmExports, mod?: WebAssembly.Modul
 export class CladefsCellStore implements BackingChunkStore {
 	readonly id: string;
 	readonly cellId: string;
+	readonly flatDisk = true;
 	readonly #opts: OpenCladefsDiskOptions;
 	readonly #wasm: CladefsWasmExports;
 	readonly #bridge: BucketBridge;
@@ -527,8 +527,10 @@ export class CladefsCellStore implements BackingChunkStore {
 	readonly #checkpointEvery: number;
 	#handle: CladefsCellHandle | null = null;
 	#openPromise: Promise<CladefsCellHandle> | null = null;
+	#opChain: Promise<void> = Promise.resolve();
 	#sizeBytes: number;
 	#writtenBytes = 0;
+	#createdFresh = false;
 	#dirty = false;
 	#flushesSinceCheckpoint = 0;
 
@@ -538,6 +540,7 @@ export class CladefsCellStore implements BackingChunkStore {
 		kms: KmsProxyBridge,
 		handle: CladefsCellHandle | null,
 		writtenBytes: number,
+		createdFresh: boolean,
 	) {
 		this.id = `cladefs:${opts.cellId}`;
 		this.cellId = opts.cellId;
@@ -549,7 +552,14 @@ export class CladefsCellStore implements BackingChunkStore {
 		this.#checkpointEvery = opts.checkpointEverySegments ?? 4;
 		this.#handle = handle;
 		this.#writtenBytes = writtenBytes;
+		this.#createdFresh = createdFresh;
 		this.#sizeBytes = Math.max(writtenBytes, opts.sizeBytes);
+	}
+
+	#serialize<T>(fn: () => Promise<T>): Promise<T> {
+		const next = this.#opChain.then(fn, fn);
+		this.#opChain = next.then(() => undefined, () => undefined);
+		return next;
 	}
 
 	static #prepareDeps(opts: OpenCladefsDiskOptions): { bridge: BucketBridge; kms: KmsProxyBridge } {
@@ -568,10 +578,11 @@ export class CladefsCellStore implements BackingChunkStore {
 		opts: OpenCladefsDiskOptions,
 		bridge: BucketBridge,
 		kms: KmsProxyBridge,
-	): Promise<{ handle: CladefsCellHandle; writtenBytes: number }> {
+	): Promise<{ handle: CladefsCellHandle; writtenBytes: number; createdFresh: boolean }> {
 		const l1Bytes = opts.l1CacheBytes ?? 8 * 1024 * 1024;
 		const partCache = opts.partCache ?? null;
 		let handle: CladefsCellHandle;
+		let createdFresh = false;
 		try {
 			handle = await opts.wasm.openCell(
 				bridge,
@@ -597,16 +608,17 @@ export class CladefsCellStore implements BackingChunkStore {
 				opts.token,
 				l1Bytes,
 			);
+			createdFresh = true;
 		}
 		const writtenBytes = await handle.size();
-		return { handle, writtenBytes };
+		return { handle, writtenBytes, createdFresh };
 	}
 
 	/** Opens an existing `Kind::Disk` cell or creates it immediately. */
 	static async openOrCreate(opts: OpenCladefsDiskOptions): Promise<CladefsCellStore> {
 		const { bridge, kms } = CladefsCellStore.#prepareDeps(opts);
-		const { handle, writtenBytes } = await CladefsCellStore.#openHandle(opts, bridge, kms);
-		return new CladefsCellStore(opts, bridge, kms, handle, writtenBytes);
+		const { handle, writtenBytes, createdFresh } = await CladefsCellStore.#openHandle(opts, bridge, kms);
+		return new CladefsCellStore(opts, bridge, kms, handle, writtenBytes, createdFresh);
 	}
 
 	/**
@@ -616,7 +628,7 @@ export class CladefsCellStore implements BackingChunkStore {
 	 */
 	static openLazy(opts: OpenCladefsDiskOptions): CladefsCellStore {
 		const { bridge, kms } = CladefsCellStore.#prepareDeps(opts);
-		return new CladefsCellStore(opts, bridge, kms, null, 0);
+		return new CladefsCellStore(opts, bridge, kms, null, 0, false);
 	}
 
 	/** Starts opening the CladeFS handle in the background without blocking callers. */
@@ -632,9 +644,10 @@ export class CladefsCellStore implements BackingChunkStore {
 		if (this.#handle) return this.#handle;
 		if (!this.#openPromise) {
 			this.#openPromise = CladefsCellStore.#openHandle(this.#opts, this.#bridge, this.#kms)
-				.then(({ handle, writtenBytes }) => {
+				.then(({ handle, writtenBytes, createdFresh }) => {
 					this.#handle = handle;
 					this.#writtenBytes = writtenBytes;
+					this.#createdFresh = createdFresh;
 					this.#sizeBytes = Math.max(this.#sizeBytes, writtenBytes);
 					return handle;
 				})
@@ -655,53 +668,73 @@ export class CladefsCellStore implements BackingChunkStore {
 		return this.#sizeBytes;
 	}
 
+	async isFresh(): Promise<boolean> {
+		const handle = await this.#ensureOpen();
+		if (this.#createdFresh && !this.#dirty) return true;
+		if (this.#dirty) return false;
+		try {
+			const info = JSON.parse(await handle.info()) as {
+				epoch?: string | null;
+				origin_parent?: string | null;
+			};
+			if (info.origin_parent) return false;
+			return !info.epoch || info.epoch === "0";
+		} catch {
+			return false;
+		}
+	}
+
 	async getChunk(chunkIndex: number): Promise<Uint8Array | null> {
 		const handle = await this.#ensureOpen();
 		const offset = chunkIndex * CHUNK_SIZE;
-		if (offset >= this.#writtenBytes) return null;
+		if (offset >= this.#writtenBytes) return new Uint8Array(CHUNK_SIZE);
 		const len = Math.min(CHUNK_SIZE, this.#writtenBytes - offset);
 		const raw = await handle.read(offset, len);
-		if (raw.byteLength === 0) return null;
-		const out = raw.byteLength === CHUNK_SIZE ? raw : (() => {
-			const padded = new Uint8Array(CHUNK_SIZE);
-			padded.set(raw);
-			return padded;
-		})();
-		return isZeroBlock(out) ? null : out;
+		if (raw.byteLength === CHUNK_SIZE) return raw;
+		const padded = new Uint8Array(CHUNK_SIZE);
+		if (raw.byteLength > 0) padded.set(raw);
+		return padded;
 	}
 
-	async putChunk(chunkIndex: number, data: Uint8Array): Promise<void> {
-		const handle = await this.#ensureOpen();
-		const offset = chunkIndex * CHUNK_SIZE;
-		const end = offset + data.byteLength;
-		if (end > this.#writtenBytes) {
-			await handle.resize(end);
-			this.#writtenBytes = end;
-			if (end > this.#sizeBytes) this.#sizeBytes = end;
-		}
-		await handle.write(offset, data);
-		this.#dirty = true;
+	putChunk(chunkIndex: number, data: Uint8Array): Promise<void> {
+		return this.#serialize(async () => {
+			const handle = await this.#ensureOpen();
+			const offset = chunkIndex * CHUNK_SIZE;
+			const end = offset + data.byteLength;
+			if (end > this.#writtenBytes) {
+				await handle.resize(end);
+				this.#writtenBytes = end;
+				if (end > this.#sizeBytes) this.#sizeBytes = end;
+			}
+			await handle.write(offset, data);
+			this.#dirty = true;
+		});
 	}
 
-	async deleteChunk(chunkIndex: number): Promise<void> {
-		const handle = await this.#ensureOpen();
-		const offset = chunkIndex * CHUNK_SIZE;
-		if (offset >= this.#writtenBytes) return;
-		const len = Math.min(CHUNK_SIZE, this.#writtenBytes - offset);
-		await handle.writeZeroes(offset, len);
-		this.#dirty = true;
+	deleteChunk(chunkIndex: number): Promise<void> {
+		return this.#serialize(async () => {
+			const handle = await this.#ensureOpen();
+			const offset = chunkIndex * CHUNK_SIZE;
+			if (offset >= this.#writtenBytes) return;
+			const len = Math.min(CHUNK_SIZE, this.#writtenBytes - offset);
+			await handle.writeZeroes(offset, len);
+			this.#dirty = true;
+		});
 	}
 
-	async flush(): Promise<void> {
-		if (!this.#dirty) return;
-		const handle = await this.#ensureOpen();
-		await handle.flush();
-		this.#dirty = false;
-		this.#flushesSinceCheckpoint++;
-		if (this.#checkpointEvery > 0 && this.#flushesSinceCheckpoint >= this.#checkpointEvery) {
-			await handle.makeVersion(2);
-			this.#flushesSinceCheckpoint = 0;
-		}
+	flush(): Promise<void> {
+		return this.#serialize(async () => {
+			if (!this.#dirty) return;
+			const handle = await this.#ensureOpen();
+			await handle.flush();
+			this.#dirty = false;
+			this.#createdFresh = false;
+			this.#flushesSinceCheckpoint++;
+			if (this.#checkpointEvery > 0 && this.#flushesSinceCheckpoint >= this.#checkpointEvery) {
+				await handle.makeVersion(2);
+				this.#flushesSinceCheckpoint = 0;
+			}
+		});
 	}
 
 	/** Warms CladeFS parts in parallel using recorded boot-order read evidence. */
@@ -718,14 +751,17 @@ export class CladefsCellStore implements BackingChunkStore {
 	}
 
 	/** Cuts a named CladeFS version + O(1) checkpoint so this workspace can be forked instantly. */
-	async makeVersion(keepLast?: number): Promise<{ id: string; rawId: string; at: number; epoch: number }> {
-		const handle = await this.#ensureOpen();
-		if (this.#dirty) {
-			await handle.flush();
-			this.#dirty = false;
-		}
-		this.#flushesSinceCheckpoint = 0;
-		return JSON.parse(await handle.makeVersion(keepLast ?? null));
+	makeVersion(keepLast?: number): Promise<{ id: string; rawId: string; at: number; epoch: number }> {
+		return this.#serialize(async () => {
+			const handle = await this.#ensureOpen();
+			if (this.#dirty) {
+				await handle.flush();
+				this.#dirty = false;
+				this.#createdFresh = false;
+			}
+			this.#flushesSinceCheckpoint = 0;
+			return JSON.parse(await handle.makeVersion(keepLast ?? null));
+		});
 	}
 
 	/** Forks a named version of this cell into `childCellId` in O(1) without copying data. */
@@ -735,14 +771,20 @@ export class CladefsCellStore implements BackingChunkStore {
 		);
 	}
 
-	async close(): Promise<void> {
-		if (!this.#handle && !this.#openPromise) return;
-		const handle = await this.#ensureOpen();
-		await this.flush();
-		await handle.close();
-		handle.free?.();
-		this.#handle = null;
-		this.#openPromise = null;
+	close(): Promise<void> {
+		return this.#serialize(async () => {
+			if (!this.#handle && !this.#openPromise) return;
+			const handle = await this.#ensureOpen();
+			if (this.#dirty) {
+				await handle.flush();
+				this.#dirty = false;
+				this.#createdFresh = false;
+			}
+			await handle.close();
+			handle.free?.();
+			this.#handle = null;
+			this.#openPromise = null;
+		});
 	}
 }
 

@@ -75,96 +75,148 @@ export class WorkerLinuxVm {
 
 	async boot(): Promise<void> {
 		if (this.#bootPromise) return this.#bootPromise;
-		this.#bootPromise = this.#doBoot();
-		return this.#bootPromise;
+		const p = this.#doBoot().catch((err) => {
+			if (this.#bootPromise === p) this.#bootPromise = null;
+			throw err;
+		});
+		this.#bootPromise = p;
+		return p;
 	}
 
 	async #doBoot(): Promise<void> {
-		let kernel!: Kernel;
+		let kernel: Kernel | null = null;
 		const log = this.#opts.log ?? (() => {});
-		const vsock = new VsockHost({
-			send: (pkt: Uint8Array) => kernel.vsock.deliver(pkt),
-			log,
-		});
+		let vsock: VsockHost | null = null;
+		let cmds: CommandTable | null = null;
 
-		let started!: () => void;
-		const startedP = new Promise<void>((r) => (started = r));
-
-		const netDevice = await this.#resolveNetDevice(log);
-		const defaultCmdline = netDevice
-			? "console=hvc0 quiet ip=10.0.2.15::10.0.2.2:255.255.255.0:worker:eth0:off:10.0.2.3"
-			: "console=hvc0 quiet";
-
-		kernel = new Kernel({
-			module: this.#opts.kernel,
-			memory64: true,
-			cpus: 1,
-			memoryMiB: this.#opts.memoryMiB ?? 48,
-			memoryFallbackMiB: this.#opts.memoryFallbackMiB ?? [40, 32],
-			cmdline: this.#opts.cmdline ?? defaultCmdline,
-			initrd: this.#opts.initrd,
-			disks: this.#opts.disks ?? [],
-			...(netDevice ? { net: netDevice } : {}),
-			vsock: true,
-			onVsockPacket: (pkt) => vsock.receive(pkt),
-			onVsockInit: (cid, rxMax) => vsock.deviceReady(cid, rxMax),
-			staticPrograms: this.#opts.staticPrograms,
-			allowDynamicCompile: false,
-			jit: false,
-			log: this.#opts.log,
-			write: (bytes) => {
-				this.#consoleChunks.push(dec.decode(bytes, { stream: true }));
-				// Keep console ring bounded in DO RAM
-				if (this.#consoleChunks.length > 512) this.#consoleChunks.splice(0, 256);
-				this.#opts.onOutput?.(bytes);
-			},
-			onStage: (stage) => {
-				if (stage === "start") started();
-			},
-		});
-
-		this.#kernel = kernel;
-		this.#vsock = vsock;
-
-		const cmds = new CommandTable(vsock, log);
-		this.#commands = cmds;
-
-		if (this.#opts.hotbed !== false) {
-			const hotbedOpts: HotbedCommandOptions = {
-				...this.#opts.hotbed,
-				guest: this.#opts.hotbed?.guest ?? {
-					exec: async (cmd, args, o) => {
-						const r = await this.execBytes(cmd, args, { cwd: o?.cwd });
-						return { exitCode: r.exitCode ?? 1, stdout: r.stdout, stderr: r.stderr };
-					},
-					readFile: (path) => this.readFile(path),
-				},
-			};
-			cmds.add("hotbed", createHotbedCommand(hotbedOpts));
-		}
-		if (this.#opts.curl !== false) {
-			cmds.add(
-				"curl",
-				createCurlCommand({
-					...this.#opts.curl,
-					readFile: this.#opts.curl?.readFile ?? ((path) => this.readFile(path)),
-					writeFile: this.#opts.curl?.writeFile ?? ((path, data) => this.writeFile(path, data)),
-				}),
-			);
-		}
-		if (this.#opts.commands) {
-			for (const [name, handler] of Object.entries(this.#opts.commands)) {
-				cmds.add(name, handler);
+		const cleanupOnFailure = (reason: string) => {
+			cmds?.shutdown();
+			this.#netClose?.();
+			vsock?.shutdown(reason);
+			try {
+				kernel?.stop({ code: 1, reason });
+			} catch {
+				// Ignore stop error on partially initialized kernel.
 			}
-		}
+			this.#kernel = null;
+			this.#vsock = null;
+			this.#commands = null;
+			this.#netClose = null;
+		};
 
-		void kernel.boot().catch((e) => {
-			this.#opts.log?.(`[worker-vm] kernel exited with error: ${(e as Error)?.message ?? e}`);
-		});
-		await startedP;
-		if (netDevice) {
-			// Ensure guest DNS resolves via NetStack's 10.0.2.3 DoH resolver even on older initrd builds.
-			await this.writeFile("/etc/resolv.conf", "nameserver 10.0.2.3\n").catch(() => {});
+		try {
+			vsock = new VsockHost({
+				send: (pkt: Uint8Array) => kernel!.vsock.deliver(pkt),
+				log,
+			});
+
+			let settled = false;
+			let started!: () => void;
+			let failBoot!: (err: Error) => void;
+			const startedP = new Promise<void>((resolve, reject) => {
+				started = () => {
+					if (settled) return;
+					settled = true;
+					resolve();
+				};
+				failBoot = (err: Error) => {
+					if (settled) return;
+					settled = true;
+					reject(err);
+				};
+			});
+
+			const netDevice = await this.#resolveNetDevice(log);
+			const defaultCmdline = netDevice
+				? "console=hvc0 quiet ip=10.0.2.15::10.0.2.2:255.255.255.0:worker:eth0:off:10.0.2.3"
+				: "console=hvc0 quiet";
+
+			kernel = new Kernel({
+				module: this.#opts.kernel,
+				memory64: true,
+				cpus: 1,
+				memoryMiB: this.#opts.memoryMiB ?? 48,
+				memoryFallbackMiB: this.#opts.memoryFallbackMiB ?? [40, 32],
+				cmdline: this.#opts.cmdline ?? defaultCmdline,
+				initrd: this.#opts.initrd,
+				disks: this.#opts.disks ?? [],
+				...(netDevice ? { net: netDevice } : {}),
+				vsock: true,
+				onVsockPacket: (pkt) => vsock!.receive(pkt),
+				onVsockInit: (cid, rxMax) => vsock!.deviceReady(cid, rxMax),
+				staticPrograms: this.#opts.staticPrograms,
+				allowDynamicCompile: false,
+				jit: false,
+				log: this.#opts.log,
+				write: (bytes) => {
+					this.#consoleChunks.push(dec.decode(bytes, { stream: true }));
+					// Keep console ring bounded in DO RAM
+					if (this.#consoleChunks.length > 512) this.#consoleChunks.splice(0, 256);
+					this.#opts.onOutput?.(bytes);
+				},
+				onStage: (stage) => {
+					if (stage === "start") started();
+				},
+			});
+
+			this.#kernel = kernel;
+			this.#vsock = vsock;
+
+			cmds = new CommandTable(vsock, log);
+			this.#commands = cmds;
+
+			const bootCmds: Array<[string, HostCommand]> = [];
+			if (this.#opts.hotbed !== false) {
+				const hotbedOpts: HotbedCommandOptions = {
+					...this.#opts.hotbed,
+					guest: this.#opts.hotbed?.guest ?? {
+						exec: async (cmd, args, o) => {
+							const r = await this.execBytes(cmd, args, { cwd: o?.cwd });
+							return { exitCode: r.exitCode ?? 1, stdout: r.stdout, stderr: r.stderr };
+						},
+						readFile: (path) => this.readFile(path),
+					},
+				};
+				bootCmds.push(["hotbed", createHotbedCommand(hotbedOpts)]);
+			}
+			if (this.#opts.curl !== false) {
+				bootCmds.push([
+					"curl",
+					createCurlCommand({
+						...this.#opts.curl,
+						readFile: this.#opts.curl?.readFile ?? ((path) => this.readFile(path)),
+						writeFile: this.#opts.curl?.writeFile ?? ((path, data) => this.writeFile(path, data)),
+					}),
+				]);
+			}
+			if (this.#opts.commands) {
+				for (const [name, handler] of Object.entries(this.#opts.commands)) {
+					bootCmds.push([name, handler]);
+				}
+			}
+
+			void kernel.boot().then(
+				(res) => {
+					failBoot(new Error(`kernel exited before reaching start stage (code=${res?.code ?? "unknown"}, reason=${res?.reason ?? "exit"})`));
+				},
+				(e) => {
+					const err = e instanceof Error ? e : new Error(String(e));
+					this.#opts.log?.(`[worker-vm] kernel exited with error: ${err.message}`);
+					failBoot(err);
+				},
+			);
+
+			await startedP;
+			if (bootCmds.length > 0) {
+				cmds.addAll(bootCmds);
+			}
+			if (netDevice) {
+				// Ensure guest DNS resolves via NetStack's 10.0.2.3 DoH resolver even on older initrd builds.
+				await this.writeFile("/etc/resolv.conf", "nameserver 10.0.2.3\n").catch(() => {});
+			}
+		} catch (err) {
+			cleanupOnFailure(err instanceof Error ? err.message : String(err));
+			throw err;
 		}
 	}
 

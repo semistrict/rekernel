@@ -8,17 +8,19 @@ import {
 	DoSqliteBlockDevice,
 	MemoryChunkStore,
 	R2ChunkStore,
+	type BackingChunkStore,
 	type R2BucketLike,
 	type SqlStorageLike,
 } from "../src/block-device.ts";
+import { SparseBase } from "../../unkernel/js/core/block.ts";
 
 function makeNodeSql(): SqlStorageLike {
 	const db = new DatabaseSync(":memory:");
 	return {
 		exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]) {
 			const stmt = db.prepare(query);
-			const isSelect = /^\s*(SELECT|PRAGMA|WITH)/i.test(query);
-			const rows = isSelect
+			const returnsRows = /^\s*(SELECT|PRAGMA|WITH)/i.test(query) || /\bRETURNING\b/i.test(query);
+			const rows = returnsRows
 				? (stmt.all(...(bindings as any[])) as T[])
 				: (stmt.run(...(bindings as any[])), [] as T[]);
 			return {
@@ -152,5 +154,214 @@ describe("DoSqliteBlockDevice", () => {
 		assert.throws(() => disk.read(-4096, [new Uint8Array(4096)]), RangeError);
 		assert.throws(() => disk.read(CHUNK_SIZE, [new Uint8Array(1)]), RangeError);
 		assert.throws(() => disk.write(CHUNK_SIZE - 10, [new Uint8Array(11)]), RangeError);
+	});
+
+	it("does not resurrect base template data when a chunk is zeroed and flushed (KV backing)", async () => {
+		const baseBlocks = new Map<number, Uint8Array>([
+			[0, new Uint8Array(BLOCK_SIZE).fill(0xde)],
+			[2, new Uint8Array(BLOCK_SIZE).fill(0xad)],
+		]);
+		const base = new SparseBase(2 * CHUNK_SIZE, baseBlocks);
+		const backing = new MemoryChunkStore("r2:template-test");
+
+		const disk1 = new DoSqliteBlockDevice({
+			sql: makeNodeSql(),
+			diskId: "root",
+			size: 2 * CHUNK_SIZE,
+			backing,
+			base,
+		});
+
+		// Verify base template data is readable initially
+		const before = new Uint8Array(BLOCK_SIZE);
+		await disk1.read(0, [before]);
+		assert.deepEqual(before, new Uint8Array(BLOCK_SIZE).fill(0xde));
+
+		// Discard/zero the entire first chunk and flush
+		await disk1.discard(0, CHUNK_SIZE);
+		await disk1.flush();
+		assert.ok(backing.chunks.has(0), "explicit zero chunk must remain in KV backing to shadow non-zero base");
+
+		// Cold wake with fresh DO SQLite and the same base template must read zeros, NOT old base data
+		const disk2 = new DoSqliteBlockDevice({
+			sql: makeNodeSql(),
+			diskId: "root",
+			size: 2 * CHUNK_SIZE,
+			backing,
+			base,
+		});
+		const after0 = new Uint8Array(BLOCK_SIZE).fill(0xff);
+		const after2 = new Uint8Array(BLOCK_SIZE).fill(0xff);
+		await disk2.read(0, [after0]);
+		await disk2.read(2 * BLOCK_SIZE, [after2]);
+		assert.deepEqual(after0, new Uint8Array(BLOCK_SIZE));
+		assert.deepEqual(after2, new Uint8Array(BLOCK_SIZE));
+	});
+
+	it("seeds flatDisk backing once from base and preserves zeroed chunks across cold wake", async () => {
+		const baseBlocks = new Map<number, Uint8Array>([
+			[0, new Uint8Array(BLOCK_SIZE).fill(0x77)],
+		]);
+		const base = new SparseBase(2 * CHUNK_SIZE, baseBlocks);
+
+		// Simulate flatDisk (like CladefsCellStore) where reads return zero bytes for holes
+		const flatChunks = new Map<number, Uint8Array>();
+		let fresh = true;
+		const flatBacking: BackingChunkStore = {
+			id: "cladefs:1/1",
+			flatDisk: true,
+			async isFresh() {
+				return fresh;
+			},
+			async getChunk(idx) {
+				return flatChunks.get(idx)?.slice() ?? new Uint8Array(CHUNK_SIZE);
+			},
+			async putChunk(idx, data) {
+				flatChunks.set(idx, data.slice());
+			},
+			async deleteChunk(idx) {
+				flatChunks.delete(idx);
+			},
+			async flush() {
+				fresh = false;
+			},
+		};
+
+		const disk1 = new DoSqliteBlockDevice({
+			sql: makeNodeSql(),
+			diskId: "root",
+			size: 2 * CHUNK_SIZE,
+			backing: flatBacking,
+			base,
+		});
+
+		const initial = new Uint8Array(BLOCK_SIZE);
+		await disk1.read(0, [initial]);
+		assert.deepEqual(initial, new Uint8Array(BLOCK_SIZE).fill(0x77));
+		assert.equal(fresh, false, "base template should have been seeded and flushed once");
+
+		// Zero block 0 and flush
+		await disk1.discard(0, BLOCK_SIZE);
+		await disk1.flush();
+
+		// Cold wake with fresh DO SQLite and same base must NOT resurrect 0x77
+		const disk2 = new DoSqliteBlockDevice({
+			sql: makeNodeSql(),
+			diskId: "root",
+			size: 2 * CHUNK_SIZE,
+			backing: flatBacking,
+			base,
+		});
+		const after = new Uint8Array(BLOCK_SIZE).fill(0xff);
+		await disk2.read(0, [after]);
+		assert.deepEqual(after, new Uint8Array(BLOCK_SIZE));
+	});
+
+	it("never evicts SQLite rows in SQLite-only mode (no external backing)", async () => {
+		const sql = makeNodeSql();
+		const disk = new DoSqliteBlockDevice({
+			sql,
+			diskId: "sqlite-only",
+			size: 16 * CHUNK_SIZE,
+			maxCacheBytes: 64 * BLOCK_SIZE,
+		});
+
+		const firstPayload = new Uint8Array(BLOCK_SIZE).fill(0x42);
+		await disk.write(0, [firstPayload]);
+		await disk.flush();
+
+		// Touch 128 more blocks (> 64 maxCacheBytes) to try to trigger eviction
+		for (let c = 1; c <= 8; c++) {
+			const buf = new Uint8Array(BLOCK_SIZE);
+			await disk.read(c * CHUNK_SIZE, [buf]);
+		}
+
+		// Block 0 must still be persisted in DO SQLite
+		const readBack = new Uint8Array(BLOCK_SIZE);
+		await disk.read(0, [readBack]);
+		assert.deepEqual(readBack, firstPayload);
+	});
+
+	it("binds SQLite cache to backing identity: clears clean rows on switch and refuses dirty mismatch", async () => {
+		const sql = makeNodeSql();
+		const backingA = new MemoryChunkStore("cladefs:1/1");
+		const backingB = new MemoryChunkStore("cladefs:1/2");
+		await backingA.putChunk(0, new Uint8Array(CHUNK_SIZE).fill(0xaa));
+		await backingB.putChunk(0, new Uint8Array(CHUNK_SIZE).fill(0xbb));
+
+		const diskA = new DoSqliteBlockDevice({ sql, diskId: "root", size: CHUNK_SIZE, backing: backingA });
+		const bufA = new Uint8Array(BLOCK_SIZE);
+		await diskA.read(0, [bufA]);
+		assert.equal(bufA[0], 0xaa);
+
+		// Switching backing when clean wipes cached blocks from A and reads B
+		const diskB = new DoSqliteBlockDevice({ sql, diskId: "root", size: CHUNK_SIZE, backing: backingB });
+		const bufB = new Uint8Array(BLOCK_SIZE);
+		await diskB.read(0, [bufB]);
+		assert.equal(bufB[0], 0xbb);
+
+		// Dirty write on B without flushing: opening with A must throw instead of leaking dirty blocks
+		await diskB.write(0, [new Uint8Array(BLOCK_SIZE).fill(0xcc)]);
+		assert.throws(
+			() => new DoSqliteBlockDevice({ sql, diskId: "root", size: CHUNK_SIZE, backing: backingA }),
+			/unflushed dirty block/,
+		);
+	});
+
+	it("serializes concurrent flushBacking() calls and ignores stale concurrent cache fills", async () => {
+		const sql = makeNodeSql();
+		let activePuts = 0;
+		let maxActivePuts = 0;
+		let releaseSlowGet!: () => void;
+		const slowGetGate = new Promise<void>((r) => (releaseSlowGet = r));
+		let slowGetCalls = 0;
+		const backing = new MemoryChunkStore("r2:race");
+		await backing.putChunk(0, new Uint8Array(CHUNK_SIZE).fill(0x11));
+
+		const wrappedBacking: BackingChunkStore = {
+			id: backing.id,
+			async getChunk(idx) {
+				if (idx === 0 && slowGetCalls++ === 0) {
+					const stale = await backing.getChunk(idx);
+					await slowGetGate;
+					return stale;
+				}
+				return backing.getChunk(idx);
+			},
+			async putChunk(idx, data) {
+				activePuts++;
+				maxActivePuts = Math.max(maxActivePuts, activePuts);
+				await new Promise((r) => setTimeout(r, 15));
+				await backing.putChunk(idx, data);
+				activePuts--;
+			},
+			async deleteChunk(idx) {
+				await backing.deleteChunk(idx);
+			},
+		};
+
+		const disk = new DoSqliteBlockDevice({
+			sql,
+			diskId: "race",
+			size: 2 * CHUNK_SIZE,
+			backing: wrappedBacking,
+		});
+
+		// Start a slow read of block 1 (triggers slow getChunk(0) returning 0x11)
+		const slowReadBuf = new Uint8Array(BLOCK_SIZE);
+		const slowReadP = Promise.resolve(disk.read(BLOCK_SIZE, [slowReadBuf]));
+
+		// While getChunk(0) is in flight, overwrite block 0 with 0x99 and launch 3 concurrent flushes
+		await disk.write(0, [new Uint8Array(BLOCK_SIZE).fill(0x99)]);
+		await Promise.all([disk.flushBacking(), disk.flushBacking(), disk.flushBacking()]);
+		assert.equal(maxActivePuts, 1, "concurrent flushBacking calls must never overlap putChunk");
+
+		// Now release the stale getChunk(0) (0x11) — it must NOT overwrite block 0 (0x99)!
+		releaseSlowGet();
+		await slowReadP;
+
+		const check0 = new Uint8Array(BLOCK_SIZE);
+		await disk.read(0, [check0]);
+		assert.equal(check0[0], 0x99, "stale cache fill must not overwrite newly flushed clean block");
 	});
 });

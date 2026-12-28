@@ -9,10 +9,19 @@ export interface CurlCommandOptions {
 	fetch?: typeof globalThis.fetch;
 	writeFile?: (path: string, data: Uint8Array) => Promise<void>;
 	readFile?: (path: string) => Promise<Uint8Array | null>;
+	/**
+	 * Maximum response body size in bytes (default 16 MiB) so a single download cannot
+	 * exhaust the Durable Object isolate's 128 MiB memory ceiling.
+	 */
+	maxResponseBytes?: number;
 }
 
+const DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 const enc = new TextEncoder();
-const dec = new TextDecoder();
+
+class CurlUsageError extends Error {}
+class CurlSizeLimitError extends Error {}
+class CurlTimeoutError extends Error {}
 
 function resolveGuestPath(cwd: string, p: string): string {
 	if (p.startsWith("/")) return p;
@@ -20,14 +29,58 @@ function resolveGuestPath(cwd: string, p: string): string {
 	return `${base}/${p}`;
 }
 
+async function writeChunk(stream: WritableStream<Uint8Array | string>, data: Uint8Array | string): Promise<void> {
+	const writer = stream.getWriter();
+	try {
+		await writer.write(typeof data === "string" ? enc.encode(data) : data);
+	} finally {
+		writer.releaseLock();
+	}
+}
+
+function concatDataParts(parts: ReadonlyArray<{ bytes: Uint8Array; binary: boolean }>): Uint8Array<ArrayBuffer> {
+	if (parts.length === 1) {
+		const out = new Uint8Array(parts[0]!.bytes.byteLength);
+		out.set(parts[0]!.bytes);
+		return out;
+	}
+	const sep = 0x26; // '&'
+	let total = 0;
+	for (let i = 0; i < parts.length; i++) {
+		if (i > 0) total += 1;
+		total += parts[i]!.bytes.byteLength;
+	}
+	const out = new Uint8Array(total);
+	let off = 0;
+	for (let i = 0; i < parts.length; i++) {
+		if (i > 0) out[off++] = sep;
+		out.set(parts[i]!.bytes, off);
+		off += parts[i]!.bytes.byteLength;
+	}
+	return out;
+}
+
+function concatChunks(chunks: readonly Uint8Array[], totalBytes: number): Uint8Array {
+	if (chunks.length === 0) return new Uint8Array(0);
+	if (chunks.length === 1) return chunks[0]!;
+	const out = new Uint8Array(totalBytes);
+	let off = 0;
+	for (const c of chunks) {
+		out.set(c, off);
+		off += c.byteLength;
+	}
+	return out;
+}
+
 export function createCurlCommand(opts: CurlCommandOptions = {}): HostCommand {
 	const fetchFn = opts.fetch ?? globalThis.fetch.bind(globalThis);
+	const maxResponseBytes = opts.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
 
 	return async (req) => {
 		const args = req.args;
 		let method: string | null = null;
 		const headers = new Headers();
-		const dataParts: string[] = [];
+		const dataParts: Array<{ bytes: Uint8Array; binary: boolean }> = [];
 		let url: string | null = null;
 		let silent = false;
 		let showError = false;
@@ -41,8 +94,40 @@ export function createCurlCommand(opts: CurlCommandOptions = {}): HostCommand {
 		let maxTimeSec: number | null = null;
 
 		const nextArg = (i: number, flag: string): [string, number] => {
-			if (i + 1 >= args.length) throw new Error(`curl: option ${flag}: requires parameter`);
+			if (i + 1 >= args.length) throw new CurlUsageError(`option ${flag}: requires parameter`);
 			return [args[i + 1]!, i + 1];
+		};
+
+		const addHeader = (hv: string) => {
+			const colon = hv.indexOf(":");
+			if (colon > 0) {
+				headers.append(hv.slice(0, colon).trim(), hv.slice(colon + 1).trim());
+			}
+		};
+
+		const addData = async (flag: string, dv: string) => {
+			const isBinary = flag === "--data-binary";
+			const allowFile = flag !== "--data-raw";
+			if (allowFile && dv.startsWith("@")) {
+				if (!opts.readFile) {
+					throw new Error(`Failed to open ${dv.slice(1)}`);
+				}
+				const fp = resolveGuestPath(req.cwd, dv.slice(1));
+				const bytes = await opts.readFile(fp);
+				if (!bytes) throw new Error(`Failed to open ${dv.slice(1)}`);
+				dataParts.push({ bytes: bytes.slice(), binary: isBinary });
+			} else {
+				dataParts.push({ bytes: enc.encode(dv), binary: isBinary });
+			}
+			if (!method) method = "POST";
+		};
+
+		const setMaxTime = (t: string, flag: string) => {
+			const parsed = Number.parseFloat(t);
+			if (!Number.isFinite(parsed) || parsed <= 0) {
+				throw new CurlUsageError(`option ${flag}: expected positive number, got ${t}`);
+			}
+			maxTimeSec = maxTimeSec === null ? parsed : Math.min(maxTimeSec, parsed);
 		};
 
 		try {
@@ -57,22 +142,11 @@ export function createCurlCommand(opts: CurlCommandOptions = {}): HostCommand {
 				} else if (a === "-H" || a === "--header") {
 					let hv: string;
 					[hv, i] = nextArg(i, a);
-					const colon = hv.indexOf(":");
-					if (colon > 0) {
-						headers.append(hv.slice(0, colon).trim(), hv.slice(colon + 1).trim());
-					}
+					addHeader(hv);
 				} else if (a === "-d" || a === "--data" || a === "--data-raw" || a === "--data-binary") {
 					let dv: string;
 					[dv, i] = nextArg(i, a);
-					if (a !== "--data-raw" && dv.startsWith("@") && opts.readFile) {
-						const fp = resolveGuestPath(req.cwd, dv.slice(1));
-						const bytes = await opts.readFile(fp);
-						if (!bytes) throw new Error(`curl: Failed to open ${dv.slice(1)}`);
-						dataParts.push(dec.decode(bytes));
-					} else {
-						dataParts.push(dv);
-					}
-					if (!method) method = "POST";
+					await addData(a, dv);
 				} else if (a === "-o" || a === "--output") {
 					[outputPath, i] = nextArg(i, a);
 				} else if (a === "-w" || a === "--write-out") {
@@ -88,8 +162,7 @@ export function createCurlCommand(opts: CurlCommandOptions = {}): HostCommand {
 				} else if (a === "-m" || a === "--max-time" || a === "--connect-timeout") {
 					let t: string;
 					[t, i] = nextArg(i, a);
-					const parsed = Number.parseFloat(t);
-					if (Number.isFinite(parsed) && parsed > 0) maxTimeSec = parsed;
+					setMaxTime(t, a);
 				} else if (a === "--silent") {
 					silent = true;
 				} else if (a === "--show-error") {
@@ -108,14 +181,15 @@ export function createCurlCommand(opts: CurlCommandOptions = {}): HostCommand {
 				} else if (a === "--compressed" || a === "-k" || a === "--insecure") {
 					// Accepted for CLI compatibility.
 				} else if (a === "-h" || a === "--help") {
-					await req.stdout.write(
-						enc.encode("Usage: curl [options...] <url> (Workers fetch bridge)\n"),
-					);
+					await writeChunk(req.stdout, "Usage: curl [options...] <url> (Workers fetch bridge)\n");
 					return 0;
-				} else if (a.startsWith("-") && !a.startsWith("--") && a.length > 1) {
-					// Combined short flags like -fsSL, -sS, -iL
+				} else if (a.startsWith("--")) {
+					throw new CurlUsageError(`option ${a}: is unknown`);
+				} else if (a.startsWith("-") && a.length > 1) {
+					// Combined short flags like -fsSL, -sS, -iL, -sH "K: V", -ofile
 					for (let j = 1; j < a.length; j++) {
 						const ch = a[j]!;
+						const restVal = a.slice(j + 1);
 						if (ch === "s") silent = true;
 						else if (ch === "S") showError = true;
 						else if (ch === "i") includeHeaders = true;
@@ -126,108 +200,231 @@ export function createCurlCommand(opts: CurlCommandOptions = {}): HostCommand {
 						else if (ch === "L") followRedirects = true;
 						else if (ch === "v") verbose = true;
 						else if (ch === "k") {
-							// ignore
+							// Accepted for CLI compatibility.
 						} else if (ch === "X") {
-							method = a.slice(j + 1) || nextArg(i, "-X")[0];
-							if (!a.slice(j + 1)) i++;
+							if (restVal) method = restVal;
+							else [method, i] = nextArg(i, "-X");
+							break;
+						} else if (ch === "H") {
+							let hv: string;
+							if (restVal) hv = restVal;
+							else [hv, i] = nextArg(i, "-H");
+							addHeader(hv);
+							break;
+						} else if (ch === "d") {
+							let dv: string;
+							if (restVal) dv = restVal;
+							else [dv, i] = nextArg(i, "-d");
+							await addData("-d", dv);
 							break;
 						} else if (ch === "o") {
-							outputPath = a.slice(j + 1) || nextArg(i, "-o")[0];
-							if (!a.slice(j + 1)) i++;
+							if (restVal) outputPath = restVal;
+							else [outputPath, i] = nextArg(i, "-o");
 							break;
+						} else if (ch === "w") {
+							if (restVal) writeOut = restVal;
+							else [writeOut, i] = nextArg(i, "-w");
+							break;
+						} else if (ch === "A") {
+							let ua: string;
+							if (restVal) ua = restVal;
+							else [ua, i] = nextArg(i, "-A");
+							headers.set("User-Agent", ua);
+							break;
+						} else if (ch === "u") {
+							let cred: string;
+							if (restVal) cred = restVal;
+							else [cred, i] = nextArg(i, "-u");
+							headers.set("Authorization", `Basic ${btoa(cred)}`);
+							break;
+						} else if (ch === "m") {
+							let t: string;
+							if (restVal) t = restVal;
+							else [t, i] = nextArg(i, "-m");
+							setMaxTime(t, "-m");
+							break;
+						} else {
+							throw new CurlUsageError(`option -${ch}: is unknown`);
 						}
 					}
-				} else if (!a.startsWith("-")) {
+				} else {
 					url = a;
 				}
 			}
 
 			if (!url) {
-				await req.stderr.write(enc.encode("curl: try 'curl --help' for more information\n"));
+				await writeChunk(req.stderr, "curl: try 'curl --help' for more information\n");
 				return 2;
 			}
 			if (!/^https?:\/\//i.test(url)) {
 				url = `http://${url}`;
 			}
 
-			const bodyStr = dataParts.length > 0 ? dataParts.join("&") : undefined;
-			if (bodyStr !== undefined && !headers.has("Content-Type")) {
+			const bodyBytes = dataParts.length > 0 ? concatDataParts(dataParts) : undefined;
+			if (bodyBytes !== undefined && !headers.has("Content-Type")) {
 				headers.set("Content-Type", "application/x-www-form-urlencoded");
 			}
 
 			const effectiveMethod = (method ?? "GET").toUpperCase();
 			if (verbose) {
-				await req.stderr.write(enc.encode(`> ${effectiveMethod} ${url}\n`));
+				await writeChunk(req.stderr, `> ${effectiveMethod} ${url}\n`);
 			}
 
 			const controller = new AbortController();
+			let timedOut = false;
+			const onGuestAbort = () => controller.abort(req.signal.reason);
+			if (req.signal.aborted) {
+				controller.abort(req.signal.reason);
+			} else {
+				req.signal.addEventListener("abort", onGuestAbort, { once: true });
+			}
 			const timer =
 				maxTimeSec !== null
-					? setTimeout(() => controller.abort(), Math.round(maxTimeSec * 1000))
+					? setTimeout(() => {
+							timedOut = true;
+							controller.abort(new CurlTimeoutError(`Operation timed out after ${Math.round(maxTimeSec * 1000)} milliseconds`));
+						}, Math.round(maxTimeSec * 1000))
 					: null;
-			let res: Response;
+
 			try {
-				res = await fetchFn(url, {
+				const res = await fetchFn(url, {
 					method: effectiveMethod,
 					headers,
-					...(bodyStr !== undefined && effectiveMethod !== "GET" && effectiveMethod !== "HEAD"
-						? { body: bodyStr }
+					...(bodyBytes !== undefined && effectiveMethod !== "GET" && effectiveMethod !== "HEAD"
+						? { body: bodyBytes }
 						: {}),
 					redirect: followRedirects ? "follow" : "manual",
 					signal: controller.signal,
 				});
+
+				if (verbose) {
+					await writeChunk(req.stderr, `< HTTP/1.1 ${res.status} ${res.statusText}\n`);
+					for (const [k, v] of res.headers) {
+						await writeChunk(req.stderr, `< ${k}: ${v}\n`);
+					}
+				}
+
+				if (failOnHttpError && res.status >= 400) {
+					await res.body?.cancel().catch(() => {});
+					if (!silent || showError) {
+						await writeChunk(
+							req.stderr,
+							`curl: (22) The requested URL returned error: ${res.status}\n`,
+						);
+					}
+					return 22;
+				}
+
+				if (includeHeaders || headOnly) {
+					let headText = `HTTP/1.1 ${res.status} ${res.statusText}\r\n`;
+					for (const [k, v] of res.headers) {
+						headText += `${k}: ${v}\r\n`;
+					}
+					headText += "\r\n";
+					await writeChunk(req.stdout, headText);
+				}
+
+				let downloadedBytes = 0;
+				if (!headOnly) {
+					const contentLengthHeader = res.headers.get("content-length");
+					if (contentLengthHeader) {
+						const declaredLen = Number.parseInt(contentLengthHeader, 10);
+						if (Number.isFinite(declaredLen) && declaredLen > maxResponseBytes) {
+							await res.body?.cancel().catch(() => {});
+							throw new CurlSizeLimitError(
+								`(63) Maximum file size exceeded (${declaredLen} > ${maxResponseBytes} bytes)`,
+							);
+						}
+					}
+
+					const writeToFile = Boolean(outputPath && outputPath !== "-" && opts.writeFile);
+					const fileChunks: Uint8Array[] = [];
+					const stdoutWriter = writeToFile ? null : req.stdout.getWriter();
+
+					try {
+						if (res.body) {
+							const reader = res.body.getReader();
+							const onAbortRead = () => {
+								void reader.cancel(controller.signal.reason).catch(() => {});
+							};
+							controller.signal.addEventListener("abort", onAbortRead, { once: true });
+							try {
+								for (;;) {
+									if (controller.signal.aborted) {
+										throw timedOut
+											? new CurlTimeoutError(`Operation timed out after ${Math.round((maxTimeSec ?? 0) * 1000)} milliseconds`)
+											: (controller.signal.reason ?? new Error("aborted"));
+									}
+									const { done, value } = await reader.read();
+									if (controller.signal.aborted) {
+										throw timedOut
+											? new CurlTimeoutError(`Operation timed out after ${Math.round((maxTimeSec ?? 0) * 1000)} milliseconds`)
+											: (controller.signal.reason ?? new Error("aborted"));
+									}
+									if (done) break;
+									if (!value || value.byteLength === 0) continue;
+									if (downloadedBytes + value.byteLength > maxResponseBytes) {
+										await reader.cancel().catch(() => {});
+										throw new CurlSizeLimitError(
+											`(63) Maximum file size exceeded (>${maxResponseBytes} bytes)`,
+										);
+									}
+									downloadedBytes += value.byteLength;
+									if (writeToFile) {
+										fileChunks.push(value.slice());
+									} else {
+										await stdoutWriter!.write(value);
+									}
+								}
+							} finally {
+								controller.signal.removeEventListener("abort", onAbortRead);
+								reader.releaseLock();
+							}
+						}
+					} finally {
+						stdoutWriter?.releaseLock();
+					}
+
+					if (writeToFile) {
+						await opts.writeFile!(resolveGuestPath(req.cwd, outputPath!), concatChunks(fileChunks, downloadedBytes));
+					}
+				} else {
+					await res.body?.cancel().catch(() => {});
+				}
+
+				if (writeOut) {
+					const expanded = writeOut
+						.replaceAll("\\n", "\n")
+						.replaceAll("%{http_code}", String(res.status))
+						.replaceAll("%{url_effective}", res.url || url)
+						.replaceAll("%{size_download}", String(downloadedBytes));
+					await writeChunk(req.stdout, expanded);
+				}
+				return 0;
 			} finally {
 				if (timer) clearTimeout(timer);
+				req.signal.removeEventListener("abort", onGuestAbort);
 			}
-
-			if (verbose) {
-				await req.stderr.write(enc.encode(`< HTTP/1.1 ${res.status} ${res.statusText}\n`));
-				for (const [k, v] of res.headers) {
-					await req.stderr.write(enc.encode(`< ${k}: ${v}\n`));
-				}
-			}
-
-			if (failOnHttpError && res.status >= 400) {
-				if (!silent || showError) {
-					await req.stderr.write(
-						enc.encode(`curl: (22) The requested URL returned error: ${res.status}\n`),
-					);
-				}
-				return 22;
-			}
-
-			const bodyBytes = headOnly ? new Uint8Array(0) : new Uint8Array(await res.arrayBuffer());
-
-			if (includeHeaders || headOnly) {
-				let headText = `HTTP/1.1 ${res.status} ${res.statusText}\r\n`;
-				for (const [k, v] of res.headers) {
-					headText += `${k}: ${v}\r\n`;
-				}
-				headText += "\r\n";
-				await req.stdout.write(enc.encode(headText));
-			}
-
-			if (!headOnly) {
-				if (outputPath && outputPath !== "-" && opts.writeFile) {
-					await opts.writeFile(resolveGuestPath(req.cwd, outputPath), bodyBytes);
-				} else if (bodyBytes.byteLength > 0) {
-					await req.stdout.write(bodyBytes);
-				}
-			}
-
-			if (writeOut) {
-				const expanded = writeOut
-					.replaceAll("\\n", "\n")
-					.replaceAll("%{http_code}", String(res.status))
-					.replaceAll("%{url_effective}", res.url || url)
-					.replaceAll("%{size_download}", String(bodyBytes.byteLength));
-				await req.stdout.write(enc.encode(expanded));
-			}
-			return 0;
 		} catch (err) {
+			if (err instanceof CurlUsageError) {
+				await writeChunk(req.stderr, `curl: ${err.message}\n`);
+				return 2;
+			}
+			if (err instanceof CurlSizeLimitError) {
+				if (!silent || showError) {
+					await writeChunk(req.stderr, `curl: ${err.message}\n`);
+				}
+				return 63;
+			}
+			if (err instanceof CurlTimeoutError) {
+				if (!silent || showError) {
+					await writeChunk(req.stderr, `curl: (28) ${err.message}\n`);
+				}
+				return 28;
+			}
 			if (!silent || showError) {
 				const message = err instanceof Error ? err.message : String(err);
-				await req.stderr.write(enc.encode(`curl: ${message}\n`));
+				await writeChunk(req.stderr, `curl: ${message}\n`);
 			}
 			return 7;
 		}

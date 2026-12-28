@@ -21,6 +21,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
+#include <sys/reboot.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -35,6 +36,32 @@
 static void complain(const char *what)
 {
 	fprintf(stderr, "[worker-init] %s: %s\n", what, strerror(errno));
+}
+
+static int cmdline_has(const char *token)
+{
+	int fd = open("/proc/cmdline", O_RDONLY);
+	if (fd < 0)
+		return 0;
+	char buf[2048];
+	ssize_t n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0)
+		return 0;
+	buf[n] = '\0';
+	size_t tlen = strlen(token);
+	for (char *p = buf; *p;) {
+		while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+			p++;
+		if (!*p)
+			break;
+		char *start = p;
+		while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r')
+			p++;
+		if ((size_t)(p - start) == tlen && memcmp(start, token, tlen) == 0)
+			return 1;
+	}
+	return 0;
 }
 
 static void write_file(const char *path, const char *content)
@@ -163,9 +190,25 @@ int main(void)
 	write_file("/proc/sys/vm/dirty_writeback_centisecs", "100\n");
 
 	if (mount("/dev/wda", HOME, "ext4", MS_NOATIME | MS_NODIRATIME, "commit=1,nodelalloc") != 0) {
-		complain("/dev/wda (falling back to tmpfs)");
-		if (mount("tmpfs", HOME, "tmpfs", 0, "mode=755") != 0)
-			complain(HOME);
+		int mount_err = errno;
+		if (cmdline_has("rekernel.ephemeral_ok=1")) {
+			fprintf(stderr,
+				"[worker-init] WARNING: /dev/wda mount failed (%s); mounting ephemeral tmpfs at %s because rekernel.ephemeral_ok=1\n",
+				strerror(mount_err), HOME);
+			if (mount("tmpfs", HOME, "tmpfs", 0, "mode=755") != 0) {
+				complain(HOME);
+				fflush(stderr);
+				reboot(RB_POWER_OFF);
+				_exit(1);
+			}
+		} else {
+			fprintf(stderr,
+				"[worker-init] FATAL: failed to mount persistent disk /dev/wda at %s: %s (pass rekernel.ephemeral_ok=1 to allow tmpfs fallback)\n",
+				HOME, strerror(mount_err));
+			fflush(stderr);
+			reboot(RB_POWER_OFF);
+			_exit(1);
+		}
 	}
 	if (mkdir(WORKSPACE, 0755) != 0 && errno != EEXIST)
 		complain(WORKSPACE);

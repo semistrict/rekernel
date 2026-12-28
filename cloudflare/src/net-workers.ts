@@ -92,6 +92,7 @@ export function workersTcpBackend(options: WorkersTcpBackendOptions): NetBackend
 			let socket: CloudflareSocket;
 			let destroyed = false;
 			let closed = false;
+			let socketClosed = false;
 			let connected = false;
 			let paused = false;
 			let resumeResolve: (() => void) | null = null;
@@ -205,6 +206,9 @@ export function workersTcpBackend(options: WorkersTcpBackendOptions): NetBackend
 								readEnded = true;
 								ev.onEnd();
 							}
+							if (socketClosed) {
+								closeOnce(null);
+							}
 							break;
 						}
 						if (value && value.byteLength > 0) {
@@ -213,14 +217,18 @@ export function workersTcpBackend(options: WorkersTcpBackendOptions): NetBackend
 					}
 				} catch (err) {
 					fail(err);
+				} finally {
+					if (socketClosed && !closed && !destroyed) {
+						closeOnce(null);
+					}
 				}
 			};
 
 			const pumpWrites = async () => {
-				if (writing || destroyed || closed || !writer) return;
+				if (writing || destroyed || closed || socketClosed || !writer) return;
 				writing = true;
 				try {
-					while (!destroyed && !closed) {
+					while (!destroyed && !closed && !socketClosed) {
 						const next = writeQueue.shift();
 						if (next !== undefined) {
 							await writer.write(next);
@@ -240,7 +248,7 @@ export function workersTcpBackend(options: WorkersTcpBackendOptions): NetBackend
 					fail(err);
 				} finally {
 					writing = false;
-					if (!destroyed && !closed && (writeQueue.length > 0 || (ending && !writeClosed))) {
+					if (!destroyed && !closed && !socketClosed && (writeQueue.length > 0 || (ending && !writeClosed))) {
 						void pumpWrites();
 					}
 				}
@@ -261,13 +269,20 @@ export function workersTcpBackend(options: WorkersTcpBackendOptions): NetBackend
 			);
 
 			socket.closed.then(
-				() => closeOnce(null),
-				(err) => closeOnce(toError(err)),
+				() => {
+					socketClosed = true;
+					// Allow pumpReads to finish draining any buffered chunks and deliver onEnd
+					// before reporting onClose(null).
+					if (!connected || readEnded || !reader) {
+						closeOnce(null);
+					}
+				},
+				(err) => fail(err),
 			);
 
 			return {
 				write(data: Uint8Array) {
-					if (destroyed || closed || ending || data.byteLength === 0) return;
+					if (destroyed || closed || socketClosed || ending || data.byteLength === 0) return;
 					const copy = data.slice();
 					writeQueue.push(copy);
 					buffered += copy.byteLength;
@@ -276,7 +291,7 @@ export function workersTcpBackend(options: WorkersTcpBackendOptions): NetBackend
 					}
 				},
 				end() {
-					if (destroyed || closed || ending) return;
+					if (destroyed || closed || socketClosed || ending) return;
 					ending = true;
 					if (connected) {
 						void pumpWrites();

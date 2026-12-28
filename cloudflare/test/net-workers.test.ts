@@ -215,4 +215,39 @@ describe("workersTcpBackend (cloudflare:sockets + DoH)", () => {
 			(err: Error & { code?: string }) => err.code === "ENOTFOUND",
 		);
 	});
+
+	it("drains buffered readable chunks and fires onEnd before onClose when socket.closed resolves while paused", async () => {
+		const mock = makeMockSocket();
+		const backend = workersTcpBackend({ connect: () => mock.socket });
+		const events: string[] = [];
+
+		const conn = backend.connect(
+			{ host: "93.184.216.34", port: 80 },
+			{
+				onConnect: () => events.push("connect"),
+				onData: (chunk) => events.push(`data:${new TextDecoder().decode(chunk)}`),
+				onEnd: () => events.push("end"),
+				onDrain: () => events.push("drain"),
+				onClose: (err) => events.push(err ? `close:${err.message}` : "close:clean"),
+			},
+		);
+
+		mock.open();
+		await new Promise((r) => setTimeout(r, 10));
+
+		// Pause reading, enqueue final chunk, EOF readable, and resolve socket.closed BEFORE resume()
+		conn.pause();
+		mock.push(new TextEncoder().encode("FINAL-BODY"));
+		mock.eof();
+		mock.finishClose();
+		await new Promise((r) => setTimeout(r, 20));
+
+		// Must not have closed yet while unread data is paused
+		assert.deepEqual(events, ["connect"]);
+
+		// Resuming drains buffered chunk, fires onEnd, and then fires onClose(null)
+		conn.resume();
+		await new Promise((r) => setTimeout(r, 20));
+		assert.deepEqual(events, ["connect", "data:FINAL-BODY", "end", "close:clean"]);
+	});
 });

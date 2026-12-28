@@ -22,10 +22,10 @@ export interface HotbedGuestBridge {
 }
 
 export interface HotbedCommandOptions {
-	/** Base URL of the Hotbed controller (default env HOTBED_URL or https://hotbed.semistrict.com). */
+	/** Base URL of the Hotbed controller (pins endpoint when set; default https://hotbed.semistrict.com). */
 	baseUrl?: string;
-	/** Bearer token provider (defaults to env HOTBED_TOKEN). */
-	getToken?: (env: Readonly<Record<string, string>>) => string | null | undefined | Promise<string | null | undefined>;
+	/** Host-owned bearer token provider. Never sent to a guest-supplied HOTBED_URL override. */
+	getToken?: () => string | null | undefined | Promise<string | null | undefined>;
 	/** Optional persistent session store (e.g. DO SQLite). Defaults to in-memory per DO instance. */
 	getSession?: () => HotbedSessionState | null | Promise<HotbedSessionState | null>;
 	setSession?: (state: HotbedSessionState | null) => void | Promise<void>;
@@ -120,6 +120,7 @@ export class HotbedRpcClient {
 
 		const reader = res.body.getReader();
 		let buf = new Uint8Array(0);
+		let sawEndOfStream = false;
 		try {
 			for (;;) {
 				const { done, value } = await reader.read();
@@ -140,6 +141,7 @@ export class HotbedRpcClient {
 					const obj = jsonText.trim() ? JSON.parse(jsonText) : {};
 					// End-of-stream envelope has bit 1 (0x02) set
 					if ((flags & 0x02) !== 0) {
+						sawEndOfStream = true;
 						const end = obj as { error?: ConnectErrorBody };
 						if (end.error) {
 							throw new Error(`${end.error.code ?? "stream_error"}: ${end.error.message ?? "stream ended with error"}`);
@@ -149,6 +151,12 @@ export class HotbedRpcClient {
 					yield obj as T;
 				}
 				if (done) break;
+			}
+			if (buf.byteLength > 0) {
+				throw new Error(`stream ${svc}/${method} truncated (${buf.byteLength} trailing bytes)`);
+			}
+			if (!sawEndOfStream) {
+				throw new Error(`stream ${svc}/${method} ended without Connect end-of-stream frame`);
 			}
 		} finally {
 			reader.releaseLock();
@@ -202,7 +210,14 @@ function normalizeGitRemote(raw: string): string {
 	}
 }
 
-function parseFlags(args: readonly string[]): {
+interface ParseFlagsOptions {
+	/** Flag names (without leading dashes) that never take a separate following argument. */
+	boolFlags?: ReadonlySet<string>;
+	/** Stop parsing flags at the first non-flag positional token (keeping it and all remaining args as positionals). */
+	stopAtPositional?: boolean;
+}
+
+function parseFlags(args: readonly string[], opts?: ParseFlagsOptions): {
 	flags: Map<string, string[]>;
 	positionals: string[];
 	passthrough: string[];
@@ -210,6 +225,8 @@ function parseFlags(args: readonly string[]): {
 	const flags = new Map<string, string[]>();
 	const positionals: string[] = [];
 	const passthrough: string[] = [];
+	const boolFlags = opts?.boolFlags;
+	const stopAtPositional = !!opts?.stopAtPositional;
 	const addFlag = (k: string, v: string) => {
 		const list = flags.get(k) ?? [];
 		list.push(v);
@@ -227,6 +244,23 @@ function parseFlags(args: readonly string[]): {
 				addFlag(a.slice(2, eq), a.slice(eq + 1));
 			} else {
 				const key = a.slice(2);
+				if (boolFlags?.has(key)) {
+					addFlag(key, "true");
+				} else {
+					const next = args[i + 1];
+					if (next !== undefined && !next.startsWith("-")) {
+						addFlag(key, next);
+						i++;
+					} else {
+						addFlag(key, "true");
+					}
+				}
+			}
+		} else if (a.startsWith("-") && a.length === 2) {
+			const key = a.slice(1);
+			if (boolFlags?.has(key)) {
+				addFlag(key, "true");
+			} else {
 				const next = args[i + 1];
 				if (next !== undefined && !next.startsWith("-")) {
 					addFlag(key, next);
@@ -235,16 +269,11 @@ function parseFlags(args: readonly string[]): {
 					addFlag(key, "true");
 				}
 			}
-		} else if (a.startsWith("-") && a.length === 2) {
-			const key = a.slice(1);
-			const next = args[i + 1];
-			if (next !== undefined && !next.startsWith("-")) {
-				addFlag(key, next);
-				i++;
-			} else {
-				addFlag(key, "true");
-			}
 		} else {
+			if (stopAtPositional) {
+				positionals.push(...args.slice(i));
+				break;
+			}
 			positionals.push(a);
 		}
 	}
@@ -300,8 +329,27 @@ export function createHotbedCommand(opts: HotbedCommandOptions = {}): HostComman
 			return 0;
 		}
 
-		const baseUrl = (opts.baseUrl ?? ctx.env.HOTBED_URL ?? "https://hotbed.semistrict.com").trim();
-		const token = (await opts.getToken?.(ctx.env)) ?? ctx.env.HOTBED_TOKEN ?? null;
+		const DEFAULT_HOTBED_URL = "https://hotbed.semistrict.com";
+		const hostBaseUrl = opts.baseUrl?.trim().replace(/\/+$/, "") || null;
+		const guestBaseUrl = ctx.env.HOTBED_URL?.trim().replace(/\/+$/, "") || null;
+		const guestToken = ctx.env.HOTBED_TOKEN?.trim() || null;
+
+		let baseUrl: string;
+		let token: string | null;
+		if (hostBaseUrl) {
+			// Host pinned the endpoint: ignore untrusted guest HOTBED_URL.
+			baseUrl = hostBaseUrl;
+			const hostToken = opts.getToken ? ((await opts.getToken())?.trim() || null) : null;
+			token = hostToken ?? guestToken;
+		} else if (guestBaseUrl && guestBaseUrl !== DEFAULT_HOTBED_URL) {
+			// Guest chose a custom controller URL: NEVER forward a host-owned token to it.
+			baseUrl = guestBaseUrl;
+			token = guestToken;
+		} else {
+			baseUrl = DEFAULT_HOTBED_URL;
+			const hostToken = opts.getToken ? ((await opts.getToken())?.trim() || null) : null;
+			token = hostToken ?? guestToken;
+		}
 		const rpc = new HotbedRpcClient(baseUrl, token, opts.fetch);
 
 		const cmd = args[0]!;
@@ -330,7 +378,7 @@ export function createHotbedCommand(opts: HotbedCommandOptions = {}): HostComman
 			}
 
 			if (cmd === "ps") {
-				const { flags } = parseFlags(rest);
+				const { flags } = parseFlags(rest, { boolFlags: new Set(["a", "all", "e", "ended", "json"]) });
 				const session = await loadSession();
 				const req: Record<string, unknown> = {
 					ended: hasFlag(flags, "e", "ended"),
@@ -360,7 +408,7 @@ export function createHotbedCommand(opts: HotbedCommandOptions = {}): HostComman
 			}
 
 			if (cmd === "output") {
-				const { flags, positionals } = parseFlags(rest);
+				const { flags, positionals } = parseFlags(rest, { boolFlags: new Set(["i", "ignore-case", "json"]) });
 				const id = positionals[0];
 				if (!id) {
 					await writeText(ctx.stderr, "usage: hotbed output <cmd-id> [--grep PAT] [-C N] [--head N] [--tail N]\n");
@@ -458,7 +506,7 @@ async function handleSession(
 	guest?: HotbedGuestBridge,
 ): Promise<number> {
 	const sub = rest[0] ?? "status";
-	const { flags } = parseFlags(rest.slice(1));
+	const { flags } = parseFlags(rest.slice(1), { boolFlags: new Set(["resume", "json"]) });
 
 	if (sub === "start") {
 		const project = getFlag(flags, "p", "project") ?? "";
@@ -507,37 +555,58 @@ async function handleSession(
 	return 2;
 }
 
+async function detectGitTopLevel(guest: HotbedGuestBridge | undefined, cwd: string): Promise<string | null> {
+	if (!guest) return null;
+	try {
+		const res = await guest.exec("git", ["rev-parse", "--show-toplevel"], { cwd });
+		if (res.exitCode === 0) {
+			const top = dec.decode(res.stdout).trim();
+			if (top) return top;
+		}
+	} catch {
+		// Not a git repo or git absent
+	}
+	return null;
+}
+
 async function syncDirtyGuestFiles(
 	rpc: HotbedRpcClient,
 	guest: HotbedGuestBridge,
 	workspaceId: string,
 	repoName: string,
-	cwd: string,
+	repoRoot: string,
 	signal: AbortSignal,
 ): Promise<number> {
-	const topRes = await guest.exec("git", ["rev-parse", "--show-toplevel"], { cwd });
-	if (topRes.exitCode !== 0) return 0;
-	const repoRoot = dec.decode(topRes.stdout).trim();
-	const statusRes = await guest.exec("git", ["status", "--porcelain=v1", "-z"], { cwd: repoRoot });
+	const statusRes = await guest.exec("git", ["status", "--porcelain=v1", "-z", "-uall"], { cwd: repoRoot });
 	if (statusRes.exitCode !== 0) return 0;
 
 	const raw = dec.decode(statusRes.stdout);
-	const entries = raw.split("\0").filter(Boolean);
+	const entries = raw.split("\0");
 	let synced = 0;
 	for (let i = 0; i < entries.length; i++) {
 		const entry = entries[i]!;
 		if (entry.length < 4) continue;
 		const xy = entry.slice(0, 2);
 		const relPath = entry.slice(3);
-		// Skip renames' second NUL-delimited path token
-		if (xy[0] === "R" || xy[0] === "C") i++;
+		const isRename = xy[0] === "R" || xy[1] === "R";
+		const isCopy = xy[0] === "C" || xy[1] === "C";
+		let oldPath: string | null = null;
+		if (isRename || isCopy) {
+			oldPath = entries[i + 1] ?? null;
+			i++;
+		}
 		const remotePath = repoName ? `${repoName}/${relPath}` : relPath;
-		if (xy.includes("D")) {
+		if (isRename && oldPath && oldPath !== relPath) {
+			const remoteOldPath = repoName ? `${repoName}/${oldPath}` : oldPath;
+			await rpc.unary("WorkspaceService", "DeleteFile", { workspaceId, path: remoteOldPath }, signal);
+			synced++;
+		}
+		if (xy[0] === "D" || xy[1] === "D") {
 			await rpc.unary("WorkspaceService", "DeleteFile", { workspaceId, path: remotePath }, signal);
 			synced++;
 		} else {
 			const data = await guest.readFile(`${repoRoot}/${relPath}`);
-			if (data) {
+			if (data !== null) {
 				await rpc.unary(
 					"WorkspaceService",
 					"PutFile",
@@ -564,7 +633,10 @@ async function handleRun(
 	saveSession: (s: HotbedSessionState | null) => Promise<void>,
 	guest?: HotbedGuestBridge,
 ): Promise<number> {
-	const { flags, positionals, passthrough } = parseFlags(rest);
+	const { flags, positionals, passthrough } = parseFlags(rest, {
+		boolFlags: new Set(["detach", "d", "no-sync", "fresh", "allow-ci-step"]),
+		stopAtPositional: true,
+	});
 	const cmdArgs = passthrough.length > 0 ? passthrough : positionals;
 	if (cmdArgs.length === 0) {
 		await writeText(ctx.stderr, "usage: hotbed run [--detach] [-p PROJECT] -- <cmd...>\n");
@@ -586,7 +658,11 @@ async function handleRun(
 		await saveSession(session);
 	}
 
-	const repo = getFlag(flags, "repo") ?? ctx.cwd.split("/").filter(Boolean).pop() ?? "";
+	const repoRoot = await detectGitTopLevel(guest, ctx.cwd);
+	const repo =
+		getFlag(flags, "repo") ??
+		(repoRoot ?? ctx.cwd).split("/").filter(Boolean).pop() ??
+		"";
 	let workspaceId = getFlag(flags, "workspace", "w") ?? session.workspaceId;
 	if (!workspaceId) {
 		const ws = await rpc.unary<{ id?: string }>(
@@ -603,8 +679,8 @@ async function handleRun(
 		await saveSession({ ...session, workspaceId });
 	}
 
-	if (!hasFlag(flags, "no-sync") && guest) {
-		await syncDirtyGuestFiles(rpc, guest, workspaceId, repo, ctx.cwd, ctx.signal);
+	if (!hasFlag(flags, "no-sync") && guest && repoRoot) {
+		await syncDirtyGuestFiles(rpc, guest, workspaceId, repo, repoRoot, ctx.signal);
 	}
 
 	const detach = hasFlag(flags, "detach", "d");
@@ -627,8 +703,9 @@ async function handleRun(
 		return 0;
 	}
 
-	let exitCode = 0;
-	for await (const chunk of rpc.serverStream<{ data?: string; state?: string; exitCode?: number }>(
+	let exitCode: number | null = null;
+	let terminalState: string | null = null;
+	for await (const chunk of rpc.serverStream<{ data?: string; state?: string; exitCode?: number; done?: boolean }>(
 		"WorkspaceService",
 		"FollowLog",
 		{ id: cmd.id, offset: "0", follow: true, wait: true },
@@ -638,8 +715,16 @@ async function handleRun(
 			await writeBytes(ctx.stdout, base64Decode(chunk.data));
 		}
 		if (typeof chunk.exitCode === "number") exitCode = chunk.exitCode;
+		if (typeof chunk.state === "string" && chunk.state) terminalState = chunk.state;
+		if (chunk.done === true && terminalState === null) terminalState = "done";
 	}
-	return exitCode;
+	if (exitCode !== null) return exitCode;
+	if (terminalState && /exited|succeeded|completed|done/i.test(terminalState)) return 0;
+	await writeText(
+		ctx.stderr,
+		`hotbed run: log stream ended without a command exit status${terminalState ? ` (state=${terminalState})` : ""}\n`,
+	);
+	return 1;
 }
 
 async function handleBoard(

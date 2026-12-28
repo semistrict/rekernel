@@ -128,6 +128,7 @@ export class RekernelTestDO extends DurableObject<{ BUCKET: R2Bucket }> {
 			staticPrograms: STATIC_PROGRAMS,
 			disks: [dataDisk, toolsDisk],
 			memoryMiB: 48,
+			...(DATA_BLOCKS.length === 0 ? { cmdline: "console=hvc0 quiet rekernel.ephemeral_ok=1" } : {}),
 			hotbed: { baseUrl: "http://127.0.0.1:${hotbedPort}" },
 		});
 		await vm.boot();
