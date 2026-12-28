@@ -9,6 +9,7 @@
 // so images whose runs are to be the same each time have these.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const c = std.c;
 const address_spaces = @import("address_spaces.zig");
 const AddressSpaces = address_spaces.AddressSpaces;
@@ -31,12 +32,17 @@ const reach = (8 << 30) + (64 << 10);
 const part_len = page_count / 64;
 const Parts = std.atomic.Value(u64);
 
+/// Maximum live replay page-table address spaces per machine (64 * 8 MiB = 512 MiB worst-case).
+pub const max_live_spaces: usize = 64;
+
 pub const PageTables = struct {
     spaces: AddressSpaces = .{},
     /// The guest's, which all programs have.
     memory: *anyopaque,
     make_memory: address_spaces.MakeMemory,
     used: [address_spaces.max][2]Parts = @splat(@splat(.init(0))),
+    live_spaces: std.atomic.Value(usize) = .init(0),
+    max_spaces: usize = max_live_spaces,
 
     pub fn init(memory: *anyopaque, make_memory: address_spaces.MakeMemory) PageTables {
         return .{ .memory = memory, .make_memory = make_memory };
@@ -50,6 +56,12 @@ pub const PageTables = struct {
 
     /// One with nothing in it.
     pub fn create(self: *PageTables) Error!u32 {
+        var count = self.live_spaces.load(.monotonic);
+        while (true) {
+            if (count >= self.max_spaces) return error.OutOfMemory;
+            count = self.live_spaces.cmpxchgWeak(count, count + 1, .acq_rel, .monotonic) orelse break;
+        }
+        errdefer _ = self.live_spaces.fetchSub(1, .acq_rel);
         return self.spaces.take(self, make);
     }
 
@@ -61,11 +73,22 @@ pub const PageTables = struct {
         return .{ base, .{ .memory = self.memory, .page_table = table } };
     }
 
-    /// The kernel has no program there any more.
+    /// The kernel has no program there any more. Release physical host pages back to the OS.
     pub fn destroy(self: *PageTables, id: u32) Error!void {
-        const table = try self.get(id);
-        for ([_]Access{ .read, .write }) |access| table.clear(access, .all);
-        self.spaces.give(id);
+        const space = try self.spaces.get(id);
+        const base = space.base.raw;
+        const released = if (builtin.os.tag == .linux)
+            std.os.linux.errno(std.os.linux.madvise(@ptrFromInt(base), @sizeOf(Table), std.os.linux.MADV.DONTNEED)) == .SUCCESS
+        else
+            map(base, @sizeOf(Table), .{ .READ = true, .WRITE = true }) != null;
+        if (released) {
+            self.used[id][0].store(0, .release);
+            self.used[id][1].store(0, .release);
+        } else {
+            const table: One = .{ .halves = @ptrFromInt(base), .used = &self.used[id] };
+            for ([_]Access{ .read, .write }) |access| table.clear(access, .all);
+        }
+        if (self.spaces.give(id)) _ = self.live_spaces.fetchSub(1, .acq_rel);
     }
 
     /// Show `count` pages of the guest's memory from page `frame` on at page `at`. Any will do: the code of the program
@@ -279,4 +302,22 @@ test "what is wrong with a range or a number is an error" {
     }
     try tables.destroy(id);
     try testing.expectError(error.NoSuchSpace, tables.destroy(id));
+}
+
+test "page tables enforce a live-space cap and release pages on destroy" {
+    const machine = try TestMachine.create();
+    defer machine.destroy();
+    const tables = &machine.tables;
+    tables.max_spaces = 2;
+    const a = try tables.create();
+    const b = try tables.create();
+    try testing.expectError(error.OutOfMemory, tables.create());
+    try tables.mapPages(a, 10, 2, 42, true);
+    try tables.destroy(a);
+    // Reusing slot `a` succeeds and has clean zeroed entries.
+    const a2 = try tables.create();
+    try testing.expectEqual(a, a2);
+    try machine.expect(a2, 10, 0, 0);
+    try tables.destroy(a2);
+    try tables.destroy(b);
 }

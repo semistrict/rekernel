@@ -58,6 +58,8 @@ pub const Machine = struct {
     threads: cpu_threads.CpuThreads = .{},
     /// Those that have started, for the ticker and `kick`.
     cpus: [max_cpus]std.atomic.Value(?*Cpu) = @splat(.init(null)),
+    /// Live fiber tasks across all CPUs (bounded by `fibers.max_tasks`).
+    live_tasks: std.atomic.Value(usize) = .init(0),
     ticker: ticker_zig.Ticker(Cpu),
     /// The kernel's `wasm_host_irqs`: interrupts, for which the first CPU waits.
     interrupts: *u32,
@@ -253,6 +255,7 @@ pub const Cpu = struct {
         const memory = try std.heap.c_allocator.alignedAlloc(u8, .@"16", wasm2c.Kernel.size());
         @memset(memory, 0);
         self.* = .{ .machine = machine, .id = id, .kernel = @ptrCast(memory.ptr) };
+        self.tasks.live_tasks = &machine.live_tasks;
         self.kernel.init(self);
     }
 

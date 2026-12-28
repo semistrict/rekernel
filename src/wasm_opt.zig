@@ -335,9 +335,12 @@ pub fn emitWebBundle(
         \\export {{ registerSqliteWasmBackend, opfsAvailable, OpfsUnavailableError }};
         \\
         \\/**
-        \\ * Boot the browser-compatible rekernel WebAssembly instance with host-JS
-        \\ * execution enabled (`serveJsPrograms` on AF_VSOCK port 1023) and OPFS
+        \\ * Boot the browser-compatible rekernel WebAssembly instance with OPFS
         \\ * persistent block storage (no IndexedDB).
+        \\ *
+        \\ * `hostJs` is disabled by default: host-JS execution (`serveJsPrograms` on
+        \\ * AF_VSOCK port 1023) runs guest code in a Worker on the page's origin
+        \\ * outside the guest Wasm sandbox. Enable `hostJs: true` ONLY for trusted guests.
         \\ */
         \\export async function bootRekernelWeb(options = {{}}) {{
         \\  const {{
@@ -345,7 +348,7 @@ pub fn emitWebBundle(
         \\    memoryMiB = DEFAULT_MEMORY_MIB,
         \\    worker = true,
         \\    vsock = true,
-        \\    hostJs = true,
+        \\    hostJs = false,
         \\    opfs = false,
         \\    opfsDiskName = "{s}-data",
         \\    opfsSizeBytes,
@@ -517,6 +520,7 @@ test "emitWebBundle embeds unkernel custom sections and emits browser ES loader"
     try std.testing.expectEqualStrings("console=hvc0 quiet", wasm_mod.readCustomSection(out_wasm, "unkernel.cmdline").?);
     const loader = try std.Io.Dir.cwd().readFileAlloc(io, res.loader_path, a, .unlimited);
     try std.testing.expect(std.mem.indexOf(u8, loader, "serveJsPrograms") != null);
+    try std.testing.expect(std.mem.indexOf(u8, loader, "hostJs = false") != null);
     try std.testing.expect(std.mem.indexOf(u8, loader, "registerSqliteWasmBackend") != null);
     const manifest = try std.Io.Dir.cwd().readFileAlloc(io, res.manifest_path, a, .unlimited);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"hostJsPort\": 1023") != null);

@@ -20,12 +20,14 @@ const span = 1 << span_log2;
 /// The last bytes of a stack are what wasm2c's runtime knows of its exceptions (WASM_RT_STACK_STATE_SIZE).
 const runtime_size = 512;
 
-/// Below a stack are pages that nobody can touch, which stop a task that overflows it, and below
-/// those is room for what has to run then: the frames above may still be needed.
+/// Below a stack are pages that nobody can touch, which stop a task that overflows it, below
+/// those is room for what has to run then (the frames above may still be needed), and below that
+/// is a second guard so an overflow inside the reserve ends the machine instead of corrupting
+/// adjacent mappings.
 const reserve_size = kernel_room;
 /// More than a frame has where compilers do not touch each page of one (-fstack-clash-protection).
 const guard_size = if (builtin.os.tag == .linux) 64 << 10 else 1 << 20;
-pub const stack_size = span - reserve_size - guard_size;
+pub const stack_size = span - reserve_size - 2 * guard_size;
 
 /// Enough of a stack for whatever the guest's kernel does in one go.
 pub const kernel_room = 256 << 10;
@@ -33,10 +35,13 @@ pub const kernel_room = 256 << 10;
 /// Stacks to keep for the next tasks. They keep the memory that was used of them, too.
 const max_spare = 32;
 
+/// Maximum live tasks per machine to prevent unbounded host stack/VMA growth.
+pub const max_tasks: usize = 1024;
+
 pub const Error = error{ OutOfMemory, UnknownTask };
 
 pub const Stack = struct {
-    /// Of the reserve, which the guard and the stack follow.
+    /// Of the bottom guard, which the reserve, the main guard, and the stack follow.
     base: usize,
 
     /// The one that `address` is on. Only for those that `map` made, as are all that a CPU runs on.
@@ -54,12 +59,18 @@ pub const Stack = struct {
         if (self.base != start) _ = c.munmap(@ptrFromInt(start), self.base - start);
         if (end != start + 2 * span) _ = c.munmap(@as(*align(any) anyopaque, @ptrFromInt(end)), start + 2 * span - end);
         errdefer self.unmap();
+        if (c.mprotect(@ptrFromInt(self.base), guard_size, .{}) != 0) return error.OutOfMemory;
         if (c.mprotect(@ptrFromInt(self.guard()), guard_size, .{}) != 0) return error.OutOfMemory;
         return self;
     }
 
     pub fn unmap(self: Stack) void {
         _ = c.munmap(@ptrFromInt(self.base), span);
+    }
+
+    /// The lowest address of the reserve used while handling a stack overflow.
+    pub fn reserve(self: Stack) usize {
+        return self.base + guard_size;
     }
 
     /// The lowest address that a task may touch.
@@ -74,12 +85,22 @@ pub const Stack = struct {
 
     /// Of the pages that nobody can touch, and the end of the room for a task that did.
     pub fn guard(self: Stack) usize {
-        return self.base + reserve_size;
+        return self.reserve() + reserve_size;
     }
 
-    /// Whether code that touched `address` overflowed the stack.
+    /// Whether code that touched `address` overflowed the main stack.
     pub fn overflowsAt(self: Stack, address: usize) bool {
         return address >= self.guard() and address < self.bottom();
+    }
+
+    /// Whether code that touched `address` overflowed the overflow reserve into the bottom guard.
+    pub fn reserveOverflowsAt(self: Stack, address: usize) bool {
+        return address >= self.base and address < self.reserve();
+    }
+
+    /// Whether `sp` is already running inside the overflow reserve.
+    pub fn inReserve(self: Stack, sp: usize) bool {
+        return sp >= self.reserve() and sp <= self.guard();
     }
 
     fn reset(self: Stack) void {
@@ -169,6 +190,10 @@ pub fn Fibers(comptime State: type) type {
         tasks: Table = .{},
         /// Null if tasks cannot change CPUs.
         movable: ?*Movable = null,
+        /// Shared live task count across CPUs when set; falls back to `local_live_tasks`.
+        live_tasks: ?*std.atomic.Value(usize) = null,
+        local_live_tasks: std.atomic.Value(usize) = .init(0),
+        max_live_tasks: usize = max_tasks,
         spare: ?*Fiber = null,
         spare_count: usize = 0,
         /// The last switch.
@@ -280,6 +305,7 @@ pub fn Fibers(comptime State: type) type {
         pub fn deinit(self: *Self) void {
             for (&self.tasks.buckets) |*bucket| while (bucket.*) |fiber| {
                 bucket.* = fiber.next;
+                self.releaseTask();
                 fiber.state.deinit();
                 fiber.free();
             };
@@ -287,7 +313,7 @@ pub fn Fibers(comptime State: type) type {
                 self.spare = fiber.next;
                 fiber.free();
             }
-            self.* = .{ .movable = self.movable };
+            self.* = .{ .movable = self.movable, .live_tasks = self.live_tasks, .max_live_tasks = self.max_live_tasks };
         }
 
         /// The stack in use, unless that is the thread's.
@@ -299,7 +325,26 @@ pub fn Fibers(comptime State: type) type {
             return (self.movable orelse return null).take(task);
         }
 
+        fn taskCount(self: *Self) *std.atomic.Value(usize) {
+            return self.live_tasks orelse &self.local_live_tasks;
+        }
+
+        fn reserveTask(self: *Self) Error!void {
+            const counter = self.taskCount();
+            var cur = counter.load(.monotonic);
+            while (true) {
+                if (cur >= self.max_live_tasks) return error.OutOfMemory;
+                cur = counter.cmpxchgWeak(cur, cur + 1, .acq_rel, .monotonic) orelse return;
+            }
+        }
+
+        fn releaseTask(self: *Self) void {
+            _ = self.taskCount().fetchSub(1, .acq_rel);
+        }
+
         fn create(self: *Self, task: u64, kind: enum { thread, new }) Error!*Fiber {
+            try self.reserveTask();
+            errdefer self.releaseTask();
             if (kind == .new) if (self.spare) |fiber| {
                 self.spare = fiber.next;
                 self.spare_count -= 1;
@@ -314,6 +359,7 @@ pub fn Fibers(comptime State: type) type {
         }
 
         fn discard(self: *Self, fiber: *Fiber) void {
+            self.releaseTask();
             fiber.state.deinit();
             if (fiber.stack == null or self.spare_count == max_spare) return fiber.free();
             fiber.next = self.spare;
@@ -725,4 +771,33 @@ test "no other CPU goes on with a task that runs" {
     _ = try cpu.tasks.switchTo(1, 2, &cpu.start, false);
     try testing.expect(cpu.goes_on);
     try testing.expectError(error.NotInProgram, cpu.tasks.enterProgram());
+}
+
+test "stack has a guard below the reserve and live task count is bounded" {
+    const stack = try Stack.map();
+    defer stack.unmap();
+    try testing.expect(stack.base < stack.reserve());
+    try testing.expect(stack.reserve() < stack.guard());
+    try testing.expect(stack.guard() < stack.bottom());
+    try testing.expect(stack.bottom() < stack.top());
+    try testing.expect(stack.reserveOverflowsAt(stack.base));
+    try testing.expect(stack.reserveOverflowsAt(stack.reserve() - 1));
+    try testing.expect(!stack.reserveOverflowsAt(stack.reserve()));
+    try testing.expect(stack.inReserve(stack.reserve()));
+    try testing.expect(stack.inReserve(stack.guard()));
+    try testing.expect(!stack.inReserve(stack.bottom()));
+    try testing.expect(stack.overflowsAt(stack.guard()));
+    try testing.expect(!stack.overflowsAt(stack.bottom()));
+
+    const Tasks = Fibers(TestState);
+    var tasks: Tasks = .{ .max_live_tasks = 2 };
+    defer tasks.deinit();
+    const f1 = try tasks.create(1, .thread);
+    tasks.tasks.insert(f1);
+    const f2 = try tasks.create(2, .new);
+    tasks.tasks.insert(f2);
+    try testing.expectError(error.OutOfMemory, tasks.create(3, .new));
+    tasks.drop(2);
+    const f3 = try tasks.create(3, .new);
+    tasks.tasks.insert(f3);
 }

@@ -33,6 +33,9 @@ pub const task_options: wasm_task.Options = .{
 /// fork(). None of its functions may be called then, so no signal handler either.
 const fork_state_export = "__rk_fork_state";
 
+/// Maximum entries in a program's private function table.
+const max_table_entries: u64 = 1 << 20;
+
 pub const import_module = "kernel";
 const table_import = "__indirect_function_table";
 
@@ -62,6 +65,7 @@ const Module = struct {
     /// The table's element type and address type, as they are encoded.
     table_type: ?[2]u8 = null,
     table_size: u64 = 0,
+    seen_memory: bool = false,
     start: ?u32 = null,
 
     fn scan(m: *Module, id: Section, payload: []const u8) !void {
@@ -86,9 +90,16 @@ const Module = struct {
                         if (!import.isTable()) return error.UnsupportedWasmImport;
                         m.table_type = .{ import.desc[0], import.desc[1] & 0x04 | 0x01 };
                     },
+                    .memory => {
+                        if (m.seen_memory or !std.mem.eql(u8, import.module, "env") or !std.mem.eql(u8, import.field, "memory")) {
+                            return error.UnsupportedWasmImport;
+                        }
+                        m.seen_memory = true;
+                    },
                     else => {},
                 }
             },
+            .memory => return error.ProgramHasMemory,
             .function => m.defined_funcs = try r.uleb(u32),
             .start => m.start = try r.uleb(u32),
             else => {},
@@ -193,10 +204,12 @@ pub fn finalizeProgram(gpa: std.mem.Allocator, wasm: []const u8, fork_state: ?u3
         const id: Section = @fromBackingInt(@intCast(try sections.byte()));
         const payload = try sections.take(try sections.uleb(usize));
         if (table_type) |t| if (id != .custom and order(id) > order(.table)) {
+            const total_entries = std.math.add(u64, m.table_size, wasm_static.table_base) catch return error.TableTooLarge;
+            if (total_entries > max_table_entries) return error.TableTooLarge;
             var w: Writer = .{ .gpa = arena };
             try w.uleb(1);
             try w.bytes(&t);
-            for (0..2) |_| try w.uleb(m.table_size + wasm_static.table_base);
+            for (0..2) |_| try w.uleb(total_entries);
             try out.section(.table, w.out.items);
             table_type = null;
         };
@@ -226,9 +239,28 @@ pub fn finalizeProgram(gpa: std.mem.Allocator, wasm: []const u8, fork_state: ?u3
                 for (0..added.len) |i| try w.uleb(m.types + 2 * i);
             },
             .table => return error.ProgramHasTables,
+            .memory => return error.ProgramHasMemory,
             .@"export" => {
-                try w.uleb(try r.uleb(usize) + added.len + @intFromBool(fork_state != null));
-                try w.bytes(payload[r.pos..]);
+                const orig_count = try r.uleb(usize);
+                const orig_start = r.pos;
+                for (0..orig_count) |_| {
+                    const nm = try r.name();
+                    _ = try r.byte();
+                    try r.skipLeb();
+                    const reserved = [_][]const u8{
+                        fork_state_export,
+                        wasm_task.units_export,
+                        "__rk_init_data",
+                        "_rk_call_clone",
+                        "_rk_call_sighandler",
+                        "_rk_call_sigaction",
+                    };
+                    for (reserved) |name| {
+                        if (std.mem.eql(u8, nm, name)) return error.ReservedExportName;
+                    }
+                }
+                try w.uleb(orig_count + added.len + @intFromBool(fork_state != null));
+                try w.bytes(payload[orig_start..]);
                 for (added, 0..) |a, i| try writeExport(&w, a.name, .func, @intCast(m.imported_funcs + m.defined_funcs + i));
                 if (fork_state) |global| try writeExport(&w, fork_state_export, .global, global);
             },
@@ -335,4 +367,27 @@ test "a program must not write its memory when it is instantiated" {
     const module = try testModule(gpa, &.{ 1, 0, op.i64_const, 0, op.end, 1, 'x' });
     defer gpa.free(module);
     try testing.expectError(error.ActiveDataSegment, finalizeProgram(gpa, module, null));
+}
+
+test "a program must not define memories or forge reserved exports" {
+    const gpa = testing.allocator;
+    // Defined memory section rejected
+    var w: Writer = .{ .gpa = gpa };
+    defer w.out.deinit(gpa);
+    try w.bytes("\x00asm\x01\x00\x00\x00");
+    try w.section(.type, "\x01\x60\x00\x00");
+    try w.section(.function, "\x01\x00");
+    try w.section(.memory, "\x01\x00\x01");
+    try w.section(.code, &.{ 1, 2, 0, op.end });
+    try testing.expectError(error.ProgramHasMemory, finalizeProgram(gpa, w.out.items, null));
+
+    // Reserved __rk_units export rejected
+    var w2: Writer = .{ .gpa = gpa };
+    defer w2.out.deinit(gpa);
+    try w2.bytes("\x00asm\x01\x00\x00\x00");
+    try w2.section(.type, "\x01\x60\x00\x00");
+    try w2.section(.function, "\x01\x00");
+    try w2.section(.@"export", "\x01\x0a__rk_units\x00\x00");
+    try w2.section(.code, &.{ 1, 2, 0, op.end });
+    try testing.expectError(error.ReservedExportName, finalizeProgram(gpa, w2.out.items, null));
 }

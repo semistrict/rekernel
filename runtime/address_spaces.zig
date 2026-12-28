@@ -59,10 +59,13 @@ pub const AddressSpaces = struct {
     }
 
     /// The kernel has no program there any more, and nothing is in it.
-    pub fn give(self: *AddressSpaces, id: u32) void {
+    /// Returns true if the space was active and is now released.
+    pub fn give(self: *AddressSpaces, id: u32) bool {
         _ = c.pthread_mutex_lock(&self.lock);
         defer _ = c.pthread_mutex_unlock(&self.lock);
+        if (id == 0 or id >= self.end.raw or !self.list[id].used.raw) return false;
         self.list[id].used.store(false, .release);
+        return true;
     }
 
     pub fn get(self: *AddressSpaces, id: u32) Error!*AddressSpace {

@@ -22,6 +22,12 @@ const wire = @import("host_wire.zig");
 pub const max_handles = 4096;
 /// A file that names a program is shorter than this.
 const max_file = 4096;
+/// Resource caps so a compromised guest kernel cannot exhaust host memory via program instances.
+pub const max_instances_per_task: usize = 16;
+pub const max_live_instances: usize = 1024;
+pub const max_live_instance_bytes: usize = 64 << 20;
+/// Maximum consecutive missed interrupts while a program holds `fork_state != 0` (~200ms at 50us retry).
+pub const max_fork_missed: u32 = 4000;
 
 pub const Error = error{ OutOfMemory, BadHandle, BadFile, NoSuchProgram };
 
@@ -112,6 +118,7 @@ pub const Instance = struct {
     imports: Imports,
     program: *const Program,
     space: *AddressSpace,
+    owner: *Programs,
     /// Of the handle that it was made for.
     id: u64,
     /// Others of the same task.
@@ -121,7 +128,10 @@ pub const Instance = struct {
     const header = std.mem.alignForward(usize, @sizeOf(Instance), alignment);
 
     fn create(given: Instance) error{OutOfMemory}!*Instance {
-        const bytes = try std.heap.c_allocator.alignedAlloc(u8, .fromByteUnits(alignment), header + given.program.instance_size);
+        const size = std.math.add(usize, header, given.program.instance_size) catch return error.OutOfMemory;
+        try given.owner.reserveInstance(size);
+        errdefer given.owner.releaseInstance(size);
+        const bytes = try std.heap.c_allocator.alignedAlloc(u8, .fromByteUnits(alignment), size);
         @memset(bytes, 0);
         const self: *Instance = @ptrCast(bytes.ptr);
         self.* = given;
@@ -136,8 +146,10 @@ pub const Instance = struct {
         while (instance) |self| {
             instance = self.next;
             const size = header + self.program.instance_size;
+            const owner = self.owner;
             self.program.deinit(self.wasm());
             std.heap.c_allocator.free(@as([*]align(alignment) u8, @ptrCast(@alignCast(self)))[0..size]);
+            owner.releaseInstance(size);
         }
     }
 
@@ -148,8 +160,12 @@ pub const Instance = struct {
     /// Whether the kernel may run other code of the program between any two instructions of it.
     fn interruptible(self: *Instance) bool {
         if (self.imports.in_kernel.load(.monotonic) != 0) return false;
-        const forkState = self.program.fork_state orelse return true;
-        return forkState(self.wasm()).* == 0;
+        return !self.inForkState();
+    }
+
+    fn inForkState(self: *Instance) bool {
+        const forkState = self.program.fork_state orelse return false;
+        return forkState(self.wasm()).* != 0;
     }
 };
 
@@ -174,9 +190,31 @@ pub const Programs = struct {
     end: u32 = 1,
     last_id: u64 = 0,
     published: std.AutoHashMapUnmanaged(u64, *const Program) = .empty,
+    live_instances: std.atomic.Value(usize) = .init(0),
+    live_instance_bytes: std.atomic.Value(usize) = .init(0),
 
     pub fn init(table: []const Program, spaces: *AddressSpaces) Programs {
         return .{ .table = table, .spaces = spaces };
+    }
+
+    fn reserveInstance(self: *Programs, size: usize) error{OutOfMemory}!void {
+        var count = self.live_instances.load(.monotonic);
+        while (true) {
+            if (count >= max_live_instances) return error.OutOfMemory;
+            count = self.live_instances.cmpxchgWeak(count, count + 1, .acq_rel, .monotonic) orelse break;
+        }
+        errdefer _ = self.live_instances.fetchSub(1, .acq_rel);
+        var bytes = self.live_instance_bytes.load(.monotonic);
+        while (true) {
+            const next = std.math.add(usize, bytes, size) catch return error.OutOfMemory;
+            if (next > max_live_instance_bytes) return error.OutOfMemory;
+            bytes = self.live_instance_bytes.cmpxchgWeak(bytes, next, .acq_rel, .monotonic) orelse return;
+        }
+    }
+
+    fn releaseInstance(self: *Programs, size: usize) void {
+        _ = self.live_instance_bytes.fetchSub(size, .acq_rel);
+        _ = self.live_instances.fetchSub(1, .acq_rel);
     }
 
     pub fn deinit(self: *Programs) void {
@@ -342,6 +380,8 @@ pub const OnCpu = struct {
     refused: usize = 0,
     /// The program that it runs could not be interrupted at the last try.
     missed: std.atomic.Value(bool) = .init(false),
+    /// Consecutive missed interrupts while the program held `fork_state != 0`.
+    fork_missed: u32 = 0,
     thread: c.pthread_t = undefined,
     /// In the kernel's function table, those for a handle at `first_entry + Functions.count * handle`.
     first_entry: u32 = 0,
@@ -373,6 +413,7 @@ pub const OnCpu = struct {
     pub fn enterTask(self: *OnCpu, task: Task, stack_limit: usize) void {
         self.task = task;
         self.stack_limit = stack_limit;
+        self.fork_missed = 0;
         var next = task.instances;
         while (next) |it| : (next = it.next) {
             if (it.imports.cpu == &self.shared) return;
@@ -385,13 +426,44 @@ pub const OnCpu = struct {
         return self.task.instances;
     }
 
+    pub const InterruptState = enum { not_in_program, yes, retry, stuck_in_fork };
+
+    /// Classify whether the handler of `interrupt_signal` may preempt the program, should retry,
+    /// or must terminate a program that has held `fork_state != 0` past `max_fork_missed`.
+    pub fn interruptState(self: *OnCpu, sp: usize) InterruptState {
+        if (self.shared.in_program.load(.monotonic) == 0) {
+            self.fork_missed = 0;
+            return .not_in_program;
+        }
+        const cur = self.current() orelse return .not_in_program;
+        if (cur.imports.in_kernel.load(.monotonic) != 0) {
+            self.fork_missed = 0;
+            self.missed.store(true, .monotonic);
+            return .retry;
+        }
+        if (sp < self.stack_limit) {
+            self.missed.store(true, .monotonic);
+            return .retry;
+        }
+        if (cur.inForkState()) {
+            self.fork_missed +|= 1;
+            if (self.fork_missed >= max_fork_missed) {
+                self.fork_missed = 0;
+                self.missed.store(false, .monotonic);
+                return .stuck_in_fork;
+            }
+            self.missed.store(true, .monotonic);
+            return .retry;
+        }
+        self.fork_missed = 0;
+        self.missed.store(false, .monotonic);
+        return .yes;
+    }
+
     /// Whether the handler of `interrupt_signal`, which has stopped the thread, may call the kernel as if the program
     /// had. `sp` is where its stack was.
     pub fn interruptible(self: *OnCpu, sp: usize) bool {
-        if (self.shared.in_program.load(.monotonic) == 0) return false;
-        const can = sp >= self.stack_limit and (self.current() orelse return false).interruptible();
-        self.missed.store(!can, .monotonic);
-        return can;
+        return self.interruptState(sp) == .yes;
     }
 
     /// What the task that the CPU has does, for other threads.
@@ -415,14 +487,19 @@ pub const OnCpu = struct {
 
     /// The current task's instance, as the first.
     fn instance(self: *OnCpu, handle: u32) Error!*Instance {
-        if (self.stack_limit == 0) return error.BadHandle;
+        if (self.stack_limit == 0 or @frameAddress() < self.stack_limit) return error.BadHandle;
         const id = self.programs.handles[handle].id.load(.acquire);
         const instances = &self.task.instances;
         var known = instances.*;
-        while (known) |found| : (known = found.next) if (found.id == id) {
-            self.task.goOnIn(found);
-            return found;
-        };
+        var count: usize = 0;
+        while (known) |found| : (known = found.next) {
+            if (found.id == id) {
+                self.task.goOnIn(found);
+                return found;
+            }
+            count += 1;
+        }
+        if (count >= max_instances_per_task) return error.OutOfMemory;
         const what = try self.programs.describe(handle);
         instances.* = try .create(.{
             .imports = .{
@@ -432,6 +509,7 @@ pub const OnCpu = struct {
             },
             .program = what.program,
             .space = what.space,
+            .owner = self.programs,
             .id = what.id,
             .next = instances.*,
         });
@@ -917,4 +995,36 @@ test "a task takes its programs to another CPU" {
     try testing.expectEqual(2, program.imports.thread_pointer);
     try testing.expectEqual(1016, machine.kernel.stack_pointer[0]);
     Instance.destroyAll(other.current());
+}
+
+test "instance count per task and stuck fork_state interrupts are bounded" {
+    const machine = try TestMachine.create();
+    defer machine.destroy();
+    const programs = &machine.programs;
+    const cpu = &machine.cpu;
+    const sh = try machine.openFile("sh");
+    try programs.attach(sh, try machine.space());
+
+    // Holding fork_state != 0 past max_fork_missed transitions to stuck_in_fork.
+    const inst = try cpu.instance(sh);
+    const tp = TestProgram.of(inst.wasm());
+    cpu.shared.in_program.raw = 1;
+    inst.imports.in_kernel.raw = 0;
+    tp.fork_state = 1;
+    for (0..max_fork_missed - 1) |_| {
+        try testing.expectEqual(OnCpu.InterruptState.retry, cpu.interruptState(100));
+    }
+    try testing.expectEqual(OnCpu.InterruptState.stuck_in_fork, cpu.interruptState(100));
+    cpu.shared.in_program.raw = 0;
+    inst.imports.in_kernel.raw = 1;
+
+    // A single task cannot exceed max_instances_per_task instances.
+    for (1..max_instances_per_task) |_| {
+        const h = try programs.clone(sh);
+        try programs.attach(h, try machine.space());
+        _ = try cpu.instance(h);
+    }
+    const extra = try programs.clone(sh);
+    try programs.attach(extra, try machine.space());
+    try testing.expectError(error.OutOfMemory, cpu.instance(extra));
 }

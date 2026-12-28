@@ -305,7 +305,11 @@ fn onSegv(cpu: *Cpu, signal: *const Signal, context: *anyopaque) Handled {
 }
 
 fn onInterrupt(cpu: *Cpu, signal: *const Signal, context: *anyopaque) Handled {
-    if (cpu.programs.interruptible(signal.sp)) callFrom(context, &interrupt, 0, false);
+    switch (cpu.programs.interruptState(signal.sp)) {
+        .not_in_program, .retry => {},
+        .yes => callFrom(context, &interrupt, 0, false),
+        .stuck_in_fork => return signals.trapFromSignal(signal, context, .unreachable_code),
+    }
     return .done;
 }
 
@@ -329,8 +333,11 @@ pub fn stopProgram(why: wasm2c.Trap) bool {
     defer blockInterrupts(false);
     const on_cpu = &currentCpu().programs;
     const was_in_program = on_cpu.shared.in_program.swap(0, .acq_rel) != 0;
+    if (was_in_program) return true;
+    // Never treat a second trap inside the overflow reserve as a recoverable program trap.
+    if (Stack.at(@frameAddress()).inReserve(@frameAddress())) return false;
     // An exception may have passed the kernel to where nobody was left to catch it.
-    return was_in_program or (why == .uncaught_exception and on_cpu.current() != null);
+    return why == .uncaught_exception and on_cpu.current() != null;
 }
 
 /// Returns only if the kernel could not go on either.

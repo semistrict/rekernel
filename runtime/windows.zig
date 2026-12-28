@@ -85,7 +85,7 @@ pub const Windows = struct {
         // The kernel has mostly done so when it freed the program's pages.
         const contents = window.contents;
         if (contents.cleared.load(.acquire) != contents.changes.load(.acquire)) self.clear(window, .all);
-        self.spaces.give(id);
+        _ = self.spaces.give(id);
     }
 
     fn get(self: *Windows, id: u32) Error!Window {

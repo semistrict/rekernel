@@ -2850,6 +2850,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8, import_module
     var orig_ndef_globals: u32 = 0;
     var has_table_import = false;
     var table_import_flags: u8 = 0x05; // default table64 with max
+    var seen_memory_import = false;
     var orig_data_count: ?u32 = null;
 
     for (raw_secs.items) |rs| {
@@ -2896,9 +2897,17 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8, import_module
                             if (std.mem.eql(u8, mod, "env") and std.mem.eql(u8, field, "__indirect_function_table")) {
                                 has_table_import = true;
                                 table_import_flags = (lflags & 0x04) | 0x01; // preserve table64 bit + has_max
+                            } else {
+                                return error.UnsupportedWasmImport;
                             }
                         },
-                        .memory => try r.skipLimits(),
+                        .memory => {
+                            if (seen_memory_import or !std.mem.eql(u8, mod, "env") or !std.mem.eql(u8, field, "memory")) {
+                                return error.UnsupportedWasmImport;
+                            }
+                            seen_memory_import = true;
+                            try r.skipLimits();
+                        },
                         .global => {
                             const gidx = orig_nimp_globals;
                             orig_nimp_globals += 1;
@@ -2920,6 +2929,8 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8, import_module
                 const n = try r.uleb(u32);
                 for (0..n) |_| try def_func_types.append(arena, try r.uleb(u32));
             },
+            .table => return error.ProgramHasTables,
+            .memory => return error.ProgramHasMemory,
             .global => {
                 orig_ndef_globals = try r.uleb(u32);
             },
@@ -3593,10 +3604,12 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8, import_module
     var emitted_global = false;
     var emitted_datacount = false;
 
+    const max_table_entries: u64 = 1 << 20;
     const emitPrivateTable = struct {
         fn f(a: std.mem.Allocator, o: *Writer, dl: DylinkInfo, tflags: u8, existing_payload: ?[]const u8) !void {
             var tw: Writer = .{ .gpa = a };
-            const tsize: u64 = wasm_static.table_base + dl.table_size;
+            const tsize: u64 = std.math.add(u64, wasm_static.table_base, dl.table_size) catch return error.TableTooLarge;
+            if (tsize > max_table_entries) return error.TableTooLarge;
             if (existing_payload) |ep| {
                 var tr: Reader = .{ .buf = ep };
                 const old_n = try tr.uleb(u32);
@@ -3734,14 +3747,8 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8, import_module
                 for (helper_types.items) |ti| try fw.uleb(ti);
                 try out.section(.function, fw.out.items);
             },
-            .table => {
-                if (has_table_import) {
-                    try emitPrivateTable(arena, &out, dylink, table_import_flags, rs.payload);
-                    emitted_table = true;
-                } else {
-                    try out.section(.table, rs.payload);
-                }
-            },
+            .table => return error.ProgramHasTables,
+            .memory => return error.ProgramHasMemory,
             .global => {
                 const gb = try rewriteGlobalSection(arena, rs.payload, orig_nimpf);
                 try out.section(.global, gb);
@@ -3757,6 +3764,16 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8, import_module
                     const nm = try r.name();
                     const kind: ExternalKind = @fromBackingInt(@intCast(try r.byte()));
                     const idx = try r.uleb(u32);
+                    const reserved = [_][]const u8{
+                        "__rk_fork_state",
+                        init_data_export,
+                        call_clone_export,
+                        call_sighandler_export,
+                        call_sigaction_export,
+                    };
+                    for (reserved) |name| {
+                        if (std.mem.eql(u8, nm, name)) return error.ReservedExportName;
+                    }
                     try entries.name(nm);
                     try entries.byte(@backingInt(kind));
                     try entries.uleb(if (kind == .func) shiftFuncIdx(idx, orig_nimpf) else idx);

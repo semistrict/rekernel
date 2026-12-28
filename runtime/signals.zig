@@ -83,24 +83,49 @@ fn passOn(signal: c.SIG, to: *const c.Sigaction, what: *const Signal, info: *con
 }
 
 pub fn onFault(cpu: *Cpu, signal: *const Signal, context: *anyopaque) Handled {
-    if (Stack.at(signal.sp).overflowsAt(signal.address)) return stackEnded(signal, context);
+    const stack = Stack.at(signal.sp);
+    if (stack.reserveOverflowsAt(signal.address)) return fatalStackEnded(signal, context);
+    if (stack.overflowsAt(signal.address)) return stackEnded(signal, context);
     if (cpu.machine.reaches(signal.address)) return outOfBounds(signal, context);
     return .not_ours;
 }
 
 /// Go on below the end of the stack, where there is room to end the task, or the machine.
+/// If already running inside the reserve, end the machine immediately.
 pub fn stackEnded(signal: *const Signal, context: *anyopaque) Handled {
-    uk_signal_continue(context, &trapWith(.exhaustion), Stack.at(signal.sp).guard());
+    const stack = Stack.at(signal.sp);
+    if (stack.inReserve(signal.sp)) return fatalStackEnded(signal, context);
+    uk_signal_continue(context, &trapWith(.exhaustion), stack.guard());
+    return .done;
+}
+
+/// Overflow inside the trap reserve itself: end the machine without re-entering the guest kernel.
+pub fn fatalStackEnded(signal: *const Signal, context: *anyopaque) Handled {
+    uk_signal_continue(context, &fatalExhaustion, Stack.at(signal.sp).guard());
     return .done;
 }
 
 /// The guest's kernel, or the host for it, beyond the RAM.
 pub fn outOfBounds(signal: *const Signal, context: *anyopaque) Handled {
-    uk_signal_continue(context, &trapWith(.out_of_bounds), signal.sp - red_zone);
+    return trapFromSignal(signal, context, .out_of_bounds);
+}
+
+/// Redirect a stopped thread to trap with `why` on its current stack.
+pub fn trapFromSignal(signal: *const Signal, context: *anyopaque, comptime why: wasm2c.Trap) Handled {
+    uk_signal_continue(context, &trapWith(why), signal.sp - red_zone);
     return .done;
 }
 /// What code may use below its stack pointer.
 const red_zone = 128;
+
+fn fatalExhaustion() callconv(.c) noreturn {
+    if (!machine.isCpu()) {
+        report.say("reserve stack overflow outside of a CPU", .{});
+        c._exit(254);
+    }
+    const cpu = machine.currentCpu();
+    cpu.leave(.{ .trapped = .{ .cpu = cpu.id, .why = .exhaustion } });
+}
 
 fn trapWith(comptime why: wasm2c.Trap) fn () callconv(.c) noreturn {
     return struct {

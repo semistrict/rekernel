@@ -25,26 +25,32 @@ const from_kernel = "w2c_" ++ wasm_window.import_module ++ "_";
 const import_struct = "struct w2c_" ++ wasm_window.import_module;
 
 /// The exports of a program that the host calls, and the fields of `struct uk_program` for them.
-const entries = [_]struct { field: []const u8, name: []const u8 }{
-    .{ .field = "entry", .name = "0x5Frk_start" },
-    .{ .field = "init_data", .name = "0x5F_rk_init_data" },
-    .{ .field = "call_clone", .name = "0x5Frk_call_clone" },
-    .{ .field = "call_sighandler", .name = "0x5Frk_call_sighandler" },
-    .{ .field = "call_sigaction", .name = "0x5Frk_call_sigaction" },
+const ExpectedExport = struct {
+    field: []const u8,
+    name: []const u8,
+    result: []const u8,
+    params: []const []const u8,
+};
+const entries = [_]ExpectedExport{
+    .{ .field = "entry", .name = "0x5Frk_start", .result = "u64", .params = &.{"u64"} },
+    .{ .field = "init_data", .name = "0x5F_rk_init_data", .result = "void", .params = &.{} },
+    .{ .field = "call_clone", .name = "0x5Frk_call_clone", .result = "u32", .params = &.{ "u64", "u64" } },
+    .{ .field = "call_sighandler", .name = "0x5Frk_call_sighandler", .result = "void", .params = &.{ "u64", "u32" } },
+    .{ .field = "call_sigaction", .name = "0x5Frk_call_sigaction", .result = "void", .params = &.{ "u64", "u32", "u64", "u64" } },
 };
 /// Globals of a program that the host uses if there are any.
-const globals = [_]struct { field: []const u8, name: []const u8 }{
-    .{ .field = "fork_state", .name = "0x5F_rk_fork_state" },
-    .{ .field = "units", .name = "0x5F_rk_units" },
+const globals = [_]ExpectedExport{
+    .{ .field = "fork_state", .name = "0x5F_rk_fork_state", .result = "u32*", .params = &.{} },
+    .{ .field = "units", .name = "0x5F_rk_units", .result = "u32*", .params = &.{} },
 };
 
 /// Imports that are not the kernel's export of the same name.
-const special = [_]struct { name: []const u8, type: []const u8, value: []const u8 }{
-    .{ .name = "memory", .type = "wasm_rt_shared_memory_t*", .value = "k->memory" },
-    .{ .name = wasm_mmu.pt_memory_import, .type = "wasm_rt_shared_memory_t*", .value = "k->page_table" },
-    .{ .name = wasm_mmu.mmu_fault_import, .type = "u32", .value = "uk_program_frame(k, a0, a1)" },
-    .{ .name = "0x5F_stack_pointer", .type = "u64*", .value = "&k->stack_pointer" },
-    .{ .name = "kw_uk_tls", .type = "u64*", .value = "&k->thread_pointer" },
+const special = [_]struct { name: []const u8, type: []const u8, params: []const []const u8, value: []const u8 }{
+    .{ .name = "memory", .type = "wasm_rt_shared_memory_t*", .params = &.{}, .value = "k->memory" },
+    .{ .name = wasm_mmu.pt_memory_import, .type = "wasm_rt_shared_memory_t*", .params = &.{}, .value = "k->page_table" },
+    .{ .name = wasm_mmu.mmu_fault_import, .type = "u32", .params = &.{ "u64", "u32" }, .value = "uk_program_frame(k, a0, a1)" },
+    .{ .name = "0x5F_stack_pointer", .type = "u64*", .params = &.{}, .value = "&k->stack_pointer" },
+    .{ .name = "kw_uk_tls", .type = "u64*", .params = &.{}, .value = "&k->thread_pointer" },
 };
 
 /// A function that `wasm2c` declares in a header, or the accessor of a global.
@@ -109,12 +115,18 @@ const Glue = struct {
         // They take a pointer to the program's own type, where the table has any.
         try w.print("   .instantiate = (void *)wasm2c_{0s}_instantiate, .deinit = (void *)wasm2c_{0s}_free", .{p.module});
         for (entries) |entry| {
-            if (!exports.contains(entry.name)) {
+            const decl = exports.get(entry.name) orelse {
                 return g.misfit("{s} is no program: it does not export {s}", .{ p.name, entry.name });
+            };
+            if (!decl.eql(.{ .name = entry.name, .result = entry.result, .params = entry.params })) {
+                return g.misfit("{s} exports {s} with the wrong type", .{ p.name, entry.name });
             }
             try w.print(",\n   .{s} = (void *)w2c_{s}_{s}", .{ entry.field, p.module, entry.name });
         }
-        for (globals) |global| if (exports.contains(global.name)) {
+        for (globals) |global| if (exports.get(global.name)) |decl| {
+            if (!decl.eql(.{ .name = global.name, .result = global.result, .params = global.params })) {
+                return g.misfit("{s} exports {s} with the wrong type", .{ p.name, global.name });
+            }
             try w.print(",\n   .{s} = (void *)w2c_{s}_{s}", .{ global.field, p.module, global.name });
         };
         try w.writeAll("},\n");
@@ -126,7 +138,9 @@ const Glue = struct {
         try w.writeAll(") {");
 
         for (special) |s| if (std.mem.eql(u8, s.name, import.name)) {
-            if (!std.mem.eql(u8, s.type, import.result)) return g.misfit("programs import {s} as {s}", .{ import.name, import.result });
+            if (!import.eql(.{ .name = s.name, .result = s.type, .params = s.params })) {
+                return g.misfit("programs import {s} as {s}", .{ import.name, import.result });
+            }
             return w.print(" return {s}; }}\n", .{s.value});
         };
         if (std.mem.endsWith(u8, import.result, "*")) {
@@ -285,6 +299,29 @@ test "what does not fit the kernel is an error of the build" {
         .{
             .header = "u64 w2c_prog_a_0x5Frk_start(w2c_prog_a*, u64);\n",
             .problem = "/bin/a\"? is no program: it does not export 0x5F_rk_init_data",
+        },
+        .{
+            .header =
+                \\u32 w2c_prog_a_0x5Frk_start(w2c_prog_a*, u64);
+                \\void w2c_prog_a_0x5F_rk_init_data(w2c_prog_a*);
+                \\u32 w2c_prog_a_0x5Frk_call_clone(w2c_prog_a*, u64, u64);
+                \\void w2c_prog_a_0x5Frk_call_sighandler(w2c_prog_a*, u64, u32);
+                \\void w2c_prog_a_0x5Frk_call_sigaction(w2c_prog_a*, u64, u32, u64, u64);
+                \\
+            ,
+            .problem = "/bin/a\"? exports 0x5Frk_start with the wrong type",
+        },
+        .{
+            .header = test_exports ++ "u64 w2c_prog_a_0x5F_rk_fork_state(w2c_prog_a*);\n",
+            .problem = "/bin/a\"? exports 0x5F_rk_fork_state with the wrong type",
+        },
+        .{
+            .header = test_exports ++ "u64 w2c_prog_a_0x5F_rk_units(w2c_prog_a*);\n",
+            .problem = "/bin/a\"? exports 0x5F_rk_units with the wrong type",
+        },
+        .{
+            .header = test_exports ++ "u32 w2c_kernel_kw_uk_mmu_fault(struct w2c_kernel*, u32);\n",
+            .problem = "programs import kw_uk_mmu_fault as u32",
         },
     }) |case| {
         var problem: []const u8 = "";

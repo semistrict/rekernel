@@ -106,6 +106,7 @@ const Module = struct {
     imported_globals: u32 = 0,
     /// Constant initialiser of each global the module defines, if it is one.
     global_values: std.ArrayList(?i64) = .empty,
+    seen_memory: bool = false,
     preempt_func: ?u32 = null,
     unwind_funcs: std.ArrayList(u32) = .empty,
     thread_pointer: ?u32 = null,
@@ -210,7 +211,13 @@ const Module = struct {
                     try r.skipLeb();
                     try r.skipLimits();
                 },
-                .memory => try r.skipLimits(),
+                .memory => {
+                    if (m.seen_memory or !std.mem.eql(u8, module, "env") or !std.mem.eql(u8, field, "memory")) {
+                        return error.UnsupportedWasmImport;
+                    }
+                    m.seen_memory = true;
+                    try r.skipLimits();
+                },
                 .global => {
                     try r.skipLeb();
                     _ = try r.byte();
@@ -592,6 +599,18 @@ fn rewriteExports(gpa: std.mem.Allocator, m: *const Module, payload: []const u8,
         const field = try r.name();
         _ = try r.byte();
         try r.skipLeb();
+        // Exports synthesized by rekernel's own passes may not be supplied by the input program.
+        const reserved = [_][]const u8{
+            units_export,
+            "__rk_fork_state",
+            "__rk_init_data",
+            "_rk_call_clone",
+            "_rk_call_sighandler",
+            "_rk_call_sigaction",
+        };
+        for (reserved) |name| {
+            if (std.mem.eql(u8, field, name)) return error.ReservedExportName;
+        }
         // Exported for this pass, or to have wasm-ld define them.
         const internal = [_][]const u8{ tls_base_export, tls_size_export, tls_align_export };
         for (internal) |name| {
@@ -659,6 +678,7 @@ pub fn finalizeProgram(gpa: std.mem.Allocator, wasm: []const u8, options: Option
                 }
             },
             .import => try m.parseImports(arena, &r),
+            .memory => return error.ProgramHasMemory,
             .function => for (0..try r.uleb(usize)) |_| try m.func_types.append(arena, try r.uleb(u32)),
             .global => {
                 try m.parseGlobals(arena, &r);
@@ -948,4 +968,23 @@ test "finalizeProgram drops the exports made for it and rejects foreign input" {
     const unknown = try testModule(gpa, &.{ 0xff, op.end }, 1);
     defer gpa.free(unknown);
     try testing.expectError(error.UnknownWasmInstruction, finalizeProgram(gpa, unknown, .{}));
+
+    // Program defining its own memory or forging __rk_units / __rk_fork_state must be rejected.
+    var mw: Writer = .{ .gpa = gpa };
+    defer mw.out.deinit(gpa);
+    try mw.bytes("\x00asm\x01\x00\x00\x00");
+    try mw.section(.type, "\x01\x60\x00\x00");
+    try mw.section(.function, "\x01\x00");
+    try mw.section(.memory, "\x01\x00\x01");
+    try mw.section(.code, &.{ 1, 2, 0, op.end });
+    try testing.expectError(error.ProgramHasMemory, finalizeProgram(gpa, mw.out.items, .{}));
+
+    var ew: Writer = .{ .gpa = gpa };
+    defer ew.out.deinit(gpa);
+    try ew.bytes("\x00asm\x01\x00\x00\x00");
+    try ew.section(.type, "\x01\x60\x00\x00");
+    try ew.section(.function, "\x01\x00");
+    try ew.section(.@"export", "\x01\x0f__rk_fork_state\x00\x00");
+    try ew.section(.code, &.{ 1, 2, 0, op.end });
+    try testing.expectError(error.ReservedExportName, finalizeProgram(gpa, ew.out.items, .{}));
 }
