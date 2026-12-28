@@ -52,6 +52,7 @@ export fn kw_w2c_create(config: ?*const Config) callconv(.c) ?*Machine {
         .mem_mib = if (it.mem_mib > 0) it.mem_mib else wasm2c.uk_meta_embedded_mem_mib(),
         .cmdline = std.mem.span(it.cmdline orelse wasm2c.uk_meta_embedded_cmdline()),
         .initrd = if (it.initrd) |initrd| initrd[0..it.initrd_len] else null,
+        .cpus = 1,
         .disks = if (it.disks) |disks| disks[0..it.num_disks] else &.{},
         .vsock = if (it.vsock) |peer| peer.* else null,
         .console = .{
@@ -68,6 +69,23 @@ export fn kw_w2c_create(config: ?*const Config) callconv(.c) ?*Machine {
 export fn kw_w2c_destroy(machine: ?*Machine) callconv(.c) void {
     (machine orelse return).destroy();
     exists.store(false, .release);
+}
+
+export fn kw_w2c_memory_data(machine: ?*Machine, ram_bytes_out: ?*u64, total_bytes_out: ?*u64) callconv(.c) ?[*]u8 {
+    const it = machine orelse return null;
+    if (ram_bytes_out) |out| out.* = it.ram_len;
+    if (total_bytes_out) |out| out.* = it.memory.size();
+    return it.memory.data();
+}
+
+export fn kw_w2c_dax_attach(_: ?*Machine, _: ?*const anyopaque) callconv(.c) c_int {
+    return -1;
+}
+
+export fn kw_w2c_dax_detach(_: ?*Machine) callconv(.c) void {}
+
+export fn kw_w2c_dax_set_disk_size(_: ?*Machine, _: u32, _: u64) callconv(.c) c_int {
+    return -1;
 }
 
 /// Before the machine runs.

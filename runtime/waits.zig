@@ -44,8 +44,8 @@ pub fn wait(word: *const u32, expected: u32, timeout_ns: ?u64) futex.Woken {
     cpu.waits_for.store(word, .seq_cst);
     cpu.check();
     const woken = futex.wait(word, expected, rest, .process);
-    cpu.check();
     cpu.waits_for.store(null, .seq_cst);
+    cpu.check();
     return woken;
 }
 

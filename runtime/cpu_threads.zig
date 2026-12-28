@@ -31,9 +31,12 @@ pub const End = union(enum) {
     trapped: struct { cpu: u32, why: wasm2c.Trap },
 };
 
+const SlotState = enum(u8) { empty, starting, running };
+
 /// What there is for each CPU that was ever started. Each is only once.
 const Slot = struct {
-    started: std.atomic.Value(bool) = .init(false),
+    /// `starting` reserves the slot during setup; `running` publishes `cpu`, `stack`, and `thread`.
+    state: std.atomic.Value(SlotState) = .init(.empty),
     /// Its thread does nothing any more.
     gone: std.atomic.Value(bool) = .init(false),
     cpu: *Cpu = undefined,
@@ -80,8 +83,8 @@ pub const CpuThreads = struct {
 
     fn start(self: *CpuThreads, cpu: *Cpu, idle: ?u64) Error!void {
         const slot = &self.slots[cpu.id];
-        if (slot.started.swap(true, .acq_rel)) return error.Started;
-        errdefer slot.started.store(false, .release);
+        if (slot.state.cmpxchgStrong(.empty, .starting, .acq_rel, .monotonic) != null) return error.Started;
+        errdefer slot.state.store(.empty, .release);
         slot.cpu = cpu;
         slot.idle = idle;
 
@@ -106,6 +109,7 @@ pub const CpuThreads = struct {
         if (replay) |r| r.add(cpu.id);
         errdefer if (replay) |r| r.remove(cpu.id);
         if (c.pthread_create(&slot.thread, &attributes, runCpu, slot) != .SUCCESS) return error.NoThread;
+        slot.state.store(.running, .release);
     }
 
     /// End the machine, from any thread, unless something else did.
@@ -125,7 +129,15 @@ pub const CpuThreads = struct {
         while (true) {
             var some = false;
             for (&self.slots) |*slot| {
-                if (!slot.started.load(.acquire) or slot.gone.load(.acquire)) continue;
+                switch (slot.state.load(.acquire)) {
+                    .empty => continue,
+                    .starting => {
+                        some = true;
+                        continue;
+                    },
+                    .running => {},
+                }
+                if (slot.gone.load(.acquire)) continue;
                 some = true;
                 // It looks for the end before it waits, and after that.
                 if (slot.cpu.waits_for.load(.seq_cst)) |word| _ = futex.wake(word, abi.max_cpus, .process);
@@ -138,7 +150,7 @@ pub const CpuThreads = struct {
     /// After `run`, or in place of it.
     pub fn deinit(self: *CpuThreads) void {
         for (&self.slots, 0..) |*slot, id| {
-            if (!slot.started.load(.acquire)) continue;
+            if (slot.state.load(.acquire) != .running) continue;
             _ = c.pthread_join(slot.thread, null);
             slot.stack.unmap();
             if (id == 0) continue;

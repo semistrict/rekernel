@@ -69,8 +69,13 @@ pub fn run(host: *Host, new: NewContainer) !u8 {
         .has_programs = try hasPrograms(host, image),
     };
     try container.create(host.io);
-    errdefer container.delete(host.io) catch {};
+    var owns_dir = true;
+    errdefer if (owns_dir) container.delete(host.io) catch {};
     const lock = try container.lock(host.io);
+    var owns_lock = true;
+    errdefer if (owns_lock) {
+        _ = c.close(lock);
+    };
     const disk = try std.fmt.allocPrint(host.arena, "{s}/{s}", .{ container.path, container_state.root_disk });
     try disk_image.create(host.arena, host.io, disk, new.root_size_mib, "rekernel", switch (new.root) {
         .dax => .xfs,
@@ -78,8 +83,28 @@ pub fn run(host: *Host, new: NewContainer) !u8 {
     });
     try container.save(host.arena, host.io, state);
     const listener = try container.listen();
-    if (!new.in_background) return supervisor.supervise(std.heap.smp_allocator, host.io, container, state, listener, lock);
-    try startInBackground(host, container, listener, lock);
+    var owns_listener = true;
+    errdefer if (owns_listener) {
+        _ = c.close(listener);
+    };
+    if (!new.in_background) {
+        owns_dir = false;
+        owns_lock = false;
+        owns_listener = false;
+        return supervisor.supervise(std.heap.smp_allocator, host.io, container, state, listener, lock) catch |err| {
+            _ = c.close(listener);
+            _ = c.close(lock);
+            deleteIfUnlocked(host.io, container);
+            return err;
+        };
+    }
+    owns_dir = false;
+    owns_lock = false;
+    owns_listener = false;
+    startInBackground(host, container, listener, lock) catch |err| {
+        deleteIfUnlocked(host.io, container);
+        return err;
+    };
     return 0;
 }
 
@@ -87,21 +112,53 @@ pub fn run(host: *Host, new: NewContainer) !u8 {
 pub fn start(host: *Host, name: []const u8) !void {
     const container = try host.find(name);
     const lock = try container.lock(host.io);
+    var owns_lock = true;
+    errdefer if (owns_lock) {
+        _ = c.close(lock);
+    };
     var state = try container.load(host.arena, host.io);
     state.has_programs = try hasPrograms(host, state.image);
     state.exit_code = null;
     try container.save(host.arena, host.io, state);
-    try startInBackground(host, container, try container.listen(), lock);
+    const listener = try container.listen();
+    owns_lock = false;
+    try startInBackground(host, container, listener, lock);
 }
 
 /// Returns when it has ended, which it may have before.
 pub fn stop(host: *Host, name: []const u8) !void {
     const container = try host.find(name);
     (try container.open(host.io)).close(host.io);
-    const supervisor_fd = container.connect() catch return;
+    const connect_deadline = std.Io.Clock.awake.now(host.io).addDuration(.fromSeconds(5));
+    const supervisor_fd = while (true) {
+        if (container.connect()) |fd| break fd else |_| {}
+        // The lock is the lifetime of the container; if it is free, no supervisor is running or starting.
+        if (container.lock(host.io)) |held| {
+            _ = c.close(held);
+            return;
+        } else |err| switch (err) {
+            error.IsRunning => {},
+            else => return err,
+        }
+        if (std.Io.Clock.awake.now(host.io).nanoseconds >= connect_deadline.nanoseconds) return error.SupervisorFailed;
+        host.io.sleep(.fromMilliseconds(10), .awake) catch {};
+    };
     defer _ = c.close(supervisor_fd);
     control.write(supervisor_fd, .stop, "") catch {};
     waitForEnd(supervisor_fd);
+    // Confirm the supervisor released the lock rather than dropping the connection while still running.
+    const exit_deadline = std.Io.Clock.awake.now(host.io).addDuration(.fromSeconds(2));
+    while (true) {
+        if (container.lock(host.io)) |held| {
+            _ = c.close(held);
+            return;
+        } else |err| switch (err) {
+            error.IsRunning => {},
+            else => return err,
+        }
+        if (std.Io.Clock.awake.now(host.io).nanoseconds >= exit_deadline.nanoseconds) return error.SupervisorFailed;
+        host.io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
 }
 
 pub fn remove(host: *Host, name: []const u8, is_running_too: bool) !void {
@@ -224,7 +281,8 @@ fn hasPrograms(host: *Host, image: []const u8) !bool {
 
 /// Returns when programs can run in the container, or its command has ended well.
 fn startInBackground(host: *Host, container: Container, listener: c.fd_t, lock: c.fd_t) !void {
-    try startSupervisor(host, container, listener, lock);
+    const pid = try startSupervisor(host, container, listener, lock);
+    errdefer stopChildSupervisor(host.io, pid);
     const connection = try container.connect();
     defer _ = c.close(connection);
     try control.write(connection, .is_ready, "");
@@ -242,16 +300,38 @@ fn startInBackground(host: *Host, container: Container, listener: c.fd_t, lock: 
         },
         else => {
             host.details = answer.payload;
-            try stop(host, container.name);
             return error.NotReady;
         },
     }
 }
 
+/// Stop and reap a background supervisor we just forked, escalating to SIGKILL on its session.
+fn stopChildSupervisor(io: std.Io, pid: c.pid_t) void {
+    var status: c_int = 0;
+    if (c.waitpid(pid, &status, c.W.NOHANG) == pid) return;
+    _ = c.kill(pid, c.SIG.TERM);
+    const deadline = std.Io.Clock.awake.now(io).addDuration(.fromSeconds(12));
+    while (std.Io.Clock.awake.now(io).nanoseconds < deadline.nanoseconds) {
+        const got = c.waitpid(pid, &status, c.W.NOHANG);
+        if (got == pid or (got < 0 and std.posix.errno(got) != .INTR)) return;
+        io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+    // The supervisor called setsid(), so -pid reaches both it and its image.
+    _ = c.kill(-pid, c.SIG.KILL);
+    while (c.waitpid(pid, &status, 0) < 0 and std.posix.errno(@as(c_int, -1)) == .INTR) {}
+}
+
+/// Delete a container directory only if we hold its lock (no supervisor owns it).
+fn deleteIfUnlocked(io: std.Io, container: Container) void {
+    const held = container.lock(io) catch return;
+    defer _ = c.close(held);
+    container.delete(io) catch {};
+}
+
 extern "c" fn execv(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
 
-/// `listener` and `lock` are the supervisor's then.
-fn startSupervisor(host: *Host, container: Container, listener: c.fd_t, lock: c.fd_t) !void {
+/// `listener` and `lock` are the supervisor's then. Returns the supervisor's PID.
+fn startSupervisor(host: *Host, container: Container, listener: c.fd_t, lock: c.fd_t) !c.pid_t {
     defer _ = c.close(listener);
     defer _ = c.close(lock);
     const arena = host.arena;
@@ -282,6 +362,7 @@ fn startSupervisor(host: *Host, container: Container, listener: c.fd_t, lock: c.
         _ = execv(program, &argv);
         c._exit(127);
     }
+    return pid;
 }
 
 /// Nobody types at the terminal of a container in the background, but its input does not end either: a shell would end
@@ -344,4 +425,40 @@ test "the options of an image: its disks have the names that they would have wit
         try std.testing.expectEqual(case[1].len, options.len);
         for (case[1], options) |expected, option| try std.testing.expectEqualStrings(expected, option);
     }
+}
+
+test "stop waits while locked without a socket and deleteIfUnlocked keeps locked directories" {
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var home = std.testing.tmpDir(.{});
+    defer home.cleanup();
+    const home_path = try home.dir.realPathFileAlloc(io, ".", arena);
+    var host: Host = .{ .arena = arena, .io = io, .home = home_path };
+    const container = try host.find("locked");
+    try container.create(io);
+
+    // While locked, deleteIfUnlocked must leave the directory intact.
+    const held = try container.lock(io);
+    deleteIfUnlocked(io, container);
+    (try container.open(io)).close(io);
+
+    // Releasing the lock asynchronously lets stop() finish instead of returning early.
+    const Releaser = struct {
+        fn run(fd: c.fd_t, io_inner: std.Io) void {
+            io_inner.sleep(.fromMilliseconds(100), .awake) catch {};
+            _ = c.close(fd);
+        }
+    };
+    const start_ns = std.Io.Clock.awake.now(io).nanoseconds;
+    const t = try std.Thread.spawn(.{}, Releaser.run, .{ held, io });
+    defer t.join();
+    try stop(&host, "locked");
+    const elapsed_ns = std.Io.Clock.awake.now(io).nanoseconds - start_ns;
+    try std.testing.expect(elapsed_ns >= 80 * std.time.ns_per_ms);
+
+    // Now unlocked, deleteIfUnlocked removes the directory.
+    deleteIfUnlocked(io, container);
+    try std.testing.expectError(error.NoSuchContainer, container.open(io));
 }

@@ -39,7 +39,11 @@ pub fn supervise(
     self.* = .{ .gpa = gpa, .io = io, .listener = listener, .image = undefined };
     var guest: ?c.fd_t = null;
     self.image, guest = try startImage(gpa, state, &signals);
-    errdefer _ = c.kill(self.image, c.SIG.KILL);
+    errdefer {
+        _ = c.kill(self.image, c.SIG.KILL);
+        var st: c_int = 0;
+        while (c.waitpid(self.image, &st, 0) < 0 and std.posix.errno(@as(c_int, -1)) == .INTR) {}
+    }
     if (guest) |fd| self.mux = try .create(gpa, io, fd);
     (try std.Thread.spawn(.{}, Supervisor.takeSignals, .{self})).detach();
     (try std.Thread.spawn(.{}, Supervisor.acceptClients, .{self})).detach();
