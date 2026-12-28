@@ -21,7 +21,7 @@ Check every item below against its upstream before declaring anything up to date
 | Component | Where pinned | Upstream |
 |---|---|---|
 | `wabt` submodule + flake input | `.gitmodules`, `flake.lock` (`semistrict/wabt` `main`) | `WebAssembly/wabt` `main` |
-| `unkernel` submodule + flake input | `.gitmodules`, `flake.lock` (`semistrict/unkernel` `t3/build-wasm-unikernels`) | `pithings/unkernel` `main` |
+| `unkernel` submodule + flake input | `.gitmodules`, `flake.lock` (`semistrict/unkernel` `main`) | `pithings/unkernel` `main` |
 | `nixpkgs` flake input | `flake.lock` | `NixOS/nixpkgs` `nixos-unstable` |
 | `musl` sysroot tarball | `nix/mkSysroot.nix` | `https://musl.libc.org/releases/` (also `pkgs/by-name/mu/musl/package.nix` in `nixpkgs`) |
 | `openai/codex` + patch queue | `flake.nix`, `examples/codex-wasm64/patches/codex/` | `openai/codex` latest stable `rust-v*` release tag |
@@ -42,7 +42,7 @@ Check every item below against its upstream before declaring anything up to date
 ## Step 2: Sync `semistrict/unkernel` from `pithings/unkernel`
 
 1. In a clean hotbed clone (`/work/unkernel-upstream`) of `semistrict/unkernel`
-   branch `t3/build-wasm-unikernels`, fetch `pithings/unkernel` `main` and merge
+   branch `main`, fetch `pithings/unkernel` `main` and merge
    `upstream/main` with `--no-commit --no-ff`.
 2. Resolve source merge conflicts carefully:
    - `js/core/kernel.ts`: preserve `this.ramBytes` (DAX linear memory sits above RAM)
@@ -59,9 +59,9 @@ Check every item below against its upstream before declaring anything up to date
    - Compile `kw_unikernel_smp_defconfig` (`vmlinux.o`) against the patched Linux tree using Nix LLVM 22 + kbuild tools (`bc`, `bison`, `flex`, `perl`, `gnumake`, `gcc`, `llvmPackages_22.{clang-unwrapped,lld,llvm}`) with `LLVM=kernel/tools/fake-llvm/ REAL_LLVM=<llvm22-bin>/ CROSS_COMPILE=wasm64-unknown-unknown- HOSTCC=gcc`.
    - Run `pnpm typecheck` (`tsc -p .`).
    - Run `zig build -Dkwemu-jit=true`, `zig build -Dkwemu-jit=true -Dkwemu-atomics=true`, and `zig build test` using `nixpkgs#zig_0_16` (avoid `curl` from ziglang.org if slow).
-5. Re-check `git ls-remote https://github.com/semistrict/unkernel.git refs/heads/t3/build-wasm-unikernels` before pushing so no concurrent commit is overwritten, then commit and push to `semistrict/unkernel` `t3/build-wasm-unikernels`.
+5. Re-check `git ls-remote https://github.com/semistrict/unkernel.git refs/heads/main` before pushing so no concurrent commit is overwritten, then commit and push to `semistrict/unkernel` `main`.
 
-**Done when:** `semistrict/unkernel` `t3/build-wasm-unikernels` merges `pithings/unkernel` `main`, all kernel patches export/apply cleanly and compile `vmlinux.o`, `pnpm typecheck` and `zig build test` pass, and the branch is pushed.
+**Done when:** `semistrict/unkernel` `main` merges `pithings/unkernel` `main`, all kernel patches export/apply cleanly and compile `vmlinux.o`, `pnpm typecheck` and `zig build test` pass, and the branch is pushed.
 
 ## Step 3: Update `musl`, `openai/codex`, Zig, and CI in `rekernel`
 

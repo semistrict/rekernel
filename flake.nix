@@ -10,7 +10,7 @@
       flake = false;
     };
     unkernel = {
-      url = "github:semistrict/unkernel/t3/build-wasm-unikernels";
+      url = "github:semistrict/unkernel";
       flake = false;
     };
   };

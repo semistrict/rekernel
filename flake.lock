@@ -26,16 +26,15 @@
     "unkernel": {
       "flake": false,
       "locked": {
-        "lastModified": 1798252588,
-        "narHash": "sha256-XaIDC4OKoswXmtYhr+HXHR8jxOGGAKUM3lQZ+1Z+sdA=",
+        "lastModified": 1798455010,
+        "narHash": "sha256-3JTT8PB2jzfDnbHquDGCzxyAY8ItJDn6O+zpcwwYThU=",
         "owner": "semistrict",
         "repo": "unkernel",
-        "rev": "c91876f8c74a77ecf0ac8b4cf1b0125f7979503f",
+        "rev": "e718d50c61039d1f48d89838794b083ec423a76b",
         "type": "github"
       },
       "original": {
         "owner": "semistrict",
-        "ref": "t3/build-wasm-unikernels",
         "repo": "unkernel",
         "type": "github"
       }
@@ -43,11 +42,11 @@
     "wabt": {
       "flake": false,
       "locked": {
-        "lastModified": 1798060732,
-        "narHash": "sha256-F9CvmgQ+snNeAal7zyyHCl4kI7R0O/mJh5rv5o9tQWM=",
+        "lastModified": 1798447765,
+        "narHash": "sha256-vVetGkrXkJAQxz3a+F9LucZr2C8xUtxZRY/99xHPfXI=",
         "owner": "semistrict",
         "repo": "wabt",
-        "rev": "5d0826aa9bbb9928e927c591d42b384dd9cb53a3",
+        "rev": "df01ae6a8b6e8a4e4e1fcd19191bb73728dfb11c",
         "type": "github"
       },
       "original": {

@@ -1,7 +1,8 @@
 [submodule "unkernel"]
 	path = unkernel
 	url = https://github.com/semistrict/unkernel.git
-	branch = t3/build-wasm-unikernels
+	branch = main
 [submodule "wabt"]
 	path = wabt
 	url = https://github.com/semistrict/wabt.git
+	branch = main

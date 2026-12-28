@@ -109,6 +109,7 @@ emulation, and zero Node.js dependency.
 - `src/seal.zig` — orchestrates asset packing, pure-Wasm64 unikernel linking, and `wasm2c` AOT sealing
 - `src/snapshot.zig` — images that start with the memory of a machine that started before (`--snapshot`)
 - `scripts/apply-kernel-patches.py` — applies guest kernel patches from `unkernel/kernel/patches/linux/` + downstream `--extra-patch` / `--extra-config`
+- `scripts/check-submodules-main.py` — enforces that `.gitmodules`, `flake.nix`, and `flake.lock` track `main` for every submodule and `semistrict/*` fork input, and that every pinned commit is on `origin/main`
 - `scripts/bench-selfhost.sh` — times a CMake + Ninja build in self-hosting images against each other and native toolchains
 - `test/modes.sh` — tests both modes, natively and in Node.js (`test/browser-boot.mjs`)
 - `test/verify-programs.mjs` — whether a browser lets programs run: unkernel's verifier on each
@@ -141,3 +142,10 @@ emulation, and zero Node.js dependency.
 - Keep `rekernel` generic; never hardcode downstream project names.
 - Push verified changes directly to `main`.
 - No `Signed-off-by` or `Co-Authored-By` trailers in commits.
+
+### Submodules & Fork Flake Inputs (`main`-only)
+
+- Every git submodule in `.gitmodules` (`unkernel`, `wabt`, etc.) MUST explicitly set `branch = main` — never a feature or `t3/*` branch.
+- Every `semistrict/*` input in `flake.nix` and `flake.lock` MUST track its fork's `main` branch (e.g. `github:semistrict/unkernel`, no feature/`t3/*` ref and no pinned `rev` in `original`).
+- Every pinned submodule commit in `rekernel` MUST already be landed on `origin/main` of its fork (never point `rekernel` at an unmerged branch commit), and `flake.lock`'s `locked.rev` MUST match the submodule's pinned gitlink SHA.
+- Run `python3 scripts/check-submodules-main.py` after any submodule or `flake.lock` update; CI enforces these rules on every push and pull request.

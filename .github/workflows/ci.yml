@@ -6,6 +6,20 @@ on:
   pull_request:
 
 jobs:
+  check-submodules:
+    name: Enforce main-only submodules & flake inputs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: false
+
+      - name: Verify submodules and semistrict/* flake inputs track main
+        run: |
+          python3 -m py_compile scripts/check-submodules-main.py test/test_check_submodules_main.py
+          python3 test/test_check_submodules_main.py -v
+          python3 scripts/check-submodules-main.py
+
   build-and-test:
     name: Build, Test & TSan (${{ matrix.os }})
     strategy:
@@ -17,6 +31,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
+
+      - name: Check submodules and flake inputs track main
+        run: python3 scripts/check-submodules-main.py
 
       - name: Setup Zig 0.17.1 & toolchain
         run: |
@@ -97,5 +114,6 @@ jobs:
 
       - name: Check Python scripts
         run: |
-          python3 -m py_compile scripts/apply-kernel-patches.py scripts/fuzz-toolchain.py scripts/gen-xfs-template.py test/test_apply_kernel_patches.py
+          python3 -m py_compile scripts/apply-kernel-patches.py scripts/check-submodules-main.py scripts/fuzz-toolchain.py scripts/gen-xfs-template.py test/test_apply_kernel_patches.py test/test_check_submodules_main.py
           python3 test/test_apply_kernel_patches.py -v
+          python3 test/test_check_submodules_main.py -v
