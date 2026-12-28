@@ -566,6 +566,12 @@ test "kwnet_broker checksum and DNS QNAME parser handle valid and malformed inpu
     const open = kwnet_broker.PolicyCtx.initWithResolve(&.{}, false);
     try std.testing.expectEqual([4]u8{ 1, 1, 1, 1 }, open.destination(.{ 1, 1, 1, 1 }, 443));
     try std.testing.expectEqual(null, open.destination(.{ 10, 0, 2, 2 }, 443));
+    // Without --allow-host, cloud metadata (169.254.169.254) and private/CGNAT networks are blocked
+    try std.testing.expectEqual(null, open.destination(.{ 169, 254, 169, 254 }, 80));
+    try std.testing.expectEqual(null, open.destination(.{ 10, 1, 2, 3 }, 443));
+    try std.testing.expectEqual(null, open.destination(.{ 172, 16, 0, 1 }, 443));
+    try std.testing.expectEqual(null, open.destination(.{ 192, 168, 1, 1 }, 443));
+    try std.testing.expectEqual(null, open.destination(.{ 100, 64, 0, 1 }, 443));
     const wide = kwnet_broker.PolicyCtx.initWithResolve(&.{"10.0.0.0/8"}, false);
     try std.testing.expectEqual([4]u8{ 10, 1, 2, 3 }, wide.destination(.{ 10, 1, 2, 3 }, 443));
     try std.testing.expectEqual(null, wide.destination(.{ 10, 0, 2, 2 }, 443));
@@ -576,6 +582,13 @@ test "kwnet_broker checksum and DNS QNAME parser handle valid and malformed inpu
     // Not for a name whose address it is, as whoever answers for the name says that, nor for all ports at once
     pol.recordDns(.{ 10, 0, 2, 2 }, "example.com");
     try std.testing.expectEqual(null, pol.destination(.{ 10, 0, 2, 2 }, 443));
+    // DNS rebinding to metadata or private networks must also be rejected
+    pol.recordDns(.{ 169, 254, 169, 254 }, "example.com");
+    pol.recordDns(.{ 192, 168, 1, 1 }, "example.com");
+    pol.recordDns(.{ 10, 1, 2, 3 }, "example.com");
+    try std.testing.expectEqual(null, pol.destination(.{ 169, 254, 169, 254 }, 443));
+    try std.testing.expectEqual(null, pol.destination(.{ 192, 168, 1, 1 }, 443));
+    try std.testing.expectEqual(null, pol.destination(.{ 10, 1, 2, 3 }, 443));
     try std.testing.expect(!kwnet_broker.PolicyCtx.isRule("10.0.2.2"));
     try std.testing.expect(!kwnet_broker.PolicyCtx.isRule("10.0.2.2/32"));
     const whole = kwnet_broker.PolicyCtx.initWithResolve(&.{"10.0.2.2"}, false);

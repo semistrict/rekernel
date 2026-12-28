@@ -150,13 +150,17 @@ pub const HostTcp = struct {
     }
 
     fn create(self: *HostTcp, id: u32) ?Handle {
+        return self.createWithRefs(id, 1);
+    }
+
+    fn createWithRefs(self: *HostTcp, id: u32, refs: u16) ?Handle {
         const index = self.takePlace() orelse return null;
         const connection = &self.connections[index];
         connection.id = id;
         connection.socket.store(-1, .monotonic);
         connection.refusal.store(0, .monotonic);
         const generation = connection.state.load(.monotonic).generation +% 1;
-        connection.state.store(.{ .references = 1, .generation = generation }, .release);
+        connection.state.store(.{ .references = refs, .generation = generation }, .release);
         return .{ .index = index, .generation = generation };
     }
 
@@ -256,11 +260,15 @@ pub const HostTcp = struct {
             }
         };
         if (!is_linux) descriptors.setNonBlocking(socket);
-        const handle = self.create(id) orelse {
+        // Hold our own reference across attach() so a concurrent close() on another CPU
+        // cannot free or recycle this slot before attach() finishes.
+        const handle = self.createWithRefs(id, 2) orelse {
             _ = c.close(socket);
             return .{ .failed = .MFILE };
         };
-        if (!self.attach(&self.connections[handle.index], socket)) {
+        const connection = &self.connections[handle.index];
+        defer self.release(connection);
+        if (!self.attach(connection, socket)) {
             _ = self.close(@bitCast(handle), true);
             return .{ .failed = .NOMEM };
         }

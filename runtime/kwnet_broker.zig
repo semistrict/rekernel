@@ -222,6 +222,18 @@ pub const PolicyCtx = struct {
         return std.mem.eql(u8, &ip, &GW_IP) and (prefix orelse 32) == 32;
     }
 
+    /// Loopback, unspecified, virtual subnet, RFC1918 private, CGNAT, link-local / cloud metadata,
+    /// and multicast/reserved IPv4 ranges that must never be reached by default or via DNS rebinding.
+    pub fn isNonPublicIpv4(ip: [4]u8) bool {
+        if (ip[0] == 0 or ip[0] == 10 or ip[0] == 127) return true;
+        if (ip[0] == 100 and (ip[1] & 0xc0) == 64) return true; // 100.64.0.0/10 CGNAT
+        if (ip[0] == 169 and ip[1] == 254) return true; // 169.254.0.0/16 link-local & cloud metadata
+        if (ip[0] == 172 and (ip[1] & 0xf0) == 16) return true; // 172.16.0.0/12
+        if (ip[0] == 192 and ip[1] == 168) return true; // 192.168.0.0/16
+        if (ip[0] >= 224) return true; // multicast & reserved
+        return false;
+    }
+
     pub fn initWithResolve(allow_specs: []const [*:0]const u8, resolve_dns: bool) PolicyCtx {
         var self: PolicyCtx = .{};
         if (allow_specs.len == 0) return self;
@@ -263,6 +275,7 @@ pub const PolicyCtx = struct {
                     while (cur) |ai| : (cur = ai.next) {
                         if (ai.addr) |sa| {
                             const sin: *const SockAddrIn = @ptrCast(@alignCast(sa));
+                            if (isNonPublicIpv4(sin.addr)) continue;
                             var addr: [16]u8 = @splat(0);
                             @memcpy(addr[0..4], &sin.addr);
                             self.addRule(.{ .af = 2, .prefix_len = @min(parsed.prefix orelse 32, 32), .port_be = port_be, .addr = addr });
@@ -280,6 +293,9 @@ pub const PolicyCtx = struct {
 
     pub fn recordDns(self: *PolicyCtx, ip: [4]u8, domain: []const u8) void {
         if (!self.has_allowlist) return;
+        // Never allow DNS answers for an allowlisted hostname to open access to
+        // loopback, link-local / cloud metadata (169.254.169.254), or private networks.
+        if (isNonPublicIpv4(ip)) return;
         const clean = stripTrailingDot(domain);
         for (0..self.num_domains) |i| {
             const pat = self.allow_domains[i][0..self.allow_domain_lens[i]];
@@ -313,6 +329,8 @@ pub const PolicyCtx = struct {
         // The rest of the virtual network, and what is the host's own by another name.
         if (ip[0] == 10 and ip[1] == 0 and ip[2] == 2) return null;
         if (ip[0] == 127 or ip[0] == 0) return null;
+        // Without an explicit IP/CIDR allowlist, block link-local / cloud metadata and private networks.
+        if (!self.has_allowlist and isNonPublicIpv4(ip)) return null;
         const wanted: wire.EgressReq = .{
             .af = 2,
             .sock_type = 1,

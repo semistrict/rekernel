@@ -114,6 +114,7 @@ pub fn afterCalls(arena: std.mem.Allocator, ops: []const ParsedOp, locals: usize
     var nesting: std.ArrayList(u32) = .empty;
     for (ops, 0..) |item, idx| switch (item.opcode) {
         op.block, op.loop, op.@"if", op.try_table => {
+            if (nesting.items.len >= 4096) return error.TooDeep;
             try nesting.append(arena, @intCast(idx));
             if (item.opcode == op.loop) try loops.put(arena, idx, try .initEmpty(arena, locals));
         },
@@ -175,8 +176,14 @@ pub fn afterCalls(arena: std.mem.Allocator, ops: []const ParsedOp, locals: usize
                     _ = live.unite(w.top().caught);
                     if (calls[idx] != 0) result[calls[idx] - 1].copy(live);
                 },
-                op.local_get => live.add(item.imm_u32),
-                op.local_set, op.local_tee => live.remove(item.imm_u32),
+                op.local_get => {
+                    if (item.imm_u32 >= locals) return error.MalformedWasmIndex;
+                    live.add(item.imm_u32);
+                },
+                op.local_set, op.local_tee => {
+                    if (item.imm_u32 >= locals) return error.MalformedWasmIndex;
+                    live.remove(item.imm_u32);
+                },
                 else => {},
             }
         }

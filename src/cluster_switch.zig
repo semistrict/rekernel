@@ -26,6 +26,8 @@ const Port = struct {
     idle_until: u64 = 0,
     /// Those that it was not told of yet.
     arriving: Frames = .empty,
+    /// Queued bytes currently in flight sent by this machine.
+    sent_bytes: usize = 0,
 
     /// It sends nothing before.
     fn earliest(self: *const Port) u64 {
@@ -52,8 +54,10 @@ pub const Switch = struct {
     /// Of those that are on their way.
     queued_bytes: usize = 0,
 
-    /// The code of a machine may be anybody's, and send as much as it can.
-    const max_queued_bytes = 2 << 30;
+    /// Per-sender and global caps on queued bytes so one flooding machine cannot exhaust host
+    /// memory or tear down the rest of the cluster.
+    pub const max_sender_queued_bytes: usize = 16 << 20;
+    pub const max_queued_bytes: usize = 128 << 20;
 
     pub fn init(gpa: std.mem.Allocator, machines: usize, latency_ns: u64) !Switch {
         const ports = try gpa.alloc(Port, machines);
@@ -78,20 +82,37 @@ pub const Switch = struct {
             .source = @intCast(from),
             .len = @intCast(bytes.len),
         };
-        switch (wire.destination(bytes[0..wire.ethernet_header], @intCast(self.ports.len))) {
-            .all => for (0..self.ports.len) |machine| if (machine != from) try self.enqueue(machine, all, bytes),
-            .node => |machine| if (machine != from) try self.enqueue(machine, all, bytes),
+        const dest = wire.destination(bytes[0..wire.ethernet_header], @intCast(self.ports.len));
+        var recipients: usize = 0;
+        switch (dest) {
+            .all => for (0..self.ports.len) |machine| if (machine != from and self.ports[machine].state != .gone) {
+                recipients += 1;
+            },
+            .node => |machine| if (machine != from and self.ports[machine].state != .gone) {
+                recipients = 1;
+            },
+            .nobody => return,
+        }
+        const needed = std.math.mul(usize, recipients, bytes.len) catch return error.TooManyFrames;
+        if (self.ports[from].sent_bytes + needed > max_sender_queued_bytes or
+            self.queued_bytes + needed > max_queued_bytes)
+        {
+            return error.TooManyFrames;
+        }
+        switch (dest) {
+            .all => for (0..self.ports.len) |machine| if (machine != from) try self.enqueue(from, machine, all, bytes),
+            .node => |machine| if (machine != from) try self.enqueue(from, machine, all, bytes),
             .nobody => {},
         }
     }
 
-    fn enqueue(self: *Switch, machine: usize, header: wire.FrameHeader, bytes: []const u8) !void {
+    fn enqueue(self: *Switch, from: usize, machine: usize, header: wire.FrameHeader, bytes: []const u8) !void {
         const port = &self.ports[machine];
         if (port.state == .gone) return;
-        if (self.queued_bytes + bytes.len > max_queued_bytes) return error.TooManyFrames;
         const copy = try self.gpa.dupe(u8, bytes);
         errdefer self.gpa.free(copy);
         try port.arriving.push(self.gpa, .{ .header = header, .bytes = copy });
+        self.ports[from].sent_bytes += copy.len;
         self.queued_bytes += copy.len;
     }
 
@@ -142,6 +163,7 @@ pub const Switch = struct {
     }
 
     pub fn free(self: *Switch, frame: Frame) void {
+        if (frame.header.source < self.ports.len) self.ports[frame.header.source].sent_bytes -= frame.bytes.len;
         self.queued_bytes -= frame.bytes.len;
         self.gpa.free(frame.bytes);
     }
@@ -209,4 +231,18 @@ test "machines that all wait for each other" {
     try testing.expectEqual(10, it.horizon());
     it.ask(1, 9, never);
     try testing.expectEqual(null, it.horizon());
+}
+
+test "a flooding sender hits its own limit without stopping another sender" {
+    var it: Switch = try .init(testing.allocator, 3, 10);
+    defer it.deinit();
+    var big: [1500]u8 = @splat(0);
+    big[0..6].* = wire.deviceAddress(0);
+    var sent: usize = 0;
+    while (sent + big.len <= Switch.max_sender_queued_bytes) : (sent += big.len) {
+        try it.send(1, .{ .sent = sent }, &big);
+    }
+    try testing.expectError(error.TooManyFrames, it.send(1, .{ .sent = sent }, &big));
+    // Machine 2 still has its own quota.
+    try it.send(2, .{ .sent = 0 }, &big);
 }

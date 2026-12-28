@@ -82,9 +82,11 @@ pub const CpuThreads = struct {
     }
 
     fn start(self: *CpuThreads, cpu: *Cpu, idle: ?u64) Error!void {
+        if (self.hasEnded()) return error.NoThread;
         const slot = &self.slots[cpu.id];
         if (slot.state.cmpxchgStrong(.empty, .starting, .acq_rel, .monotonic) != null) return error.Started;
         errdefer slot.state.store(.empty, .release);
+        if (self.hasEnded()) return error.NoThread;
         slot.cpu = cpu;
         slot.idle = idle;
 

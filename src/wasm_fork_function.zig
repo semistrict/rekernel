@@ -310,6 +310,8 @@ fn findCalls(
 }
 
 /// The operand stack before each instruction. Reserves the locals for those that one of the versions needs there.
+/// Only snapshots `types` at block/stretch boundaries and forking calls rather than copying the full stack for every
+/// instruction, keeping memory bounded on large functions with deep stacks.
 fn findOperands(
     arena: std.mem.Allocator,
     program: *const Program,
@@ -320,71 +322,112 @@ fn findOperands(
     blocks: []const Block,
     locals: *OperandLocals,
 ) ![]Operands {
+    const max_stack_depth: usize = 16_384;
     const Open = struct { type: BlockType, outside: usize, is_dead: bool = false, has_calls: bool };
     const result = try arena.alloc(Operands, ops.len);
     var stack: std.ArrayList(u8) = .empty;
     var open: std.ArrayList(Open) = .empty;
     try open.append(arena, .{ .type = .{ .kind = .void_bt }, .outside = 0, .has_calls = true });
 
+    var plain_depth: usize = 0;
+    var after_boundary = true;
+
     for (ops, result, 0..) |item, *operands, idx| {
         const block = &open.items[open.items.len - 1];
-        operands.* = .{ .types = try arena.dupe(u8, stack.items), .outside = block.outside, .is_dead = block.is_dead };
+        const is_block_start = block_at[idx] != null;
+        const is_block_with_calls = if (block_at[idx]) |bi| blocks[bi].calls.any() else false;
+        const is_fork_call = number[idx] != 0;
+        const is_last = idx + 1 == ops.len;
+        const needs_types = is_last or (plain_depth == 0 and (after_boundary or is_fork_call or is_block_with_calls or item.opcode == op.@"else" or item.opcode == op.end));
+        operands.* = .{
+            .types = if (needs_types) try arena.dupe(u8, stack.items) else &.{},
+            .outside = block.outside,
+            .is_dead = block.is_dead,
+        };
+        if (plain_depth == 0) {
+            after_boundary = is_fork_call or is_block_with_calls or item.opcode == op.@"else" or item.opcode == op.end;
+        }
         switch (item.opcode) {
             op.block, op.loop, op.@"if", op.try_table => {
                 const has_calls = blocks[block_at[idx].?].calls.any();
+                if (plain_depth > 0 or !has_calls) plain_depth += 1;
                 const params = item.bt.params(program.types);
                 const is_dead = block.is_dead;
                 if (is_dead) {
                     try open.append(arena, .{ .type = item.bt, .outside = stack.items.len, .is_dead = true, .has_calls = has_calls });
+                    if (stack.items.len + params.len > max_stack_depth) return error.StackTooDeep;
                     try stack.appendSlice(arena, params);
                     continue;
                 }
-                if (has_calls) try locals.reserve(operands.types);
-                if (item.opcode == op.@"if") _ = stack.pop();
+                if (has_calls) try locals.reserve(stack.items);
+                if (item.opcode == op.@"if") {
+                    if (stack.items.len == 0) return error.MalformedWasmCode;
+                    _ = stack.pop();
+                }
+                if (stack.items.len < params.len) return error.MalformedWasmCode;
                 try open.append(arena, .{ .type = item.bt, .outside = stack.items.len - params.len, .has_calls = has_calls });
             },
             op.@"else" => {
-                if (block.has_calls and !block.is_dead) try locals.reserve(operands.types);
+                if (block.has_calls and !block.is_dead) try locals.reserve(stack.items);
                 stack.items.len = block.outside;
-                try stack.appendSlice(arena, block.type.params(program.types));
+                const params = block.type.params(program.types);
+                if (stack.items.len + params.len > max_stack_depth) return error.StackTooDeep;
+                try stack.appendSlice(arena, params);
                 block.is_dead = open.items[open.items.len - 2].is_dead;
             },
             op.end => {
                 const ended = open.pop().?;
-                if (ended.has_calls and !ended.is_dead) try locals.reserve(operands.types);
+                if (plain_depth > 0) plain_depth -= 1;
+                if (ended.has_calls and !ended.is_dead) try locals.reserve(stack.items);
                 if (open.items.len == 0) break;
                 stack.items.len = ended.outside;
                 if (open.items[open.items.len - 1].is_dead) continue;
                 var single: [1]u8 = undefined;
-                try stack.appendSlice(arena, ended.type.results(program.types, &single));
+                const res = ended.type.results(program.types, &single);
+                if (stack.items.len + res.len > max_stack_depth) return error.StackTooDeep;
+                try stack.appendSlice(arena, res);
                 if (ended.has_calls) try locals.reserve(stack.items);
             },
             else => if (!block.is_dead) switch (item.opcode) {
                 op.br, op.br_table => block.is_dead = true,
-                op.br_if => _ = stack.pop(),
+                op.br_if => {
+                    if (stack.items.len == 0) return error.MalformedWasmCode;
+                    _ = stack.pop();
+                },
                 op.call, op.return_call, op.call_indirect, op.return_call_indirect => {
                     const callee = program.calleeType(item);
-                    if (number[idx] != 0) try locals.reserve(operands.types);
+                    if (number[idx] != 0) try locals.reserve(stack.items);
                     if (isTail(item)) {
                         block.is_dead = true;
                         continue;
                     }
-                    stack.items.len -= callee.params.len + @intFromBool(isIndirect(item));
+                    const pops = callee.params.len + @intFromBool(isIndirect(item));
+                    if (stack.items.len < pops) return error.MalformedWasmCode;
+                    stack.items.len -= pops;
+                    if (stack.items.len + callee.results.len > max_stack_depth) return error.StackTooDeep;
                     try stack.appendSlice(arena, callee.results);
                     if (number[idx] != 0) try locals.reserve(stack.items);
                 },
-                op.select, op.select_t => stack.items.len -= 2,
+                op.select, op.select_t => {
+                    if (stack.items.len < 2) return error.MalformedWasmCode;
+                    stack.items.len -= 2;
+                },
                 else => {
                     const effect = try wasm_ops.scalarOpEffect(item, source.locals, program.global_types, program.mem64, program.table64);
                     if (effect.unconditional_transfer) {
                         block.is_dead = true;
                         continue;
                     }
+                    if (stack.items.len < effect.pops) return error.MalformedWasmCode;
                     stack.items.len -= effect.pops;
-                    if (effect.push) |t| try stack.append(arena, t);
+                    if (effect.push) |t| {
+                        if (stack.items.len >= max_stack_depth) return error.StackTooDeep;
+                        try stack.append(arena, t);
+                    }
                 },
             },
         }
+        _ = is_block_start;
     }
     return result;
 }

@@ -98,9 +98,8 @@ fn findRepoRoot(gpa: std.mem.Allocator, io: std.Io, env_map: *const std.process.
     if (env_map.get("REKERNEL_REPO_ROOT")) |rr| {
         if (rr.len > 0) return gpa.dupe(u8, rr);
     }
-    if (native.fileExists(io, "runtime/rekernel_host.zig")) {
-        return std.Io.Dir.cwd().realPathFileAlloc(io, ".", gpa);
-    }
+    // Prefer the installed share layout or the checkout that built this binary over CWD so
+    // running `rekernel` inside an untrusted directory never compiles or executes its files.
     var cur = std.Io.Dir.cwd().realPathFileAlloc(io, self_exe, gpa) catch try std.fs.path.resolve(gpa, &.{self_exe});
     // Check installed Nix layout: <prefix>/bin/rekernel -> <prefix>/share/rekernel
     if (std.fs.path.dirname(cur)) |bin_dir| {

@@ -65,15 +65,33 @@ const End = struct {
 const Output = struct {
     pipe: End,
     text: std.ArrayList(u8) = .empty,
+    /// Rolling tail kept after `max_bytes` so `REKERNEL_DET_HASH=` at the end is never lost.
+    tail: [tail_bytes]u8 = undefined,
+    tail_len: usize = 0,
+    truncated: bool = false,
+
+    /// Cap per-stream buffered output so a chatty or hostile guest cannot exhaust host memory.
+    const max_bytes: usize = 4 << 20;
+    const tail_bytes: usize = 1024;
 
     /// All that there is now.
     fn read(self: *Output, gpa: std.mem.Allocator) !void {
+        var scratch: [4096]u8 = undefined;
         while (self.pipe.isOpen()) {
-            try self.text.ensureUnusedCapacity(gpa, 4096);
-            const room = self.text.unusedCapacitySlice();
-            const n = c.read(self.pipe.fd, room.ptr, room.len);
+            const n = c.read(self.pipe.fd, &scratch, scratch.len);
             if (n > 0) {
-                self.text.items.len += @intCast(n);
+                const chunk = scratch[0..@intCast(n)];
+                self.appendTail(chunk);
+                if (!self.truncated) {
+                    const room = max_bytes - self.text.items.len;
+                    if (chunk.len <= room) {
+                        try self.text.appendSlice(gpa, chunk);
+                    } else {
+                        if (room > 0) try self.text.appendSlice(gpa, chunk[0..room]);
+                        try self.text.appendSlice(gpa, "\n[rekernel cluster: output truncated]\n");
+                        self.truncated = true;
+                    }
+                }
                 continue;
             }
             if (n < 0) switch (std.posix.errno(n)) {
@@ -82,6 +100,21 @@ const Output = struct {
                 else => {},
             };
             self.pipe.close();
+        }
+    }
+
+    fn appendTail(self: *Output, chunk: []const u8) void {
+        if (chunk.len >= tail_bytes) {
+            @memcpy(&self.tail, chunk[chunk.len - tail_bytes ..]);
+            self.tail_len = tail_bytes;
+        } else if (self.tail_len + chunk.len <= tail_bytes) {
+            @memcpy(self.tail[self.tail_len .. self.tail_len + chunk.len], chunk);
+            self.tail_len += chunk.len;
+        } else {
+            const keep = tail_bytes - chunk.len;
+            std.mem.copyForwards(u8, self.tail[0..keep], self.tail[self.tail_len - keep .. self.tail_len]);
+            @memcpy(self.tail[keep..tail_bytes], chunk);
+            self.tail_len = tail_bytes;
         }
     }
 };
@@ -152,8 +185,9 @@ const Node = struct {
     /// That the machine printed.
     fn hash(self: *const Node) ?[]const u8 {
         const name = "REKERNEL_DET_HASH=";
-        const place = std.mem.lastIndexOf(u8, self.err.text.items, name) orelse return null;
-        const rest = self.err.text.items[place + name.len ..];
+        const haystack = if (self.err.truncated) self.err.tail[0..self.err.tail_len] else self.err.text.items;
+        const place = std.mem.lastIndexOf(u8, haystack, name) orelse return null;
+        const rest = haystack[place + name.len ..];
         return if (rest.len >= 64) rest[0..64] else null;
     }
 };
@@ -209,7 +243,14 @@ const Cluster = struct {
             if (!descriptors.readAll(node.control.fd, std.mem.asBytes(&header)) or !header.isValid()) return self.leave(node);
             const frame = buffer[0..header.len];
             if (!descriptors.readAll(node.control.fd, frame)) return self.leave(node);
-            try self.network.send(node.id, header, frame);
+            self.network.send(node.id, header, frame) catch |err| switch (err) {
+                error.TooManyFrames => {
+                    // End only the flooding machine so the rest of the cluster stays up.
+                    _ = c.kill(node.pid, c.SIG.KILL);
+                    return self.leave(node);
+                },
+                else => return err,
+            };
         }
         if (request.kind != .run) {
             _ = descriptors.writeAll(node.control.fd, std.mem.asBytes(&wire.Answer{}));
@@ -354,4 +395,20 @@ test "lines say which machine wrote them" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     try std.testing.expectEqualStrings("[node 3] a\n[node 3] b\n", try markLines(arena_state.allocator(), 3, "a\r\n\nb"));
+}
+
+test "cluster output tail preserves hash after truncation" {
+    var out: Output = .{ .pipe = .{ .fd = -1 } };
+    out.truncated = true;
+    const hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    for (0..200) |_| out.appendTail("noise ");
+    out.appendTail("REKERNEL_DET_HASH=" ++ hash ++ "\n");
+    const node: Node = .{
+        .id = 0,
+        .pid = 0,
+        .control = .{ .fd = -1 },
+        .out = .{ .pipe = .{ .fd = -1 } },
+        .err = out,
+    };
+    try std.testing.expectEqualStrings(hash, node.hash().?);
 }

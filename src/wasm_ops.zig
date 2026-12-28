@@ -79,6 +79,8 @@ pub fn List(comptime Item: type, comptime readItem: fn (r: *Reader) anyerror!Ite
         bytes: []const u8 = &.{},
 
         fn read(r: *Reader, len: usize) !@This() {
+            // Every item consumes at least one byte; refuse counts larger than remaining input.
+            if (len > r.buf.len - r.pos) return error.TruncatedWasm;
             const start = r.pos;
             for (0..len) |_| _ = try readItem(r);
             return .{ .len = len, .bytes = r.buf[start..r.pos] };

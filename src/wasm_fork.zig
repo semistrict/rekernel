@@ -234,20 +234,29 @@ const Module = struct {
         set.set(index);
     }
 
+    /// Maximum locals per function (matching standard WebAssembly engine limits).
+    const max_locals: usize = 50_000;
+
     fn readBodies(m: *Module, r: *Reader) !void {
-        m.bodies = try m.arena.alloc(wasm_fork_function.Source, try r.uleb(usize));
+        const body_count = try r.uleb(usize);
+        if (body_count > r.buf.len - r.pos) return error.TruncatedWasm;
+        m.bodies = try m.arena.alloc(wasm_fork_function.Source, body_count);
         if (m.imported() + m.bodies.len != m.func_types.items.len) return error.MalformedWasmCode;
         for (m.bodies, m.func_types.items[m.imported()..]) |*body, func_type| {
             const bytes = try r.take(try r.uleb(usize));
             var b: Reader = .{ .buf = bytes };
             const ft = m.types.items[func_type];
+            if (ft.params.len > max_locals) return error.TooManyLocals;
             var locals: std.ArrayList(u8) = .empty;
             try locals.appendSlice(m.arena, ft.params);
             const decl_count = try b.uleb(u32);
+            if (decl_count > bytes.len - b.pos) return error.TruncatedWasm;
             const start = b.pos;
             for (0..decl_count) |_| {
                 const count = try b.uleb(u32);
-                try locals.appendNTimes(m.arena, try b.byte(), count);
+                const vt = try b.byte();
+                if (count > max_locals - locals.items.len) return error.TooManyLocals;
+                try locals.appendNTimes(m.arena, vt, count);
             }
             body.* = .{
                 .type = ft,
@@ -997,4 +1006,15 @@ test "sections are where they must be" {
     }
     // The program had no globals. The two custom sections are before the code.
     try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 6, 8, 9, 0, 0, 10 }, ids.items);
+}
+
+test "a tiny program declaring millions of locals is refused before allocating" {
+    var w: Writer = .{ .gpa = testing.allocator };
+    defer w.out.deinit(testing.allocator);
+    try w.bytes("\x00asm\x01\x00\x00\x00");
+    try w.section(.type, "\x01\x60\x00\x00");
+    try w.section(.function, "\x01\x00");
+    // 1 local decl group: 1_000_000 i32 locals (encoded as 3-byte uleb128 0xc0 0x84 0x3d), then `end`.
+    try w.section(.code, &.{ 1, 6, 1, 0xc0, 0x84, 0x3d, op.val_i32, op.end });
+    try testing.expectError(error.TooManyLocals, instrumentProgram(testing.allocator, w.out.items));
 }
