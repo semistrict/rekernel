@@ -674,11 +674,12 @@ export class CladefsCellStore implements BackingChunkStore {
 		if (this.#dirty) return false;
 		try {
 			const info = JSON.parse(await handle.info()) as {
-				epoch?: string | null;
-				origin_parent?: string | null;
+				originParent?: string | null;
+				end?: number | null;
 			};
-			if (info.origin_parent) return false;
-			return !info.epoch || info.epoch === "0";
+			if (info.originParent) return false;
+			if (typeof info.end === "number") return info.end === 0;
+			return false;
 		} catch {
 			return false;
 		}

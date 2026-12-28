@@ -364,4 +364,82 @@ describe("DoSqliteBlockDevice", () => {
 		await disk.read(0, [check0]);
 		assert.equal(check0[0], 0x99, "stale cache fill must not overwrite newly flushed clean block");
 	});
+
+	it("does not return zeros when writes hit a sibling block while a cold chunk read is in flight", async () => {
+		const sql = makeNodeSql();
+		const backing = new MemoryChunkStore("r2:sibling");
+		const initChunk = new Uint8Array(CHUNK_SIZE);
+		initChunk.fill(0x55, BLOCK_SIZE, 2 * BLOCK_SIZE); // block 1 has 0x55
+		await backing.putChunk(0, initChunk);
+
+		let releaseGet!: () => void;
+		const getGate = new Promise<void>((r) => (releaseGet = r));
+		const slowBacking: BackingChunkStore = {
+			id: backing.id,
+			async getChunk(idx) {
+				const data = await backing.getChunk(idx);
+				await getGate;
+				return data;
+			},
+			putChunk: (idx, data) => backing.putChunk(idx, data),
+			deleteChunk: (idx) => backing.deleteChunk(idx),
+		};
+
+		const disk = new DoSqliteBlockDevice({ sql, diskId: "sib", size: CHUNK_SIZE, backing: slowBacking });
+
+		// Cold read of block 1 starts while we repeatedly write sibling block 0 (more than 4 times)
+		const out1 = new Uint8Array(BLOCK_SIZE);
+		const readP = Promise.resolve(disk.read(BLOCK_SIZE, [out1]));
+		for (let i = 0; i < 8; i++) {
+			await disk.write(0, [new Uint8Array(BLOCK_SIZE).fill(0x10 + i)]);
+		}
+		releaseGet();
+		await readP;
+
+		assert.equal(out1[0], 0x55, "cold read of block 1 must return real backing data, never zeros");
+		const out0 = new Uint8Array(BLOCK_SIZE);
+		await disk.read(0, [out0]);
+		assert.equal(out0[0], 0x17, "dirty writes to block 0 must remain intact");
+	});
+
+	it("migrates legacy meta tables without backing_id column and adopts current backing with dirty blocks", async () => {
+		const sql = makeNodeSql();
+		// Simulate pre-migration schema created before backing_id / base_seeded columns existed
+		sql.exec(`
+			CREATE TABLE rk_blk_meta (
+				disk_id TEXT PRIMARY KEY,
+				size INTEGER NOT NULL,
+				block_size INTEGER NOT NULL,
+				gen INTEGER NOT NULL DEFAULT 0
+			)
+		`);
+		sql.exec(`
+			CREATE TABLE rk_blk_blocks (
+				disk_id TEXT NOT NULL,
+				blk INTEGER NOT NULL,
+				data BLOB,
+				dirty INTEGER NOT NULL DEFAULT 0,
+				zeroed INTEGER NOT NULL DEFAULT 0,
+				lru INTEGER NOT NULL DEFAULT 0,
+				PRIMARY KEY (disk_id, blk)
+			)
+		`);
+		sql.exec(`INSERT INTO rk_blk_meta (disk_id, size, block_size, gen) VALUES ('legacy', ?, ?, 3)`, CHUNK_SIZE, BLOCK_SIZE);
+		sql.exec(
+			`INSERT INTO rk_blk_blocks (disk_id, blk, data, dirty, zeroed, lru) VALUES ('legacy', 0, ?, 1, 0, 1)`,
+			new Uint8Array(BLOCK_SIZE).fill(0xab),
+		);
+
+		const backing = new MemoryChunkStore("cladefs:1/1");
+		const disk = new DoSqliteBlockDevice({ sql, diskId: "legacy", size: CHUNK_SIZE, backing });
+		const buf = new Uint8Array(BLOCK_SIZE);
+		await disk.read(0, [buf]);
+		assert.equal(buf[0], 0xab, "legacy dirty block must survive migration and adopt backing");
+
+		// Now that backing_id is adopted, opening with a DIFFERENT backing while still dirty MUST throw
+		assert.throws(
+			() => new DoSqliteBlockDevice({ sql, diskId: "legacy", size: CHUNK_SIZE, backing: new MemoryChunkStore("cladefs:1/2") }),
+			/unflushed dirty block/,
+		);
+	});
 });

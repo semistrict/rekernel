@@ -196,7 +196,7 @@ export class DoSqliteBlockDevice implements BlockDevice {
 	readonly #deferBackingFlush: boolean;
 	readonly #hotCache = new Map<number, Uint8Array | null>();
 	readonly #touchedLru = new Map<number, number>();
-	readonly #chunkGen = new Map<number, number>();
+	readonly #chunkFlushGen = new Map<number, number>();
 	readonly #flushes = new FlushTracker();
 	#cleanBlockCount = 0;
 	#lruCounter = 0;
@@ -236,16 +236,18 @@ export class DoSqliteBlockDevice implements BlockDevice {
 				size INTEGER NOT NULL,
 				block_size INTEGER NOT NULL,
 				gen INTEGER NOT NULL DEFAULT 0,
-				backing_id TEXT NOT NULL DEFAULT '',
+				backing_id TEXT,
 				base_seeded INTEGER NOT NULL DEFAULT 0
 			)
 		`);
 		// Migrate pre-existing meta tables created before backing_id / base_seeded existed.
+		// Leave migrated backing_id as NULL so legacy rows with unflushed dirty blocks adopt
+		// the caller's backing on first open instead of failing permanently.
 		const cols = new Set(
 			this.#sql.exec<{ name: string }>(`PRAGMA table_info(${this.#metaTable})`).toArray().map((c) => c.name),
 		);
 		if (!cols.has("backing_id")) {
-			this.#sql.exec(`ALTER TABLE ${this.#metaTable} ADD COLUMN backing_id TEXT NOT NULL DEFAULT ''`);
+			this.#sql.exec(`ALTER TABLE ${this.#metaTable} ADD COLUMN backing_id TEXT`);
 		}
 		if (!cols.has("base_seeded")) {
 			this.#sql.exec(`ALTER TABLE ${this.#metaTable} ADD COLUMN base_seeded INTEGER NOT NULL DEFAULT 0`);
@@ -272,7 +274,7 @@ export class DoSqliteBlockDevice implements BlockDevice {
 		`);
 
 		const expectedBackingId = this.#backing?.id ?? "";
-		const rows = this.#sql.exec<{ size: number; gen: number; backing_id: string; base_seeded: number }>(
+		const rows = this.#sql.exec<{ size: number; gen: number; backing_id: string | null; base_seeded: number }>(
 			`SELECT size, gen, backing_id, base_seeded FROM ${this.#metaTable} WHERE disk_id = ?`,
 			this.#diskId,
 		).toArray();
@@ -290,11 +292,18 @@ export class DoSqliteBlockDevice implements BlockDevice {
 			if (rows[0]!.size !== this.size) {
 				throw new Error(`disk ${this.#diskId} size mismatch: stored ${rows[0]!.size}, requested ${this.size}`);
 			}
-			const storedBackingId = rows[0]!.backing_id ?? "";
+			const storedBackingId = rows[0]!.backing_id;
 			this.#gen = rows[0]!.gen;
 			this.#baseSeeded = Boolean(rows[0]!.base_seeded);
 
-			if (storedBackingId !== expectedBackingId) {
+			if (storedBackingId === null || storedBackingId === undefined) {
+				// Pre-migration disk row: adopt the current backing identity without discarding dirty state.
+				this.#sql.exec(
+					`UPDATE ${this.#metaTable} SET backing_id = ? WHERE disk_id = ?`,
+					expectedBackingId,
+					this.#diskId,
+				);
+			} else if (storedBackingId !== expectedBackingId) {
 				const dirtyCount = Number(
 					this.#sql.exec<{ c: number }>(
 						`SELECT COUNT(*) AS c FROM ${this.#blocksTable} WHERE disk_id = ? AND dirty = 1`,
@@ -338,8 +347,8 @@ export class DoSqliteBlockDevice implements BlockDevice {
 		this.#cleanBlockCount = Number(cleanRow.c);
 	}
 
-	#bumpChunkGen(chunkIndex: number): void {
-		this.#chunkGen.set(chunkIndex, (this.#chunkGen.get(chunkIndex) ?? 0) + 1);
+	#bumpChunkFlushGen(chunkIndex: number): void {
+		this.#chunkFlushGen.set(chunkIndex, (this.#chunkFlushGen.get(chunkIndex) ?? 0) + 1);
 	}
 
 	async #ensureBaseSeeded(): Promise<void> {
@@ -505,9 +514,6 @@ export class DoSqliteBlockDevice implements BlockDevice {
 		this.#lruCounter++;
 		this.#touchedLru.delete(blk);
 		this.#hotSet(blk, stored);
-		if (dirty) {
-			this.#bumpChunkGen(Math.floor(blk / CHUNK_BLOCKS));
-		}
 		this.#sql.exec(
 			`INSERT INTO ${this.#blocksTable} (disk_id, blk, data, dirty, zeroed, lru)
 			 VALUES (?, ?, ?, ?, ?, ?)
@@ -589,9 +595,9 @@ export class DoSqliteBlockDevice implements BlockDevice {
 		this.#cleanBlockCount = Math.max(0, actualClean - evicted.length);
 	}
 
-	async #loadChunkIntoCache(chunkIndex: number): Promise<void> {
+	async #loadChunkIntoCache(chunkIndex: number): Promise<boolean> {
 		await this.#ensureBaseSeeded();
-		const genBefore = this.#chunkGen.get(chunkIndex) ?? 0;
+		const genBefore = this.#chunkFlushGen.get(chunkIndex) ?? 0;
 		let chunk: Uint8Array | null = null;
 		if (this.#backing) {
 			chunk = await this.#backing.getChunk(chunkIndex);
@@ -603,10 +609,10 @@ export class DoSqliteBlockDevice implements BlockDevice {
 			const len = maxBlks * BLOCK_SIZE;
 			chunk = await this.#base.read(off, len);
 		}
-		// If a write or flush touched this chunk while the backing read was in flight,
-		// discard the potentially stale snapshot rather than overwriting newer clean/dirty blocks.
-		if ((this.#chunkGen.get(chunkIndex) ?? 0) !== genBefore) {
-			return;
+		// Only a concurrent flush of this chunk can invalidate the fetched backing snapshot
+		// (concurrent writes stay protected because existing SQLite rows are never overwritten).
+		if ((this.#chunkFlushGen.get(chunkIndex) ?? 0) !== genBefore) {
+			return false;
 		}
 		// Skip any block already present in SQLite (dirty or freshly flushed clean) in one batched query.
 		const existingRows = this.#sql.exec<{ blk: number }>(
@@ -628,16 +634,24 @@ export class DoSqliteBlockDevice implements BlockDevice {
 			}
 		}
 		this.#evictCleanCache();
+		return true;
 	}
 
 	async #readBlockAsync(blk: number): Promise<Uint8Array | null> {
-		for (let attempt = 0; attempt < 4; attempt++) {
+		const chunkIndex = Math.floor(blk / CHUNK_BLOCKS);
+		for (let attempt = 0; attempt < 32; attempt++) {
 			const local = this.#getLocalBlock(blk);
 			if (local.hit) return local.data;
-			await this.#loadChunkIntoCache(Math.floor(blk / CHUNK_BLOCKS));
+			const loaded = await this.#loadChunkIntoCache(chunkIndex);
+			const after = this.#getLocalBlock(blk);
+			if (after.hit) return after.data;
+			if (loaded) {
+				// Chunk was loaded cleanly; if the block was immediately evicted by tight maxCacheBytes,
+				// wait/retry once before failing instead of silently returning zeros.
+				continue;
+			}
 		}
-		const after = this.#getLocalBlock(blk);
-		return after.hit ? after.data : null;
+		throw new Error(`disk ${this.#diskId} block ${blk} could not be loaded due to concurrent flushes`);
 	}
 
 	read(off: number, views: Uint8Array[]): MaybePromise<void> {
@@ -933,7 +947,7 @@ export class DoSqliteBlockDevice implements BlockDevice {
 			}
 
 			// Invalidate any concurrent #loadChunkIntoCache that started before our put completed.
-			this.#bumpChunkGen(chunkIndex);
+			this.#bumpChunkFlushGen(chunkIndex);
 
 			// Only clear dirty for blocks whose lru hasn't advanced while the async put was in flight.
 			let cleared = 0;
