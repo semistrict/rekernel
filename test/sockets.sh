@@ -42,19 +42,45 @@ outward() { # NAME PORT CPUS
 	finish "$1" "$status"
 }
 
-# Clients here connect to a published port, the first before anything in the guest listens on it. Only TCP ports are
-# published.
-inward() { # NAME PORT CPUS OPTION...
-	local status=0 server
-	limit "$image" --cpus "$3" -p "$2:7000" "${@:4}" -- sockets serve 0.0.0.0 7000 >"$logs/$1-server" 2>&1 </dev/null &
+# A server in the guest, $server here, whose port is published. The first to connect does before anything listens.
+start_server() { # NAME PORT CPUS OPTION...
+	# <&0: or bash gives it none.
+	limit "$image" --cpus "$3" -p "$2:7000" "${@:4}" -- sockets serve 0.0.0.0 7000 >"$logs/$1-server" 2>&1 <&0 &
 	server=$!
 	until (exec 3<>"/dev/tcp/127.0.0.1/$2") 2>/dev/null; do
 		kill -0 "$server" 2>/dev/null || break
 		sleep 0.05
 	done
-	limit "$sockets" test 127.0.0.1 "$2" "${only:--datagrams}" >"$logs/$1" 2>&1 || status=$?
-	limit "$sockets" stop 127.0.0.1 "$2" >/dev/null || kill "$server"
+}
+
+end_server() { # PORT, adds to $status
+	limit "$sockets" stop 127.0.0.1 "$1" >/dev/null || kill "$server"
 	wait "$server" || status="$status, the server's $?"
+}
+
+# Clients here connect to a published port. Only TCP ports are published.
+inward() { # NAME PORT CPUS OPTION...
+	local status=0 server
+	start_server "$@" </dev/null
+	limit "$sockets" test 127.0.0.1 "$2" "${only:--datagrams}" >"$logs/$1" 2>&1 || status=$?
+	end_server "$2"
+	finish "$1" "$status"
+}
+
+# The guest's console has input too.
+typed() { # NAME PORT CPUS
+	local status=0 server client times
+	rm -f "$logs/$1-keys" && mkfifo "$logs/$1-keys" && exec 4<>"$logs/$1-keys" || return
+	start_server "$@" <&4
+	: >"$logs/$1"
+	limit "$sockets" typed 127.0.0.1 "$2" >"$logs/$1" 2>&1 &
+	client=$!
+	for times in 1 2; do
+		until [ "$(grep -c '^type' "$logs/$1")" -ge $times ] || ! kill -0 "$client" 2>/dev/null; do sleep 0.05; done
+		echo typed >&4
+	done
+	wait "$client" || status=$?
+	end_server "$2"
 	finish "$1" "$status"
 }
 
@@ -77,6 +103,7 @@ all() {
 		outward "outward-$cpus" $((port + 100 + cpus)) "$cpus" &
 		inward "inward-$cpus" $((port + 200 + cpus)) "$cpus" &
 		within "within-$cpus" 0 "$cpus" &
+		[ -n "$only" ] || typed "typed-$cpus" $((port + 300 + cpus)) "$cpus" &
 	done
 	"$sockets" serve 127.0.0.1 "$port" >"$logs/not-allowed-server" 2>&1 &
 	inward no-way-out-inward $((port + 2)) "$1" --no-net &
