@@ -161,6 +161,17 @@ test "a waiter goes on when the word changes, or in time" {
     }
 }
 
+fn macWaiterCount(word: *const u32) u32 {
+    var n: u32 = 0;
+    os_unfair_lock_lock(&mac_lock);
+    var cur = mac_head;
+    while (cur) |node| : (cur = node.next) {
+        if (node.address == word) n += 1;
+    }
+    os_unfair_lock_unlock(&mac_lock);
+    return n;
+}
+
 test "wake respects count limit and reports actual waiters woken" {
     const State = struct {
         word: u32 = 0,
@@ -176,9 +187,28 @@ test "wake respects count limit and reports actual waiters woken" {
         }
     };
     var threads: [3]std.Thread = undefined;
-    for (&threads) |*t| t.* = try .spawn(.{}, Waiter.run, .{&state});
-    while (state.entering.load(.seq_cst) < 3) clock.sleep(std.time.ns_per_ms);
-    clock.sleep(20 * std.time.ns_per_ms);
+    var started: usize = 0;
+    defer {
+        @atomicStore(u32, &state.word, 1, .seq_cst);
+        _ = wake(&state.word, @intCast(started), .process);
+        for (threads[0..started]) |t| t.join();
+    }
+    for (&threads) |*t| {
+        t.* = try .spawn(.{}, Waiter.run, .{&state});
+        started += 1;
+    }
+    const ready_deadline = clock.now(.MONOTONIC) + 500 * std.time.ns_per_ms;
+    if (builtin.os.tag == .linux) {
+        while (state.entering.load(.seq_cst) < 3 and clock.now(.MONOTONIC) < ready_deadline) {
+            clock.sleep(std.time.ns_per_ms);
+        }
+        clock.sleep(20 * std.time.ns_per_ms);
+    } else {
+        while (macWaiterCount(&state.word) < 3 and clock.now(.MONOTONIC) < ready_deadline) {
+            clock.sleep(std.time.ns_per_ms);
+        }
+        try testing.expectEqual(@as(u32, 3), macWaiterCount(&state.word));
+    }
 
     const first = wake(&state.word, 2, .process);
     try testing.expectEqual(@as(u32, 2), first);
@@ -192,6 +222,9 @@ test "wake respects count limit and reports actual waiters woken" {
     const second = wake(&state.word, 10, .process);
     try testing.expectEqual(@as(u32, 1), second);
     try testing.expectEqual(@as(u32, 0), wake(&state.word, 10, .process));
-    for (threads) |t| t.join();
+    const end_deadline = clock.now(.MONOTONIC) + 500 * std.time.ns_per_ms;
+    while (state.exited.load(.seq_cst) < 3 and clock.now(.MONOTONIC) < end_deadline) {
+        clock.sleep(std.time.ns_per_ms);
+    }
     try testing.expectEqual(@as(u32, 3), state.exited.load(.seq_cst));
 }

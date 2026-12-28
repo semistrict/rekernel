@@ -70,12 +70,14 @@ pub fn run(host: *Host, new: NewContainer) !u8 {
     };
     try container.create(host.io);
     var owns_dir = true;
-    errdefer if (owns_dir) container.delete(host.io) catch {};
+    var held_lock: ?c.fd_t = null;
+    // Delete the directory while still holding the lock, then release the lock.
+    errdefer {
+        if (owns_dir) container.delete(host.io) catch {};
+        if (held_lock) |fd| _ = c.close(fd);
+    }
     const lock = try container.lock(host.io);
-    var owns_lock = true;
-    errdefer if (owns_lock) {
-        _ = c.close(lock);
-    };
+    held_lock = lock;
     const disk = try std.fmt.allocPrint(host.arena, "{s}/{s}", .{ container.path, container_state.root_disk });
     try disk_image.create(host.arena, host.io, disk, new.root_size_mib, "rekernel", switch (new.root) {
         .dax => .xfs,
@@ -89,7 +91,7 @@ pub fn run(host: *Host, new: NewContainer) !u8 {
     };
     if (!new.in_background) {
         owns_dir = false;
-        owns_lock = false;
+        held_lock = null;
         owns_listener = false;
         return supervisor.supervise(std.heap.smp_allocator, host.io, container, state, listener, lock) catch |err| {
             _ = c.close(listener);
@@ -99,7 +101,7 @@ pub fn run(host: *Host, new: NewContainer) !u8 {
         };
     }
     owns_dir = false;
-    owns_lock = false;
+    held_lock = null;
     owns_listener = false;
     startInBackground(host, container, listener, lock) catch |err| {
         deleteIfUnlocked(host.io, container);
