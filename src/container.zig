@@ -69,15 +69,27 @@ pub fn run(host: *Host, new: NewContainer) !u8 {
         .has_programs = try hasPrograms(host, image),
     };
     try container.create(host.io);
-    var owns_dir = true;
-    var held_lock: ?c.fd_t = null;
-    // Delete the directory while still holding the lock, then release the lock.
-    errdefer {
-        if (owns_dir) container.delete(host.io) catch {};
-        if (held_lock) |fd| _ = c.close(fd);
-    }
     const lock = try container.lock(host.io);
-    held_lock = lock;
+    var held_lock: ?c.fd_t = lock;
+    // Delete the directory only while holding the lock we acquired on it, then release the lock.
+    errdefer if (held_lock) |fd| {
+        container.delete(host.io) catch {};
+        _ = c.close(fd);
+    };
+    // If a concurrent rm + recreation replaced the directory before lock() succeeded,
+    // leave the replacement container untouched.
+    if (container.load(host.arena, host.io)) |_| {
+        held_lock = null;
+        _ = c.close(lock);
+        return error.NameTaken;
+    } else |err| switch (err) {
+        error.NoState => {},
+        else => {
+            held_lock = null;
+            _ = c.close(lock);
+            return err;
+        },
+    }
     const disk = try std.fmt.allocPrint(host.arena, "{s}/{s}", .{ container.path, container_state.root_disk });
     try disk_image.create(host.arena, host.io, disk, new.root_size_mib, "rekernel", switch (new.root) {
         .dax => .xfs,
@@ -90,7 +102,6 @@ pub fn run(host: *Host, new: NewContainer) !u8 {
         _ = c.close(listener);
     };
     if (!new.in_background) {
-        owns_dir = false;
         held_lock = null;
         owns_listener = false;
         return supervisor.supervise(std.heap.smp_allocator, host.io, container, state, listener, lock) catch |err| {
@@ -100,7 +111,6 @@ pub fn run(host: *Host, new: NewContainer) !u8 {
             return err;
         };
     }
-    owns_dir = false;
     held_lock = null;
     owns_listener = false;
     startInBackground(host, container, listener, lock) catch |err| {
