@@ -16,10 +16,13 @@
 //   5. `makeVersion()` + O(1) `forkVersion()` boots a fresh VM on the forked cell with a cold DO
 //      SQLite cache and reads the exact persisted file back.
 //   6. `CladefsMemorySnapshotStore` saves and restores a `Kind::Memory` snapshot cell in R2.
+//   7. A disk that is opened with more space has it in the guest, with its files, in a file system without errors.
+//   8. The blank disk of the Worker guest (`data.kwsparse.gz`) mounts.
 
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -42,6 +45,8 @@ if (
 const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "rekernel-cladefs-do-e2e-"));
 fs.cpSync(guestDir, path.join(workDir, "guest"), { recursive: true, dereference: true });
 fs.cpSync(cladefsPkgDir, path.join(workDir, "cladefs"), { recursive: true, dereference: true });
+// What comes from a Nix store is read-only, its directories too.
+execFileSync("chmod", ["-R", "u+w", workDir]);
 
 const toolsKwsparse = fs.readFileSync(path.join(guestDir, "tools.kwsparse.gz"));
 fs.writeFileSync(
@@ -49,8 +54,9 @@ fs.writeFileSync(
 	`export default ${JSON.stringify(toolsKwsparse.toString("base64"))};\n`,
 );
 
-// Build blank 16 MiB ext4 template
+// Build blank 128 MiB ext4 template, with room for the group descriptors of a larger disk, as is mke2fs's default
 const mke2fs = [
+	...process.env.PATH.split(path.delimiter).map((dir) => path.join(dir, "mke2fs")),
 	"/opt/homebrew/opt/e2fsprogs/sbin/mke2fs",
 	"/usr/local/opt/e2fsprogs/sbin/mke2fs",
 	"/usr/sbin/mke2fs",
@@ -59,7 +65,7 @@ const mke2fs = [
 if (!mke2fs) throw new Error("mke2fs not found");
 const dataImg = path.join(workDir, "data.img");
 fs.writeFileSync(dataImg, Buffer.alloc(0));
-fs.truncateSync(dataImg, 16 * 1024 * 1024);
+fs.truncateSync(dataImg, 128 * 1024 * 1024);
 execFileSync(mke2fs, ["-q", "-F", "-t", "ext4", "-b", "4096", "-m", "0", "-L", "rkdata", "-O", "^metadata_csum,^orphan_file", dataImg]);
 const rawData = fs.readFileSync(dataImg);
 const blocks = [];
@@ -74,6 +80,11 @@ fs.writeFileSync(
 );
 fs.unlinkSync(dataImg);
 
+fs.writeFileSync(
+	path.join(workDir, "blank.ts"),
+	`export default ${JSON.stringify(fs.readFileSync(path.join(guestDir, "data.kwsparse.gz")).toString("base64"))};\n`,
+);
+
 // Deterministic test CLADEFS_MASTER_KEY (format: `v1:<64 hex chars>`)
 const testMasterKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -83,12 +94,14 @@ import {
 	CladefsCellStore,
 	CladefsMemorySnapshotStore,
 	DoSqliteBlockDevice,
+	SqliteSwapDevice,
 	WorkerLinuxVm,
 } from ${JSON.stringify(path.join(repoRoot, "cloudflare/src/index.ts"))};
 import { BaseDisk, SparseBase, gunzipIfNeeded, decodeKwsparse } from ${JSON.stringify(path.join(repoRoot, "unkernel/js/core/index.ts"))};
 import { KERNEL_MODULE, STATIC_PROGRAMS } from "./guest/manifest.ts";
 import toolsB64 from "./tools.kwsparse.gz.b64.ts";
 import { DATA_BLOCKS } from "./data-template.ts";
+import blankB64 from "./blank.ts";
 import * as cladefsWasm from "./cladefs/cladefs_wasm.js";
 import cladefsWasmMod from "./cladefs/cladefs_wasm_bg.wasm";
 
@@ -99,10 +112,13 @@ function b64ToBytes(s: string): Uint8Array {
 	return out;
 }
 
+const SMALL = 128 * 1024 * 1024;
+const LARGE = 32 * 1024 ** 3;
+
 function getDataBase() {
 	const m = new Map<number, Uint8Array>();
 	for (const [idx, b64] of DATA_BLOCKS) m.set(idx, b64ToBytes(b64));
-	return new SparseBase(16 * 1024 * 1024, m);
+	return new SparseBase(SMALL, m);
 }
 
 let cachedTools: ReturnType<typeof decodeKwsparse> | null = null;
@@ -119,8 +135,9 @@ export class CladefsTestDO extends DurableObject<{ BUCKET: R2Bucket; CLADEFS_MAS
 	#vm: WorkerLinuxVm | null = null;
 	#cellId = "0000000000001/0000000000001";
 	#token = 1;
+	#diskId = "";
 
-	async #openVm(cellId: string, diskId: string, withTemplate: boolean) {
+	async #openVm(cellId: string, diskId: string, template: string, size: number) {
 		if (this.#vm) {
 			await this.#vm.stop("reboot").catch(() => {});
 			this.#vm = null;
@@ -136,30 +153,40 @@ export class CladefsTestDO extends DurableObject<{ BUCKET: R2Bucket; CLADEFS_MAS
 			bucket: this.env.BUCKET as any,
 			masterKeysText: this.env.CLADEFS_MASTER_KEY,
 			cellId,
-			sizeBytes: 16 * 1024 * 1024,
+			sizeBytes: size,
 			holder: "1001",
 			token: String(this.#token),
 		});
 		const dataDisk = new DoSqliteBlockDevice({
 			sql: this.ctx.storage.sql,
 			diskId,
-			size: 16 * 1024 * 1024,
+			size,
 			backing: store,
-			...(withTemplate ? { base: getDataBase() } : {}),
+			...(template === "1" ? { base: getDataBase() } : {}),
+			...(template === "blank"
+				? { base: SparseBase.fromKwsparse(decodeKwsparse(await gunzipIfNeeded(b64ToBytes(blankB64)))) }
+				: {}),
 		});
 		const toolsDisk = await getToolsDisk();
 		const vm = new WorkerLinuxVm({
 			kernel: KERNEL_MODULE,
 			staticPrograms: STATIC_PROGRAMS,
 			disks: [dataDisk, toolsDisk],
+			swap: new SqliteSwapDevice({ sql: this.ctx.storage.sql, size: 512 * 1024 * 1024 }),
 			memoryMiB: 48,
 			hotbed: false,
 		});
 		await vm.boot();
 		this.#cellId = cellId;
+		this.#diskId = diskId;
 		this.#store = store;
 		this.#disk = dataDisk;
 		this.#vm = vm;
+	}
+
+	/** Rows of the cache, each of which Cloudflare charges for. */
+	#blocks() {
+		return this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM rk_blk_blocks WHERE disk_id = ?", this.#diskId).one().n;
 	}
 
 	async fetch(req: Request): Promise<Response> {
@@ -168,20 +195,41 @@ export class CladefsTestDO extends DurableObject<{ BUCKET: R2Bucket; CLADEFS_MAS
 			if (url.pathname === "/boot") {
 				const cellId = url.searchParams.get("cell") ?? "0000000000001/0000000000001";
 				const diskId = url.searchParams.get("diskId") ?? "disk-1";
-				const template = url.searchParams.get("template") !== "0";
-				await this.#openVm(cellId, diskId, template);
-				return Response.json({ ok: true, cellId: this.#cellId });
+				const large = url.searchParams.get("large") === "1";
+				const started = Date.now();
+				await this.#openVm(cellId, diskId, url.searchParams.get("template") ?? "1", large ? LARGE : SMALL);
+				return Response.json({ ok: true, cellId: this.#cellId, ms: Date.now() - started, blocks: this.#blocks(), console: this.#vm!.consoleText });
 			}
 			if (url.pathname === "/exec") {
 				if (!this.#vm) throw new Error("not booted");
 				const { cmd, args } = (await req.json()) as any;
-				const r = await this.#vm.exec(cmd, args ?? [], { timeout: 15_000 });
-				return Response.json({ code: r.exitCode, stdout: r.stdout, stderr: r.stderr });
+				const r = await this.#vm.exec(cmd, args ?? [], { timeout: 120_000 });
+				return Response.json({ code: r.exitCode, stdout: r.stdout, stderr: r.stderr, console: r.exitCode ? this.#vm.consoleText : undefined });
 			}
 			if (url.pathname === "/flush") {
 				await this.#vm?.sync(5_000);
 				await this.#disk?.flush();
 				return Response.json({ ok: true });
+			}
+			if (url.pathname === "/blocks") {
+				// What the store has: the cache is emptied first.
+				await this.#vm!.stop("reboot");
+				this.#vm = null;
+				await this.#disk!.flush();
+				const chunks = Math.ceil((await this.#store!.handle.size()) / 65536);
+				let next = 0;
+				return new Response(new ReadableStream({
+					pull: async (controller) => {
+						for (; next < chunks; next++) {
+							const chunk = await this.#store!.getChunk(next);
+							if (!chunk?.some((byte) => byte !== 0)) continue;
+							controller.enqueue(new Uint8Array(new Uint32Array([next++]).buffer));
+							controller.enqueue(chunk);
+							return;
+						}
+						controller.close();
+					},
+				}));
 			}
 			if (url.pathname === "/version-and-fork") {
 				const childCell = url.searchParams.get("child") ?? "0000000000001/0000000000002";
@@ -294,10 +342,15 @@ fallthrough = false
 `,
 );
 
-const port = 18796;
+const port = await new Promise((resolve) => {
+	const server = net.createServer().listen(0, "127.0.0.1", () => {
+		const { port: free } = server.address();
+		server.close(() => resolve(free));
+	});
+});
 const proc = spawn(
 	"wrangler",
-	["dev", "--local", "--port", String(port), "--ip", "127.0.0.1", "--show-interactive-dev-session=false"],
+	["dev", "--local", "--port", String(port), "--ip", "127.0.0.1", "--inspector-port", "0", "--show-interactive-dev-session=false"],
 	{ cwd: workDir, stdio: ["ignore", "pipe", "pipe"] },
 );
 
@@ -383,6 +436,41 @@ try {
 	assert.equal(mem.match, true);
 	assert.equal(mem.ramBytes, 256 * 1024);
 	assert.equal(mem.metadata.guestRamMiB, 48);
+
+	// 7. The first disk again, with more space.
+	const grown = await getJson("/boot?cell=0000000000001/0000000000001&diskId=disk-cell-1&template=1&large=1");
+	const sh = async (command) => {
+		const r = await postJson("/exec", { cmd: "/bin/bash", args: ["-ec", command] });
+		assert.equal(r.code, 0, `${r.stderr}\n${r.console}`);
+		return r.stdout.trim();
+	};
+	const use = "cat /home/agent/cladefs_proof.txt; df --output=size -BG /home/agent | tail -1";
+	assert.match(await sh(use), /^cladefs-r2-encrypted-ok\n\s*3\dG$/, grown.console);
+	await sh("head -c 200M /dev/zero | tr '\\0' x > /home/agent/large; mkdir /home/agent/many; cd /home/agent/many; for i in {1..40000}; do : > $i; done; sync");
+	console.log(`[e2e] 7. grown to 32 GiB in a boot of ${grown.ms} ms, with ${grown.blocks} blocks in the cache`);
+	const again = await getJson("/boot?cell=0000000000001/0000000000001&diskId=disk-cell-1&template=1&large=1");
+	assert.match(await sh(`${use}; ls /home/agent/many | wc -l; cksum < /home/agent/large`), /G\n40000\n\d+ 209715200$/);
+	console.log(`[e2e] 7. and booted again in ${again.ms} ms`);
+	const image = path.join(workDir, "grown.img");
+	const fd = fs.openSync(image, "w");
+	fs.ftruncateSync(fd, 32 * 1024 ** 3);
+	let rest = Buffer.alloc(0);
+	for await (const data of (await fetch(`${base}/blocks`)).body) {
+		rest = Buffer.concat([rest, data]);
+		for (; rest.length >= 4 + 65536; rest = rest.subarray(4 + 65536)) {
+			fs.writeSync(fd, rest, 4, 65536, rest.readUInt32LE(0) * 65536);
+		}
+	}
+	assert.equal(rest.length, 0);
+	fs.closeSync(fd);
+	execFileSync(path.join(path.dirname(mke2fs), "e2fsck"), ["-f", "-n", image], { stdio: "inherit" });
+
+	// 8. A new disk, blank.
+	const fresh = await getJson("/boot?cell=0000000000001/0000000000003&diskId=disk-cell-3&template=blank&large=1");
+	assert.match(await sh("df --output=size -BG /home/agent | tail -1"), /^3\dG$/, fresh.console);
+	// One program that makes more files than the guest has memory for.
+	assert.equal(await sh("mkdir /home/agent/many; cd /home/agent/many; touch {1..40000}; ls | wc -l"), "40000");
+	console.log(`[e2e] 8. a blank disk of 32 GiB in a boot of ${fresh.ms} ms, with ${fresh.blocks} blocks in the cache`);
 
 	console.log("\n=== CLADEFS KIND::DISK + O(1) FORK + ENCRYPTION + KIND::MEMORY WORKERD E2E PASSED ===");
 } finally {

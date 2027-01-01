@@ -59,6 +59,39 @@ describe("SqliteSwapDevice", () => {
 });
 
 describe("DoSqliteBlockDevice", () => {
+	it("becomes larger when it is opened again, and not smaller", async () => {
+		const sql = makeNodeSql();
+		const backing = new MemoryChunkStore("r2:grow");
+		const open = (size: number) => new DoSqliteBlockDevice({ sql, diskId: "root", size, backing });
+		const last = new Uint8Array(BLOCK_SIZE).fill(7);
+		const small = open(CHUNK_SIZE);
+		await small.write(CHUNK_SIZE - BLOCK_SIZE, [last]);
+		await small.flush();
+
+		const large = open(4 * CHUNK_SIZE);
+		const across = new Uint8Array(2 * BLOCK_SIZE);
+		await large.read(CHUNK_SIZE - BLOCK_SIZE, [across]);
+		assert.deepEqual(across.subarray(0, BLOCK_SIZE), last);
+		assert.ok(across.subarray(BLOCK_SIZE).every((byte) => byte === 0));
+
+		// Clearing what it has grown by takes no space, until something else is written there.
+		const stored = () => sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM rk_blk_blocks WHERE dirty = 1").one().c;
+		await large.writeZeroes(CHUNK_SIZE, 3 * CHUNK_SIZE);
+		assert.equal(stored(), 0);
+		await large.write(2 * CHUNK_SIZE, [last]);
+		await large.writeZeroes(2 * CHUNK_SIZE, CHUNK_SIZE);
+		assert.equal(stored(), 1);
+		await large.write(4 * CHUNK_SIZE - BLOCK_SIZE, [last]);
+
+		assert.throws(() => open(CHUNK_SIZE), /cannot shrink/);
+		const cleared = new Uint8Array(BLOCK_SIZE).fill(1);
+		await open(4 * CHUNK_SIZE).read(2 * CHUNK_SIZE, [cleared]);
+		assert.ok(cleared.every((byte) => byte === 0));
+		const end = new Uint8Array(BLOCK_SIZE);
+		await open(4 * CHUNK_SIZE).read(4 * CHUNK_SIZE - BLOCK_SIZE, [end]);
+		assert.deepEqual(end, last);
+	});
+
 	it("writes, reads, flushes 64 KiB chunks to backing store, and restores across cold DO SQLite restart", async () => {
 		const backing = new MemoryChunkStore("r2:test");
 		const sql1 = makeNodeSql();

@@ -11,6 +11,7 @@
 #   - `$out/manifest.ts`       — static ES module imports + `STATIC_PROGRAMS` registry (trusted memSize)
 #   - `$out/tools.img`         — tiny ext4 disk containing ~45-byte `rekernel.program` stub files
 #   - `$out/tools.kwsparse.gz` — gzipped KWSPARS1 sparse form of `tools.img`
+#   - `$out/data.kwsparse.gz`  — blank ext4 disk for what the guest keeps, in the same form
 #   - `$out/sizes.json`        — uncompressed & gzipped byte budget breakdown
 {
   pkgs,
@@ -62,6 +63,8 @@ in
   # Custom sections that programs run without. Each byte counts toward Cloudflare's limit.
   stripSections ? [ "name" "producers" "target_features" "metadata.code.branch_hint" ],
   sizeMiB ? 16,
+  # Of the blank disk for what the guest keeps, `data.kwsparse.gz`. Only what is written to it takes space.
+  dataGiB ? 32,
   mountPoint ? "/opt/w64",
   extraFiles ? {
     "/etc/ssl/certs/ca-certificates.crt" = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
@@ -344,33 +347,46 @@ PYEOF
       -d "$TMPDIR/stage" \
       "$IMG"
 
-    python3 - "$IMG" "$out/tools.kwsparse" <<'PYEOF'
-import struct, sys
-img_path, out_path = sys.argv[1], sys.argv[2]
+    # The blank disk of a new machine. It has no room set aside for more group descriptors, which would be most of it,
+    # and its groups are marked as unused instead of having bitmaps. Its journal is small, for ext4 keeps a transaction
+    # in memory until it fills a quarter of the journal: by default 64 MiB, more than the guest has.
+    DATA="$TMPDIR/data.img"
+    truncate -s ${toString dataGiB}G "$DATA"
+    mke2fs -q -F -t ext4 -b 4096 -m 0 -L rkdata \
+      -O '^metadata_csum,uninit_bg,^resize_inode,^orphan_file' \
+      -E root_owner=0:0,nodiscard,lazy_itable_init=1 \
+      -J size=4 "$DATA"
+
+    python3 - "$IMG" "$out/tools.kwsparse" "$DATA" "$out/data.kwsparse" <<'PYEOF'
+import os, struct, sys
 BLK = 4096
-ZERO = b"\x00" * BLK
-indices = []
-blocks = []
-with open(img_path, "rb") as f:
-    idx = 0
-    while True:
-        chunk = f.read(BLK)
-        if not chunk:
-            break
-        if len(chunk) < BLK:
-            chunk = chunk.ljust(BLK, b"\x00")
-        if chunk != ZERO:
-            indices.append(idx)
-            blocks.append(chunk)
-        idx += 1
-    total_size = idx * BLK
-with open(out_path, "wb") as out:
-    out.write(b"KWSPARS1")
-    out.write(struct.pack("<QII", total_size, BLK, len(indices)))
-    for i in indices:
-        out.write(struct.pack("<Q", i))
-    for b in blocks:
-        out.write(b)
+
+def blocks(fd, size):
+    """Each block that is not zero, without reading the holes of a large image."""
+    at = 0
+    while at < size:
+        try:
+            at = os.lseek(fd, at, os.SEEK_DATA) // BLK * BLK
+        except OSError:
+            return
+        end = os.lseek(fd, at, os.SEEK_HOLE)
+        while at < end:
+            block = os.pread(fd, BLK, at).ljust(BLK, b"\x00")
+            if any(block):
+                yield at // BLK, block
+            at += BLK
+
+for img_path, out_path in zip(sys.argv[1::2], sys.argv[2::2]):
+    fd = os.open(img_path, os.O_RDONLY)
+    size = -(-os.fstat(fd).st_size // BLK) * BLK
+    found = list(blocks(fd, size))
+    with open(out_path, "wb") as out:
+        out.write(b"KWSPARS1")
+        out.write(struct.pack("<QII", size, BLK, len(found)))
+        for index, _ in found:
+            out.write(struct.pack("<Q", index))
+        for _, block in found:
+            out.write(block)
 PYEOF
-    gzip -n -9 "$out/tools.kwsparse"
+    gzip -n -9 "$out/tools.kwsparse" "$out/data.kwsparse"
   ''

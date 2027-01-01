@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/ext4.h>
 #include <net/if.h>
 #include <net/route.h>
 #include <netinet/in.h>
@@ -96,6 +97,31 @@ static void swap_to(const char *disk)
 	/* Of the same speed as files: both are in the host's database. And no page is worth more for its neighbours. */
 	write_file("/proc/sys/vm/swappiness", "100\n");
 	write_file("/proc/sys/vm/page-cluster", "0\n");
+}
+
+/* Have the ext4 of `disk`, mounted at `path`, take all of it: the disk may have become larger since the last boot. */
+static void grow(const char *disk, const char *path)
+{
+	struct {
+		uint32_t inodes, blocks_low;
+		char between[0x150 - 2 * sizeof(uint32_t)];
+		uint32_t blocks_high;
+	} super;
+	int fd = open(disk, O_RDONLY | O_CLOEXEC), root = -1;
+	off_t size = fd < 0 ? -1 : lseek(fd, 0, SEEK_END);
+	if (size < 0 || pread(fd, &super, sizeof(super), 1024) != sizeof(super)) {
+		complain(disk);
+	} else {
+		uint64_t blocks = size / 4096;
+		if (((uint64_t)super.blocks_high << 32 | super.blocks_low) < blocks &&
+		    ((root = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0 ||
+		     ioctl(root, EXT4_IOC_RESIZE_FS, &blocks) != 0))
+			complain("cannot use all of the disk");
+	}
+	if (root >= 0)
+		close(root);
+	if (fd >= 0)
+		close(fd);
 }
 
 static void make_directories(const char *const *paths)
@@ -218,7 +244,8 @@ int main(void)
 	if (swap)
 		swap_to(swap);
 
-	if (mount("/dev/wda", HOME, "ext4", MS_NOATIME | MS_NODIRATIME, "commit=1,nodelalloc") != 0) {
+	/* A new disk reads as zeros, so nobody has to write any to its inode tables. */
+	if (mount("/dev/wda", HOME, "ext4", MS_NOATIME | MS_NODIRATIME, "commit=1,nodelalloc,noinit_itable") != 0) {
 		int mount_err = errno;
 		if (cmdline_has("rekernel.ephemeral_ok=1")) {
 			fprintf(stderr,
@@ -238,6 +265,8 @@ int main(void)
 			reboot(RB_POWER_OFF);
 			_exit(1);
 		}
+	} else {
+		grow("/dev/wda", HOME);
 	}
 	if (mkdir(WORKSPACE, 0755) != 0 && errno != EEXIST)
 		complain(WORKSPACE);
