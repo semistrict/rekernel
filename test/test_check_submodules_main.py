@@ -168,6 +168,14 @@ class CheckSubmodulesMainTest(unittest.TestCase):
             assert err is not None
             self.assertIn("NOT on", err)
 
+            # As CI has its submodules: the tip of main and the pinned commit, without what is between them.
+            for pinned, is_on_main in ((c1, True), (c_feat, False)):
+                shallow = root / f"shallow-{pinned}"
+                git(root, "clone", "--quiet", "--depth=1", url, str(shallow))
+                git(shallow, "fetch", "--quiet", "--depth=1", "origin", pinned)
+                err = csm.verify_commit_on_remote_main("sub", url, pinned, local_checkout=shallow)
+                self.assertEqual(err is None, is_on_main, err)
+
 
 if __name__ == "__main__":
     unittest.main()
