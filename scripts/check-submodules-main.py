@@ -330,18 +330,12 @@ def verify_commit_on_remote_main(
     if pinned_sha == remote_main_sha:
         return None
 
-    # Local fast path: check if the local submodule checkout already has both commits.
+    # Local fast path: the local submodule checkout may have both commits, and what is between them. Only a yes
+    # counts: CI's checkouts are shallow, and have both commits without their history.
     if local_checkout is not None and local_checkout.exists():
-        has_main = run_git(["cat-file", "-e", f"{remote_main_sha}^{{commit}}"], cwd=local_checkout)
-        if has_main.returncode == 0:
-            anc = run_git(["merge-base", "--is-ancestor", pinned_sha, remote_main_sha], cwd=local_checkout)
-            if anc.returncode == 0:
-                return None
-            if anc.returncode == 1:
-                return (
-                    f"{label}: pinned commit {pinned_sha[:12]} is NOT on {url} main "
-                    f"(remote main is {remote_main_sha[:12]})"
-                )
+        anc = run_git(["merge-base", "--is-ancestor", pinned_sha, remote_main_sha], cwd=local_checkout)
+        if anc.returncode == 0:
+            return None
 
     # Fallback (e.g. shallow CI checkout where remote main moved ahead):
     # Fetch commit history of remote main into a temporary bare repo without mutating the workspace.
