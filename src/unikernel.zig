@@ -137,6 +137,7 @@ const Guest = struct {
             .command = options.command,
             .environment = options.environment,
             .program = program,
+            .runs_files = options.runs_files,
         })));
 
         const together = try guest.file("guest.o");
