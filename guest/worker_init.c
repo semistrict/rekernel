@@ -3,6 +3,7 @@
  * Minimal PID 1 for Cloudflare Worker SQLite Durable Object Linux guests (`--mode separate`).
  * Mounts kernel filesystems, mounts `/dev/wda` (persistent DO SQLite + R2 / CladeFS disk)
  * at `/home/agent`, mounts `/dev/wdb` (read-only static-stub tools disk) at `/opt/w64`,
+ * swaps to the disk of `rekernel.swap=` if there is one,
  * symlinks `/opt/w64/bin/*` into `/usr/bin` and `/bin`, and supervises `kwexecd` so the
  * Durable Object host can execute commands, PTYs, and vsock HostCommands (`hotbed`, etc.).
  */
@@ -16,6 +17,7 @@
 #include <net/route.h>
 #include <netinet/in.h>
 #include <spawn.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +26,7 @@
 #include <sys/reboot.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/swap.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -38,30 +41,29 @@ static void complain(const char *what)
 	fprintf(stderr, "[worker-init] %s: %s\n", what, strerror(errno));
 }
 
-static int cmdline_has(const char *token)
+/* What follows `name` in the word of the command line that starts with it, or NULL. */
+static const char *cmdline_value(const char *name)
 {
+	static char words[2048];
 	int fd = open("/proc/cmdline", O_RDONLY);
 	if (fd < 0)
-		return 0;
-	char buf[2048];
-	ssize_t n = read(fd, buf, sizeof(buf) - 1);
+		return NULL;
+	ssize_t n = read(fd, words, sizeof(words) - 1);
 	close(fd);
 	if (n <= 0)
-		return 0;
-	buf[n] = '\0';
-	size_t tlen = strlen(token);
-	for (char *p = buf; *p;) {
-		while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
-			p++;
-		if (!*p)
-			break;
-		char *start = p;
-		while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r')
-			p++;
-		if ((size_t)(p - start) == tlen && memcmp(start, token, tlen) == 0)
-			return 1;
+		return NULL;
+	words[n] = '\0';
+	for (char *word = strtok(words, " \t\r\n"); word; word = strtok(NULL, " \t\r\n")) {
+		if (strncmp(word, name, strlen(name)) == 0)
+			return word + strlen(name);
 	}
-	return 0;
+	return NULL;
+}
+
+static int cmdline_has(const char *word)
+{
+	const char *rest = cmdline_value(word);
+	return rest && !*rest;
 }
 
 static void write_file(const char *path, const char *content)
@@ -71,6 +73,29 @@ static void write_file(const char *path, const char *content)
 		complain(path);
 	if (fd >= 0)
 		close(fd);
+}
+
+/* Swap to a disk, which is empty at each boot: what mkswap(8) writes, and swapon(8). */
+static void swap_to(const char *disk)
+{
+	struct {
+		char boot[1024];
+		uint32_t version, last_page, bad_pages;
+		char rest[4096 - 1024 - 3 * sizeof(uint32_t) - 10];
+		char magic[10];
+	} __attribute__((packed)) header = { .version = 1 };
+	int fd = open(disk, O_RDWR | O_CLOEXEC);
+	off_t size = fd < 0 ? -1 : lseek(fd, 0, SEEK_END);
+	header.last_page = size / (off_t)sizeof(header) - 1;
+	memcpy(header.magic, "SWAPSPACE2", sizeof(header.magic));
+	if (size < 0 || pwrite(fd, &header, sizeof(header), 0) != sizeof(header) || fsync(fd) != 0 ||
+	    swapon(disk, SWAP_FLAG_DISCARD) != 0)
+		complain(disk);
+	if (fd >= 0)
+		close(fd);
+	/* Of the same speed as files: both are in the host's database. And no page is worth more for its neighbours. */
+	write_file("/proc/sys/vm/swappiness", "100\n");
+	write_file("/proc/sys/vm/page-cluster", "0\n");
 }
 
 static void make_directories(const char *const *paths)
@@ -188,6 +213,10 @@ int main(void)
 	/* Flush dirty pages quickly since DO evictions act like power cuts. */
 	write_file("/proc/sys/vm/dirty_expire_centisecs", "100\n");
 	write_file("/proc/sys/vm/dirty_writeback_centisecs", "100\n");
+
+	const char *swap = cmdline_value("rekernel.swap=");
+	if (swap)
+		swap_to(swap);
 
 	if (mount("/dev/wda", HOME, "ext4", MS_NOATIME | MS_NODIRATIME, "commit=1,nodelalloc") != 0) {
 		int mount_err = errno;

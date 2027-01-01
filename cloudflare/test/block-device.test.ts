@@ -12,6 +12,7 @@ import {
 	type R2BucketLike,
 	type SqlStorageLike,
 } from "../src/block-device.ts";
+import { SqliteSwapDevice } from "../src/swap-device.ts";
 import { SparseBase } from "../../unkernel/js/core/block.ts";
 
 function makeNodeSql(): SqlStorageLike {
@@ -33,6 +34,29 @@ function makeNodeSql(): SqlStorageLike {
 		},
 	};
 }
+
+describe("SqliteSwapDevice", () => {
+	const page = (value: number) => new Uint8Array(BLOCK_SIZE).fill(value);
+
+	it("keeps pages until they are discarded, and none for the next boot", () => {
+		const sql = makeNodeSql();
+		const swap = new SqliteSwapDevice({ sql, size: 16 * BLOCK_SIZE });
+		const both = new Uint8Array(2 * BLOCK_SIZE).fill(1);
+		both.fill(2, BLOCK_SIZE);
+		swap.write(3 * BLOCK_SIZE, [both, page(3)]);
+
+		const read = [page(9), new Uint8Array(3 * BLOCK_SIZE).fill(9)];
+		swap.read(2 * BLOCK_SIZE, read);
+		assert.deepEqual(read[0], page(0), "a page that was never written");
+		assert.deepEqual([0, 1, 2].map((i) => read[1]![i * BLOCK_SIZE]), [1, 2, 3]);
+
+		swap.discard(4 * BLOCK_SIZE, 12 * BLOCK_SIZE);
+		assert.equal(sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM rk_swap").one().n, 1);
+
+		new SqliteSwapDevice({ sql, size: 16 * BLOCK_SIZE }).read(3 * BLOCK_SIZE, [both]);
+		assert.deepEqual(both, new Uint8Array(2 * BLOCK_SIZE));
+	});
+});
 
 describe("DoSqliteBlockDevice", () => {
 	it("writes, reads, flushes 64 KiB chunks to backing store, and restores across cold DO SQLite restart", async () => {

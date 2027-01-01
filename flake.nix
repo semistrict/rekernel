@@ -456,7 +456,7 @@
           mkWorkerGuest = import ./nix/mkWorkerGuest.nix {
             inherit pkgs;
             distroPackages = self.legacyPackages.${system};
-            defaultKernelKit = pkgSet.kernelKit;
+            mkKernelKit = self.lib.${system}.mkKernelKit;
             mkUnikernel = self.lib.${system}.mkUnikernel;
           };
 
