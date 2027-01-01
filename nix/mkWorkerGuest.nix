@@ -15,7 +15,7 @@
 {
   pkgs,
   distroPackages,
-  defaultKernelKit,
+  mkKernelKit,
   mkUnikernel,
 }:
 let
@@ -23,25 +23,44 @@ let
 in
 {
   name ? "rekernel-worker-guest",
-  kitDir ? defaultKernelKit,
+  # With swap, which other guests have no use for, compressed in memory before it goes to a disk.
+  kitDir ? mkKernelKit {
+    name = "rekernel-worker-kernel-kit";
+    pageSizes = [ 4 ];
+    extraConfig = {
+      CONFIG_SWAP = "y";
+      CONFIG_ZSMALLOC = "y";
+      CONFIG_ZSWAP = "y";
+      CONFIG_ZSWAP_DEFAULT_ON = "y";
+      CONFIG_ZSWAP_COMPRESSOR_DEFAULT_LZ4 = "y";
+    };
+  },
   init ? ../guest/worker_init.c,
   cmdline ? "console=hvc0 quiet",
   memoryMiB ? 48,
   opt ? "O3",
-  # Slim default toolset chosen to stay comfortably under Cloudflare's 64 MiB uncompressed bundle cap.
+  # Chosen to stay under Cloudflare's 64 MiB uncompressed bundle cap. curl is not among them, for the host has one.
   programs ? (p: [
     p.gnuBash
     p.coreutils
-    p.curl
     p.gnugrep
     p.gnused
     p.diffutils
     p.gnupatch
     p.jq
+    p.git
+    p.findutils
+    p.gnutar
+    p.gzip
     p.guestTools
   ]),
-  # Filter out optional binaries from packages (e.g. skip kwjs/kwwasi when running wasm-only).
-  excludeBins ? [ "kwjs" "node" "kwwasi" ],
+  # Programs of these packages that are left out: kwjs, node and kwwasi need a host that compiles WebAssembly at
+  # run time, and git-remote-http is as large as git itself. The host has a command of its own for the latter.
+  excludeBins ? [ "kwjs" "node" "kwwasi" "git-remote-http" "git-remote-https" ],
+  # What else is taken from the packages, for programs that look for files next to themselves.
+  supportDirs ? [ "libexec" "share/git-core" ],
+  # Custom sections that programs run without. Each byte counts toward Cloudflare's limit.
+  stripSections ? [ "name" "producers" "target_features" "metadata.code.branch_hint" ],
   sizeMiB ? 16,
   mountPoint ? "/opt/w64",
   extraFiles ? {
@@ -81,12 +100,16 @@ pkgs.runCommand name
       "${mountPoint}" \
       ${lib.escapeShellArg (builtins.toJSON excludeBins)} \
       ${lib.escapeShellArg (builtins.toJSON (map (p: "${p}") resolvedPrograms))} \
+      ${lib.escapeShellArg (builtins.toJSON supportDirs)} \
+      ${lib.escapeShellArg (builtins.toJSON stripSections)} \
       <<'PYEOF'
 import gzip, hashlib, json, os, re, shutil, stat, struct, sys
 
-out_dir, stage_dir, mount_point, exclude_json, pkgs_json = sys.argv[1:6]
+out_dir, stage_dir, mount_point, exclude_json, pkgs_json, support_json, strip_json = sys.argv[1:8]
 exclude = set(json.loads(exclude_json))
 pkg_dirs = json.loads(pkgs_json)
+support_dirs = json.loads(support_json)
+strip_sections = set(json.loads(strip_json))
 
 WASM_MAGIC = b"\x00asm\x01\x00\x00\x00"
 
@@ -112,26 +135,33 @@ def write_uleb(v):
         if not v:
             return bytes(out)
 
+def sections(data):
+    """Each section of a module: its start, its end, and for a custom one its name and where its contents start."""
+    pos = len(WASM_MAGIC)
+    while pos < len(data):
+        start = pos
+        sec_id = data[pos]
+        sec_len, pos = read_uleb(data, pos + 1)
+        end = pos + sec_len
+        if sec_id == 0:
+            name_len, pos = read_uleb(data, pos)
+            yield start, end, data[pos:pos + name_len].decode("utf-8", errors="replace"), pos + name_len
+        else:
+            yield start, end, None, pos
+        pos = end
+
 def parse_dylink_mem_size(data):
     if not data.startswith(WASM_MAGIC):
         return None
-    pos = 8
-    while pos < len(data):
-        sec_id = data[pos]
-        pos += 1
-        sec_len, pos = read_uleb(data, pos)
-        sec_end = pos + sec_len
-        if sec_id == 0:
-            name_len, p = read_uleb(data, pos)
-            sec_name = data[p:p + name_len].decode("utf-8", errors="replace")
-            p += name_len
-            if sec_name == "dylink.0" and p < sec_end and data[p] == 1:
-                p += 1
-                _info_len, p = read_uleb(data, p)
-                mem_size, _ = read_uleb(data, p)
-                return mem_size
-        pos = sec_end
+    for _start, end, name, p in sections(data):
+        if name == "dylink.0" and p < end and data[p] == 1:
+            _info_len, p = read_uleb(data, p + 1)
+            mem_size, _ = read_uleb(data, p)
+            return mem_size
     return None
+
+def strip(data):
+    return WASM_MAGIC + b"".join(data[start:end] for start, end, name, _ in sections(data) if name not in strip_sections)
 
 def write_program_stub(name, mem_size):
     info = write_uleb(mem_size) + b"\x00\x00\x00"
@@ -163,6 +193,7 @@ def make_safe_name(name):
     return candidate
 
 def register_wasm_program(name, data, mem_size):
+    data = strip(data)
     sha = hashlib.sha256(data).hexdigest()
     if sha not in progs_by_sha:
         safe = make_safe_name(name)
@@ -240,6 +271,29 @@ for name, (kind, payload) in sorted(staged_bins.items()):
         with open(dst, "wb") as f:
             f.write(payload)
         os.chmod(dst, 0o755)
+
+# Files that programs look for next to themselves. Links between them are kept.
+for pkg in pkg_dirs:
+    for support in support_dirs:
+        for dir_path, dir_names, file_names in os.walk(os.path.join(pkg, support)):
+            dst_dir = os.path.join(stage_dir, os.path.relpath(dir_path, pkg))
+            os.makedirs(dst_dir, exist_ok=True)
+            for name in file_names:
+                if name in exclude:
+                    continue
+                src, dst = os.path.join(dir_path, name), os.path.join(dst_dir, name)
+                if os.path.islink(src):
+                    os.symlink(os.readlink(src), dst)
+                    continue
+                with open(src, "rb") as f:
+                    data = f.read()
+                mem_size = parse_dylink_mem_size(data)
+                if mem_size is not None:
+                    meta = register_wasm_program(name, data, mem_size)
+                    data = write_program_stub(meta["stub_name"], meta["mem_size"])
+                with open(dst, "wb") as f:
+                    f.write(data)
+                os.chmod(dst, 0o755 if os.access(src, os.X_OK) else 0o644)
 
 # Generate static ES module manifest.ts
 kernel_bytes = open(os.path.join(out_dir, "kernel.wasm"), "rb").read()

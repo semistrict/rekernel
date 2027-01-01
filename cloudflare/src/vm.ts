@@ -9,6 +9,7 @@ import type { StaticProgramMap } from "../../unkernel/js/core/programs.ts";
 import { execOn, spawnSubprocess, type ExecOptions, type ExecResult, type SpawnOptions, type Subprocess } from "../../unkernel/js/core/tty.ts";
 import { VsockHost } from "../../unkernel/js/core/vsock.ts";
 import { createCurlCommand, type CurlCommandOptions } from "./curl-command.ts";
+import { createGitRemoteCommand, type GitRemoteCommandOptions } from "./git-remote-command.ts";
 import { createHotbedCommand, type HotbedCommandOptions } from "./hotbed-command.ts";
 import { loadCloudflareSocketsConnect, workersTcpBackend, type WorkersTcpBackendOptions } from "./net-workers.ts";
 
@@ -19,6 +20,8 @@ export interface WorkerLinuxVmOptions {
 	staticPrograms: StaticProgramMap;
 	/** Block devices attached as `/dev/wda`, `/dev/wdb`, ... (e.g. `DoSqliteBlockDevice`). */
 	disks?: BlockDevice[];
+	/** Where the guest puts what its memory has no room for (e.g. `SqliteSwapDevice`). */
+	swap?: BlockDevice;
 	/** Guest RAM in MiB (default 48 MiB to stay safely within Cloudflare DO's 128 MiB isolate ceiling). */
 	memoryMiB?: number;
 	memoryFallbackMiB?: number[];
@@ -30,6 +33,8 @@ export interface WorkerLinuxVmOptions {
 	hotbed?: HotbedCommandOptions | false;
 	/** Enable and configure the built-in `curl` fallback host command at `/run/kw/bin/curl` (default enabled). */
 	curl?: CurlCommandOptions | false;
+	/** Enable and configure `git-remote-https`, with which the guest's git reaches servers (default enabled). */
+	git?: GitRemoteCommandOptions | false;
 	/**
 	 * Guest networking via `kwnet` + `NetStack` backed by Cloudflare Workers outbound TCP
 	 * (`cloudflare:sockets`) and DNS-over-HTTPS. Default `true` (auto-attaches when
@@ -131,15 +136,22 @@ export class WorkerLinuxVm {
 				? "console=hvc0 quiet ip=10.0.2.15::10.0.2.2:255.255.255.0:worker:eth0:off:10.0.2.3"
 				: "console=hvc0 quiet";
 
+			const disks = [...(this.#opts.disks ?? [])];
+			let cmdline = this.#opts.cmdline ?? defaultCmdline;
+			if (this.#opts.swap) {
+				cmdline += ` rekernel.swap=/dev/wd${String.fromCharCode("a".charCodeAt(0) + disks.length)}`;
+				disks.push(this.#opts.swap);
+			}
+
 			kernel = new Kernel({
 				module: this.#opts.kernel,
 				memory64: true,
 				cpus: 1,
 				memoryMiB: this.#opts.memoryMiB ?? 48,
 				memoryFallbackMiB: this.#opts.memoryFallbackMiB ?? [40, 32],
-				cmdline: this.#opts.cmdline ?? defaultCmdline,
+				cmdline,
 				initrd: this.#opts.initrd,
-				disks: this.#opts.disks ?? [],
+				disks,
 				...(netDevice ? { net: netDevice } : {}),
 				vsock: true,
 				onVsockPacket: (pkt) => vsock!.receive(pkt),
@@ -188,6 +200,10 @@ export class WorkerLinuxVm {
 						writeFile: this.#opts.curl?.writeFile ?? ((path, data) => this.writeFile(path, data)),
 					}),
 				]);
+			}
+			if (this.#opts.git !== false) {
+				const gitRemote = createGitRemoteCommand(this.#opts.git);
+				bootCmds.push(["git-remote-http", gitRemote], ["git-remote-https", gitRemote]);
 			}
 			if (this.#opts.commands) {
 				for (const [name, handler] of Object.entries(this.#opts.commands)) {

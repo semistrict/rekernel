@@ -19,6 +19,9 @@ export type {
 export { createCurlCommand } from "./curl-command.ts";
 export type { CurlCommandOptions } from "./curl-command.ts";
 
+export { createGitRemoteCommand } from "./git-remote-command.ts";
+export type { GitRemoteCommandOptions } from "./git-remote-command.ts";
+
 export { HotbedRpcClient, createHotbedCommand } from "./hotbed-command.ts";
 export type {
 	ConnectErrorBody,
@@ -26,6 +29,9 @@ export type {
 	HotbedGuestBridge,
 	HotbedSessionState,
 } from "./hotbed-command.ts";
+
+export { SqliteSwapDevice } from "./swap-device.ts";
+export type { SqliteSwapDeviceOptions } from "./swap-device.ts";
 
 export { WorkerLinuxVm } from "./vm.ts";
 export type { WorkerLinuxVmOptions } from "./vm.ts";
