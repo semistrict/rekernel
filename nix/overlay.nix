@@ -704,6 +704,7 @@ PYEOF
     runtimeShellPackage = null;
     gettext = buildPkgs.gettext;
   }).overrideAttrs (old: {
+    patches = (old.patches or [ ]) ++ [ ./patches/git-vfork-call.patch ];
     configureFlags = [
       "--without-expat"
       "--without-iconv"
@@ -723,6 +724,8 @@ PYEOF
       "NO_ICONV=YesPlease"
       "NO_REGEX=YesPlease"
       "NO_PTHREADS="
+      # Else `git gc` and `git daemon` fork() to go to the background.
+      "NO_POSIX_GOODIES=YesPlease"
       "NO_RUST=YesPlease"
       # Find libexec/ and share/ next to the binary, wherever that is mounted.
       "RUNTIME_PREFIX=YesPlease"
@@ -777,6 +780,7 @@ PYEOF
     selinuxSupport = false;
     singleBinary = "symlinks";
   }).overrideAttrs (old: {
+    patches = (old.patches or [ ]) ++ [ ./patches/coreutils-vfork-call.patch ];
     # A process has all of its memory from the start. The static buffers of all tools were
     # 2.5 MiB of it, in one piece.
     postPatch = (old.postPatch or "") + ''
@@ -798,6 +802,8 @@ PYEOF
     env = (old.env or { }) // {
       FORCE_UNSAFE_CONFIGURE = "1";
       NIX_CFLAGS_COMPILE = "-O2 -Wno-error";
+      # gnulib names it for working directories that it cannot open again (savewd.c).
+      LDFLAGS = "-Wl,--wrap=fork";
     };
     makeFlags = [ "MANS=" ];
     buildPhase = ''
