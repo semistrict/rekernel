@@ -25,6 +25,11 @@ HERE = Path(__file__).resolve().parent
 
 # ---- Programs ----
 
+# Where `rekernel seal` looks for a compiler before PATH (findCompiler in src/native.zig). What reads the profiles of its
+# images has to be of the same LLVM.
+SEALS_LLVM = Path("/usr/lib/llvm-22/bin")
+
+
 def find_program(name: str, given: str | None, *places: Path) -> str:
     """The one that was given, or built here, or installed."""
     if given:
@@ -50,7 +55,7 @@ class Tools:
     @staticmethod
     def find(rekernel: str | None, wasm2c: str | None, llvm: str | None, kit: str | None) -> "Tools":
         llvm = llvm or os.environ.get("REKERNEL_LLVM_BIN")
-        clang = find_program("clang", None, *([Path(llvm)] if llvm else []))
+        clang = find_program("clang", None, Path(llvm) if llvm else SEALS_LLVM)
         return Tools(
             rekernel=find_program("rekernel", rekernel, REPO_ROOT / "zig-out" / "bin"),
             wasm2c=find_program("wasm2c", wasm2c, REPO_ROOT / "wabt" / "build"),

@@ -38,7 +38,7 @@ def main() -> int:
     parser.add_argument("--seed", type=lambda text: int(text, 0), default=0x524B465A, help="the same one does the same")
     parser.add_argument("--rekernel", help="the program (default: zig-out/bin, or the one in PATH)")
     parser.add_argument("--wasm2c", help="ours (default: wabt/build, or the one in PATH)")
-    parser.add_argument("--llvm", help="directory with clang and wasm-ld (default: REKERNEL_LLVM_BIN, or PATH)")
+    parser.add_argument("--llvm", help="directory with clang and wasm-ld (default: REKERNEL_LLVM_BIN, LLVM 22 in /usr/lib, or PATH)")
     parser.add_argument("--kit", help="kernel kit (default: REKERNEL_KIT)")
     parser.add_argument("--keep", type=Path, help="directory for what is made, which stays")
     given = parser.parse_args()
