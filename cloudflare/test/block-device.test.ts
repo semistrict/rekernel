@@ -332,6 +332,42 @@ describe("DoSqliteBlockDevice", () => {
 		);
 	});
 
+	it("gives the store little at a time, and keeps it as dirty until the store has flushed it", async () => {
+		// Like CladeFS: what it is given is in memory until it is flushed, and gone if the isolate ends before.
+		const stored = new MemoryChunkStore("r2:buffered");
+		let inMemory = new Map<number, Uint8Array>();
+		let most = 0;
+		let flushes = 0;
+		const backing: BackingChunkStore = {
+			id: stored.id,
+			getChunk: async (i) => inMemory.get(i) ?? stored.getChunk(i),
+			putChunk: async (i, data) => {
+				inMemory.set(i, data.slice());
+				most = Math.max(most, inMemory.size);
+			},
+			deleteChunk: async (i) => void inMemory.set(i, new Uint8Array(CHUNK_SIZE)),
+			flush: async () => {
+				if (++flushes === 1) throw new Error("the isolate ends");
+				for (const [i, data] of inMemory) await stored.putChunk(i, data);
+				inMemory.clear();
+			},
+		};
+		const sql = makeNodeSql();
+		const size = 64 * CHUNK_SIZE;
+		const open = (from: SqlStorageLike) => new DoSqliteBlockDevice({ sql: from, diskId: "root", size, backing, deferBackingFlush: true });
+		const written = new Uint8Array(size).map((_, i) => 1 + (i >> 12) % 251);
+		const disk = open(sql);
+		await disk.write(0, [written]);
+		await assert.rejects(disk.flushBacking(), /the isolate ends/);
+
+		inMemory = new Map();
+		await open(sql).flushBacking();
+		const readBack = new Uint8Array(size);
+		await open(makeNodeSql()).read(0, [readBack]);
+		assert.ok(Buffer.compare(readBack, written) === 0, "what was flushed is not what was written");
+		assert.ok(most <= 16, `${most} chunks in memory`);
+	});
+
 	it("serializes concurrent flushBacking() calls and ignores stale concurrent cache fills", async () => {
 		const sql = makeNodeSql();
 		let activePuts = 0;

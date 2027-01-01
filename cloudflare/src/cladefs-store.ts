@@ -494,6 +494,11 @@ export interface OpenCladefsDiskOptions {
 	readonly checkpointEverySegments?: number;
 }
 
+/** What CladeFS compresses and encrypts as one, and so reads as a whole for any byte of it. */
+const PART_SIZE = 1024 * 1024;
+/** Of the parts that were read last, how many are kept: for a few files that are read at the same time. */
+const MAX_PARTS = 4;
+
 const initializedModules = new WeakSet<WebAssembly.Module>();
 
 function isBucketBridge(b: CladefsR2Bucket | BucketBridge): b is BucketBridge {
@@ -533,6 +538,7 @@ export class CladefsCellStore implements BackingChunkStore {
 	#createdFresh = false;
 	#dirty = false;
 	#flushesSinceCheckpoint = 0;
+	readonly #parts = new Map<number, Promise<Uint8Array>>();
 
 	private constructor(
 		opts: OpenCladefsDiskOptions,
@@ -688,13 +694,36 @@ export class CladefsCellStore implements BackingChunkStore {
 	async getChunk(chunkIndex: number): Promise<Uint8Array | null> {
 		const handle = await this.#ensureOpen();
 		const offset = chunkIndex * CHUNK_SIZE;
-		if (offset >= this.#writtenBytes) return new Uint8Array(CHUNK_SIZE);
-		const len = Math.min(CHUNK_SIZE, this.#writtenBytes - offset);
-		const raw = await handle.read(offset, len);
-		if (raw.byteLength === CHUNK_SIZE) return raw;
-		const padded = new Uint8Array(CHUNK_SIZE);
-		if (raw.byteLength > 0) padded.set(raw);
-		return padded;
+		const chunk = new Uint8Array(CHUNK_SIZE);
+		if (offset >= this.#writtenBytes) return chunk;
+		const index = Math.floor(offset / PART_SIZE);
+		let part = this.#parts.get(index);
+		if (!part) {
+			const start = index * PART_SIZE;
+			part = handle.read(start, Math.min(PART_SIZE, this.#writtenBytes - start));
+			part.catch(() => this.#forgetPart(offset));
+		}
+		// The last one in the map is the one that was used last.
+		this.#parts.delete(index);
+		this.#parts.set(index, part);
+		if (this.#parts.size > MAX_PARTS) this.#parts.delete(this.#parts.keys().next().value!);
+		const start = offset % PART_SIZE;
+		chunk.set((await part).subarray(start, start + CHUNK_SIZE));
+		return chunk;
+	}
+
+	#forgetPart(offset: number): void {
+		this.#parts.delete(Math.floor(offset / PART_SIZE));
+	}
+
+	/** Runs `write`, after which no one gets what was at `offset` before. */
+	async #overwrite(offset: number, write: () => Promise<void>): Promise<void> {
+		this.#forgetPart(offset);
+		try {
+			await write();
+		} finally {
+			this.#forgetPart(offset); // may have been read meanwhile
+		}
 	}
 
 	putChunk(chunkIndex: number, data: Uint8Array): Promise<void> {
@@ -707,7 +736,7 @@ export class CladefsCellStore implements BackingChunkStore {
 				this.#writtenBytes = end;
 				if (end > this.#sizeBytes) this.#sizeBytes = end;
 			}
-			await handle.write(offset, data);
+			await this.#overwrite(offset, () => handle.write(offset, data));
 			this.#dirty = true;
 		});
 	}
@@ -718,7 +747,7 @@ export class CladefsCellStore implements BackingChunkStore {
 			const offset = chunkIndex * CHUNK_SIZE;
 			if (offset >= this.#writtenBytes) return;
 			const len = Math.min(CHUNK_SIZE, this.#writtenBytes - offset);
-			await handle.writeZeroes(offset, len);
+			await this.#overwrite(offset, () => handle.writeZeroes(offset, len));
 			this.#dirty = true;
 		});
 	}
@@ -785,6 +814,7 @@ export class CladefsCellStore implements BackingChunkStore {
 			handle.free?.();
 			this.#handle = null;
 			this.#openPromise = null;
+			this.#parts.clear();
 		});
 	}
 }
