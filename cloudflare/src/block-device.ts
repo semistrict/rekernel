@@ -595,8 +595,9 @@ export class DoSqliteBlockDevice implements BlockDevice {
 		).one();
 		const actualClean = Number(countRow.c);
 		this.#cleanBlockCount = actualClean;
-		const excess = actualClean - this.#maxCleanBlocks;
-		if (excess <= 0) return;
+		if (actualClean <= this.#maxCleanBlocks) return;
+		// Some more than it has to be, or each chunk that is read next would count all rows again.
+		const excess = actualClean - Math.floor(this.#maxCleanBlocks * (63 / 64));
 		const evicted = this.#sql.exec<{ blk: number }>(
 			`DELETE FROM ${this.#blocksTable}
 			 WHERE disk_id = ? AND blk IN (
