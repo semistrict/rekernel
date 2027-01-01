@@ -24,6 +24,11 @@ import { isZeroBlock } from "../../unkernel/js/core/kwsparse.ts";
 export const BLOCK_SIZE = 4096;
 export const CHUNK_BLOCKS = 16;
 export const CHUNK_SIZE = BLOCK_SIZE * CHUNK_BLOCKS; // 64 KiB
+/**
+ * How many chunks the store gets before it is flushed. CladeFS has them in memory until then, and needs twelve times
+ * their size: 18 MiB for these, and more than an isolate has for 16 MiB of them.
+ */
+const FLUSH_CHUNKS = 16;
 
 /** Minimal subset of Cloudflare Durable Object `SqlStorage` (also trivially backed by `node:sqlite`). */
 export interface SqlStorageCursor<T = Record<string, unknown>> {
@@ -887,6 +892,25 @@ export class DoSqliteBlockDevice implements BlockDevice {
 			dirtyChunks.add(Math.floor(row.blk / CHUNK_BLOCKS));
 		}
 
+		// What is in the store for good only once it is flushed, and until then counts as dirty.
+		let pending: [blk: number, lru: number][] = [];
+		let pendingChunks = 0;
+		const commit = async () => {
+			await this.#backing!.flush?.();
+			// A block whose lru has advanced was written to again meanwhile.
+			for (const [blk, lru] of pending) {
+				this.#sql.exec(
+					`UPDATE ${this.#blocksTable} SET dirty = 0 WHERE disk_id = ? AND blk = ? AND lru = ?`,
+					this.#diskId,
+					blk,
+					lru,
+				);
+			}
+			this.#cleanBlockCount += pending.length;
+			pending = [];
+			pendingChunks = 0;
+		};
+
 		for (const chunkIndex of dirtyChunks) {
 			const firstBlk = chunkIndex * CHUNK_BLOCKS;
 			const maxBlks = Math.min(CHUNK_BLOCKS, Math.floor(this.size / BLOCK_SIZE) - firstBlk);
@@ -949,21 +973,11 @@ export class DoSqliteBlockDevice implements BlockDevice {
 			// Invalidate any concurrent #loadChunkIntoCache that started before our put completed.
 			this.#bumpChunkFlushGen(chunkIndex);
 
-			// Only clear dirty for blocks whose lru hasn't advanced while the async put was in flight.
-			let cleared = 0;
-			for (const [blk, entry] of localMap) {
-				this.#sql.exec(
-					`UPDATE ${this.#blocksTable} SET dirty = 0 WHERE disk_id = ? AND blk = ? AND lru = ?`,
-					this.#diskId,
-					blk,
-					entry.lru,
-				);
-				cleared++;
-			}
-			this.#cleanBlockCount += cleared;
+			for (const [blk, { lru }] of localMap) pending.push([blk, lru]);
+			if (++pendingChunks === FLUSH_CHUNKS) await commit();
 		}
 
-		await this.#backing.flush?.();
+		await commit();
 		const rem = this.#sql.exec<{ c: number }>(
 			`SELECT COUNT(*) AS c FROM ${this.#blocksTable} WHERE disk_id = ? AND dirty = 1`,
 			this.#diskId,
