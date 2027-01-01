@@ -990,7 +990,9 @@ test "many threads use, and close, the same connections" {
         const client = try outside.client();
         var fd: c.pollfd = .{ .fd = outside.listeners[0], .events = c.POLL.IN, .revents = 0 };
         _ = c.poll(@ptrCast(&fd), 1, 10_000);
-        handles[i % handles.len].store(outside.tcp.accept(0, 1).ok.handle, .monotonic);
+        const replaced = handles[i % handles.len].swap(outside.tcp.accept(0, 1).ok.handle, .monotonic);
+        // No thread may have come to it yet, and none finds it any more.
+        _ = outside.tcp.close(replaced, true);
         _ = c.close(client);
     }
     done.store(true, .release);
