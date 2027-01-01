@@ -133,7 +133,10 @@ export interface DoSqliteBlockDeviceOptions {
 	sql: SqlStorageLike;
 	/** Logical identifier of this disk inside the DO SQLite tables (e.g. "root", "tools"). */
 	diskId: string;
-	/** Logical disk size in bytes (must be a positive multiple of 4096). */
+	/**
+	 * Logical disk size in bytes (must be a positive multiple of 4096). A disk may become larger when it is opened
+	 * again, and the guest then grows its file system, but not smaller.
+	 */
 	size: number;
 	/** Optional persistent backing store (R2ChunkStore in Stage 1, CladefsCellStore in Stage 2). */
 	backing?: BackingChunkStore;
@@ -209,6 +212,8 @@ export class DoSqliteBlockDevice implements BlockDevice {
 	#genBumped = false;
 	#dirtyOnDisk = false;
 	#baseSeeded = false;
+	/** From this block on there are only zeroes, as is known of what the disk has grown by. */
+	#blankFrom: number;
 	#seedBasePromise: Promise<void> | null = null;
 	#inFlightFlush: Promise<void> | null = null;
 	#closed = false;
@@ -230,6 +235,7 @@ export class DoSqliteBlockDevice implements BlockDevice {
 		this.#maxCleanBlocks = Math.max(64, Math.floor((opts.maxCacheBytes ?? 64 * 1024 * 1024) / BLOCK_SIZE));
 		this.#maxHotBlocks = Math.max(0, Math.floor((opts.hotCacheBytes ?? 4 * 1024 * 1024) / BLOCK_SIZE));
 		this.#deferBackingFlush = !!opts.deferBackingFlush;
+		this.#blankFrom = this.size / BLOCK_SIZE;
 
 		this.#initSchema();
 	}
@@ -294,8 +300,14 @@ export class DoSqliteBlockDevice implements BlockDevice {
 			this.#gen = 0;
 			this.#baseSeeded = false;
 		} else {
-			if (rows[0]!.size !== this.size) {
-				throw new Error(`disk ${this.#diskId} size mismatch: stored ${rows[0]!.size}, requested ${this.size}`);
+			if (rows[0]!.size > this.size) {
+				throw new Error(`disk ${this.#diskId} cannot shrink from ${rows[0]!.size} to ${this.size}`);
+			}
+			if (rows[0]!.size < this.size) {
+				this.#sql.exec(`UPDATE ${this.#metaTable} SET size = ? WHERE disk_id = ?`, this.size, this.#diskId);
+				if (rows[0]!.backing_id === expectedBackingId) {
+					this.#blankFrom = Math.max(rows[0]!.size, this.#base?.size ?? 0) / BLOCK_SIZE;
+				}
 			}
 			const storedBackingId = rows[0]!.backing_id;
 			this.#gen = rows[0]!.gen;
@@ -516,6 +528,7 @@ export class DoSqliteBlockDevice implements BlockDevice {
 	#putLocalBlock(blk: number, data: Uint8Array | null, dirty: boolean): void {
 		const zeroed = data === null || isZeroBlock(data);
 		const stored = zeroed ? null : data;
+		if (!zeroed && blk >= this.#blankFrom) this.#blankFrom = blk + 1;
 		this.#lruCounter++;
 		this.#touchedLru.delete(blk);
 		this.#hotSet(blk, stored);
@@ -793,11 +806,12 @@ export class DoSqliteBlockDevice implements BlockDevice {
 	writeZeroes(off: number, len: number): MaybePromise<void> {
 		if (this.readOnly) throw new Error("read-only disk");
 		this.#validateRange(off, len);
-		if (len === 0) return;
+		const startOff = off;
+		// A file system that grows clears the tables it adds. For 32 GiB that would be half a million rows.
+		const endOff = Math.min(off + len, this.#blankFrom * BLOCK_SIZE);
+		if (endOff <= startOff) return;
 		this.#bumpGen();
 
-		const startOff = off;
-		const endOff = off + len;
 		const firstBlk = Math.floor(startOff / BLOCK_SIZE);
 		const lastBlk = Math.floor((endOff - 1) / BLOCK_SIZE);
 
