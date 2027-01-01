@@ -31,9 +31,6 @@
 #define __WNOTHREAD 0x20000000
 #endif
 
-/* The kernel sets no memory aside for a program that is linked to it (setup_arch()). */
-const char kw_uk_only_init[1] = { 1 };
-
 /* The process of the command. */
 static pid_t command_pid;
 

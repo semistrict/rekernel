@@ -25,7 +25,9 @@ pub const Options = struct {
     page_size: u32,
     command: []const []const u8,
     environment: []const spec.EnvPair,
+    /// Of an image that runs programs from files this is its init, if that is its own.
     program: ?Program,
+    runs_files: bool,
 };
 
 /// `a` is an arena.
@@ -47,6 +49,8 @@ pub fn generate(a: std.mem.Allocator, options: Options) ![]const u8 {
         options.page_size,
         if (options.command.len > 0) "command" else "NULL",
     });
+    // Without this, the kernel sets half of the memory aside for programs that are linked to it (setup_arch()).
+    if (options.runs_files) try out.appendSlice(a, "\nconst char kw_uk_only_init[1] = { 1 };\n");
     if (options.program) |program| {
         const parameters, const arguments = switch (program.arity) {
             .zero => .{ "void", "" },
@@ -90,6 +94,7 @@ test "source of an image" {
         .command = &.{ "/bin/app", "say \"hi\"" },
         .environment = &.{.{ .key = "HOME", .value = "/root" }},
         .program = .{ .path = "/bin/app", .name = "app", .main = "app_main", .arity = .two, .constructors = "app_constructors" },
+        .runs_files = false,
     });
     for ([_][]const u8{
         "#include \"/rekernel/guest/image.h\"\n",
@@ -100,8 +105,10 @@ test "source of an image" {
         "return app_main(argc, argv);",
         "rk_program = { \"/bin/app\", \"app\", run };",
     }) |part| try std.testing.expect(std.mem.indexOf(u8, fused, part) != null);
+    try std.testing.expect(std.mem.indexOf(u8, fused, "kw_uk_only_init") == null);
 
-    const separate = try generate(a, .{ .headers = "/rekernel/guest", .name = "box", .page_size = 16384, .command = &.{}, .environment = &.{}, .program = null });
+    const separate = try generate(a, .{ .headers = "/rekernel/guest", .name = "box", .page_size = 16384, .command = &.{}, .environment = &.{}, .program = null, .runs_files = true });
     try std.testing.expect(std.mem.indexOf(u8, separate, "16384, environment, NULL };") != null);
     try std.testing.expect(std.mem.indexOf(u8, separate, "rk_program =") == null);
+    try std.testing.expect(std.mem.indexOf(u8, separate, "kw_uk_only_init[1] = { 1 };") != null);
 }
