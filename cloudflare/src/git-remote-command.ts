@@ -6,6 +6,7 @@
 // (`stateless-connect` of gitremote-helpers(7), as `remote-curl.c` does it). That covers clone, fetch and ls-remote.
 
 import type { HostCommand, HostCommandContext } from "../../unkernel/js/core/commands.ts";
+import { release } from "./buffers.ts";
 
 export interface GitRemoteCommandOptions {
 	fetch?: typeof globalThis.fetch;
@@ -164,7 +165,10 @@ export function createGitRemoteCommand(options: GitRemoteCommandOptions = {}): H
 				body,
 			});
 			if (!response.ok) throw new Error(`${repository.host} redirects a request for ${repository.pathname}`);
-			for await (const chunk of response.body!) await out.write(chunk);
+			for await (const chunk of response.body!) {
+				await out.write(chunk);
+				release(chunk);
+			}
 			await out.write(enc.encode(RESPONSE_END));
 		}
 	}

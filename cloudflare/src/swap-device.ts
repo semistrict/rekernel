@@ -7,6 +7,7 @@
 
 import { F_DISCARD, type BlockDevice } from "../../unkernel/js/core/block.ts";
 import { BLOCK_SIZE, type SqlStorageLike } from "./block-device.ts";
+import { release } from "./buffers.ts";
 
 const TABLE = "rk_swap";
 const ZERO = new Uint8Array(BLOCK_SIZE);
@@ -23,6 +24,8 @@ export class SqliteSwapDevice implements BlockDevice {
 	readonly blockSize = BLOCK_SIZE;
 	readonly flags = F_DISCARD;
 	readonly #sql: SqlStorageLike;
+	/** The page that is being written: SQLite copies it. */
+	readonly #written = new Uint8Array(BLOCK_SIZE);
 
 	constructor({ sql, size }: SqliteSwapDeviceOptions) {
 		if (!Number.isSafeInteger(size) || size <= 0 || size % BLOCK_SIZE !== 0) {
@@ -46,12 +49,14 @@ export class SqliteSwapDevice implements BlockDevice {
 			.toArray();
 		const stored = new Map(rows.map(({ blk, data }) => [blk, data instanceof Uint8Array ? data : new Uint8Array(data)]));
 		for (const [i, page] of pages.entries()) page.set(stored.get(first + i) ?? ZERO);
+		for (const page of stored.values()) release(page);
 	}
 
 	write(off: number, views: Uint8Array[]): void {
 		for (const [i, page] of pagesOf(off, views).entries()) {
 			// A copy, for the guest's memory is shared with it.
-			this.#sql.exec(`INSERT OR REPLACE INTO ${TABLE} (blk, data) VALUES (?, ?)`, off / BLOCK_SIZE + i, page.slice());
+			this.#written.set(page);
+			this.#sql.exec(`INSERT OR REPLACE INTO ${TABLE} (blk, data) VALUES (?, ?)`, off / BLOCK_SIZE + i, this.#written);
 		}
 	}
 

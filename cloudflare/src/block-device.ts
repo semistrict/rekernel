@@ -20,6 +20,7 @@ import {
 	type MaybePromise,
 } from "../../unkernel/js/core/block.ts";
 import { isZeroBlock } from "../../unkernel/js/core/kwsparse.ts";
+import { release } from "./buffers.ts";
 
 export const BLOCK_SIZE = 4096;
 export const CHUNK_BLOCKS = 16;
@@ -147,8 +148,6 @@ export interface DoSqliteBlockDeviceOptions {
 	tablePrefix?: string;
 	/** Max clean cached bytes retained in DO SQLite before LRU eviction (default 64 MiB). */
 	maxCacheBytes?: number;
-	/** Max hot blocks kept in isolate JS RAM in front of DO SQLite (default 4 MiB). */
-	hotCacheBytes?: number;
 	/**
 	 * When true, guest `flush()` (`F_FLUSH`) commits locally to crash-safe DO SQLite without
 	 * blocking on `backing` (R2/CladeFS). Call `flushBacking()` explicitly at turn end,
@@ -200,9 +199,9 @@ export class DoSqliteBlockDevice implements BlockDevice {
 	readonly #metaTable: string;
 	readonly #blocksTable: string;
 	readonly #maxCleanBlocks: number;
-	readonly #maxHotBlocks: number;
 	readonly #deferBackingFlush: boolean;
-	readonly #hotCache = new Map<number, Uint8Array | null>();
+	/** The block that is being written: SQLite copies it. */
+	readonly #written = new Uint8Array(BLOCK_SIZE);
 	readonly #touchedLru = new Map<number, number>();
 	readonly #chunkFlushGen = new Map<number, number>();
 	readonly #flushes = new FlushTracker();
@@ -233,7 +232,6 @@ export class DoSqliteBlockDevice implements BlockDevice {
 		this.#metaTable = `${prefix}meta`;
 		this.#blocksTable = `${prefix}blocks`;
 		this.#maxCleanBlocks = Math.max(64, Math.floor((opts.maxCacheBytes ?? 64 * 1024 * 1024) / BLOCK_SIZE));
-		this.#maxHotBlocks = Math.max(0, Math.floor((opts.hotCacheBytes ?? 4 * 1024 * 1024) / BLOCK_SIZE));
 		this.#deferBackingFlush = !!opts.deferBackingFlush;
 		this.#blankFrom = this.size / BLOCK_SIZE;
 
@@ -455,29 +453,12 @@ export class DoSqliteBlockDevice implements BlockDevice {
 		return total;
 	}
 
-	#hotSet(blk: number, data: Uint8Array | null): void {
-		if (this.#maxHotBlocks <= 0) return;
-		if (this.#hotCache.has(blk)) {
-			this.#hotCache.delete(blk);
-		} else if (this.#hotCache.size >= this.#maxHotBlocks) {
-			const oldest = this.#hotCache.keys().next().value;
-			if (oldest !== undefined) this.#hotCache.delete(oldest);
-		}
-		this.#hotCache.set(blk, data);
-	}
-
 	#recordTouch(blk: number): void {
 		this.#lruCounter++;
 		this.#touchedLru.set(blk, this.#lruCounter);
 	}
 
 	#getLocalBlock(blk: number): { hit: true; data: Uint8Array | null } | { hit: false } {
-		if (this.#hotCache.has(blk)) {
-			const data = this.#hotCache.get(blk)!;
-			this.#hotSet(blk, data);
-			this.#recordTouch(blk);
-			return { hit: true, data };
-		}
 		const rows = this.#sql.exec<BlockRow>(
 			`SELECT blk, data, dirty, zeroed FROM ${this.#blocksTable} WHERE disk_id = ? AND blk = ?`,
 			this.#diskId,
@@ -486,41 +467,23 @@ export class DoSqliteBlockDevice implements BlockDevice {
 		if (rows.length === 0) return { hit: false };
 		const row = rows[0]!;
 		const data = row.zeroed ? null : asBytes(row.data);
-		this.#hotSet(blk, data);
 		this.#recordTouch(blk);
 		return { hit: true, data };
 	}
 
-	/** Fetches all cached blocks in `[firstBlk..lastBlk]` from L0 RAM + 1 batched SQLite range query. */
+	/** Those of the blocks that are in SQLite. The caller releases them. */
 	#getLocalRange(firstBlk: number, lastBlk: number): Map<number, Uint8Array | null> {
 		const found = new Map<number, Uint8Array | null>();
-		let missMin = -1;
-		let missMax = -1;
-		for (let blk = firstBlk; blk <= lastBlk; blk++) {
-			if (this.#hotCache.has(blk)) {
-				const data = this.#hotCache.get(blk)!;
-				this.#hotSet(blk, data);
-				this.#recordTouch(blk);
-				found.set(blk, data);
-			} else {
-				if (missMin === -1) missMin = blk;
-				missMax = blk;
-			}
-		}
-		if (missMin !== -1) {
-			const rows = this.#sql.exec<BlockRow>(
-				`SELECT blk, data, dirty, zeroed FROM ${this.#blocksTable}
-				 WHERE disk_id = ? AND blk >= ? AND blk <= ?`,
-				this.#diskId,
-				missMin,
-				missMax,
-			).toArray();
-			for (const row of rows) {
-				const data = row.zeroed ? null : asBytes(row.data);
-				this.#hotSet(row.blk, data);
-				this.#recordTouch(row.blk);
-				found.set(row.blk, data);
-			}
+		const rows = this.#sql.exec<BlockRow>(
+			`SELECT blk, data, dirty, zeroed FROM ${this.#blocksTable}
+			 WHERE disk_id = ? AND blk >= ? AND blk <= ?`,
+			this.#diskId,
+			firstBlk,
+			lastBlk,
+		).toArray();
+		for (const row of rows) {
+			this.#recordTouch(row.blk);
+			found.set(row.blk, row.zeroed ? null : asBytes(row.data));
 		}
 		return found;
 	}
@@ -531,7 +494,6 @@ export class DoSqliteBlockDevice implements BlockDevice {
 		if (!zeroed && blk >= this.#blankFrom) this.#blankFrom = blk + 1;
 		this.#lruCounter++;
 		this.#touchedLru.delete(blk);
-		this.#hotSet(blk, stored);
 		this.#sql.exec(
 			`INSERT INTO ${this.#blocksTable} (disk_id, blk, data, dirty, zeroed, lru)
 			 VALUES (?, ?, ?, ?, ?, ?)
@@ -559,7 +521,6 @@ export class DoSqliteBlockDevice implements BlockDevice {
 		const stored = zeroed ? null : data;
 		this.#lruCounter++;
 		this.#touchedLru.delete(blk);
-		this.#hotSet(blk, stored);
 		this.#sql.exec(
 			`INSERT OR IGNORE INTO ${this.#blocksTable} (disk_id, blk, data, dirty, zeroed, lru)
 			 VALUES (?, ?, ?, 0, ?, ?)`,
@@ -574,7 +535,7 @@ export class DoSqliteBlockDevice implements BlockDevice {
 
 	#evictCleanCache(): void {
 		// In SQLite-only mode (no external backing store), DO SQLite holds the only durable copy
-		// of written blocks — never evict rows from SQLite (isolate RAM stays bounded by #hotCache).
+		// of written blocks — never evict rows from SQLite.
 		if (!this.#backing) return;
 		if (this.#cleanBlockCount <= this.#maxCleanBlocks) return;
 		// Flush deferred in-memory LRU touches only when eviction is actually needed.
@@ -598,7 +559,7 @@ export class DoSqliteBlockDevice implements BlockDevice {
 		if (actualClean <= this.#maxCleanBlocks) return;
 		// Some more than it has to be, or each chunk that is read next would count all rows again.
 		const excess = actualClean - Math.floor(this.#maxCleanBlocks * (63 / 64));
-		const evicted = this.#sql.exec<{ blk: number }>(
+		const evicted = this.#sql.exec(
 			`DELETE FROM ${this.#blocksTable}
 			 WHERE disk_id = ? AND blk IN (
 				SELECT blk FROM ${this.#blocksTable}
@@ -610,7 +571,6 @@ export class DoSqliteBlockDevice implements BlockDevice {
 			this.#diskId,
 			excess,
 		).toArray();
-		for (const row of evicted) this.#hotCache.delete(row.blk);
 		this.#cleanBlockCount = Math.max(0, actualClean - evicted.length);
 	}
 
@@ -649,7 +609,7 @@ export class DoSqliteBlockDevice implements BlockDevice {
 				this.#putCleanIfAbsent(blk, null);
 			} else {
 				const slice = chunk.subarray(i * BLOCK_SIZE, (i + 1) * BLOCK_SIZE);
-				this.#putCleanIfAbsent(blk, isZeroBlock(slice) ? null : slice.slice());
+				this.#putCleanIfAbsent(blk, isZeroBlock(slice) ? null : slice);
 			}
 		}
 		this.#evictCleanCache();
@@ -678,7 +638,7 @@ export class DoSqliteBlockDevice implements BlockDevice {
 		this.#validateRange(off, total);
 		if (total === 0) return;
 
-		// Fast synchronous path: L0 JS RAM + at most 1 batched SQLite range query.
+		// At once if all of it is in SQLite.
 		const firstBlk = Math.floor(off / BLOCK_SIZE);
 		const lastBlk = Math.floor((off + total - 1) / BLOCK_SIZE);
 		const expectedCount = lastBlk - firstBlk + 1;
@@ -705,6 +665,7 @@ export class DoSqliteBlockDevice implements BlockDevice {
 		this.#copyBlocksToViews(off, views, blocks);
 	}
 
+	/** Also releases the blocks. */
 	#copyBlocksToViews(off: number, views: Uint8Array[], blocks: Map<number, Uint8Array | null>): void {
 		let cur = off;
 		for (const view of views) {
@@ -723,6 +684,7 @@ export class DoSqliteBlockDevice implements BlockDevice {
 				cur += take;
 			}
 		}
+		for (const data of blocks.values()) release(data);
 	}
 
 	write(off: number, views: Uint8Array[]): MaybePromise<void> {
@@ -759,16 +721,11 @@ export class DoSqliteBlockDevice implements BlockDevice {
 
 	#applyWrite(off: number, views: Uint8Array[]): void {
 		let cur = off;
-		// Stage current block being assembled so multi-view writes touching the same block stay clean.
+		// The block that is being assembled, as several views may be parts of it.
+		const active = this.#written;
 		let activeBlk = -1;
-		let activeBuf: Uint8Array | null = null;
-
 		const commitActive = () => {
-			if (activeBlk >= 0 && activeBuf) {
-				this.#putLocalBlock(activeBlk, activeBuf, true);
-			}
-			activeBlk = -1;
-			activeBuf = null;
+			if (activeBlk >= 0) this.#putLocalBlock(activeBlk, active, true);
 		};
 
 		for (const view of views) {
@@ -781,17 +738,13 @@ export class DoSqliteBlockDevice implements BlockDevice {
 				if (blk !== activeBlk) {
 					commitActive();
 					activeBlk = blk;
-					if (inBlk === 0 && take === BLOCK_SIZE) {
-						activeBuf = view.slice(srcOff, srcOff + BLOCK_SIZE);
-					} else {
-						activeBuf = new Uint8Array(BLOCK_SIZE);
+					if (take !== BLOCK_SIZE) {
 						const existing = this.#getLocalBlock(blk);
-						if (existing.hit && existing.data) activeBuf.set(existing.data);
-						activeBuf.set(view.subarray(srcOff, srcOff + take), inBlk);
+						if (existing.hit && existing.data) active.set(existing.data);
+						else active.fill(0);
 					}
-				} else {
-					activeBuf!.set(view.subarray(srcOff, srcOff + take), inBlk);
 				}
+				active.set(view.subarray(srcOff, srcOff + take), inBlk);
 
 				srcOff += take;
 				cur += take;
@@ -963,6 +916,7 @@ export class DoSqliteBlockDevice implements BlockDevice {
 				const dstOff = i * BLOCK_SIZE;
 				if (entry.data) {
 					chunkBuf.set(entry.data, dstOff);
+					release(entry.data);
 				} else {
 					chunkBuf.fill(0, dstOff, dstOff + BLOCK_SIZE);
 				}
