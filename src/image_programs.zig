@@ -36,7 +36,7 @@ const Job = struct {
                 job.result = err;
                 continue;
             };
-            job.result = program.finish(std.heap.c_allocator, linked, host);
+            job.result = program.finish(std.heap.c_allocator, linked, host, .speed);
         }
     }
 };

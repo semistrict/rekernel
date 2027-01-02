@@ -110,6 +110,13 @@ pub const Stats = struct {
     branch_hints: usize = 0,
 };
 
+pub const Options = struct {
+    /// Where all that the result imports is from.
+    import_module: []const u8 = browser_module,
+    /// Whether all its code should be small rather than fast.
+    compact: bool = false,
+};
+
 pub const Result = struct {
     bytes: []u8,
     stats: Stats,
@@ -2840,8 +2847,7 @@ fn readCold(section: []const u8, n_imported: u32, cold: []bool) !void {
 /// Rewrite a linked wasm64 program (after `wasm_task` and, if it can fork(), `wasm_fork`)
 /// to run inside an isolated 4 GiB software-MMU virtual address space.
 /// The caller owns `Result.bytes`.
-/// All that the result imports is from `import_module`.
-pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8, import_module: []const u8) !Result {
+pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8, options: Options) !Result {
     if (wasm.len < 8 or !std.mem.eql(u8, wasm[0..8], "\x00asm\x01\x00\x00\x00"))
         return error.InvalidWasmMagic;
 
@@ -3118,7 +3124,7 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8, import_module
     // Huge compiler/linker binaries (> 24 MiB of input code, e.g. self-hosted lld/zig)
     // use compact out-of-line MMU helpers across the module so the output stays compact
     // (well below V8/unkernel module cache budgets), and quick to verify.
-    const module_compact = total_orig_code_bytes > 24 * 1024 * 1024;
+    const module_compact = options.compact or total_orig_code_bytes > 24 * 1024 * 1024;
     for (compact_defs, orig_bodies_code, orig_bodies_nlocals) |*compact, code, nlocals| {
         compact.* = compact.* or module_compact or code.len >= compact_func_threshold or nlocals >= compact_locals_threshold;
     }
@@ -3747,19 +3753,19 @@ pub fn instrumentProgram(gpa: std.mem.Allocator, wasm: []const u8, import_module
                     if (kind == .table and std.mem.eql(u8, mod, "env") and std.mem.eql(u8, field, "__indirect_function_table")) {
                         continue;
                     }
-                    try kept.name(import_module);
+                    try kept.name(options.import_module);
                     try kept.bytes(rs.payload[start..r.pos]);
                     kept_count += 1;
                 }
                 // Append pt (memory 1: shared memory32) and kw_uk_mmu_fault (func).
-                try kept.name(import_module);
+                try kept.name(options.import_module);
                 try kept.name(pt_memory_import);
                 try kept.bytes(&.{ @backingInt(ExternalKind.memory), 0x03 }); // shared + has_max (32-bit)
                 try kept.uleb(pt_min_pages);
                 try kept.uleb(pt_max_pages);
                 kept_count += 1;
 
-                try kept.name(import_module);
+                try kept.name(options.import_module);
                 try kept.name(mmu_fault_import);
                 try kept.byte(@backingInt(ExternalKind.func));
                 try kept.uleb(t_fault);
@@ -3903,7 +3909,7 @@ test "instrumentProgram adds pt memory, fault import, private table, branch hint
     const mod = try testProgram(gpa, &body);
     defer gpa.free(mod);
 
-    const res = try instrumentProgram(gpa, mod, browser_module);
+    const res = try instrumentProgram(gpa, mod, .{});
     defer gpa.free(res.bytes);
 
     try testing.expectEqual(@as(usize, 1), res.stats.functions_rewritten);
@@ -3932,7 +3938,7 @@ test "instrumentProgram handles unaligned loads, bulk memory, and atomics" {
     const mod = try testProgram(gpa, &body);
     defer gpa.free(mod);
 
-    const res = try instrumentProgram(gpa, mod, browser_module);
+    const res = try instrumentProgram(gpa, mod, .{});
     defer gpa.free(res.bytes);
 
     try testing.expectEqual(@as(usize, 1), res.stats.cross_page_guarded);
@@ -3997,7 +4003,7 @@ test "instrumentProgram guards naturally-aligned single multi-byte loads against
     const mod = try testProgram(gpa, &body);
     defer gpa.free(mod);
 
-    const res = try instrumentProgram(gpa, mod, browser_module);
+    const res = try instrumentProgram(gpa, mod, .{});
     defer gpa.free(res.bytes);
 
     try testing.expectEqual(@as(usize, 1), res.stats.cross_page_guarded);
@@ -4028,7 +4034,7 @@ test "instrumentProgram emits rekernel.mmu v2 PFN marker and i64 grouped PB loca
     const mod = try testProgram(gpa, &body);
     defer gpa.free(mod);
 
-    const res = try instrumentProgram(gpa, mod, browser_module);
+    const res = try instrumentProgram(gpa, mod, .{});
     defer gpa.free(res.bytes);
 
     // Custom section "rekernel.mmu" must carry the ABI's version.
@@ -4141,7 +4147,7 @@ test "instrumentProgram hoists invariant loops across kw_uk_preempt" {
     const mod = try testProgram(gpa, &body);
     defer gpa.free(mod);
 
-    const res = try instrumentProgram(gpa, mod, browser_module);
+    const res = try instrumentProgram(gpa, mod, .{});
     defer gpa.free(res.bytes);
 
     try testing.expectEqual(@as(usize, 1), res.stats.hoisted_groups);
@@ -4151,7 +4157,7 @@ test "a program neither sees nor changes the size of the machine's memory" {
     const gpa = testing.allocator;
     const mod = try testProgram(gpa, &.{ op.local_get, 0, op.memory_grow, 0, op.memory_size, 0, op.i64_ne, op.end });
     defer gpa.free(mod);
-    const res = try instrumentProgram(gpa, mod, browser_module);
+    const res = try instrumentProgram(gpa, mod, .{});
     defer gpa.free(res.bytes);
     const want = [_]u8{ op.local_get, 0, op.drop, op.i64_const, 0x7f, op.i64_const, 0x80, 0x80, 4, op.i64_ne, op.end };
     try testing.expect(std.mem.indexOf(u8, res.bytes, &want) != null);
@@ -4167,7 +4173,7 @@ test "instrumentProgram checks less where it knows the address" {
     };
     const mod = try testProgram(gpa, &body);
     defer gpa.free(mod);
-    const res = try instrumentProgram(gpa, mod, browser_module);
+    const res = try instrumentProgram(gpa, mod, .{});
     defer gpa.free(res.bytes);
     try testing.expectEqual(@as(usize, 1), res.stats.static_fast_accesses);
     try testing.expectEqual(@as(usize, 1), res.stats.cross_page_guarded);
@@ -4184,7 +4190,7 @@ test "instrumentProgram emits compact offset fast helpers without hi-mask bloat"
         },
     });
     defer gpa.free(mod);
-    const res = try instrumentProgram(gpa, mod, browser_module);
+    const res = try instrumentProgram(gpa, mod, .{});
     defer gpa.free(res.bytes);
 
     try testing.expectEqual(@as(usize, 1), res.stats.compact_funcs);
@@ -4206,20 +4212,21 @@ fn testFunctions(module: []const u8) !struct { count: u32, first: []const u8 } {
     }
 }
 
-test "a function that is rarely called is small" {
+test "a function that is rarely called, or of a small program, is small" {
     const gpa = testing.allocator;
     const load = [_]u8{ op.local_get, 0, op.i32_load, 2, 0, op.drop };
     const loads = load ++ load ++ [_]u8{ op.i32_const, 0, op.end };
-    var sizes: [2]usize = undefined;
-    for (&sizes, [_]bool{ false, true }) |*size, cold| {
+    var sizes: [3]usize = undefined;
+    for (&sizes, [_]bool{ false, true, false }, [_]bool{ false, false, true }) |*size, cold, compact| {
         const mod = try testProgramOf(gpa, .{ .body = &loads, .cold = cold });
         defer gpa.free(mod);
-        const res = try instrumentProgram(gpa, mod, browser_module);
+        const res = try instrumentProgram(gpa, mod, .{ .compact = compact });
         defer gpa.free(res.bytes);
-        try testing.expectEqual(@intFromBool(cold), res.stats.compact_funcs);
+        try testing.expectEqual(@intFromBool(cold or compact), res.stats.compact_funcs);
         size.* = (try testFunctions(res.bytes)).first.len;
     }
     try testing.expect(sizes[1] < sizes[0]);
+    try testing.expectEqual(sizes[1], sizes[2]);
 }
 
 test "compact functions share a helper for each atomic instruction and access of vectors" {
@@ -4235,7 +4242,7 @@ test "compact functions share a helper for each atomic instruction and access of
         defer gpa.free(whole);
         const mod = try testProgramOf(gpa, .{ .locals = &.{ 1, 1, op.val_v128 }, .body = whole, .cold = true });
         defer gpa.free(mod);
-        const res = try instrumentProgram(gpa, mod, browser_module);
+        const res = try instrumentProgram(gpa, mod, .{});
         defer gpa.free(res.bytes);
         const functions = try testFunctions(res.bytes);
         // Nothing accesses memory in its place.
