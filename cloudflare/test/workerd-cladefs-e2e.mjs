@@ -129,6 +129,13 @@ async function getToolsDisk() {
 	return new BaseDisk(SparseBase.fromKwsparse(cachedTools));
 }
 
+// Most of 32 GiB is. \`every\` takes minutes for it.
+function isZero(bytes: Uint8Array): boolean {
+	const words = new Int32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
+	for (let i = 0; i < words.length; i++) if (words[i] !== 0) return false;
+	return true;
+}
+
 export class CladefsTestDO extends DurableObject<{ BUCKET: R2Bucket; CLADEFS_MASTER_KEY: string }> {
 	#store: CladefsCellStore | null = null;
 	#disk: DoSqliteBlockDevice | null = null;
@@ -222,7 +229,7 @@ export class CladefsTestDO extends DurableObject<{ BUCKET: R2Bucket; CLADEFS_MAS
 					pull: async (controller) => {
 						for (; next < chunks; next++) {
 							const chunk = await this.#store!.getChunk(next);
-							if (!chunk?.some((byte) => byte !== 0)) continue;
+							if (!chunk || isZero(chunk)) continue;
 							controller.enqueue(new Uint8Array(new Uint32Array([next++]).buffer));
 							controller.enqueue(chunk);
 							return;
