@@ -11,6 +11,7 @@
 //      with ZERO `WebAssembly.compile()` calls.
 //   3. Files written to `/home/agent/workspace` persist across DO SQLite + R2 flush & VM reboot.
 //   4. `hotbed` `HostCommand` runs inside `bash` over vsock port 1020 against a mock ConnectRPC endpoint.
+//   5. A program that computes lets others run although the clock stands still meanwhile, as Cloudflare's does.
 
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
@@ -109,6 +110,23 @@ async function getToolsDisk() {
 	return new BaseDisk(SparseBase.fromKwsparse(cachedToolsImage));
 }
 
+// workerd lets the clock run on while JavaScript runs. Cloudflare does not: as measured there, only a timer is sure to
+// move it, to when it was due. It also catches up with the real time now and then, but not for seconds at times.
+function stopClock() {
+	const real = performance.now.bind(performance), ahead = Date.now() - real(), { setTimeout: timer } = globalThis;
+	let now = real();
+	performance.now = () => now;
+	Date.now = () => Math.floor(now + ahead);
+	globalThis.setTimeout = ((run: (...args: any[]) => void, ms = 0, ...args: any[]) => {
+		ms = Math.trunc(ms);
+		const due = now + ms;
+		return timer(() => {
+			now = Math.max(now, due);
+			run(...args);
+		}, ms && Math.max(1, due - real()));
+	}) as typeof setTimeout;
+}
+
 export class RekernelTestDO extends DurableObject<{ BUCKET: R2Bucket }> {
 	#vm: WorkerLinuxVm | null = null;
 	#dataDisk: DoSqliteBlockDevice | null = null;
@@ -149,6 +167,10 @@ export class RekernelTestDO extends DurableObject<{ BUCKET: R2Bucket }> {
 					stdout: res.stdout,
 					stderr: res.stderr,
 				});
+			}
+			if (url.pathname === "/stop-clock") {
+				stopClock();
+				return Response.json({ ok: true });
 			}
 			if (url.pathname === "/flush") {
 				await this.#vm?.sync(5_000);
@@ -256,6 +278,30 @@ try {
 		assert.equal(r3.stdout.trim(), "persisted-on-do-sqlite-r2");
 		console.log("[e2e] PASS: ext4 persistence on DO SQLite + R2 across VM reboot:", r3.stdout.trim());
 	}
+
+	// 4. The host has a page table for each program, of 64 KiB for 32 MiB of addresses, and it counts as the Worker's
+	// memory: so a small program has no high addresses, and the table of one that needs more grows
+	const maps = await doExec("/bin/cat", ["/proc/self/maps"]);
+	const ends = maps.stdout.trim().split("\n").map((line) => parseInt(line.split(/[- ]/)[1], 16));
+	assert.ok(ends.length > 1 && Math.max(...ends) <= 32 << 20, maps.stdout);
+	const sorted = await doExec("/bin/bash", ["-c", "printf 'b\\na\\n' | sort -S 30M"]);
+	assert.equal(sorted.stdout, "a\nb\n", JSON.stringify(sorted));
+	console.log("[e2e] PASS: a program has as few addresses as it needs");
+
+	// 5. With a clock that stands still while the guest runs, a busy program still gives way to others and to the host,
+	// and the guest's time goes on: without ticks, what RCU has to free stays in memory
+	await fetch(`http://127.0.0.1:${port}/stop-clock`);
+	let busy = true;
+	const uptime = async (exec) => parseFloat((await exec).stdout);
+	const start = await uptime(doExec("/bin/cat", ["/proc/uptime"]));
+	const loop = doExec("/bin/bash", ["-c", "for ((i = 0; i < 500000; i++)); do :; done; cat /proc/uptime"]).finally(() => (busy = false));
+	await new Promise((r) => setTimeout(r, 1000));
+	const other = await doExec("/bin/bash", ["-c", "echo other"]);
+	assert.equal(other.stdout.trim(), "other", JSON.stringify(other));
+	assert.ok(busy, "the busy program let the other one run only when it was done");
+	const passed = (await uptime(loop)) - start;
+	assert.ok(passed > 0.3, `${passed} s went by in the guest`);
+	console.log("[e2e] PASS: a busy program lets others run although the clock stands still");
 
 	console.log("[e2e] ALL CHECKS PASSED!");
 } catch (err) {

@@ -14,6 +14,7 @@ const builtin = @import("builtin");
 const c = std.c;
 const cfg = @import("uk_cfg");
 const abi = @import("abi.zig");
+const address_spaces = @import("address_spaces.zig");
 const dax = @import("dax.zig");
 const fibers = @import("fibers.zig");
 const machine_zig = @import("machine.zig");
@@ -449,6 +450,13 @@ export fn w2c_unkernel_wasm_mmu_create(cpu: *Cpu) callconv(.c) i32 {
 }
 export fn w2c_unkernel_wasm_mmu_destroy(cpu: *Cpu, space: u32) callconv(.c) void {
     if (cfg.has_programs) cpu.machine.program_host.mmu.destroy(space) catch {};
+}
+/// Each has room for all pages from the start.
+export fn w2c_unkernel_wasm_mmu_grow(cpu: *Cpu, space: u32, count: u32) callconv(.c) i32 {
+    if (!cfg.has_programs) return -abi.errno.NOSYS;
+    _ = cpu.machine.program_host.mmu.spaces.get(space) catch return -abi.errno.INVAL;
+    const all = address_spaces.Range.all.count;
+    return if (count <= all) all else -abi.errno.NOMEM;
 }
 export fn w2c_unkernel_wasm_mmu_map_range(cpu: *Cpu, space: u32, page: u32, count: u32, frame: u32, write: u32) callconv(.c) void {
     machine_zig.checkThread(cpu);
