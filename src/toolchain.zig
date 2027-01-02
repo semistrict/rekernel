@@ -401,6 +401,16 @@ fn appendFilteredUserLdArgs(
     }
 }
 
+/// What the last `-O` of a command's flags asks for.
+fn goalOf(flags: []const []const []const u8) program.Goal {
+    var goal: program.Goal = .speed;
+    for (flags) |some| for (some) |flag| {
+        if (!std.mem.startsWith(u8, flag, "-O")) continue;
+        goal = if (std.mem.eql(u8, flag, "-Os") or std.mem.eql(u8, flag, "-Oz")) .size else .speed;
+    };
+    return goal;
+}
+
 fn linkRelocatableOutput(
     arena: std.mem.Allocator,
     io: tc_os.Io,
@@ -411,6 +421,7 @@ fn linkRelocatableOutput(
     nodefaultlibs: bool,
     allow_undefined: bool,
     relocatable: bool,
+    goal: program.Goal,
 ) !u8 {
     if (std.fs.path.dirname(out_path)) |dir| {
         if (dir.len > 0) tc_os.createDirPath(arena, io, dir) catch {};
@@ -438,7 +449,7 @@ fn linkRelocatableOutput(
             error.LinkFailed => return 1,
             else => return err,
         };
-        const finished = try program.finish(gpa, linked, .browser);
+        const finished = try program.finish(gpa, linked, .browser, goal);
         defer gpa.free(finished);
         try tc_os.writeFile(arena, io, out_path, finished);
         tc_os.chmodExec(arena, io, out_path);
@@ -881,6 +892,7 @@ fn handleCc(
         nodefaultlibs,
         allow_undef,
         relocatable,
+        goalOf(&.{ nix_cflags_words, compile_flags.items }),
     );
 }
 
@@ -919,7 +931,7 @@ fn handleLd(
         try raw_flags.append(arena, a);
     }
     const flt = try filterLinkerFlags(arena, raw_flags.items);
-    return linkRelocatableOutput(arena, io, tc, flt.flags, out_path, true, true, flt.allow_undefined, relocatable);
+    return linkRelocatableOutput(arena, io, tc, flt.flags, out_path, true, true, flt.allow_undefined, relocatable, .speed);
 }
 
 fn handleBinutil(
@@ -1035,6 +1047,12 @@ test "nixFlags keeps quotes" {
     try std.testing.expectEqualStrings("-DSYS_BASHRC=\"/etc/bashrc\"", flags[0]);
     try std.testing.expectEqualStrings("-O2", flags[1]);
     try std.testing.expectEqualStrings("-g", flags[2]);
+}
+
+test "a program is small if the last -O says so" {
+    try std.testing.expectEqual(.speed, goalOf(&.{ &.{}, &.{"-g"} }));
+    try std.testing.expectEqual(.size, goalOf(&.{ &.{"-O2"}, &.{ "-Os", "-g" } }));
+    try std.testing.expectEqual(.speed, goalOf(&.{ &.{"-Oz"}, &.{"-O2"} }));
 }
 
 test "isGnuMode follows the last -std" {

@@ -30,6 +30,9 @@ pub const Host = enum {
     }
 };
 
+/// What the code of a program should rather be, where that is a choice: `-O2` or `-Os` of a compiler.
+pub const Goal = enum { speed, size };
+
 /// What the kernel and `seal` read of a program's file.
 pub const Info = struct {
     data: wasm_codec.DylinkInfo,
@@ -60,7 +63,7 @@ pub fn inspect(file: []const u8) !?Info {
 
 /// Finish a program that the linker made. Takes `linked`, and returns the program, both of `gpa`. It frees what it
 /// is done with as early as it can: programs are large, and a guest that links them small.
-pub fn finish(gpa: std.mem.Allocator, linked: []u8, host: Host) ![]u8 {
+pub fn finish(gpa: std.mem.Allocator, linked: []u8, host: Host, goal: Goal) ![]u8 {
     var program = linked;
     errdefer gpa.free(program);
     const forks = try wasm_fork.importsStartUnwind(program);
@@ -79,8 +82,11 @@ pub fn finish(gpa: std.mem.Allocator, linked: []u8, host: Host) ![]u8 {
         fork_state = instrumented.state_global;
     }
     try replace(gpa, &program, switch (host) {
-        .browser => (try wasm_mmu.instrumentProgram(gpa, program, wasm_mmu.browser_module)).bytes,
-        .replay => (try wasm_mmu.instrumentProgram(gpa, program, wasm_window.import_module)).bytes,
+        .browser => (try wasm_mmu.instrumentProgram(gpa, program, .{ .compact = goal == .size })).bytes,
+        .replay => (try wasm_mmu.instrumentProgram(gpa, program, .{
+            .import_module = wasm_window.import_module,
+            .compact = goal == .size,
+        })).bytes,
         .native => try wasm_window.finalizeProgram(gpa, program, fork_state),
     });
     return program;

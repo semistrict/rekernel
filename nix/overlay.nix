@@ -327,6 +327,34 @@ in
     doInstallCheck = false;
   });
 
+  # A package whose programs are small rather than fast, for guests where they are counted by the byte.
+  smaller = pkg: pkg.overrideAttrs (old: {
+    env = (old.env or { }) // {
+      CFLAGS = "-Os";
+      NIX_CFLAGS_COMPILE = builtins.replaceStrings [ "-O2" ] [ "-Os" ] (old.env.NIX_CFLAGS_COMPILE or "");
+    };
+  });
+
+  # mbedTLS: TLS in a fraction of the size of OpenSSL, for the same guests.
+  mbedtls = prev.mbedtls.overrideAttrs (old: {
+    cmakeBuildType = "MinSizeRel";
+    cmakeFlags = (old.cmakeFlags or [ ]) ++ [
+      "-DENABLE_PROGRAMS=OFF"
+      "-DENABLE_TESTING=OFF"
+    ];
+    # Without locks: each program that is linked to it uses it from one thread.
+    postConfigure = "";
+    doCheck = false;
+  });
+
+  # The same curl with that.
+  curlMbedtls = final.smaller ((final.curl.override { opensslSupport = false; }).overrideAttrs (old: {
+    configureFlags =
+      (lib.filter (f: !(lib.hasPrefix "--with-openssl" f || f == "--without-ssl")) old.configureFlags)
+      ++ [ "--with-mbedtls=${final.mbedtls}" ];
+    propagatedBuildInputs = old.propagatedBuildInputs ++ [ final.mbedtls ];
+  }));
+
   # CPython 3 minimal (static musl build).
   python3Minimal = prev.python3Minimal.overrideAttrs (old: {
     postInstall = builtins.replaceStrings [ "rm -R " "rm $out" ] [ "rm -rf " "rm -f $out" ] (old.postInstall or "");
