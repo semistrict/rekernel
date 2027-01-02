@@ -335,25 +335,26 @@ in
     };
   });
 
-  # mbedTLS: TLS in a fraction of the size of OpenSSL, for the same guests.
-  mbedtls = prev.mbedtls.overrideAttrs (old: {
-    cmakeBuildType = "MinSizeRel";
-    cmakeFlags = (old.cmakeFlags or [ ]) ++ [
-      "-DENABLE_PROGRAMS=OFF"
-      "-DENABLE_TESTING=OFF"
-    ];
-    # Without locks: each program that is linked to it uses it from one thread.
-    postConfigure = "";
-    doCheck = false;
-  });
-
-  # The same curl with that.
-  curlMbedtls = final.smaller ((final.curl.override { opensslSupport = false; }).overrideAttrs (old: {
-    configureFlags =
-      (lib.filter (f: !(lib.hasPrefix "--with-openssl" f || f == "--without-ssl")) old.configureFlags)
-      ++ [ "--with-mbedtls=${final.mbedtls}" ];
-    propagatedBuildInputs = old.propagatedBuildInputs ++ [ final.mbedtls ];
-  }));
+  # curl with mbedTLS, which is a fraction of the size of OpenSSL, for the same guests.
+  curlMbedtls =
+    let
+      mbedtls = prev.mbedtls.overrideAttrs (old: {
+        cmakeBuildType = "MinSizeRel";
+        cmakeFlags = (old.cmakeFlags or [ ]) ++ [
+          "-DENABLE_PROGRAMS=OFF"
+          "-DENABLE_TESTING=OFF"
+        ];
+        # Without locks: curl uses it from one thread.
+        postConfigure = "";
+        doCheck = false;
+      });
+    in
+    final.smaller ((final.curl.override { opensslSupport = false; }).overrideAttrs (old: {
+      configureFlags =
+        (lib.filter (f: !(lib.hasPrefix "--with-openssl" f || f == "--without-ssl")) old.configureFlags)
+        ++ [ "--with-mbedtls=${mbedtls}" ];
+      propagatedBuildInputs = old.propagatedBuildInputs ++ [ mbedtls ];
+    }));
 
   # CPython 3 minimal (static musl build).
   python3Minimal = prev.python3Minimal.overrideAttrs (old: {

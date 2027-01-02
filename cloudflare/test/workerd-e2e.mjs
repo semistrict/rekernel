@@ -9,14 +9,18 @@
 //   1. Linux 7.4 (`--mode separate`) boots to PID 1 (`kwexecd`) at 48 MiB RAM.
 //   2. Static `.wasm` imports execute real `bash`, `fork()`, pipes, subshells, and `coreutils`
 //      with ZERO `WebAssembly.compile()` calls.
-//   3. Files written to `/home/agent/workspace` persist across DO SQLite + R2 flush & VM reboot.
+//   3. The root is the disk in DO SQLite + R2: files anywhere persist across a flush & VM reboot, and a disk that used
+//      to be the home directory becomes one, also if that was interrupted.
 //   4. `hotbed` `HostCommand` runs inside `bash` over vsock port 1020 against a mock ConnectRPC endpoint.
-//   5. A program that computes lets others run although the clock stands still meanwhile, as Cloudflare's does.
+//   5. `curl` reaches a server over TCP, with TLS of its own.
+//   6. A program that computes lets others run although the clock stands still meanwhile, as Cloudflare's does.
 
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -50,47 +54,78 @@ await new Promise((r) => mockHotbed.listen(0, "127.0.0.1", r));
 const hotbedPort = mockHotbed.address().port;
 
 const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "rekernel-do-e2e-"));
+
+// A server with a certificate of its own, which the guest finds at any address.
+const [keyFile, certFile] = ["key.pem", "cert.pem"].map((name) => path.join(workDir, name));
+execFileSync("openssl", [
+	...["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "2"],
+	...["-subj", "/CN=e2e.test", "-addext", "subjectAltName=DNS:e2e.test", "-keyout", keyFile, "-out", certFile],
+], { stdio: "ignore" });
+const certificate = fs.readFileSync(certFile, "utf8");
+const download = crypto.randomBytes(3_000_000);
+const sha256 = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
+const secureServer = https.createServer({ key: fs.readFileSync(keyFile), cert: certificate }, (req, res) => {
+	if (req.method === "GET") return res.end(download);
+	const hash = crypto.createHash("sha256");
+	req.on("data", (chunk) => hash.update(chunk));
+	req.on("end", () => res.end(`${req.headers["user-agent"]} ${hash.digest("hex")}`));
+});
+await new Promise((r) => secureServer.listen(0, "127.0.0.1", r));
+const securePort = secureServer.address().port;
 // Copy built guest artifacts into the Wrangler bundle dir so static `.wasm` imports resolve cleanly.
 fs.cpSync(guestDir, path.join(workDir, "guest"), { recursive: true, dereference: true });
 
 const toolsKwsparse = fs.readFileSync(path.join(guestDir, "tools.kwsparse.gz"));
 fs.writeFileSync(path.join(workDir, "tools.kwsparse.gz.b64.ts"), `export default ${JSON.stringify(toolsKwsparse.toString("base64"))};\n`);
 
-// Create a blank 16 MiB ext4 data image template if mke2fs is installed, to verify persistent ext4 across reboot.
-const mke2fs = ["/opt/homebrew/opt/e2fsprogs/sbin/mke2fs", "/usr/local/opt/e2fsprogs/sbin/mke2fs", "/usr/sbin/mke2fs", "/sbin/mke2fs"].find((p) => fs.existsSync(p));
-let hasDataExt4 = false;
-if (mke2fs) {
-	const dataImg = path.join(workDir, "data.img");
-	fs.writeFileSync(dataImg, Buffer.alloc(0));
-	fs.truncateSync(dataImg, 16 * 1024 * 1024);
-	execFileSync(mke2fs, ["-q", "-F", "-t", "ext4", "-b", "4096", "-m", "0", "-L", "rkdata", "-O", "^metadata_csum,^orphan_file", dataImg]);
-	const raw = fs.readFileSync(dataImg);
-	// Encode sparse blocks directly as JSON array of [idx, b64] for tiny test fixture
-	const blocks = [];
-	const zero = Buffer.alloc(4096);
-	for (let i = 0; i < raw.length / 4096; i++) {
-		const blk = raw.subarray(i * 4096, (i + 1) * 4096);
-		if (!blk.equals(zero)) blocks.push([i, blk.toString("base64")]);
+// Two disks of 16 MiB that were the home directory, if mke2fs is there to make them. With `cut`, the power was cut while
+// the disk was made a root.
+const e2fsprogs = [...process.env.PATH.split(path.delimiter), "/opt/homebrew/opt/e2fsprogs/sbin", "/usr/local/opt/e2fsprogs/sbin", "/usr/sbin", "/sbin"]
+	.find((dir) => fs.existsSync(path.join(dir, "mke2fs")));
+const disks = {};
+if (e2fsprogs) {
+	const moved = { "workspace/a": "a", ".home-abcdef/agent/e": "e" };
+	const unmoved = { "home/agent/b": "b", ".c": "c", "lost+found/d": "d", "usr/bin/f": "f" };
+	const underAgent = Object.fromEntries(Object.entries(moved).map(([name, content]) => [`.home-Ab12Cd/agent/${name}`, content]));
+	for (const [disk, files] of Object.entries({ old: { ...moved, ...unmoved }, cut: { ...underAgent, ...unmoved } })) {
+		const image = path.join(workDir, `${disk}.img`), home = path.join(workDir, disk);
+		for (const [name, content] of Object.entries(files)) {
+			fs.mkdirSync(path.dirname(path.join(home, name)), { recursive: true });
+			fs.writeFileSync(path.join(home, name), `${content}\n`);
+		}
+		fs.writeFileSync(image, Buffer.alloc(0));
+		fs.truncateSync(image, 16 * 1024 * 1024);
+		execFileSync(path.join(e2fsprogs, "mke2fs"), ["-q", "-F", "-t", "ext4", "-b", "4096", "-m", "0", "-L", "rkdata", "-O", "^metadata_csum,^orphan_file", "-d", home, image]);
+		const debugfs = (command) => execFileSync(path.join(e2fsprogs, "debugfs"), ["-w", "-R", command, image], { stdio: "ignore" });
+		debugfs("set_inode_field / mode 040700");
+		if (disk === "cut") {
+			debugfs("set_inode_field /.home-Ab12Cd/agent mode 040700");
+			debugfs("ea_set / trusted.rekernel.home .home-Ab12Cd");
+		}
+		const raw = fs.readFileSync(image), zero = Buffer.alloc(4096);
+		disks[disk] = [];
+		for (let i = 0; i < raw.length / 4096; i++) {
+			const blk = raw.subarray(i * 4096, (i + 1) * 4096);
+			if (!blk.equals(zero)) disks[disk].push([i, blk.toString("base64")]);
+		}
+		fs.unlinkSync(image);
 	}
-	fs.writeFileSync(path.join(workDir, "data-template.ts"), `export const DATA_BLOCKS: Array<[number, string]> = ${JSON.stringify(blocks)};\n`);
-	fs.unlinkSync(dataImg);
-	hasDataExt4 = true;
-} else {
-	fs.writeFileSync(path.join(workDir, "data-template.ts"), `export const DATA_BLOCKS: Array<[number, string]> = [];\n`);
 }
+fs.writeFileSync(path.join(workDir, "disks.ts"), `export const DISKS: Record<string, Array<[number, string]>> = ${JSON.stringify(disks)};\n`);
 
 const workerEntry = `
+import { connect } from "cloudflare:sockets";
 import { DurableObject } from "cloudflare:workers";
 import { DoSqliteBlockDevice, R2ChunkStore, WorkerLinuxVm } from ${JSON.stringify(path.join(repoRoot, "cloudflare/src/index.ts"))};
 import { BaseDisk, SparseBase, gunzipIfNeeded, decodeKwsparse } from ${JSON.stringify(path.join(repoRoot, "unkernel/js/core/index.ts"))};
 import { KERNEL_MODULE, STATIC_PROGRAMS } from "./guest/manifest.ts";
 import toolsB64 from "./tools.kwsparse.gz.b64.ts";
-import { DATA_BLOCKS } from "./data-template.ts";
+import { DISKS } from "./disks.ts";
 
-function getDataBase() {
-	if (!DATA_BLOCKS.length) return undefined;
+function getDataBase(disk: string) {
+	if (!DISKS[disk]) return undefined;
 	const m = new Map<number, Uint8Array>();
-	for (const [idx, b64] of DATA_BLOCKS) m.set(idx, b64ToBytes(b64));
+	for (const [idx, b64] of DISKS[disk]) m.set(idx, b64ToBytes(b64));
 	return new SparseBase(16 * 1024 * 1024, m);
 }
 
@@ -109,6 +144,8 @@ async function getToolsDisk() {
 	}
 	return new BaseDisk(SparseBase.fromKwsparse(cachedToolsImage));
 }
+
+const diskOf = (url: URL) => url.searchParams.get("disk") ?? "old";
 
 // workerd lets the clock run on while JavaScript runs. Cloudflare does not: as measured there, only a timer is sure to
 // move it, to when it was due. It also catches up with the real time now and then, but not for seconds at times.
@@ -131,14 +168,14 @@ export class RekernelTestDO extends DurableObject<{ BUCKET: R2Bucket }> {
 	#vm: WorkerLinuxVm | null = null;
 	#dataDisk: DoSqliteBlockDevice | null = null;
 
-	async #ensureVm() {
+	async #ensureVm(disk: string) {
 		if (this.#vm) return this.#vm;
 		const dataDisk = new DoSqliteBlockDevice({
 			sql: this.ctx.storage.sql,
 			diskId: "data",
 			size: 16 * 1024 * 1024,
-			backing: new R2ChunkStore(this.env.BUCKET, "test-workspace/data"),
-			base: getDataBase(),
+			backing: new R2ChunkStore(this.env.BUCKET, \`\${disk}/data\`),
+			base: getDataBase(disk),
 		});
 		const toolsDisk = await getToolsDisk();
 		const vm = new WorkerLinuxVm({
@@ -146,8 +183,9 @@ export class RekernelTestDO extends DurableObject<{ BUCKET: R2Bucket }> {
 			staticPrograms: STATIC_PROGRAMS,
 			disks: [dataDisk, toolsDisk],
 			memoryMiB: 48,
-			...(DATA_BLOCKS.length === 0 ? { cmdline: "console=hvc0 quiet rekernel.ephemeral_ok=1" } : {}),
+			...(!DISKS[disk] ? { cmdline: "console=hvc0 quiet rekernel.ephemeral_ok=1" } : {}),
 			hotbed: { baseUrl: "http://127.0.0.1:${hotbedPort}" },
+			net: { connect: ({ port }, options) => connect({ hostname: "127.0.0.1", port }, options) },
 		});
 		await vm.boot();
 		this.#vm = vm;
@@ -159,7 +197,7 @@ export class RekernelTestDO extends DurableObject<{ BUCKET: R2Bucket }> {
 		const url = new URL(req.url);
 		try {
 			if (url.pathname === "/exec") {
-				const vm = await this.#ensureVm();
+				const vm = await this.#ensureVm(diskOf(url));
 				const { cmd, args, env } = await req.json() as any;
 				const res = await vm.exec(cmd, args ?? [], { env, timeout: 15_000 });
 				return Response.json({
@@ -167,6 +205,11 @@ export class RekernelTestDO extends DurableObject<{ BUCKET: R2Bucket }> {
 					stdout: res.stdout,
 					stderr: res.stderr,
 				});
+			}
+			if (url.pathname === "/boot-without-disk") {
+				const disks = [new BaseDisk(new SparseBase(16 * 1024 * 1024, new Map())), await getToolsDisk()];
+				await new WorkerLinuxVm({ kernel: KERNEL_MODULE, staticPrograms: STATIC_PROGRAMS, disks, net: false }).boot();
+				return Response.json({ ok: true });
 			}
 			if (url.pathname === "/stop-clock") {
 				stopClock();
@@ -194,7 +237,7 @@ export class RekernelTestDO extends DurableObject<{ BUCKET: R2Bucket }> {
 
 export default {
 	async fetch(req: Request, env: any) {
-		const stub = env.REKERNEL_DO.get(env.REKERNEL_DO.idFromName("e2e-1"));
+		const stub = env.REKERNEL_DO.get(env.REKERNEL_DO.idFromName(diskOf(new URL(req.url))));
 		return stub.fetch(req);
 	},
 };
@@ -235,8 +278,8 @@ async function waitForReady() {
 	throw new Error(`wrangler dev did not become ready:\n${wranglerOut}`);
 }
 
-async function doExec(cmd, args, env) {
-	const r = await fetch(`http://127.0.0.1:${port}/exec`, {
+async function doExec(cmd, args, env, disk = "old") {
+	const r = await fetch(`http://127.0.0.1:${port}/exec?disk=${disk}`, {
 		method: "POST",
 		headers: { "Content-Type": "application/json" },
 		body: JSON.stringify({ cmd, args, env }),
@@ -256,6 +299,10 @@ try {
 	assert.equal(r1.stdout.trim(), "HELLO FORK_OK");
 	console.log("[e2e] PASS: real bash + fork() + pipe + subshell + coreutils:", r1.stdout.trim());
 
+	// A guest that cannot start says why, and nobody waits for it
+	const broken = await (await fetch(`http://127.0.0.1:${port}/boot-without-disk`)).json();
+	assert.match(broken.error ?? "", /stopped while it booted.*cannot mount the persistent disk/s, JSON.stringify(broken));
+
 	// 2. HostCommand `hotbed` inside real bash over vsock port 1020
 	const r2 = await doExec(
 		"/bin/bash",
@@ -267,16 +314,31 @@ try {
 	assert.equal(mockCalls[0]?.auth, "Bearer test-tok");
 	console.log("[e2e] PASS: hotbed HostCommand in bash pipe:", r2.stdout.trim());
 
-	// 3. Persistent ext4 filesystem on DO SQLite + R2 across full Linux reboot
-	if (hasDataExt4) {
-		const w = await doExec("/bin/bash", ["-c", 'echo "persisted-on-do-sqlite-r2" > /home/agent/workspace/hello.txt && sync']);
-		assert.equal(w.code, 0, JSON.stringify(w));
+	// 3. The root is the persistent ext4 filesystem on DO SQLite + R2, with what the disk had as the home directory
+	if (e2fsprogs) {
+		const sh = async (command, disk) => {
+			const r = await doExec("/bin/bash", ["-ec", command], undefined, disk);
+			assert.equal(r.code, 0, JSON.stringify(r));
+			return r.stdout.trim();
+		};
+		const home = "cd /home/agent; grep -r . . | sort; stat -c %a . /; ls -A . /";
+		const was = await sh(home);
+		assert.match(was, /^.\/.c:c\n.\/.home-abcdef\/agent\/e:e\n.\/home\/agent\/b:b\n.\/lost\+found\/d:d\n.\/usr\/bin\/f:f\n.\/workspace\/a:a\n700\n755\n/);
+		assert.equal(await sh(home, "cut"), was);
+		assert.match(await sh("df --output=source,target / /tmp /home/agent /etc /usr | sort -u"), /^\/dev\/wda +\/\nFilesystem/);
+		const mine = ["/tmp/mine", "/etc/mine", "/usr/bin/mine", "/var/mine"];
+		await sh(`for f in ${mine.join(" ")}; do echo "echo $f" > $f; done; chmod +x /usr/bin/mine; rm /usr/bin/grep`);
+		await sh("echo agent2:x:1001:1001::/:/bin/sh >> /etc/passwd; echo mine > /etc/resolv.conf; : > /etc/hosts; chmod 700 /tmp");
+		await sh("ln -s /run/w64/bin/gone /usr/bin/gone; ln -s /run/w64/bin/other /usr/bin/own; sync");
 		const reb = await fetch(`http://127.0.0.1:${port}/reboot`, { method: "POST" });
 		assert.equal(reb.status, 200);
-		const r3 = await doExec("/bin/cat", ["/home/agent/workspace/hello.txt"]);
-		assert.equal(r3.code, 0, JSON.stringify(r3));
-		assert.equal(r3.stdout.trim(), "persisted-on-do-sqlite-r2");
-		console.log("[e2e] PASS: ext4 persistence on DO SQLite + R2 across VM reboot:", r3.stdout.trim());
+		assert.equal(await sh(home), was);
+		assert.equal(await sh(`cat ${mine.join(" ")}`), mine.map((f) => `echo ${f}`).join("\n"));
+		// Tools are there again, for they are not the user's, and not those that the new tools disk does not have.
+		assert.equal(await sh("mine; grep -c agent /etc/passwd; cat /etc/resolv.conf /etc/hosts; stat -c %a /tmp; ls /usr/bin | grep -x -e gone -e own"), "/usr/bin/mine\n2\nmine\n700\nown");
+		console.log("[e2e] PASS: the root is on DO SQLite + R2 and persists across VM reboot");
+	} else {
+		console.log("[e2e] SKIPPED: the root on the disk, for there is no mke2fs to make one with");
 	}
 
 	// 4. The host has a page table for each program, of 64 KiB for 32 MiB of addresses, and it counts as the Worker's
@@ -288,7 +350,23 @@ try {
 	assert.equal(sorted.stdout, "a\nb\n", JSON.stringify(sorted));
 	console.log("[e2e] PASS: a program has as few addresses as it needs");
 
-	// 5. With a clock that stands still while the guest runs, a busy program still gives way to others and to the host,
+	// 5. Upstream's curl, over the guest's own TCP, which trusts only whom it should
+	await doExec("/bin/bash", ["-c", 'echo "$0" > /tmp/ca.pem', certificate]);
+	const url = `--resolve e2e.test:${securePort}:198.51.100.1 https://e2e.test:${securePort}/`;
+	const curl = (args) => doExec("/bin/bash", ["-o", "pipefail", "-c", `curl -sS ${args}`]);
+	const untrusted = await curl(url);
+	assert.equal(untrusted.code, 60, JSON.stringify(untrusted));
+	const begun = performance.now();
+	const fetched = await curl(`--cacert /tmp/ca.pem ${url} | sha256sum`);
+	assert.equal(fetched.stdout, `${sha256(download)}  -\n`, JSON.stringify(fetched));
+	const took = Math.round(performance.now() - begun);
+	await doExec("/bin/bash", ["-c", "seq 100000 > /tmp/upload"]);
+	const sent = await curl(`--cacert /tmp/ca.pem --data-binary @/tmp/upload ${url}`);
+	const upload = Array.from({ length: 100_000 }, (_, i) => `${i + 1}\n`).join("");
+	assert.match(sent.stdout, new RegExp(`^curl/[\\d.]+ ${sha256(upload)}$`), JSON.stringify(sent));
+	console.log(`[e2e] PASS: curl with TLS over TCP, 3 MB in ${took} ms`);
+
+	// 6. With a clock that stands still while the guest runs, a busy program still gives way to others and to the host,
 	// and the guest's time goes on: without ticks, what RCU has to free stays in memory
 	await fetch(`http://127.0.0.1:${port}/stop-clock`);
 	let busy = true;
@@ -311,6 +389,7 @@ try {
 } finally {
 	wrangler.kill();
 	mockHotbed.close();
+	secureServer.close();
 	await new Promise((r) => setTimeout(r, 300));
 	try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}
 }

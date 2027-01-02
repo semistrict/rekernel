@@ -67,7 +67,7 @@ emulation, and zero Node.js dependency.
 - `nix/mkWorkerGuest.nix` & `guest/worker_init.c` — guest of a Cloudflare Worker: programs as static modules (64 MiB for all of them), a kernel with compressed swap, and its PID 1
 - `nix/mkWasiGoPackage.nix` — zero-patch `GOOS=wasip1 GOARCH=wasm` Go WASI CLI builder (e.g. `tsgo`)
 - `examples/hello/` & `examples/postgres/` — declarative Nix unikernel flake examples
-- `cloudflare/` — runs that guest in a Durable Object: disks and swap in its SQLite, and host commands (`curl`, `git-remote-https`, `hotbed`). `cloudflare/test/workerd-git-bench.mjs` times git on a large repository in it
+- `cloudflare/` — runs that guest in a Durable Object: disks and swap in its SQLite, and host commands (`git-remote-https`, `hotbed`). `cloudflare/test/workerd-git-bench.mjs` times git on a large repository in it
 - `build.zig` / `build.zig.zon` — Zig 0.17.1 build & test definitions (`zig build`, `zig build test`)
 - `src/main.zig` — CLI entrypoint (`build`, `seal`, `run`, `exec`, `ps`, `stop`, `start`, `rm`, `mkdisk`, `_toolchain`)
 - `src/spec.zig` — declarative JSON manifest (`--spec`) & CLI flag parser (`EnvPair`, `PortSpec`, `AppSpec`, `AssetMapping`)
