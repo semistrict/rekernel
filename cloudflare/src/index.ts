@@ -16,9 +16,6 @@ export type {
 	SqlStorageLike,
 } from "./block-device.ts";
 
-export { createCurlCommand } from "./curl-command.ts";
-export type { CurlCommandOptions } from "./curl-command.ts";
-
 export { createGitRemoteCommand } from "./git-remote-command.ts";
 export type { GitRemoteCommandOptions } from "./git-remote-command.ts";
 

@@ -40,20 +40,21 @@ in
   cmdline ? "console=hvc0 quiet",
   memoryMiB ? 48,
   opt ? "O3",
-  # Chosen to stay under Cloudflare's 64 MiB uncompressed bundle cap. curl is not among them, for the host has one.
+  # Chosen to stay under Cloudflare's 64 MiB uncompressed bundle cap, as is which of them are small rather than fast.
   programs ? (p: [
     p.gnuBash
     p.coreutils
     p.gnugrep
     p.gnused
-    p.diffutils
-    p.gnupatch
-    p.jq
     p.git
-    p.findutils
-    p.gnutar
     p.gzip
     p.guestTools
+    p.curlMbedtls.bin
+    (p.smaller p.diffutils)
+    (p.smaller p.gnupatch)
+    (p.smaller p.jq)
+    (p.smaller p.findutils)
+    (p.smaller p.gnutar)
   ]),
   # Programs of these packages that are left out: kwjs, node and kwwasi need a host that compiles WebAssembly at
   # run time, and git-remote-http is as large as git itself. The host has a command of its own for the latter.
@@ -65,7 +66,7 @@ in
   sizeMiB ? 16,
   # Of the blank disk for what the guest keeps, `data.kwsparse.gz`. Only what is written to it takes space.
   dataGiB ? 32,
-  mountPoint ? "/opt/w64",
+  mountPoint ? "/run/w64",
   extraFiles ? {
     "/etc/ssl/certs/ca-certificates.crt" = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
   },

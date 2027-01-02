@@ -8,7 +8,6 @@ import { NetStack, type NetBackend } from "../../unkernel/js/core/net.ts";
 import type { StaticProgramMap } from "../../unkernel/js/core/programs.ts";
 import { execOn, spawnSubprocess, type ExecOptions, type ExecResult, type SpawnOptions, type Subprocess } from "../../unkernel/js/core/tty.ts";
 import { VsockHost } from "../../unkernel/js/core/vsock.ts";
-import { createCurlCommand, type CurlCommandOptions } from "./curl-command.ts";
 import { createGitRemoteCommand, type GitRemoteCommandOptions } from "./git-remote-command.ts";
 import { createHotbedCommand, type HotbedCommandOptions } from "./hotbed-command.ts";
 import { loadCloudflareSocketsConnect, workersTcpBackend, type WorkersTcpBackendOptions } from "./net-workers.ts";
@@ -31,8 +30,6 @@ export interface WorkerLinuxVmOptions {
 	commands?: Record<string, HostCommand>;
 	/** Enable and configure the built-in `hotbed` client host command (default enabled). */
 	hotbed?: HotbedCommandOptions | false;
-	/** Enable and configure the built-in `curl` fallback host command at `/run/kw/bin/curl` (default enabled). */
-	curl?: CurlCommandOptions | false;
 	/** Enable and configure `git-remote-https`, with which the guest's git reaches servers (default enabled). */
 	git?: GitRemoteCommandOptions | false;
 	/**
@@ -115,20 +112,9 @@ export class WorkerLinuxVm {
 				log,
 			});
 
-			let settled = false;
 			let started!: () => void;
-			let failBoot!: (err: Error) => void;
-			const startedP = new Promise<void>((resolve, reject) => {
-				started = () => {
-					if (settled) return;
-					settled = true;
-					resolve();
-				};
-				failBoot = (err: Error) => {
-					if (settled) return;
-					settled = true;
-					reject(err);
-				};
+			const startedP = new Promise<void>((resolve) => {
+				started = resolve;
 			});
 
 			const netDevice = await this.#resolveNetDevice(log);
@@ -191,16 +177,6 @@ export class WorkerLinuxVm {
 				};
 				bootCmds.push(["hotbed", createHotbedCommand(hotbedOpts)]);
 			}
-			if (this.#opts.curl !== false) {
-				bootCmds.push([
-					"curl",
-					createCurlCommand({
-						...this.#opts.curl,
-						readFile: this.#opts.curl?.readFile ?? ((path) => this.readFile(path)),
-						writeFile: this.#opts.curl?.writeFile ?? ((path, data) => this.writeFile(path, data)),
-					}),
-				]);
-			}
 			if (this.#opts.git !== false) {
 				const gitRemote = createGitRemoteCommand(this.#opts.git);
 				bootCmds.push(["git-remote-http", gitRemote], ["git-remote-https", gitRemote]);
@@ -211,25 +187,23 @@ export class WorkerLinuxVm {
 				}
 			}
 
-			void kernel.boot().then(
+			const exited = kernel.boot().then(
 				(res) => {
-					failBoot(new Error(`kernel exited before reaching start stage (code=${res?.code ?? "unknown"}, reason=${res?.reason ?? "exit"})`));
+					const how = `code=${res?.code ?? "unknown"}, reason=${res?.reason ?? "exit"}`;
+					throw new Error(`The guest stopped while it booted (${how}): ${this.consoleText.slice(-1_000).trim()}`);
 				},
 				(e) => {
 					const err = e instanceof Error ? e : new Error(String(e));
 					this.#opts.log?.(`[worker-vm] kernel exited with error: ${err.message}`);
-					failBoot(err);
+					throw err;
 				},
 			);
+			exited.catch(() => {});
 
-			await startedP;
-			if (bootCmds.length > 0) {
-				cmds.addAll(bootCmds);
-			}
-			if (netDevice) {
-				// Ensure guest DNS resolves via NetStack's 10.0.2.3 DoH resolver even on older initrd builds.
-				await this.writeFile("/etc/resolv.conf", "nameserver 10.0.2.3\n").catch(() => {});
-			}
+			await Promise.race([startedP, exited]);
+			cmds.addAll(bootCmds);
+			// It is up once it runs programs, and has the host's commands. Not the user's `true`, which may be anything.
+			await Promise.race([cmds.gate(() => this.exec("/run/w64/bin/true")), exited]);
 		} catch (err) {
 			cleanupOnFailure(err instanceof Error ? err.message : String(err));
 			throw err;
