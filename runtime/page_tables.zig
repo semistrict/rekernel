@@ -19,16 +19,15 @@ const Range = address_spaces.Range;
 
 const page_count = Range.all.count;
 
-/// Two halves, for reading and for writing. For each page of the program a page of the guest's memory, or 0.
-const Table = [2]Half;
-const Half = [page_count]u32;
+/// For each page of the program a page of the guest's memory to read, and one to write to, or 0.
+const Table = [page_count][2]u32;
 const Access = enum(u1) { read, write };
 
 /// What a program can touch from a table on: wasm2c does not compare addresses of 32 bits, and leaves the rest to the
 /// pages behind the table. An access has an offset of 32 bits, too, and up to 16 bytes.
 const reach = (8 << 30) + (64 << 10);
 
-/// Which of these a half has ever had something in, so that a small program's table is emptied quickly.
+/// Which of these have ever had something to read or to write to, so that a small program's table is emptied quickly.
 const part_len = page_count / 64;
 const Parts = std.atomic.Value(u64);
 
@@ -85,7 +84,7 @@ pub const PageTables = struct {
             self.used[id][0].store(0, .release);
             self.used[id][1].store(0, .release);
         } else {
-            const table: One = .{ .halves = @ptrFromInt(base), .used = &self.used[id] };
+            const table: One = .{ .entries = @ptrFromInt(base), .used = &self.used[id] };
             for ([_]Access{ .read, .write }) |access| table.clear(access, .all);
         }
         if (self.spaces.give(id)) _ = self.live_spaces.fetchSub(1, .acq_rel);
@@ -116,7 +115,7 @@ pub const PageTables = struct {
 
     fn get(self: *PageTables, id: u32) Error!One {
         const space = try self.spaces.get(id);
-        return .{ .halves = @ptrFromInt(space.base.raw), .used = &self.used[id] };
+        return .{ .entries = @ptrFromInt(space.base.raw), .used = &self.used[id] };
     }
 };
 
@@ -125,7 +124,7 @@ pub fn lookUp(base: [*]const u8, address: u64, write: bool) u32 {
     const table: *const Table = @ptrCast(@alignCast(base));
     const page = address / address_spaces.page_size;
     if (page >= page_count) return 0;
-    return @atomicLoad(u32, &table[@intFromBool(write)][@intCast(page)], .acquire);
+    return @atomicLoad(u32, &table[@intCast(page)][@intFromBool(write)], .acquire);
 }
 
 fn map(at: ?usize, size: usize, access: c.PROT) ?usize {
@@ -136,20 +135,19 @@ fn map(at: ?usize, size: usize, access: c.PROT) ?usize {
 }
 
 const One = struct {
-    halves: *Table,
+    entries: *Table,
     used: *[2]Parts,
 
     /// Programs on other CPUs may look at any time.
     fn fill(self: One, access: Access, range: Range, frame: u32) void {
-        for (self.halves[@backingInt(access)][range.first..][0..range.count], 0..) |*entry, i| {
-            @atomicStore(u32, entry, frame + @as(u32, @intCast(i)), .release);
+        for (self.entries[range.first..][0..range.count], 0..) |*entry, i| {
+            @atomicStore(u32, &entry[@backingInt(access)], frame + @as(u32, @intCast(i)), .release);
         }
         // Whoever empties the part from now on finds the entries there.
         _ = self.used[@backingInt(access)].fetchOr(partsOf(range), .release);
     }
 
     fn clear(self: One, access: Access, range: Range) void {
-        const half = &self.halves[@backingInt(access)];
         const used = &self.used[@backingInt(access)];
         const is_all = range.count == page_count;
         // Not after the entries, or it would hide one that was put there meanwhile.
@@ -158,7 +156,7 @@ const One = struct {
             const part = @as(u32, @ctz(parts)) * part_len;
             const first = @max(part, range.first);
             const end = @min(part + part_len, range.first + range.count);
-            for (half[first..end]) |*entry| @atomicStore(u32, entry, 0, .release);
+            for (self.entries[first..end]) |*entry| @atomicStore(u32, &entry[@backingInt(access)], 0, .release);
         }
     }
 };
@@ -196,8 +194,8 @@ const TestMachine = struct {
     fn expect(self: *TestMachine, id: u32, page: u32, read: u32, write: u32) !void {
         const base = self.tables.spaces.list[id].memories.page_table.?;
         const table: *const [2 * page_count]u32 = @ptrCast(@alignCast(base));
-        try testing.expectEqual(read, table[page]);
-        try testing.expectEqual(write, table[page_count + page]);
+        try testing.expectEqual(read, table[2 * page]);
+        try testing.expectEqual(write, table[2 * page + 1]);
         const address = @as(u64, page) * address_spaces.page_size + 123;
         try testing.expectEqual(read, lookUp(@ptrCast(base), address, false));
         try testing.expectEqual(write, lookUp(@ptrCast(base), address, true));
@@ -271,15 +269,15 @@ test "all of a table is emptied, wherever something was put" {
     try machine.expect(id, 9 * part_len + 1, 1003, 1003);
     try tables.clearPages(id, 0, 0);
     for (pages) |page| try machine.expect(id, page, 0, 0);
-    const table: *const Table = @ptrFromInt(tables.spaces.list[id].base.raw);
-    for (table) |*half| try testing.expect(std.mem.allEqual(u32, half, 0));
+    const table: *const [2 * page_count]u32 = @ptrFromInt(tables.spaces.list[id].base.raw);
+    try testing.expect(std.mem.allEqual(u32, table, 0));
     // And again.
     try tables.mapPages(id, 5, 1, 7, false);
     try tables.clearPages(id, 0, 0);
     try machine.expect(id, 5, 0, 0);
     try tables.mapPages(id, 0, page_count, 1, true);
     try tables.clearPages(id, 0, page_count);
-    for (table) |*half| try testing.expect(std.mem.allEqual(u32, half, 0));
+    try testing.expect(std.mem.allEqual(u32, table, 0));
 }
 
 test "what is wrong with a range or a number is an error" {
